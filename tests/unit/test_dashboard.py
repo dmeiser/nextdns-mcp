@@ -1075,6 +1075,14 @@ class TestQuerySeriesNumericHardening:
         _, out_series = charts_module.downsample_chart_series(times, series_data, max_points=1)
         assert out_series[0]["queries"] == [2]
 
+    def test_arbitrarily_large_json_integers_stay_finite(self):
+        huge = 10**400
+        times = ["2024-01-01T00:00:00Z"] * 2
+        rows = charts_module.build_chart_data(times, [{"queries": [huge, 1]}])
+        assert [row["series_0"] for row in rows] == [huge, 1]
+        _, out_series = charts_module.downsample_chart_series(times, [{"queries": [huge, 1]}], max_points=1)
+        assert out_series[0]["queries"] == [huge + 1]
+
     def test_queries_card_renders_only_finite_numbers(self):
         times = ["2024-01-01T00:00:00Z"] * 3
         series_data = [{"name": "blocked", "queries": [5, "5", float("inf")]}]

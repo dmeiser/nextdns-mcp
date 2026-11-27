@@ -805,6 +805,12 @@ class TestSanitizeLabel:
         assert utils_mod.sanitize_label("a}}b{{c") == "a} }b{ {c"
         assert utils_mod.sanitize_label("{ { literal } }") == "{ { literal } }"
 
+    def test_sanitize_label_neutralizes_brace_runs_of_any_length(self):
+        assert utils_mod.sanitize_label("{{{x}}}") == "{ { {x} } }"
+        assert utils_mod.sanitize_label("{{{{a:1}}}}") == "{ { { {a:1} } } }"
+        long_run = utils_mod.sanitize_label("{{" * 20)
+        assert "{{" not in long_run and "}}" not in long_run
+
     def test_summaries_escape_bracket_delimiters(self):
         summary = fmt.format_items_summary("Devices", "devices", [("Office [Guest]", 5), ("Lab", 2)], 7)
         assert summary == r"[Rendered Devices (2 devices, 7 queries): Office \[Guest\] (5), Lab (2)]"
