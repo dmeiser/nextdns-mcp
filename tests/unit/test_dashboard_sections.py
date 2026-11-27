@@ -795,3 +795,18 @@ class TestSanitizeLabel:
         capped = utils_mod.sanitize_label("x" * 300)  # 200 x's plus the ellipsis
         out = fmt._format_top_items([(capped, 5)])
         assert f"{capped} (5)" in out
+
+    def test_sanitize_label_strips_bidi_and_separator_controls(self):
+        label = "a\u200eb\u200fc\u202ad\u202be\u202cf\u2066g\u2067h\u2068i\u2069j\u2028k\u2029l"
+        assert utils_mod.sanitize_label(label) == "abcdefghijkl"
+
+    def test_sanitize_label_neutralizes_prefab_template_delimiters(self):
+        assert utils_mod.sanitize_label("{{ secret }}") == "{ { secret } }"
+        assert utils_mod.sanitize_label("a}}b{{c") == "a} }b{ {c"
+        assert utils_mod.sanitize_label("{ { literal } }") == "{ { literal } }"
+
+    def test_summaries_escape_bracket_delimiters(self):
+        summary = fmt.format_items_summary("Devices", "devices", [("Office [Guest]", 5), ("Lab", 2)], 7)
+        assert summary == r"[Rendered Devices (2 devices, 7 queries): Office \[Guest\] (5), Lab (2)]"
+        overview = fmt.overview_top_summary([{"domain": "Office [Guest]", "queries": 3}], [])
+        assert overview == r"Top resolved: Office \[Guest\] (3); Top blocked: none"

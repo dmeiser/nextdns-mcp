@@ -1058,3 +1058,28 @@ class TestDashboardToolsExecution:
         assert "24 busiest entries" in dash_doc
         assert "25 series including" in dash_doc
         assert "at most 25 series" in plot_doc
+
+
+class TestQuerySeriesNumericHardening:
+    """Upstream series counts must be numeric before chart rendering or bucketing."""
+
+    def test_build_chart_data_keeps_only_finite_numbers(self):
+        times = ["2024-01-01T00:00:00Z"] * 6
+        values = [5, 7.5, "5", True, float("inf"), float("nan")]
+        rows = charts_module.build_chart_data(times, [{"queries": values}])
+        assert [row["series_0"] for row in rows] == [5, 7.5, 0, 0, 0, 0]
+
+    def test_downsample_validates_counts_before_summing(self):
+        times = ["2024-01-01T00:00:00Z"] * 3
+        series_data = [{"queries": [2, "3", float("inf")]}]
+        _, out_series = charts_module.downsample_chart_series(times, series_data, max_points=1)
+        assert out_series[0]["queries"] == [2]
+
+    def test_queries_card_renders_only_finite_numbers(self):
+        times = ["2024-01-01T00:00:00Z"] * 3
+        series_data = [{"name": "blocked", "queries": [5, "5", float("inf")]}]
+        prepared = data_mod.prepare_queries_series({"meta": {"series": {"times": times}}, "data": series_data})
+        assert prepared is not None
+        chart = _find_component(ui._build_queries_series_card(*prepared), "AreaChart")
+        assert chart is not None
+        assert [row["series_0"] for row in chart.data] == [5, 0, 0]
