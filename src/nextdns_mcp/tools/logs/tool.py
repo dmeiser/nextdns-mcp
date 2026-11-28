@@ -261,7 +261,7 @@ async def _register_or_reject(
     rejection = await asyncio.shield(registration)
     if rejection is not None:
         return rejection
-    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download, path))
+    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download))
     await stream.settle_task(committing, absorbed)
     return None
 

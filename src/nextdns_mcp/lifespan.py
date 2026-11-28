@@ -105,10 +105,14 @@ class ServerResources:
                 stack.push_async_callback(self.doh_client.aclose)
                 stack.push_async_callback(self.probe_client.aclose)
                 stack.push_async_callback(self.api_client.aclose)
-        except Exception:
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
             # An absorbed cancellation is re-raised below and would reduce a
             # genuine close failure to __context__, which asyncio suppresses.
-            # Record the failure before that happens (issue #774).
+            # Record the failure before that happens (issue #774). BaseException,
+            # not Exception: an interrupt raised by a close callback is also
+            # replaced by the CancelledError below.
             logger.exception("Releasing server resources failed during shutdown")
             raise
         finally:

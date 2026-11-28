@@ -200,8 +200,8 @@ async def _close_abandoned_handle(opening: "asyncio.Future[Any]") -> None:
     if handle is None:
         return  # the opening was cancelled: no handle was ever made
     try:
-        await asyncio.to_thread(handle.close)
-    except OSError:
+        await settle_task(asyncio.ensure_future(asyncio.to_thread(handle.close)))
+    except Exception:
         logger.debug("Closing an abandoned log CSV handle failed", exc_info=True)
 
 

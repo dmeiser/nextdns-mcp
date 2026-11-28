@@ -272,7 +272,7 @@ def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True
     current_download_registry().note(path, downloaded, evict=evict)
 
 
-def _commit_download(path: str) -> None:
+def _commit_download() -> None:
     """Commit a successful handoff by evicting the registrations past the cap."""
     current_download_registry().evict_excess()
 

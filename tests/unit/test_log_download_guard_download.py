@@ -1736,10 +1736,10 @@ class TestCancellationDuringCommit:
         release = threading.Event()
         original_commit = retention._commit_download
 
-        def parked_commit(path: str) -> None:
+        def parked_commit() -> None:
             entered.set()
             release.wait(_RELEASE_SECONDS)
-            original_commit(path)
+            original_commit()
 
         monkeypatch.setattr(retention, "_commit_download", parked_commit)
         created: list[str] = []
@@ -1778,3 +1778,81 @@ class TestCancellationDuringCommit:
                 "a committed CSV was removed although no caller received the cancellation"
             )
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
+
+
+class TestFinalCleanupAwaits:
+    """The last cleanup awaits must not be the ones that drop a cancellation or a handle."""
+
+    async def test_an_interrupt_during_shutdown_is_logged_before_cancellation_wins(self, monkeypatch, caplog):
+        from nextdns_mcp import lifespan as lifespan_module
+
+        resources = lifespan_module.ServerResources()
+        entered = threading.Event()
+        release = threading.Event()
+        real_cleanup = resources.downloads.cleanup
+
+        def slow_cleanup() -> None:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            real_cleanup()
+
+        async def good_close() -> None:
+            return None
+
+        async def interrupt_close() -> None:
+            raise KeyboardInterrupt("user stopped shutdown")
+
+        monkeypatch.setattr(resources.downloads, "cleanup", slow_cleanup)
+        monkeypatch.setattr(resources.api_client, "aclose", good_close)
+        monkeypatch.setattr(resources.probe_client, "aclose", good_close)
+        monkeypatch.setattr(resources.doh_client, "aclose", good_close)
+        monkeypatch.setattr(resources.redirect_client, "aclose", interrupt_close)
+        closing = asyncio.create_task(resources.aclose())
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        closing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert "Releasing server resources failed during shutdown" in caplog.text, (
+            "a BaseException from a close callback was neither propagated nor logged"
+        )
+
+    async def test_a_second_cancellation_during_close_still_closes_the_handle(self, tmp_path, monkeypatch):
+        opened = threading.Event()
+        closing = threading.Event()
+        release = threading.Event()
+        closed: list[bool] = []
+
+        class _ParkingOpen:
+            def __init__(self) -> None:
+                self._file: Any = None
+
+            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
+                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+                opened.set()
+                return self
+
+            def write(self, raw: bytes) -> int:
+                return self._file.write(raw)
+
+            def close(self) -> None:
+                closing.set()
+                release.wait(_RELEASE_SECONDS)
+                closed.append(True)
+                self._file.close()
+
+        monkeypatch.setattr(retention.os, "fdopen", _ParkingOpen())
+        download = asyncio.create_task(
+            stream._write_stream_to_tempfile(
+                _FakeResponse("https://x/file.csv", chunks=["host,reason\na.com,blocked\n"]),
+                str(tmp_path / "download.csv"),
+            )
+        )
+        assert await asyncio.to_thread(opened.wait, _WRITE_START_SECONDS)
+        download.cancel()
+        assert await asyncio.to_thread(closing.wait, _WRITE_START_SECONDS)
+        download.cancel()  # lands while the close worker is parked
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await download
+        assert closed, "a second cancellation skipped the abandoned handle's close"

@@ -64,7 +64,6 @@ from .retention import (
     MAX_RETAINED_DOWNLOADS,
     DownloadRegistry,
     MissingDownloadRegistryError,
-    _commit_download,  # noqa: F401
     _download_registry,  # noqa: F401
     _note_successful_download,  # noqa: F401
     _remove_temp_file,  # noqa: F401
