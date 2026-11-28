@@ -109,6 +109,71 @@ class TestProductionServerTools:
         assert await self._published_names() == set(published_tool_names())
         assert len(published_tool_names()) == len(set(published_tool_names()))
 
+    def test_composite_registration_drift_is_refused(self, mock_api_key, monkeypatch):
+        """A catalog that disagrees with the registered functions fails loudly.
+
+        The names in ``catalog`` drive the initialize instructions and the
+        validation scripts; a silent drift would describe tools that are not
+        registered. The guard in ``build_mcp_server`` is the one place that
+        compares the two, so exercise its failing branch directly.
+        """
+        from nextdns_mcp import server as server_module
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+        monkeypatch.setattr(server_module, "composite_tool_names", lambda: ("plotAnalytics",))
+        with pytest.raises(RuntimeError, match="Composite tool registration drifted from the catalog"):
+            server_module.build_mcp_server()
+
+    def test_stale_composite_attribute_raises_attribute_error(self, monkeypatch):
+        """A catalogued name with no matching function is still an absent module attribute.
+
+        The lazy attribute surface must honour the module-level ``AttributeError``
+        contract even if the imported function's ``__name__`` drifts from the
+        catalog, so ``hasattr`` and ``getattr(..., default)`` stay usable.
+        """
+        from nextdns_mcp import server as server_module
+
+        monkeypatch.setattr(server_module, "_composite_tools", lambda: ())
+        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'"):
+            _ = server_module.plotAnalytics
+        assert not hasattr(server_module, "plotAnalytics")
+        assert getattr(server_module, "plotAnalytics", None) is None
+
+    def test_unimportable_composite_attribute_raises_attribute_error(self, monkeypatch):
+        """An ImportError from the lazy tool layer is an absent module attribute too."""
+        from nextdns_mcp import server as server_module
+
+        def _unimportable():
+            raise ImportError("tool layer unavailable")
+
+        monkeypatch.setattr(server_module, "_composite_tools", _unimportable)
+        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'") as excinfo:
+            _ = server_module.plotAnalytics
+        assert isinstance(excinfo.value.__cause__, ImportError)
+        assert not hasattr(server_module, "plotAnalytics")
+        assert getattr(server_module, "plotAnalytics", None) is None
+
+    def test_reading_the_catalog_imports_no_prefab_ui(self):
+        """``published_tool_names()`` is metadata: reading it renders nothing (issue #780).
+
+        Schema validators and E2E scripts call it in processes that never serve
+        a render; the composite tool functions are imported at the registration
+        site instead, so the catalog read must not pull the Prefab UI component
+        tree in. The probe runs in a fresh interpreter because this test module
+        has already imported the server.
+        """
+        import subprocess
+        import sys
+
+        code = "import sys\n"
+        code += "from nextdns_mcp.server import published_tool_names\n"
+        code += "assert published_tool_names()\n"
+        code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
+        code += "print('ok')\n"
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+
     @pytest.mark.asyncio
     async def test_the_api_operations_are_published_by_their_own_names(self):
         """The endpoints are what a caller is given: the spec's names, one per call."""

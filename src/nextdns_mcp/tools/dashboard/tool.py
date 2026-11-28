@@ -38,6 +38,7 @@ from .components import (
     build_reasons_card,
     build_security_card,
 )
+from .constants import DASHBOARD_SECTIONS, DashboardSection
 from .data import (
     build_analytics_params,
     calc_rate,
@@ -254,24 +255,9 @@ async def _kpi_analytics_impl(
     return bounded_app_result(build_kpi_app(kpis), summary, "KPI cards")
 
 
-DashboardSection = Literal[
-    "overview",
-    "all",
-    "kpi",
-    "domains",
-    "blocked_domains",
-    "reasons",
-    "devices",
-    "ips",
-    "root_domains",
-    "countries",
-    "gafam",
-    "security",
-]
-
-# The section table the published tool accepts, read from the same Literal so the
-# E2E sweep and the actor harness cannot drift from it (#470).
-DASHBOARD_SECTIONS = get_args(DashboardSection)
+# The section table the published tool accepts lives in ``constants`` beside
+# the Literal, so the E2E sweep and the actor harness read the same names
+# without importing the render path (#470, issue #780).
 
 
 class _WidgetHandler(Protocol):
