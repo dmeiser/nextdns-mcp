@@ -1399,12 +1399,13 @@ class TestSettlingThroughCancellation:
             real_cleanup()
 
         monkeypatch.setattr(registry, "cleanup", slow_cleanup)
-        closing = asyncio.create_task(lifespan_module._cleanup_downloads(registry))
+        absorbed: list[bool] = []
+        closing = asyncio.create_task(lifespan_module._cleanup_downloads(registry, absorbed))
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
         closing.cancel()
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await closing
+        await closing
+        assert absorbed == [True], "the shutdown cancellation was not reported to the stack owner"
         assert not csv.exists(), "a cancelled shutdown abandoned the CSV reclaim worker"
         assert len(registry) == 0
 
@@ -1514,3 +1515,129 @@ class TestSettlingThroughCancellation:
             await tool._finish_abandoned_download(path, registration)
         assert not csv.exists(), "a failing unregister skipped the CSV reclaim"
         assert not tmp_path.exists(), "a failing unregister skipped the temp directory reclaim"
+
+
+class TestCleanupNeverMasksCancellation:
+    """Follow-up review: a failing worker or later close must not hide cancellation."""
+
+    async def test_shutdown_cancellation_survives_a_later_close_failure(self, tmp_path, monkeypatch):
+        from nextdns_mcp import lifespan as lifespan_module
+
+        resources = lifespan_module.ServerResources()
+        csv = tmp_path / "download.csv"
+        csv.write_text("a.com,blocked\n")
+        resources.downloads.note(str(csv), True)
+        entered = threading.Event()
+        release = threading.Event()
+        real_cleanup = resources.downloads.cleanup
+        closed: list[str] = []
+
+        def slow_cleanup() -> None:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            real_cleanup()
+
+        async def good_close() -> None:
+            closed.append("ok")
+
+        async def bad_close() -> None:
+            closed.append("bad")
+            raise RuntimeError("close failed")
+
+        monkeypatch.setattr(resources.downloads, "cleanup", slow_cleanup)
+        monkeypatch.setattr(resources.api_client, "aclose", good_close)
+        monkeypatch.setattr(resources.probe_client, "aclose", good_close)
+        monkeypatch.setattr(resources.doh_client, "aclose", good_close)
+        monkeypatch.setattr(resources.redirect_client, "aclose", bad_close)
+        closing = asyncio.create_task(resources.aclose())
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        closing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert not csv.exists(), "the cancelled shutdown left the CSV behind"
+        assert len(closed) == 4, "a later close failure skipped the remaining closes"
+
+    async def test_a_failed_open_does_not_mask_the_cancellation(self, tmp_path, monkeypatch):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _FailingOpen:
+            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Any:
+                _REAL_FDOPEN(fd, *args, **kwargs).close()
+                entered.set()
+                release.wait(_RELEASE_SECONDS)
+                raise OSError("open failed")
+
+        monkeypatch.setattr(retention.os, "fdopen", _FailingOpen())
+        download = asyncio.create_task(
+            tool._create_download_path_and_write("https://x/file.csv", str(tmp_path / "out.csv"))
+            if hasattr(tool, "_create_download_path_and_write")
+            else stream._write_stream_to_tempfile(
+                _FakeResponse("https://x/file.csv", chunks=[]), str(tmp_path / "out.csv")
+            )
+        )
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        download.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await download
+
+    async def test_a_failed_mkdtemp_does_not_mask_the_cancellation(self, monkeypatch):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def failing_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            raise OSError("mkdtemp failed")
+
+        monkeypatch.setattr(tool.tempfile, "mkdtemp", failing_mkdtemp)
+        creating = asyncio.create_task(tool._create_download_path())
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        creating.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await creating
+
+    async def test_a_failed_download_does_not_schedule_an_unneeded_unregister(self, monkeypatch):
+        async def too_large(profile_id: str, path: str) -> None:
+            # A typed failure returns a payload with downloaded=False; an
+            # unexpected exception would skip registration on both sides.
+            raise stream.DownloadTooLargeError("too large")
+
+        monkeypatch.setattr(tool.redirects, "_stream_download_to_path", too_large)
+        calls: list[str] = []
+        real_forget = retention._forget_download
+
+        def watch_forget(path: str) -> None:
+            calls.append(path)
+            real_forget(path)
+
+        monkeypatch.setattr(retention, "_forget_download", watch_forget)
+        payload = await tool._download_logs_to_tempfile("abc123")
+        assert payload["code"] == ErrorCode.DOWNLOAD_TOO_LARGE
+        assert not calls, f"a failed download paid for an unregister of a path it never registered: {calls}"
+
+    def test_settle_task_is_reexported_from_the_package_surface(self):
+        assert logs_module.settle_task is stream.settle_task
+
+
+class TestRegistryFailureEdges:
+    """The two registry error branches stay covered after failed downloads skip registration."""
+
+    def test_forgetting_without_an_owner_is_a_no_op(self):
+        retention._forget_download("/tmp/no-owner.csv")
+
+    async def test_registering_an_unsuccessful_download_is_a_no_op(self):
+        assert await tool._register_successful_download("/tmp/failed.csv", False) is None
+
+    async def test_a_failing_registry_call_returns_a_rejection(self, monkeypatch):
+        def explode(path: str, downloaded: bool) -> None:
+            raise RuntimeError("registry down")
+
+        monkeypatch.setattr(retention, "_note_successful_download", explode)
+        with logs_module.downloads_owned():
+            rejection = await tool._register_successful_download("/tmp/download.csv", True)
+        assert rejection is not None
+        assert rejection["code"] == ErrorCode.INTERNAL_ERROR

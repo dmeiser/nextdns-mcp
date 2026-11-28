@@ -182,7 +182,11 @@ async def _close_abandoned_handle(opening: "asyncio.Future[Any]") -> None:
     failing close is best effort too: it must not replace the caller's
     cancellation with an unrelated error.
     """
-    handle, _ = await settle_task(opening)
+    try:
+        handle, _ = await settle_task(opening)
+    except Exception:
+        logger.debug("Abandoned log CSV open failed", exc_info=True)
+        return
     if handle is None:
         return  # the opening was cancelled: no handle was ever made
     try:

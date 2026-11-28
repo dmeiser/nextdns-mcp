@@ -105,6 +105,7 @@ def _download_error_detail(status: Any, scheme: Any, host: Any) -> str:
 
 
 LOG_TEMP_DIR_PREFIX = "nextdns_logs_"
+LOG_TEMP_CSV_NAME = "download.csv"
 
 
 async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
@@ -113,12 +114,20 @@ async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
     The worker thread cannot be cancelled, so the directory either exists by
     the time the creation task finishes or never will: waiting for the task is
     what makes the reclaim exact rather than best effort. The wait itself
-    survives another cancellation, so the directory is not left empty.
+    survives another cancellation, so the directory is not left empty. A
+    creation that failed left nothing behind, and its exception must not
+    replace the caller's cancellation.
     """
-    made, _ = await stream.settle_task(creating)
+    try:
+        made, _ = await stream.settle_task(creating)
+    except Exception:
+        logger.debug("Abandoned log CSV temp-directory creation failed", exc_info=True)
+        return
     if made is None:
         return  # the directory was never created: there is nothing to hand back
-    removal = asyncio.ensure_future(asyncio.to_thread(retention._remove_temp_file, os.path.join(made, "download.csv")))
+    removal = asyncio.ensure_future(
+        asyncio.to_thread(retention._remove_temp_file, os.path.join(made, LOG_TEMP_CSV_NAME))
+    )
     await stream.settle_task(removal)
 
 
@@ -184,7 +193,7 @@ async def _create_download_path() -> str:
     except asyncio.CancelledError:
         await _reclaim_abandoned_temp_dir(creating)
         raise
-    return os.path.join(temp_dir, "download.csv")
+    return os.path.join(temp_dir, LOG_TEMP_CSV_NAME)
 
 
 async def _register_successful_download(path: str, downloaded: bool) -> dict[str, Any] | None:
@@ -203,15 +212,13 @@ async def _register_successful_download(path: str, downloaded: bool) -> dict[str
         # oldest CSV, and that unlink is a filesystem call: it runs on a worker
         # thread so the next request is not queued behind it.
         await asyncio.to_thread(retention._note_successful_download, path, True)
-    except retention.MissingDownloadRegistryError as e:
-        logger.error(f"Downloaded logs could not be registered for reclaim: {client._log_safe_error(e)}")
-        return error_payload(ErrorCode.INTERNAL_ERROR, f"Downloaded logs could not be handed out: {e}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         # A registry that answered with anything else still did not take the
         # path, so handing the CSV out would leave it unregistered - invisible
         # to shutdown reclaim and to eviction. Reject it and let the caller's
-        # cleanup guard remove it.
-        logger.error(f"Downloaded logs could not be registered for reclaim: {client._log_safe_error(e)}")
+        # cleanup guard remove it. Keep the traceback: a defect in the
+        # registration path is exactly what this catch-all can otherwise hide.
+        logger.exception("Downloaded logs could not be registered for reclaim")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Downloaded logs could not be handed out: {e}")
     return None
 
@@ -225,6 +232,24 @@ def _http_error_payload(e: httpx.HTTPError) -> dict[str, Any]:
         e,
         fallback_code=ErrorCode.HTTP_ERROR,
     )
+
+
+async def _register_or_reject(
+    path: str, downloaded: bool, registrations: list[asyncio.Future[dict[str, Any] | None]]
+) -> dict[str, Any] | None:
+    """Register a complete download, returning its rejection, if any.
+
+    A failed download has nothing to register: starting a task for it would
+    only schedule a redundant unregister in the caller's finally. The task is
+    recorded before it is awaited so a cancellation *inside* this helper still
+    leaves the caller's cleanup guard able to settle and undo the registration
+    that landed. The await is shielded for that same reason.
+    """
+    if not downloaded:
+        return None
+    registration = asyncio.ensure_future(_register_successful_download(path, downloaded))
+    registrations.append(registration)
+    return await asyncio.shield(registration)
 
 
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
@@ -251,7 +276,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     # Created off the loop, and shielded: see ``_create_download_path``.
     path = await _create_download_path()
     downloaded = False
-    registration: asyncio.Future[dict[str, Any] | None] | None = None
+    registrations: list[asyncio.Future[dict[str, Any] | None]] = []
     handed_off = False
     try:
         payload, downloaded = await _download_logs_controlled(profile_id, path)
@@ -264,10 +289,8 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # the download keeps ownership of the path until the payload is handed
         # back, so a cancellation while the registry call is queued cannot stop
         # the call from settling and undoing whatever it did.
-        registration = asyncio.ensure_future(_register_successful_download(path, downloaded))
-        rejection = await asyncio.shield(registration)
+        rejection = await _register_or_reject(path, downloaded, registrations)
         if rejection is not None:
-            downloaded = False
             return rejection
         handed_off = downloaded
         return payload
@@ -284,4 +307,4 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # and undone first, so no caller-less CSV is left for the registry to
         # claim or for shutdown to miss.
         if not handed_off:
-            await _finish_abandoned_download(path, registration)
+            await _finish_abandoned_download(path, next(iter(registrations), None))
