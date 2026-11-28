@@ -1520,7 +1520,7 @@ class TestSettlingThroughCancellation:
 class TestCleanupNeverMasksCancellation:
     """Follow-up review: a failing worker or later close must not hide cancellation."""
 
-    async def test_shutdown_cancellation_survives_a_later_close_failure(self, tmp_path, monkeypatch):
+    async def test_shutdown_cancellation_survives_a_later_close_failure(self, tmp_path, monkeypatch, caplog):
         from nextdns_mcp import lifespan as lifespan_module
 
         resources = lifespan_module.ServerResources()
@@ -1557,6 +1557,32 @@ class TestCleanupNeverMasksCancellation:
             await closing
         assert not csv.exists(), "the cancelled shutdown left the CSV behind"
         assert len(closed) == 4, "a later close failure skipped the remaining closes"
+        assert "Releasing server resources failed during shutdown" in caplog.text, (
+            "the close failure masked by the cancellation was never logged"
+        )
+
+    async def test_a_failing_cleanup_worker_still_surfaces_the_cancellation(self, monkeypatch, caplog):
+        from nextdns_mcp import lifespan as lifespan_module
+
+        resources = lifespan_module.ServerResources()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def broken_cleanup() -> None:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            raise RuntimeError("cleanup failed")
+
+        monkeypatch.setattr(resources.downloads, "cleanup", broken_cleanup)
+        closing = asyncio.create_task(resources.aclose())
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        closing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert "Releasing server resources failed during shutdown" in caplog.text, (
+            "the worker failure masked by the cancellation was never logged"
+        )
 
     async def test_a_failed_open_does_not_mask_the_cancellation(self, tmp_path, monkeypatch):
         entered = threading.Event()

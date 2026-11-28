@@ -21,6 +21,7 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
@@ -39,6 +40,8 @@ from .tools.logs import (
     settle_task,
 )
 
+logger = logging.getLogger(__name__)
+
 
 async def _cleanup_downloads(registry: DownloadRegistry, absorbed: list[bool]) -> None:
     """Reclaim tracked CSVs off the loop, even if shutdown is cancelled.
@@ -46,13 +49,14 @@ async def _cleanup_downloads(registry: DownloadRegistry, absorbed: list[bool]) -
     A plain ``await asyncio.to_thread(...)`` hands the cleanup to the pool but
     abandons it when the shutdown task is cancelled before the worker starts.
     Settling the worker first keeps the reclaim exact. The absorbed flag is
-    reported to the caller instead of raised here: an ``AsyncExitStack`` keeps
-    only the last callback exception, so another close failing after this one
-    would otherwise hide the cancellation.
+    recorded by ``settle_task`` at the moment it absorbs a cancellation, so a
+    worker failure on the same path cannot lose the flag. It is reported to
+    the caller instead of raised here: an ``AsyncExitStack`` keeps only the
+    last callback exception, so another close failing after this one would
+    otherwise hide the cancellation.
     """
     cleanup = asyncio.ensure_future(asyncio.to_thread(registry.cleanup))
-    _, cancelled = await settle_task(cleanup)
-    absorbed.append(cancelled)
+    await settle_task(cleanup, absorbed)
 
 
 class ServerResources:
@@ -101,6 +105,12 @@ class ServerResources:
                 stack.push_async_callback(self.doh_client.aclose)
                 stack.push_async_callback(self.probe_client.aclose)
                 stack.push_async_callback(self.api_client.aclose)
+        except Exception:
+            # An absorbed cancellation is re-raised below and would reduce a
+            # genuine close failure to __context__, which asyncio suppresses.
+            # Record the failure before that happens (issue #774).
+            logger.exception("Releasing server resources failed during shutdown")
+            raise
         finally:
             # Every close has been attempted. Only now deliver the cancellation,
             # so a later callback's exception cannot replace it, and an

@@ -136,7 +136,13 @@ async def _stream_pieces(response: httpx.Response, decoder: codecs.IncrementalDe
             yield b"", tail
 
 
-async def settle_task(task: "asyncio.Future[Any]") -> tuple[Any, bool]:
+def _record_absorbed_cancellation(absorbed_sink: list[bool] | None) -> None:
+    """Keep the flag even when the awaited worker's own failure is re-raised."""
+    if absorbed_sink is not None:
+        absorbed_sink.append(True)
+
+
+async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | None = None) -> tuple[Any, bool]:
     """Wait out cancellation and return ``(result, absorbed_cancellation)``.
 
     A thread started by ``asyncio.to_thread`` cannot be cancelled: when the
@@ -145,7 +151,10 @@ async def settle_task(task: "asyncio.Future[Any]") -> tuple[Any, bool]:
     handle the worker just created. Each absorbed cancellation is cleared
     before waiting again; the boolean lets the caller re-raise only after its
     own cleanup is complete, which is how a level-based cancellation source
-    cannot skip a close or an unlink.
+    cannot skip a close or an unlink. A caller that must still see the flag
+    when this call raises the worker's own exception passes ``absorbed_sink``;
+    the flag is recorded at the moment it is absorbed, before any result or
+    failure is observed.
     """
     absorbed = False
     while not task.done():
@@ -153,6 +162,7 @@ async def settle_task(task: "asyncio.Future[Any]") -> tuple[Any, bool]:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             absorbed = True
+            _record_absorbed_cancellation(absorbed_sink)
             current = asyncio.current_task()
             assert current is not None  # this coroutine always runs inside a task
             current.uncancel()
