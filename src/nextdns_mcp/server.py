@@ -410,7 +410,11 @@ def _composite_tool_attr(name: str) -> Any:
     """Resolve one composite tool function by name, or raise ``AttributeError``."""
     if name not in composite_tool_names():
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return {composite.tool.__name__: composite.tool for composite in _composite_tools()}[name]
+    for composite in _composite_tools():
+        if composite.tool.__name__ == name:
+            return composite.tool
+    # The name may be catalogued while the imported function has been renamed.
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _run_server() -> None:

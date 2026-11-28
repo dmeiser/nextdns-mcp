@@ -124,6 +124,21 @@ class TestProductionServerTools:
         with pytest.raises(RuntimeError, match="Composite tool registration drifted from the catalog"):
             server_module.build_mcp_server()
 
+    def test_stale_composite_attribute_raises_attribute_error(self, monkeypatch):
+        """A catalogued name with no matching function is still an absent module attribute.
+
+        The lazy attribute surface must honour the module-level ``AttributeError``
+        contract even if the imported function's ``__name__`` drifts from the
+        catalog, so ``hasattr`` and ``getattr(..., default)`` stay usable.
+        """
+        from nextdns_mcp import server as server_module
+
+        monkeypatch.setattr(server_module, "_composite_tools", lambda: ())
+        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'"):
+            _ = server_module.plotAnalytics
+        assert not hasattr(server_module, "plotAnalytics")
+        assert getattr(server_module, "plotAnalytics", None) is None
+
     def test_reading_the_catalog_imports_no_prefab_ui(self):
         """``published_tool_names()`` is metadata: reading it renders nothing (issue #780).
 
