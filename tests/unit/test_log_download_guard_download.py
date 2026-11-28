@@ -1045,9 +1045,9 @@ class TestFilesystemCallsLeaveTheLoop:
                 notes.append(threading.get_ident() == loop_thread)
                 super().note(path, downloaded, evict=evict)
 
-            def commit(self, path: str) -> None:
+            def commit(self, path: str, abort: threading.Event | None = None) -> bool:
                 notes.append(threading.get_ident() == loop_thread)
-                super().commit(path)
+                return super().commit(path, abort)
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with (
@@ -1727,19 +1727,25 @@ class TestCancellationAtRetentionCap:
 
 
 class TestCancellationDuringCommit:
-    """Once eviction commits, the new CSV stays registered and cancellations still surface."""
+    """A cancellation delivered while the commit worker is parked aborts the handoff."""
 
     async def test_a_cancel_landing_in_eviction_keeps_the_committed_csv(
         self, tmp_path, monkeypatch, unauthenticated, owned_api_client
     ):
         entered = threading.Event()
         release = threading.Event()
+        aborts: list[threading.Event] = []
         original_commit = retention._commit_download
 
-        def parked_commit(path: str) -> None:
+        def parked_commit(path: str, abort: Any | None = None) -> bool:
+            if abort is not None:
+                aborts.append(abort)
             entered.set()
             release.wait(_RELEASE_SECONDS)
-            original_commit(path)
+            if abort is None:  # pre-fix signature: no abort flag to honour
+                original_commit(path)
+                return True
+            return original_commit(path, abort)
 
         monkeypatch.setattr(retention, "_commit_download", parked_commit)
         created: list[str] = []
@@ -1769,13 +1775,15 @@ class TestCancellationDuringCommit:
             download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
+            if aborts:  # the fixed signature exposes the guard; the old one simply commits
+                assert await asyncio.to_thread(aborts[0].wait, _WRITE_START_SECONDS)
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await download
 
-            assert not returned[0].exists(), "the committed eviction did not reclaim the oldest returned CSV"
-            assert created and os.path.exists(os.path.join(created[0], "download.csv")), (
-                "a committed CSV was removed although no caller received the cancellation"
+            assert returned[0].exists(), "a cancelled handoff evicted an already returned CSV"
+            assert created and not os.path.exists(os.path.join(created[0], "download.csv")), (
+                "the cancelled download left its own CSV behind"
             )
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
 
@@ -1945,3 +1953,63 @@ class TestCleanupLeavesInFlightAlone:
 
             retention._commit_download(str(in_flight))
             assert in_flight.exists(), "a handoff committed after cleanup returned a deleted file"
+
+
+class TestCancellationBeforeCommitStarts:
+    """A cancelled handoff must not commit an eviction on its way out."""
+
+    async def test_a_cancel_before_the_commit_worker_runs_preserves_every_returned_csv(
+        self, tmp_path, monkeypatch, unauthenticated, owned_api_client
+    ):
+        entered = threading.Event()
+        release = threading.Event()
+        aborts: list[threading.Event] = []
+        original_commit = retention._commit_download
+
+        def parked_commit(path: str, abort: Any | None = None) -> bool:
+            if abort is not None:
+                aborts.append(abort)
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            if abort is None:  # pre-fix signature: no abort flag to honour
+                original_commit(path)
+                return True
+            return original_commit(path, abort)
+
+        monkeypatch.setattr(retention, "_commit_download", parked_commit)
+        created: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made = real_mkdtemp(*args, **kwargs)
+            created.append(made)
+            return made
+
+        monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        with (
+            logs_module.downloads_owned() as registry,
+            owned_api_client(
+                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+            ),
+        ):
+            returned = []
+            for index in range(retention.MAX_RETAINED_DOWNLOADS):
+                csv = tmp_path / f"returned{index}.csv"
+                csv.write_text("host,reason\na.com,blocked\n")
+                registry.note(str(csv), True)
+                returned.append(csv)
+
+            unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
+            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+            download.cancel()
+            if aborts:  # the fixed signature exposes the guard; the old one simply commits
+                assert await asyncio.to_thread(aborts[0].wait, _WRITE_START_SECONDS)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await download
+
+            assert all(csv.exists() for csv in returned), "an aborted commit evicted an already returned CSV"
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
+            assert created and not os.path.exists(created[0]), "the cancelled download left its own CSV behind"

@@ -143,18 +143,24 @@ class DownloadRegistry:
             else:
                 self._in_flight[path] = None
 
-    def commit(self, path: str) -> None:
+    def commit(self, path: str, abort: threading.Event | None = None) -> bool:
         """Move an in-flight download into the retained set and evict overflow.
 
         Both steps share the registry lock: a cancel that forgets the path and
-        a concurrent commit cannot interleave into a double eviction.
+        a concurrent commit cannot interleave into a double eviction. A caller
+        that was cancelled before the worker reached this point passes
+        ``abort``; the check happens under the lock so the abort wins over
+        eviction instead of racing it. Returns whether the commit landed.
         """
         with self._lock:
+            if abort is not None and abort.is_set():
+                return False
             if path not in self._in_flight:
-                return  # already forgotten by a cancelled download
+                return False
             del self._in_flight[path]
             self._paths[path] = None
             self._evict_excess_locked()
+            return True
 
     def evict_excess(self) -> None:
         """Unlink the oldest retained CSVs past ``MAX_RETAINED_DOWNLOADS``.
@@ -302,9 +308,9 @@ def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True
     current_download_registry().note(path, downloaded, evict=evict)
 
 
-def _commit_download(path: str) -> None:
+def _commit_download(path: str, abort: threading.Event | None = None) -> bool:
     """Commit a successful handoff by evicting the retained CSVs past the cap."""
-    current_download_registry().commit(path)
+    return current_download_registry().commit(path, abort)
 
 
 def _forget_download(path: str) -> None:

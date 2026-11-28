@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import tempfile
+import threading
 from typing import Any
 
 import httpx
@@ -238,7 +239,7 @@ async def _register_or_reject(
     path: str,
     downloaded: bool,
     registrations: list[asyncio.Future[dict[str, Any] | None]],
-    absorbed: list[bool],
+    commits: list[bool],
 ) -> dict[str, Any] | None:
     """Register a complete download and commit its eviction, or return a rejection.
 
@@ -250,9 +251,9 @@ async def _register_or_reject(
     records the path: eviction of an older CSV is committed here, after the
     registration has settled, so a cancellation while registration was queued
     cannot delete a CSV that was already handed to another caller. A
-    cancellation landing during the commit is absorbed and reported; the
-    registration is kept, because an eviction has already happened and the
-    new CSV must remain reclaimable.
+    cancellation that reaches the commit before its worker starts aborts it;
+    the worker re-checks the abort flag under the registry lock, so the caller
+    can reclaim the new CSV without any older one being evicted.
     """
     if not downloaded:
         return None
@@ -261,22 +262,25 @@ async def _register_or_reject(
     rejection = await asyncio.shield(registration)
     if rejection is not None:
         return rejection
-    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download, path))
-    await stream.settle_task(committing, absorbed)
+    abort = threading.Event()
+    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download, path, abort))
+    try:
+        committed = await asyncio.shield(committing)
+    except asyncio.CancelledError:
+        abort.set()
+        result, _ = await stream.settle_task(committing)
+        commits.append(bool(result))
+        raise
+    commits.append(bool(committed))
     return None
 
 
 async def _finish_download_cleanup(
-    path: str,
-    registrations: list[asyncio.Future[dict[str, Any] | None]],
-    handed_off: bool,
-    absorbed: list[bool],
+    path: str, registrations: list[asyncio.Future[dict[str, Any] | None]], commits: list[bool]
 ) -> None:
-    """Reclaim what was not handed out, then re-raise an absorbed cancellation."""
-    if not handed_off:
+    """Reclaim a download whose commit never landed."""
+    if not any(commits):
         await _finish_abandoned_download(path, next(iter(registrations), None))
-    if any(absorbed):
-        raise asyncio.CancelledError()
 
 
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
@@ -304,8 +308,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     path = await _create_download_path()
     downloaded = False
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
-    absorbed: list[bool] = []
-    handed_off = False
+    commits: list[bool] = []
     try:
         payload, downloaded = await _download_logs_controlled(profile_id, path)
         # The file must survive until the caller has read it; the server
@@ -317,10 +320,9 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # the download keeps ownership of the path until the payload is handed
         # back, so a cancellation while the registry call is queued cannot stop
         # the call from settling and undoing whatever it did.
-        rejection = await _register_or_reject(path, downloaded, registrations, absorbed)
+        rejection = await _register_or_reject(path, downloaded, registrations, commits)
         if rejection is not None:
             return rejection
-        handed_off = downloaded
         return payload
     except httpx.HTTPError as e:
         logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
@@ -334,4 +336,4 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # mkdtemp parent. A registration that raced the cancellation is settled
         # and undone first, so no caller-less CSV is left for the registry to
         # claim or for shutdown to miss.
-        await _finish_download_cleanup(path, registrations, handed_off, absorbed)
+        await _finish_download_cleanup(path, registrations, commits)
