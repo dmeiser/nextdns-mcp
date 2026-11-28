@@ -198,6 +198,36 @@ def test_pure_ref_cycle_is_reported_as_a_violation():
     assert any("recurses back to itself" in error for error in errors)
 
 
+def test_ref_with_inactive_conditional_is_not_a_cycle():
+    """A $ref resolves on its own: sibling keywords are not walked after it.
+
+    A schema can name a base type and add a conditional whose `then` points
+    back at itself. For data the `if` does not match, that branch is inert;
+    scanning it after the $ref resolved made a valid integer response INVALID.
+    The same-instance cycle guards are pinned by the allOf/pure-ref tests.
+    """
+    spec = {
+        **_spec_with_get_operation(
+            "getCount",
+            {"$ref": "#/components/schemas/MaybeCount"},
+        ),
+        "components": {
+            "schemas": {
+                "Count": {"type": "integer"},
+                "MaybeCount": {
+                    "$ref": "#/components/schemas/Count",
+                    "if": {"type": "string"},
+                    "then": {"$ref": "#/components/schemas/MaybeCount"},
+                },
+            }
+        },
+    }
+
+    status, errors = validate_tool_response("getCount", 42, spec)
+    assert status == "VALID", errors
+    assert errors == []
+
+
 def test_allof_self_cycle_is_reported_as_a_violation():
     """A component that is only an allOf of itself is the same non-consuming cycle."""
     spec = {

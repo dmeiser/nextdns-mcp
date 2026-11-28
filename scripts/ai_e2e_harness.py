@@ -295,6 +295,7 @@ from ai_e2e_config import (
     _validated_profile_page,
     allowed_tools,
     render_argv,
+    step_range,
     write_mcp_config,
 )
 from ai_e2e_feedback import (
@@ -440,6 +441,7 @@ __all__ = [
     "render_text_report",
     "run_actor",
     "select_steps",
+    "step_range",
     "summarize_reports",
     "write_mcp_config",
     "write_report",

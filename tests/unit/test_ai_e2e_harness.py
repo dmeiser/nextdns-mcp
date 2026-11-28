@@ -561,6 +561,33 @@ class TestParseActorEvents:
         calls, _ = h.parse_actor_events(lines)
         assert len(calls) == 1 and calls[0].name == "plotAnalytics"
 
+    def test_malformed_tool_state_keeps_the_outage_signal(self, h):
+        """A malformed state must raise, not become a completed phantom call.
+
+        An ``{"type": "error"}`` line naming a missing provider model alone is
+        retryable and reads as an outage. Coercing a present-but-non-object
+        ``state`` into ``{}`` recorded a successful listProfiles call after
+        that error, hiding both signals — the baseline raised on the event.
+        """
+        error_line = json.dumps(
+            {
+                "type": "error",
+                "error": {"message": "Function id 'x': Specified function in account 'X' is not found"},
+            }
+        )
+        malformed = json.dumps({"type": "tool_use", "part": {"tool": "nextdns_listProfiles", "state": "partial"}})
+        with pytest.raises(AttributeError):
+            h.parse_actor_events([error_line, malformed])
+
+        # The outage signal itself is unchanged: the error line still drives it.
+        run = h.ActorRun(command=["x"], raw_lines=[error_line], exit_code=1)
+        blob = " ".join(h._extract_error_events(run)).lower()
+        assert h._transient_actor_failure(run, blob) == (
+            "provider-unavailable",
+            "model provider is not serving this model",
+        )
+        assert h._provider_outage(run) is True
+
     def test_empty_stream(self, h):
         calls, final = h.parse_actor_events([])
         assert calls == [] and final == ""
