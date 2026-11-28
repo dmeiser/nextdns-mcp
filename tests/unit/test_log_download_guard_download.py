@@ -1922,3 +1922,26 @@ class TestRegistryEvictionEntryPoints:
 
     def test_committing_an_unknown_path_is_a_no_op(self):
         retention.DownloadRegistry().commit("/tmp/never-registered.csv")
+
+
+class TestCleanupLeavesInFlightAlone:
+    """Lifetime cleanup must not delete a CSV whose download still owns it."""
+
+    def test_cleanup_only_reclaims_committed_paths(self, tmp_path):
+        with logs_module.downloads_owned() as registry:
+            committed = tmp_path / "committed.csv"
+            committed.write_text("csv")
+            registry.note(str(committed), True)
+
+            in_flight = tmp_path / "in-flight.csv"
+            in_flight.write_text("csv")
+            registry.note(str(in_flight), True, evict=False)
+
+            registry.cleanup()
+
+            assert not committed.exists(), "cleanup skipped a committed CSV"
+            assert in_flight.exists(), "cleanup deleted a CSV whose download had not handed it back"
+            assert str(in_flight) in registry
+
+            retention._commit_download(str(in_flight))
+            assert in_flight.exists(), "a handoff committed after cleanup returned a deleted file"

@@ -175,19 +175,20 @@ class DownloadRegistry:
             self._paths.pop(oldest, None)
 
     def cleanup(self) -> None:
-        """Remove every registered temp file and its directory.
+        """Remove every committed temp file and its directory.
 
         Called once at the owning lifetime's end (server shutdown, or the end
         of a ``downloads_owned`` block). A downloadLogs CSV can be hundreds of
         MB; without this the file outlived the process that created it. Best
         effort and idempotent: a second call has nothing registered and does
-        nothing.
+        nothing. Paths still in flight are left alone: their download owns the
+        CSV until it hands the payload back or reclaims it after cancellation,
+        so unlinking here could return a ``file_path`` to a deleted file.
         """
         with self._lock:
-            for path in list(self._paths) + list(self._in_flight):
+            for path in list(self._paths):
                 if _remove_temp_file(path):
                     self._paths.pop(path, None)
-                    self._in_flight.pop(path, None)
 
     def forget(self, path: str) -> None:
         """Drop a registration whose download was cancelled before handoff.
