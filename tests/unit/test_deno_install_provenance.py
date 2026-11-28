@@ -274,7 +274,7 @@ def test_a_piped_shell_under_another_name_is_still_rejected() -> None:
 def test_the_sha256_of_a_tampered_archive_does_not_match_the_pin() -> None:
     """The pin has teeth: swapping the checksum for the real bytes fails to match.
 
-    Both pinned values are the hashes of the official v2.3.7 release assets; a
+    Both pinned values are the hashes of the official v2.7.4 release assets; a
     different asset for the same file name produces a different digest, which is
     what ``sha256sum -c`` in the build compares.
     """
@@ -287,22 +287,28 @@ def test_the_sha256_of_a_tampered_archive_does_not_match_the_pin() -> None:
     assert all(_SHA256.match(value) for value in hashes.values()), f"checksums are not 64-digit hex SHA256: {hashes}"
 
 
-def test_ci_and_alpine_install_the_same_deno_release() -> None:
-    """CI Deno setup and the Alpine image cannot drift to different releases."""
+def test_all_deno_runtimes_use_the_same_release() -> None:
+    """Neither image nor CI may select a Deno release different from the others."""
+    sources: dict[str, str] = {}
+
+    slim_args = arg_values(dockerfile_stages(DOCKERFILE.read_text(encoding="utf-8")))
+    slim_version = slim_args.get(VERSION_ARG)
+    assert slim_version, f"{DOCKERFILE.name} does not pin {VERSION_ARG}"
+    sources[DOCKERFILE.name] = slim_version
+
     alpine_text = (REPO_ROOT / "Dockerfile.alpine").read_text(encoding="utf-8")
     alpine_match = re.search(r"\bdeno=([0-9]+\.[0-9]+\.[0-9]+)-[0-9A-Za-z]+", alpine_text)
     assert alpine_match, "Dockerfile.alpine must pin Deno to an exact APK version"
-    alpine_version = alpine_match.group(1)
+    sources["Dockerfile.alpine"] = alpine_match.group(1)
 
-    mismatches: list[str] = []
     for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
         text = workflow.read_text(encoding="utf-8")
         if "denoland/setup-deno@" not in text:
             continue
         versions = re.findall(r"deno-version:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)", text)
-        if not versions:
-            mismatches.append(f"{workflow.name}: installs Deno without an exact version")
-            continue
-        mismatches.extend(f"{workflow.name}: {version}" for version in versions if version != alpine_version)
+        assert versions, f"{workflow.name} installs Deno without an exact version"
+        for index, version in enumerate(versions, start=1):
+            sources[f"{workflow.name}[{index}]"] = version
 
-    assert mismatches == [], f"Deno release drift between CI and Alpine image: {mismatches}"
+    distinct = set(sources.values())
+    assert len(distinct) == 1, f"Deno release drift across build and CI runtimes: {sources}"

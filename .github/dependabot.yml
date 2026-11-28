@@ -54,9 +54,12 @@ updates:
     cooldown:
       default-days: 7
     groups:
-      actions:
+      actions-minor-patch:
         patterns:
           - "*"
+        update-types:
+          - minor
+          - patch
     commit-message:
       prefix: "deps(actions)"
       include: "scope"

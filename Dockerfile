@@ -33,9 +33,9 @@ RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirement
 # The versioned release archive is downloaded and verified against a pinned SHA256
 # for the build architecture before extraction; the resulting binary is copied
 # out via COPY --from=builder below.
-ARG DENO_VERSION=2.3.7
-ARG DENO_X86_64_SHA256=63f55a621441fbbc8830324baf3d9c7a94928c7fb6b8ad54265dc9442dcd1dd2
-ARG DENO_AARCH64_SHA256=fbf420aee4469094bd91e595dd78814c94737dfb1d26e640b13aa938a9663cf8
+ARG DENO_VERSION=2.7.4
+ARG DENO_X86_64_SHA256=aef56590931e785af10bdab2077a2a01344b620c78b7086b88ebca73962ef25d
+ARG DENO_AARCH64_SHA256=d2b99d1c072cab6ec8ececda1a1bd5889a9ea5217fafd9a9a9f5b0e56ef5e9cd
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && case "$(uname -m)" in \
          x86_64) DENO_ARCH=x86_64; DENO_SHA256="${DENO_X86_64_SHA256}" ;; \

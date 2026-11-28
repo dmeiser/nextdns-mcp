@@ -726,8 +726,10 @@ def test_ci_configuration_changes_are_not_auto_merged(workflow: Workflow) -> Non
     )
     assert run.denied == [], "least-privilege token blocked the manual-review check:\n" + _report(run)
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
-    assert gh_ops == ["gh pr comment"], f"CI config was auto-approved or merged: {gh_ops}"
-    assert "CI configuration" in run.steps[-1].stdout
+    assert gh_ops == ["gh pr comment", "gh pr merge"], (
+        f"CI config must be commented on and any previously armed auto-merge disarmed: {gh_ops}"
+    )
+    assert "CI configuration" in run.steps[-2].stdout
 
 
 @requires_node
@@ -735,7 +737,7 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
     """A failed check must still post its explanatory comment."""
     run = run_workflow(workflow, "auto-merge", check_conclusion="failure")
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
-    assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
+    assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment", "gh pr merge"], _report(run)
     if WORKFLOW_PATH in CONTENTS_WRITE_EXCEPTION_PATHS:
         # Same documented exception as the happy path: the grant exists, the
         # workflow must never use it.
