@@ -107,28 +107,6 @@ def _download_error_detail(status: Any, scheme: Any, host: Any) -> str:
 LOG_TEMP_DIR_PREFIX = "nextdns_logs_"
 
 
-async def _settle_task(task: asyncio.Future[Any]) -> Any:
-    """Return a task's outcome even when this task is cancelled while waiting.
-
-    Offloaded filesystem calls and the registration that owns a finished CSV
-    cannot be stopped by cancelling the await: the thread keeps running and the
-    result still exists. Cleanup that gives up on that result is what leaks a
-    file. Waiting through the cancellation, and clearing it once the wait is
-    done, lets the caller finish its own cleanup before the cancellation
-    propagates. The caller owns re-raising it.
-    """
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            assert current is not None  # this coroutine always runs inside a task
-            current.uncancel()
-    if task.cancelled():
-        return None
-    return task.result()
-
-
 async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
     """Take back a temp directory whose creating await was cancelled.
 
@@ -137,23 +115,36 @@ async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
     what makes the reclaim exact rather than best effort. The wait itself
     survives another cancellation, so the directory is not left empty.
     """
-    made = await _settle_task(creating)
+    made, _ = await stream.settle_task(creating)
     if made is None:
         return  # the directory was never created: there is nothing to hand back
     removal = asyncio.ensure_future(asyncio.to_thread(retention._remove_temp_file, os.path.join(made, "download.csv")))
-    await _settle_task(removal)
+    await stream.settle_task(removal)
 
 
-async def _undo_registration(path: str) -> None:
+async def _undo_registration(path: str) -> bool:
     """Take a cancelled download's path back out of its owning registry."""
     forgetting = asyncio.ensure_future(asyncio.to_thread(retention._forget_download, path))
-    await _settle_task(forgetting)
+    _, absorbed = await stream.settle_task(forgetting)
+    return absorbed
 
 
-async def _reclaim_download(path: str) -> None:
+async def _reclaim_download(path: str) -> bool:
     """Remove a CSV and its parent, even if this task is cancelled again."""
     removing = asyncio.ensure_future(asyncio.to_thread(retention._remove_temp_file, path))
-    await _settle_task(removing)
+    _, absorbed = await stream.settle_task(removing)
+    return absorbed
+
+
+async def _settle_registration(path: str, registration: asyncio.Future[dict[str, Any] | None] | None) -> bool:
+    """Finish a racing registration and undo it if it landed; report cancellation."""
+    if registration is None:
+        return False
+    rejection, absorbed = await stream.settle_task(registration)
+    if rejection is not None:
+        return absorbed
+    undo_cancelled = await _undo_registration(path)
+    return absorbed or undo_cancelled
 
 
 async def _finish_abandoned_download(path: str, registration: asyncio.Future[dict[str, Any] | None] | None) -> None:
@@ -162,14 +153,17 @@ async def _finish_abandoned_download(path: str, registration: asyncio.Future[dic
     The download owns the path until it hands the payload back. When a
     cancellation interrupted registration, let it finish before deciding: a
     registration that landed has to be undone, or the owning lifespan would
-    keep a live entry for a file this call is about to delete. Both steps
-    settle through cancellation so no second cancel can strand either one.
+    keep a live entry for a file this call is about to delete. The removal runs
+    in a ``finally`` so even a failing registry wait cannot strand the CSV, and
+    a cancellation absorbed by any wait is re-raised only after cleanup.
     """
-    if registration is not None:
-        rejection = await _settle_task(registration)
-        if rejection is None:
-            await _undo_registration(path)
-    await _reclaim_download(path)
+    absorbed = False
+    try:
+        absorbed = await _settle_registration(path, registration)
+    finally:
+        reclaimed_cancelled = await _reclaim_download(path)
+    if absorbed or reclaimed_cancelled:
+        raise asyncio.CancelledError()
 
 
 async def _create_download_path() -> str:

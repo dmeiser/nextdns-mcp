@@ -20,6 +20,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import codecs
+import logging
 import os
 from collections.abc import Callable
 from typing import Any
@@ -31,6 +32,8 @@ from ...errors import BODY_SLICE_BYTES
 from ...state import current_server_config
 from ...transport import buffered_response, read_body_capped
 from . import preview as _preview
+
+logger = logging.getLogger(__name__)
 
 
 def _current_download_cap() -> int:
@@ -133,6 +136,29 @@ async def _stream_pieces(response: httpx.Response, decoder: codecs.IncrementalDe
             yield b"", tail
 
 
+async def settle_task(task: "asyncio.Future[Any]") -> tuple[Any, bool]:
+    """Wait out cancellation and return ``(result, absorbed_cancellation)``.
+
+    A thread started by ``asyncio.to_thread`` cannot be cancelled: when the
+    awaiting task is cancelled, the worker keeps running and its result still
+    exists. A cleanup path that abandons that await drops the temp file or
+    handle the worker just created. Each absorbed cancellation is cleared
+    before waiting again; the boolean lets the caller re-raise only after its
+    own cleanup is complete, which is how a level-based cancellation source
+    cannot skip a close or an unlink.
+    """
+    absorbed = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            absorbed = True
+            current = asyncio.current_task()
+            assert current is not None  # this coroutine always runs inside a task
+            current.uncancel()
+    return (None if task.cancelled() else task.result(), absorbed)
+
+
 def _open_private(path: str) -> Any:
     """Open ``path`` for writing with 0o600, on the calling thread.
 
@@ -146,19 +172,23 @@ def _open_private(path: str) -> Any:
 
 
 async def _close_abandoned_handle(opening: "asyncio.Future[Any]") -> None:
-    """Close a file handle whose opening await was cancelled.
+    """Close a handle whose opening await was interrupted by cancellation.
 
-    The worker thread cannot be cancelled, so the handle exists as soon as the
-    opening task finishes. Dropping it to the garbage collector is not cleanup:
-    the caller's close-on-all-exits guard never sees an unbound handle, and on a
-    platform where an open handle holds its path, the CSV then cannot be
-    removed at all.
+    The worker thread cannot be cancelled, so the handle exists when the
+    opening task finishes even if a *second* cancellation lands while this
+    cleanup waits: settling through it is what keeps the handle from escaping.
+    Dropping it to the garbage collector is not cleanup - on a platform where
+    an open handle holds its path, the CSV then cannot be unlinked at all. A
+    failing close is best effort too: it must not replace the caller's
+    cancellation with an unrelated error.
     """
+    handle, _ = await settle_task(opening)
+    if handle is None:
+        return  # the opening was cancelled: no handle was ever made
     try:
-        handle = await asyncio.shield(opening)
-    except (asyncio.CancelledError, OSError):
-        return  # the file was never opened: there is nothing to close
-    await asyncio.to_thread(handle.close)
+        await asyncio.to_thread(handle.close)
+    except OSError:
+        logger.debug("Closing an abandoned log CSV handle failed", exc_info=True)
 
 
 async def _open_private_on_pool(path: str) -> Any:

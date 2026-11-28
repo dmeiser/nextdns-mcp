@@ -32,6 +32,21 @@ from .config import ServerConfig
 from .state import RESOURCES_LIFESPAN_KEY, server_config
 from .tools.doh import DohClientOwner, doh_client_owner
 from .tools.logs import DownloadRegistry, RedirectClientOwner, _redirect_client_owner, download_registry
+from .tools.logs.stream import settle_task
+
+
+async def _cleanup_downloads(registry: DownloadRegistry) -> None:
+    """Reclaim tracked CSVs off the loop, even if shutdown is cancelled.
+
+    A plain ``await asyncio.to_thread(...)`` hands the cleanup to the pool but
+    abandons it when the shutdown task is cancelled before the worker starts.
+    Settling the worker first keeps the reclaim exact, then the absorbed
+    cancellation is re-raised so the caller still sees it.
+    """
+    cleanup = asyncio.ensure_future(asyncio.to_thread(registry.cleanup))
+    _, absorbed = await settle_task(cleanup)
+    if absorbed:
+        raise asyncio.CancelledError()
 
 
 class ServerResources:
@@ -72,9 +87,9 @@ class ServerResources:
         async with AsyncExitStack() as stack:
             stack.push_async_callback(self.redirect_client.aclose)
             # Reclaiming tracked CSVs unlinks files that can be hundreds of
-            # megabytes; shutdown pushes that work to a worker thread so the
-            # event loop is not blocked by the final filesystem pass.
-            stack.push_async_callback(asyncio.to_thread, self.downloads.cleanup)
+            # megabytes; shutdown pushes that work to a worker thread and
+            # settles it even if cancellation lands mid-unwind.
+            stack.push_async_callback(_cleanup_downloads, self.downloads)
             stack.push_async_callback(self.doh_client.aclose)
             stack.push_async_callback(self.probe_client.aclose)
             stack.push_async_callback(self.api_client.aclose)

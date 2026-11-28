@@ -1377,3 +1377,140 @@ class TestCancelledRegistrationKeepsOwnership:
             await download
 
         assert created and not os.path.exists(created[0]), "the second cancellation stranded the temp directory"
+
+
+class TestSettlingThroughCancellation:
+    """Review findings: cleanup finishes before a cancellation is propagated."""
+
+    async def test_shutdown_reclaim_survives_a_cancellation(self, tmp_path, monkeypatch):
+        from nextdns_mcp import lifespan as lifespan_module
+
+        registry = logs_module.DownloadRegistry()
+        csv = tmp_path / "download.csv"
+        csv.write_text("a.com,blocked\n")
+        registry.note(str(csv), True)
+        entered = threading.Event()
+        release = threading.Event()
+        real_cleanup = registry.cleanup
+
+        def slow_cleanup() -> None:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            real_cleanup()
+
+        monkeypatch.setattr(registry, "cleanup", slow_cleanup)
+        closing = asyncio.create_task(lifespan_module._cleanup_downloads(registry))
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        closing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert not csv.exists(), "a cancelled shutdown abandoned the CSV reclaim worker"
+        assert len(registry) == 0
+
+    async def test_a_second_cancellation_still_closes_an_abandoned_handle(self, tmp_path, monkeypatch):
+        path = str(tmp_path / "download.csv")
+        entered = threading.Event()
+        release = threading.Event()
+        closed: list[bool] = []
+
+        class _ParkingOpen:
+            def __init__(self) -> None:
+                self._file: Any = None
+
+            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
+                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+                entered.set()
+                release.wait(_RELEASE_SECONDS)
+                return self
+
+            def write(self, raw: bytes) -> int:
+                return self._file.write(raw)
+
+            def close(self) -> None:
+                closed.append(True)
+                self._file.close()
+
+        sink = _ParkingOpen()
+        monkeypatch.setattr(retention.os, "fdopen", sink)
+        download = asyncio.create_task(
+            stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
+        )
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        download.cancel()
+        loop = asyncio.get_running_loop()
+        for _ in range(3):  # level-based cancellation re-raises at every await
+            loop.call_soon(download.cancel)
+        loop.call_soon(release.set)
+        with pytest.raises(asyncio.CancelledError):
+            await download
+        assert closed, "a second cancellation skipped the abandoned handle's close"
+
+    async def test_a_failing_close_does_not_mask_the_cancellation(self, tmp_path, monkeypatch):
+        path = str(tmp_path / "download.csv")
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _ParkingOpen:
+            def __init__(self) -> None:
+                self._file: Any = None
+
+            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
+                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+                entered.set()
+                release.wait(_RELEASE_SECONDS)
+                return self
+
+            def write(self, raw: bytes) -> int:
+                return self._file.write(raw)
+
+            def close(self) -> None:
+                raise OSError("close failed")
+
+        monkeypatch.setattr(retention.os, "fdopen", _ParkingOpen())
+        download = asyncio.create_task(
+            stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
+        )
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        download.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await download
+
+    async def test_a_cancellation_inside_cleanup_is_re_raised(self, tmp_path, monkeypatch):
+        csv = tmp_path / "download.csv"
+        csv.write_text("partial")
+        path = str(csv)
+        entered = threading.Event()
+        release = threading.Event()
+        real_removal = retention._remove_temp_file
+
+        def slow_removal(target: str) -> bool:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            return real_removal(target)
+
+        monkeypatch.setattr(retention, "_remove_temp_file", slow_removal)
+        cleaning = asyncio.create_task(tool._finish_abandoned_download(str(path), None))
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        cleaning.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await cleaning
+        assert not csv.exists(), "the absorbed cancellation prevented the file removal"
+
+    async def test_a_failing_registry_undo_still_reclaims_the_csv(self, tmp_path, monkeypatch):
+        csv = tmp_path / "download.csv"
+        csv.write_text("partial")
+        path = str(csv)
+
+        def refuse_forget(target: str) -> None:
+            raise RuntimeError("registry unavailable")
+
+        monkeypatch.setattr(retention, "_forget_download", refuse_forget)
+        registration: asyncio.Future[dict[str, Any] | None] = asyncio.get_running_loop().create_future()
+        registration.set_result(None)
+        with pytest.raises(RuntimeError, match="registry unavailable"):
+            await tool._finish_abandoned_download(path, registration)
+        assert not csv.exists(), "a failing unregister skipped the CSV reclaim"
+        assert not tmp_path.exists(), "a failing unregister skipped the temp directory reclaim"
