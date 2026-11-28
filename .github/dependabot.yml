@@ -10,6 +10,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     # Only propose versions at least 7 days old, matching the uv
     # `exclude-newer` cooldown in pyproject.toml.
     cooldown:
@@ -27,6 +28,7 @@ updates:
     directory: "/"                      # location of your Dockerfile
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     commit-message:
       prefix: "deps(docker)"
       include: "scope"
@@ -38,8 +40,16 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+    groups:
+      npm-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
     commit-message:
       prefix: "deps(npm)"
       include: "scope"
@@ -51,6 +61,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     cooldown:
       default-days: 7
     groups:

@@ -201,11 +201,8 @@ ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.createReview": ("POST", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:write"),
     "pulls.update": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:write"),
     "pulls.merge": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}/merge", "pull-requests:write"),
-    "pulls.disablePullRequestAutoMerge": (
-        "DELETE",
-        "/repos/{owner}/{repo}/pulls/{pull_number}/auto-merge",
-        "pull-requests:write",
-    ),
+    "graphql.disablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
+    "graphql.enablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
     "issues.createComment": ("POST", "/repos/{owner}/{repo}/issues/{issue_number}/comments", "pull-requests:write"),
     # Write paths a token with ``contents: write`` could use to push code.
     "repos.createOrUpdateFileContents": ("PUT", "/repos/{owner}/{repo}/contents/{path}", "contents:write"),
@@ -283,6 +280,39 @@ function requiredLevel(scope, level) {
 function makeClient() {
   return new Proxy({}, {
     get(_t, restKey) {
+      if (restKey === 'graphql') {
+        return async function (query, params) {
+          const match = /\b(disablePullRequestAutoMerge|enablePullRequestAutoMerge)\b/.exec(query);
+          if (!match) throw new Error('unmapped GitHub GraphQL operation');
+          const operation = 'graphql.' + match[1];
+          const ep = ENDPOINTS[operation];
+          if (!ep) throw new Error('unmapped GitHub GraphQL operation: ' + match[1]);
+          const [verb, path, scope] = ep;
+          const [reqScope, reqLevel] = scope.split(':');
+          const ok = requiredLevel(reqScope, reqLevel);
+          calls.push({
+            source: 'github-script', operation, method: verb, path,
+            required_scope: reqScope, required_level: reqLevel,
+            status: ok ? 200 : 403, allowed: ok
+          });
+          if (!ok) {
+            const err = new Error('HttpError: GraphQL ' + match[1] + ' -> 403');
+            err.status = 403;
+            throw err;
+          }
+          let data = spec.responses[operation] ?? {data: {}};
+          if (data && data.__throw__) {
+            const err = new Error('GraphQLError: ' + match[1] + ' -> ' + data.__throw__);
+            err.status = data.__throw__;
+            throw err;
+          }
+          if (data && data.__sequence__) {
+            const queue = data.__sequence__;
+            data = queue.length ? queue.shift() : undefined;
+          }
+          return data;
+        };
+      }
       if (restKey !== 'rest') return undefined;
       return new Proxy({}, {
         get(_t2, group) {
@@ -311,6 +341,12 @@ function makeClient() {
                 }
                 const key = group + '.' + method;
                 let data = spec.responses[key];
+                if (data && data.__throw__) {
+                  const status = data.__throw__;
+                  const err = new Error('HttpError: ' + verb + ' ' + path + ' -> ' + status);
+                  err.status = status;
+                  throw err;
+                }
                 if (data && data.__sequence__) {
                   const queue = data.__sequence__;
                   data = queue.length ? queue.shift() : undefined;
@@ -326,12 +362,13 @@ function makeClient() {
 }
 
 const outputs = {};
+let stepFailed = false;
 const core = {
   setOutput: (name, value) => { outputs[name] = typeof value === 'string' ? value : JSON.stringify(value); },
   info: (m) => logs.push(String(m)),
   warning: (m) => logs.push(String(m)),
   error: (m) => logs.push(String(m)),
-  setFailed: (m) => { logs.push('FAILED: ' + m); },
+  setFailed: (m) => { stepFailed = true; logs.push('FAILED: ' + m); },
 };
 const context = {
   repo: spec.context.repo,
@@ -374,7 +411,7 @@ const wrapped = new Function(
   if (returned !== undefined) {
     core.setOutput('result', returned);
   }
-  console.log('__RESULT__' + JSON.stringify({returned: returned ?? null, error, outputs, calls, logs, pushProbe}));
+  console.log('__RESULT__' + JSON.stringify({returned: returned ?? null, error, outputs, calls, logs, pushProbe, failed: stepFailed}));
 })();
 """
 
@@ -431,7 +468,14 @@ def _run_github_script_step(
         )
     )
     return (
-        Step(**{**step.__dict__, "outputs": result["outputs"], "stdout": proc.stdout, "exit_code": 0}),
+        Step(
+            **{
+                **step.__dict__,
+                "outputs": result["outputs"],
+                "stdout": proc.stdout,
+                "exit_code": 1 if result.get("failed") else 0,
+            }
+        ),
         calls,
         {"probe": probe, "error": result["error"], "returned": result["returned"], "logs": result["logs"]},
     )
@@ -484,6 +528,9 @@ with open(log, "a") as fh:
 if not ok:
     print("HTTP 403: Resource not accessible by integration (https://api.github.com/403)", file=sys.stderr)
     sys.exit(1)
+if argv[:2] == ["pr", "view"] and "headRefOid" in argv:
+    print(os.environ.get("GH_HEAD_SHA", ""))
+    sys.exit(0)
 if "--body" in argv:
     body = argv[argv.index("--body") + 1]
     print("https://github.com/example/nextdns-mcp/pull/42#issuecomment-9  (comment body follows)")
@@ -512,6 +559,7 @@ def _run_shell_step(
         "GH_ENDPOINTS": json.dumps({k: list(v) for k, v in ENDPOINTS.items()}),
         "GH_SCOPE_MAP": json.dumps([[list(prefix), scope, level] for prefix, scope, level in SCOPES_GH_CLI]),
         "GH_TOKEN": "ghs_fake_token_for_simulation",
+        "GH_HEAD_SHA": str(context.get("head_sha", "")),
         # GitHub resolves expressions in a step's env block before handing the
         # environment to bash, exactly as it does for the run body above.
         **{name: _substitute_expressions(str(value), context, outputs) for name, value in step.env.items()},
@@ -547,13 +595,55 @@ def _resolve(expression: str, context: dict, outputs: dict) -> Any:
     return json.loads(expression)
 
 
+def _split_condition(condition: str, separator: str) -> list[str]:
+    """Split GitHub expressions at top-level boolean operators."""
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    quote: str | None = None
+    i = 0
+    while i < len(condition):
+        char = condition[i]
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = None
+            i += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            current.append(char)
+            i += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        if depth == 0 and condition.startswith(separator, i):
+            parts.append("".join(current))
+            current = []
+            i += len(separator)
+            continue
+        current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+def _evaluate_simple_condition(expression: str, context: dict, outputs: dict) -> bool:
+    expression = expression.strip()
+    if expression in {"always()", "!cancelled()"}:
+        return True
+    if "==" not in expression:
+        raise AssertionError(f"unsupported GitHub condition expression: {expression!r}")
+    left, _, right = expression.partition("==")
+    return _resolve(left, context, outputs) == _resolve(right, context, outputs)
+
+
 def _evaluate_condition(condition: str | None, context: dict, outputs: dict) -> bool:
     if not condition:
         return True
-    left, _, right = condition.partition("==")
-    lhs = _resolve(left, context, outputs)
-    rhs = _resolve(right, context, outputs)
-    return lhs == rhs
+    return all(_evaluate_simple_condition(part, context, outputs) for part in _split_condition(condition, " && "))
 
 
 def _substitute_expressions(body: str, context: dict, outputs: dict) -> str:
@@ -595,6 +685,7 @@ def run_workflow(
     changed_files: list[dict[str, str]] | None = None,
     auto_merge_request: dict[str, Any] | None = None,
     response_overrides: dict[str, Any] | None = None,
+    head_sha: str = "deadbeefcafe",
 ) -> WorkflowRun:
     """Execute the job the way a runner would, against a permission-enforcing API.
 
@@ -612,10 +703,11 @@ def run_workflow(
         "issueNumber": 42,
         "actor": "dependabot[bot]",
     }
-    head_sha = "deadbeefcafe"
+    context.setdefault("head_sha", head_sha)
     responses = {
         "pulls.get": {
-            "head": {"sha": head_sha},
+            "node_id": "PR_kwDO_test",
+            "head": {"sha": context["head_sha"]},
             "title": "chore(deps): bump pyyaml to 6.0.3",
             "autoMergeRequest": auto_merge_request,
         },
@@ -634,7 +726,9 @@ def run_workflow(
         },
         "pulls.createReview": {"id": 1, "state": "APPROVED"},
         "pulls.merge": {"merged": True, "merge_commit_sha": "c0ffee"},
-        "pulls.disablePullRequestAutoMerge": {"candidateMergeMethod": "squash"},
+        "graphql.disablePullRequestAutoMerge": {
+            "data": {"disablePullRequestAutoMerge": {"pullRequest": {"number": 42}}}
+        },
         "issues.createComment": {"id": 9},
     }
     responses.update(response_overrides or {})
@@ -748,7 +842,7 @@ def test_ci_configuration_changes_are_not_auto_merged(workflow: Workflow) -> Non
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
     api_ops = [c.operation for c in run.calls if c.source == "github-script"]
     assert gh_ops == ["gh pr comment"], f"a rejected CI-config PR must not approve or arm auto-merge: {gh_ops}"
-    assert "pulls.disablePullRequestAutoMerge" in api_ops, f"a previously armed auto-merge survived: {api_ops}"
+    assert "graphql.disablePullRequestAutoMerge" in api_ops, f"a previously armed auto-merge survived: {api_ops}"
     assert "pulls.createReview" not in gh_ops and "pulls.merge" not in gh_ops
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
     assert "CI configuration" in comment_step.stdout
@@ -780,9 +874,8 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
     )
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
     assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
-    assert "pulls.disablePullRequestAutoMerge" in [c.operation for c in run.calls if c.source == "github-script"], (
-        _report(run)
-    )
+    graphql_ops = [c.operation for c in run.calls if c.source == "github-script" and c.operation.startswith("graphql.")]
+    assert graphql_ops == ["graphql.disablePullRequestAutoMerge"], _report(run)
     assert "pulls.createReview" not in [c.operation for c in run.calls] and "pulls.merge" not in [
         c.operation for c in run.calls
     ]
@@ -797,6 +890,71 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
         )
     else:
         assert run.push_probe_status == 403, _report(run)
+
+
+@requires_node
+@requires_node
+def test_gate_api_error_fails_the_check_but_still_comments(workflow: Workflow) -> None:
+    """A broken gate must be red, yet cannot leave a stale auto-merge unaddressed."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        auto_merge_request={"merge_method": "squash"},
+        response_overrides={"pulls.listFiles": {"__throw__": 500}},
+    )
+    check_step = next(step for step in run.steps if step.name == "Wait for required workflows")
+    assert check_step.exit_code == 1, _report(run)
+    assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
+    assert "graphql.disablePullRequestAutoMerge" in [c.operation for c in run.calls if c.source == "github-script"]
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "Workflow gate error" in comment_step.stdout
+
+
+@requires_node
+def test_package_json_dependency_change_is_not_auto_merged(workflow: Workflow) -> None:
+    """npm manifests carry CI scripts, so their edits need a human."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        changed_files=[{"filename": "package.json"}, {"filename": "package-lock.json"}],
+    )
+    assert run.denied == [], _report(run)
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], f"package.json script edits must not be auto-armed: {gh_ops}"
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "package.json" in comment_step.stdout
+
+
+@requires_node
+def test_head_moved_between_success_and_approval_is_not_auto_merged(workflow: Workflow) -> None:
+    """The approve step must fail closed if the PR head moves after the final poll."""
+    base = {"node_id": "PR_kwDO_test", "title": "chore(deps): bump pyyaml", "autoMergeRequest": None}
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        head_sha="aaaa",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dependabot[bot]",
+            "head_sha": "bbbb",
+        },
+        response_overrides={
+            "pulls.get": {
+                "__sequence__": [
+                    {**base, "head": {"sha": "aaaa"}},
+                    {**base, "head": {"sha": "aaaa"}},
+                ]
+            }
+        },
+    )
+    assert run.denied == [], _report(run)
+    assert "PR head moved" in run.steps[-1].stdout, run.steps[-1].stdout
+    assert "gh pr review" not in [c.operation for c in run.calls]
+    assert "gh pr merge" not in [c.operation for c in run.calls]
 
 
 @requires_node

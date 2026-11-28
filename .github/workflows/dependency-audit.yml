@@ -19,6 +19,10 @@ on:
   merge_group:
   workflow_dispatch:
 
+concurrency:
+  group: dependency-audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -26,6 +30,7 @@ jobs:
   pip-audit:
     name: pip-audit (uv.lock)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
@@ -67,11 +72,13 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          # Exact patch: `npm audit` advisory behavior is tied to the npm
+          # version bundled with the runtime, so this keeps a required check
+          # reproducible the same way pip-audit is pinned above.
+          node-version: 22.20.0
           cache: 'npm'
 
-      - name: Install locked npm dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
       - name: Run npm audit
-        run: npm audit --audit-level=high --no-fund
+        # npm audit reads the committed lockfile directly; installing the
+        # toolchain here would only add a network and post-install failure mode.
+        run: npm audit --audit-level=high

@@ -13,6 +13,12 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
+concurrency:
+  group: dependabot-auto-merge-${{ github.workflow }}-${{ github.ref }}
+  # A newer push must not race an older gate and arm auto-merge after it.
+  # Keep runs serialized; the head check below rejects any moved head.
+  cancel-in-progress: false
+
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
@@ -47,22 +53,28 @@ jobs:
             const max_wait_minutes = 20;
             const check_interval_seconds = 30;
             const max_checks = (max_wait_minutes * 60) / check_interval_seconds;
-            
+
             console.log(`Waiting for required workflows on PR #${pr_number}`);
             console.log(`Required: ${required_workflows.join(', ')}`);
 
-            const initial_pr = await github.rest.pulls.get({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: pr_number
-            });
-            const reviewed_head_sha = initial_pr.data.head.sha;
-
+            let reviewed_head_sha = null;
             try {
-              // Workflow and composite-action changes are executable CI code. They
-              // require manual review even when their normal CI is green. This set
-              // is fixed for the PR's current head; approving head is checked below.
+              const initial_pr = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: pr_number
+              });
+              reviewed_head_sha = initial_pr.data.head.sha;
+
+              // Workflow configuration, composite actions, and package.json
+              // scripts are executable CI code. They require manual review even
+              // when their normal CI is green.
               const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
+              const manual_review_exact_paths = ['package.json'];
+              const is_manual_review_path = (path) =>
+                manual_review_exact_paths.includes(path) ||
+                manual_review_path_prefixes.some((prefix) => path.startsWith(prefix));
+
               for (let page = 1; ; page++) {
                 const changed_files = await github.rest.pulls.listFiles({
                   owner: context.repo.owner,
@@ -71,22 +83,22 @@ jobs:
                   per_page: 100,
                   page
                 });
-                const changed_paths = changed_files.data.flatMap(file => {
+                const changed_paths = changed_files.data.flatMap((file) => {
                   const paths = [file.filename];
                   if (file.previous_filename) {
                     paths.push(file.previous_filename);
                   }
                   return paths;
                 });
-                const ci_paths = [...new Set(changed_paths.filter(
-                  path => manual_review_path_prefixes.some(prefix => path.startsWith(prefix))
-                ))];
-                if (ci_paths.length > 0) {
-                  const paths = ci_paths.join(', ');
-                  console.log(`Manual review required for CI configuration: ${paths}`);
+                const manual_review_paths = [...new Set(
+                  changed_paths.filter((path) => is_manual_review_path(path))
+                )];
+                if (manual_review_paths.length > 0) {
+                  const paths = manual_review_paths.join(', ');
+                  console.log(`Manual review required for executable CI configuration: ${paths}`);
                   return {
                     success: false,
-                    reason: `Dependabot PR changes CI configuration and requires manual review: ${paths}`
+                    reason: `Dependabot PR changes executable CI configuration and requires manual review: ${paths}`
                   };
                 }
                 if (changed_files.data.length < 100) {
@@ -94,123 +106,119 @@ jobs:
                 }
               }
 
-            for (let check = 0; check < max_checks; check++) {
-              // Get the PR to find the head SHA
-              const pr = await github.rest.pulls.get({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: pr_number
-              });
-              
-              const head_sha = pr.data.head.sha;
-              if (head_sha !== reviewed_head_sha) {
-                console.log(`⚠️ PR head changed from ${reviewed_head_sha} to ${head_sha}; refusing to approve an unreviewed head`);
-                return {
-                  success: false,
-                  reason: `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`
-                };
+              for (let check = 0; check < max_checks; check++) {
+                const pr = await github.rest.pulls.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr_number
+                });
+                const head_sha = pr.data.head.sha;
+
+                if (head_sha !== reviewed_head_sha) {
+                  console.log(`⚠️ PR head changed from ${reviewed_head_sha} to ${head_sha}; refusing to approve an unreviewed head`);
+                  return {
+                    success: false,
+                    reason: `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`
+                  };
+                }
+
+                const workflows = await github.rest.actions.listWorkflowRunsForRepo({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  head_sha: head_sha,
+                  per_page: 100
+                });
+
+                const workflow_status = {};
+                for (const workflow_name of required_workflows) {
+                  const matching_runs = workflows.data.workflow_runs.filter(
+                    (run) => run.name === workflow_name && run.head_sha === head_sha
+                  );
+
+                  if (matching_runs.length === 0) {
+                    workflow_status[workflow_name] = 'not_started';
+                    continue;
+                  }
+
+                  const latest_run = matching_runs.sort(
+                    (a, b) => new Date(b.created_at) - new Date(a.created_at)
+                  )[0];
+                  workflow_status[workflow_name] = {
+                    status: latest_run.status,
+                    conclusion: latest_run.conclusion
+                  };
+                }
+
+                console.log(`Check ${check + 1}/${max_checks}:`, JSON.stringify(workflow_status, null, 2));
+
+                const all_completed = required_workflows.every(
+                  (workflow) => workflow_status[workflow]?.status === 'completed'
+                );
+                const all_successful = required_workflows.every(
+                  (workflow) => workflow_status[workflow]?.conclusion === 'success'
+                );
+
+                if (all_completed && all_successful) {
+                  console.log('✅ All required workflows passed!');
+                  // The approval body is built here, by the gate, from the same
+                  // required_workflows list that just decided success, so the
+                  // comment cannot claim a check the gate never required
+                  // (issue #271). The gate only observes a workflow's conclusion,
+                  // so the body states that and nothing more: no coverage or
+                  // tool-coverage parentheticals the gate cannot back.
+                  //
+                  // 'E2E Container' is deliberately NOT in required_workflows:
+                  // it cannot run for a fork or Dependabot PR (NEXTDNS_API_KEY is
+                  // unavailable, so its live validation step is skipped while the
+                  // run still concludes 'success'), so requiring it here would be
+                  // unsatisfiable by design. The body says so rather than claim
+                  // an E2E pass that did not happen.
+                  const e2e_note = '- E2E Container: not among the checks that ran (it is not gated here, and for fork or Dependabot PRs its MCP tool suite is not exercised, so no E2E result is claimed)';
+                  const approval_body = [
+                    '✅ Auto-approved: every required check passed',
+                    '',
+                    ...required_workflows.map((name) => `- ${name}: ✅ Passed`),
+                    e2e_note
+                  ].join('\n');
+                  return {
+                    success: true,
+                    pr_number,
+                    reviewed_head_sha,
+                    pr_title: pr.data.title,
+                    approval_body
+                  };
+                }
+
+                if (all_completed && !all_successful) {
+                  console.log('❌ Some workflows failed');
+                  const failed = required_workflows.filter(
+                    (workflow) => workflow_status[workflow]?.conclusion !== 'success'
+                  );
+                  return {
+                    success: false,
+                    reason: `Workflows failed: ${failed.join(', ')}`
+                  };
+                }
+
+                if (check < max_checks - 1) {
+                  console.log(`Waiting ${check_interval_seconds} seconds before next check...`);
+                  await new Promise((resolve) => setTimeout(resolve, check_interval_seconds * 1000));
+                }
               }
 
-              // Get all workflow runs for this SHA
-              const workflows = await github.rest.actions.listWorkflowRunsForRepo({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                head_sha: head_sha,
-                per_page: 100
-              });
-              
-              // Check status of each required workflow
-              const workflow_status = {};
-              for (const workflow_name of required_workflows) {
-                const matching_runs = workflows.data.workflow_runs.filter(
-                  run => run.name === workflow_name && run.head_sha === head_sha
-                );
-                
-                if (matching_runs.length === 0) {
-                  workflow_status[workflow_name] = 'not_started';
-                  continue;
-                }
-                
-                // Get the most recent run
-                const latest_run = matching_runs.sort((a, b) => 
-                  new Date(b.created_at) - new Date(a.created_at)
-                )[0];
-                
-                workflow_status[workflow_name] = {
-                  status: latest_run.status,
-                  conclusion: latest_run.conclusion
-                };
-              }
-              
-              console.log(`Check ${check + 1}/${max_checks}:`, JSON.stringify(workflow_status, null, 2));
-              
-              // Check if all workflows completed successfully
-              const all_completed = required_workflows.every(
-                workflow => workflow_status[workflow]?.status === 'completed'
-              );
-              
-              const all_successful = required_workflows.every(
-                workflow => workflow_status[workflow]?.conclusion === 'success'
-              );
-              
-              if (all_completed && all_successful) {
-                console.log('✅ All required workflows passed!');
-                // The approval body is built here, by the gate, from the same
-                // required_workflows list that just decided success, so the
-                // comment cannot claim a check the gate never required
-                // (issue #271). The gate only observes a workflow's conclusion,
-                // so the body states that and nothing more: no coverage or
-                // tool-coverage parentheticals the gate cannot back.
-                //
-                // 'E2E Container' is deliberately NOT in required_workflows: it
-                // cannot run for a fork or Dependabot PR (NEXTDNS_API_KEY is
-                // unavailable, so its live validation step is skipped while the
-                // run still concludes 'success'), so requiring it here would be
-                // unsatisfiable by design. The body says so rather than claim an
-                // E2E pass that did not happen.
-                const e2e_note = '- E2E Container: not among the checks that ran (it is not gated here, and for fork or Dependabot PRs its MCP tool suite is not exercised, so no E2E result is claimed)';
-                const approval_body = [
-                  '✅ Auto-approved: every required check passed',
-                  '',
-                  ...required_workflows.map(name => `- ${name}: ✅ Passed`),
-                  e2e_note
-                ].join('\n');
-                return { 
-                  success: true, 
-                  pr_number, 
-                  reviewed_head_sha,
-                  pr_title: pr.data.title,
-                  approval_body
-                };
-              }
-              
-              if (all_completed && !all_successful) {
-                console.log('❌ Some workflows failed');
-                const failed = required_workflows.filter(
-                  workflow => workflow_status[workflow]?.conclusion !== 'success'
-                );
-                return { 
-                  success: false, 
-                  reason: `Workflows failed: ${failed.join(', ')}` 
-                };
-              }
-              
-              // Wait before next check
-              if (check < max_checks - 1) {
-                console.log(`Waiting ${check_interval_seconds} seconds before next check...`);
-                await new Promise(resolve => setTimeout(resolve, check_interval_seconds * 1000));
-              }
-            }
-            
-            console.log('⏱️ Timeout waiting for workflows');
-            return { 
-              success: false, 
-              reason: 'Timeout waiting for workflows to complete' 
-            };
-            } catch (error) {
+              console.log('⏱️ Timeout waiting for workflows');
               return {
                 success: false,
-                reason: `Workflow gate error: ${error.message}`
+                reason: 'Timeout waiting for workflows to complete'
+              };
+            } catch (error) {
+              const message = error && error.message ? error.message : String(error);
+              const reason = `Workflow gate error: ${message}`;
+              core.setFailed(reason);
+              return {
+                success: false,
+                reason,
+                reviewed_head_sha
               };
             }
 
@@ -219,39 +227,61 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ fromJSON(steps.check-workflows.outputs.result).pr_number }}
+          EXPECTED_HEAD_SHA: ${{ fromJSON(steps.check-workflows.outputs.result).reviewed_head_sha }}
           APPROVAL_BODY: ${{ fromJSON(steps.check-workflows.outputs.result).approval_body }}
           REPO: ${{ github.repository }}
         run: |
-          echo "✅ All required checks passed for PR #$PR_NUMBER"
+          current_head_sha="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')"
+          if [[ "$current_head_sha" != "$EXPECTED_HEAD_SHA" ]]; then
+            echo "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $current_head_sha" >&2
+            exit 1
+          fi
+
+          echo "✅ All required checks passed for PR #$PR_NUMBER at $EXPECTED_HEAD_SHA"
           echo "Approving and enabling auto-merge..."
-          
+
           # Approve the PR. The body was written by the gate from the same
           # required_workflows list that decided success, so the comment cannot
           # drift from the gate and cannot claim a check that did not run
           # (issue #271).
           gh pr review "$PR_NUMBER" --repo "$REPO" --approve \
             --body "$APPROVAL_BODY"
-          
-          # Enable auto-merge
+
+          # Enable auto-merge.
           gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash
 
-      - name: Disarm a stale auto-merge before any rejection comment
-        if: fromJSON(steps.check-workflows.outputs.result).success == false
+      - name: Disarm a stale auto-merge
+        if: always() && fromJSON(steps.check-workflows.outputs.result).success == false
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             const { owner, repo } = context.repo;
             const pr_number = context.issue.number;
-            const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
-            if (pr.data.autoMergeRequest) {
-              await github.rest.pulls.disablePullRequestAutoMerge({ owner, repo, pull_number: pr_number });
-              core.info(`Disarmed auto-merge for PR #${pr_number}`);
-            } else {
-              core.info(`No auto-merge was enabled for PR #${pr_number}`);
+            try {
+              const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
+              if (pr.data.autoMergeRequest) {
+                await github.graphql(
+                  `mutation($pullRequestId: ID!) {
+                     disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
+                       pullRequest { number }
+                     }
+                   }`,
+                  {
+                    headers: { accept: 'application/vnd.github.merge-info-preview+json' },
+                    pullRequestId: pr.data.node_id
+                  }
+                );
+                core.info(`Disarmed auto-merge for PR #${pr_number}`);
+              } else {
+                core.info(`No auto-merge was enabled for PR #${pr_number}`);
+              }
+            } catch (error) {
+              const message = error && error.message ? error.message : String(error);
+              core.warning(`Could not disarm auto-merge for PR #${pr_number}: ${message}`);
             }
 
       - name: Comment on failed workflows
-        if: fromJSON(steps.check-workflows.outputs.result).success == false
+        if: always() && fromJSON(steps.check-workflows.outputs.result).success == false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

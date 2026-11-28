@@ -9,12 +9,17 @@ on:
   workflow_dispatch:
   merge_group:
 
+concurrency:
+  group: openapi-lint-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   openapi-lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
@@ -23,7 +28,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.20.0
           cache: 'npm'
 
       - name: Install Spectral from the committed lockfile
