@@ -250,19 +250,20 @@ def _request_body_json_schema(operation: dict[str, Any]) -> dict[str, Any] | Non
     return schema if isinstance(schema, dict) else None
 
 
-def _titled_non_object_body(spec: dict[str, Any], operation: dict[str, Any]) -> str:
+def _titled_non_object_body(spec: dict[str, Any], operation: dict[str, Any]) -> str | None:
+    """The offending operationId, or ``None`` when this body is not one."""
     body_schema = _request_body_json_schema(operation)
     if body_schema is None:
-        return ""
+        return None
     # $ref'd bodies resolve to their target; only a non-object effective
     # type mis-names the argument (an undecidable type is not "object"
     # either, and FastMCP's namer reads the title from the raw schema).
     resolved = _resolve_body_schema(spec, body_schema)
     if _declared_schema_type(resolved) == "object":
-        return ""
+        return None
     if resolved.get("title") and operation.get("operationId"):
         return str(operation["operationId"])
-    return ""
+    return None
 
 
 def titled_non_object_bodies(spec: dict[str, Any]) -> list[str]:
@@ -279,7 +280,7 @@ def titled_non_object_bodies(spec: dict[str, Any]) -> list[str]:
     offenders: list[str] = []
     for _method, operation in _iter_spec_operations(spec):
         offender = _titled_non_object_body(spec, operation)
-        if offender:
+        if offender is not None:
             offenders.append(offender)
     return sorted(set(offenders))
 
@@ -318,7 +319,7 @@ def _check_validated_reads(spec: dict[str, Any], operations: dict[str, str], pub
         raise ValueError(f"published reads that resolve to no response schema: {unvalidated}")
 
 
-def _check_untitled_bodies(spec: dict[str, Any]) -> None:
+def _check_titled_bodies(spec: dict[str, Any]) -> None:
     titled = titled_non_object_bodies(spec)
     if titled:
         raise ValueError(
@@ -354,7 +355,7 @@ def assert_operation_coverage(spec: dict[str, Any], expected_tools: Iterable[str
     _check_published_operations(operations, published)
     _check_pinned_local_tools(published, local_tools)
     _check_validated_reads(spec, operations, published)
-    _check_untitled_bodies(spec)
+    _check_titled_bodies(spec)
 
 
 # Canonical address of the OpenAPI document inside the validator registry. A
