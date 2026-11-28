@@ -37,9 +37,9 @@ from dataclasses import dataclass, field
 from typing import Any, get_args
 
 from nextdns_mcp.config import get_api_base
+from nextdns_mcp.payload import error_field_text
+from nextdns_mcp.private_fs import open_private_file
 from nextdns_mcp.tools.metrics import PlotMetric
-from nextdns_mcp.transport import error_field_text
-from nextdns_mcp.utils import open_private_file
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -246,7 +246,7 @@ def private_open(path: Any, mode: str = "w"):
     The report records tool names with profile ids and call payloads; the
     container's umask default would leave that readable by every user of the
     CI host. The fail-closed open itself is the shared
-    ``utils.open_private_file`` (issue #804), which applies the mode through
+    ``private_fs.open_private_file`` (issue #804), which applies the mode through
     the fd so a pre-existing permissive file is tightened too, not only a
     brand-new one made private; if 0600 cannot be established the artifact is
     not written at all. The shared open also refuses symlinks, FIFOs and

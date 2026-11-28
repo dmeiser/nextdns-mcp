@@ -172,7 +172,7 @@ def current_download_registry() -> DownloadRegistry:
     """
     owned = resolve_owner(
         download_registry,
-        "downloads",
+        lambda resources: resources.downloads,
         MissingDownloadRegistryError(
             "No server lifespan owns this call: the downloaded CSV has no registry to be "
             "reclaimed from. Server code runs inside a server lifespan, which publishes one; "

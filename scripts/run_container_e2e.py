@@ -28,13 +28,13 @@ if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from nextdns_mcp.constants import is_write_operation
+from nextdns_mcp.payload import has_error_field
 from nextdns_mcp.server import (
     generative_ui_content_tool_names,
     generative_ui_data_tool_names,
     generative_ui_tool_names,
 )
 from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
-from nextdns_mcp.transport import has_error_field
 from scripts import ai_e2e_common, validate_schema
 from scripts.validate_schema import (
     assert_operation_coverage,

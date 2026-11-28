@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..constants import is_write_operation
-from ..transport import error_field_text
+from ..payload import error_field_text
 from .evidence import EVIDENCE_MAX_ID_CHARS, result_evidence
 from .projection import ARGS_CHARS, ERROR_CHARS, project_result, result_text
 

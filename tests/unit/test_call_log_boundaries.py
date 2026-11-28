@@ -55,7 +55,7 @@ ROW_COLUMNS = ('"ts":', '"tool":', '"profile_id":', '"args":', '"ok":', '"error"
 
 # Reading or writing the log file. `store.py` owns the lock that keeps
 # concurrent records whole and opens the log through the shared fail-closed
-# opener (`utils.open_private_file`, issue #804); a second module holding an
+# opener (`private_fs.open_private_file`, issue #804); a second module holding an
 # `open()` is a second writer free to skip both.
 DISK_MARKERS = ("open(", "os.open", "os.fdopen", "os.fchmod", "threading", "_write_lock")
 
@@ -134,17 +134,30 @@ def test_middleware_is_the_only_module_that_knows_fastmcp():
         )
 
 
+def test_record_does_not_import_the_network_stack():
+    """The row builder stays pure: no transitive client/transport/state edge.
+
+    The direct-fastmcp check above cannot see ``record -> transport -> client
+    -> state -> fastmcp``. Payload predicates live in dependency-free
+    ``payload`` precisely so the row builder can classify an error field
+    without pulling in the request stack.
+    """
+    reached = _imported_modules("record.py")
+    forbidden = {"..transport", "..client", "..state", "..config", "httpx", "fastmcp"}
+    assert not reached & forbidden, f"record.py reaches the network stack through {sorted(reached & forbidden)}"
+
+
 def test_store_is_the_only_module_that_touches_the_log_file():
     """One module owns the log file: the write lock and the shared fail-closed open.
 
-    The ``0600`` open itself lives in ``utils.open_private_file`` since issue
-    #804, shared with the E2E harness; store.py keeps the write lock and the
-    delegation, and no package module re-inlines the mode enforcement.
+    The ``0600`` open itself lives in dependency-free ``private_fs`` since
+    issue #804, shared with the E2E harness; store.py keeps the write lock and
+    the delegation, and no package module re-inlines the mode enforcement.
     """
     store = _source("store.py")
     assert "_write_lock" in store, "store.py no longer holds the write lock"
     assert "open_private_file" in store, "store.py must open the log through the shared fail-closed opener"
-    utils_source = (REPO_ROOT / "src" / "nextdns_mcp" / "utils.py").read_text(encoding="utf-8")
+    opener_source = (REPO_ROOT / "src" / "nextdns_mcp" / "private_fs.py").read_text(encoding="utf-8")
     # store.py keeps _checked_fd for the read path (issue #332); only the
     # private WRITE path must not re-inline the shared open.
     tree = ast.parse(store)
@@ -152,7 +165,7 @@ def test_store_is_the_only_module_that_touches_the_log_file():
     assert writer is not None, "store.py lost _open_log_file"
     writer_body = ast.get_source_segment(store, writer) or ""
     for marker in ("os.open", "os.fchmod"):
-        assert marker in utils_source, f"utils.py lost the shared private open: {marker}"
+        assert marker in opener_source, f"private_fs.py lost the shared private open: {marker}"
         assert marker not in writer_body, f"the log writer re-inlined the private open: {marker}"
     for name in PACKAGE_MODULES:
         if name == "store.py":

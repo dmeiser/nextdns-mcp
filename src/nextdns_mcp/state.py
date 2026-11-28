@@ -23,7 +23,7 @@ context is the channel FastMCP itself provides for exactly this.
 SPDX-License-Identifier: MIT
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -94,20 +94,25 @@ def request_resources() -> Any | None:
     return _resources_in(request_ctx.lifespan_context)
 
 
-def resolve_owner[OwnerT](var: ContextVar[OwnerT | None], resources_attr: str, error: Exception) -> OwnerT:
+def resolve_owner[OwnerT](
+    var: ContextVar[OwnerT | None], attribute: Callable[[Any], OwnerT], error: Exception
+) -> OwnerT:
     """The explicitly owned state holder for the current context (issue #804).
 
     The one resolution every state holder shares: an owner published into
     ``var`` by the owning module's ``*_owned()`` context manager takes
-    precedence, then the ``resources_attr`` of the FastMCP server serving this
-    request. An absent owner raises ``error`` - the caller's own exception
-    instance, so each holder keeps its exact failure type and message.
+    precedence, then ``attribute(resources)`` of the FastMCP server serving
+    this request. An accessor instead of a string keeps the owner type tied to
+    the resources field it comes from; a typo is then a typing error rather
+    than an attribute lookup that silently bypasses the generic. An absent
+    owner raises ``error`` - the caller's own exception instance, so each
+    holder keeps its exact failure type and message.
     """
     owned = var.get()
     if owned is None:
         resources = request_resources()
         if resources is not None:
-            owned = getattr(resources, resources_attr)
+            owned = attribute(resources)
     if owned is None:
         raise error
     return owned

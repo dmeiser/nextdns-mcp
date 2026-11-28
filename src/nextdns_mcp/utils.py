@@ -3,59 +3,23 @@
 SPDX-License-Identifier: MIT
 
 This module validates and normalizes values - profile ids, time ranges,
-``partials`` spellings, query-param shapes - and holds the one fail-closed
-private-file open (``open_private_file``) the call log and the E2E harness
-share (issue #804). It imports no
-network layer: the request path lives in ``transport``, the access control in
-``client``, and the names those layers share (the profile-id shape, the hint
-its failures repeat) live in ``constants`` so no module here has to import a
-transport to describe an id.
+``partials`` spellings, query-param shapes. It imports no network layer: the
+request path lives in ``transport``, the access control in ``client``, and the
+names those layers share (the profile-id shape, the hint its failures repeat)
+live in ``constants`` so no module here has to import a transport to describe
+an id. The private-file open it re-exports lives in dependency-free
+``private_fs`` so the call log does not inherit this module's server state.
 """
 
-import errno
 import math
-import os
 import re
-import stat
-from typing import Any, TextIO, cast
+from typing import Any
 
 from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, get_default_profile
 from .constants import CONTROL_CHARS_PATTERN, PROFILE_ID_HINT, SAFE_PROFILE_ID_PATTERN
 from .errors import ErrorCode, cap_with_marker, error_payload
+from .private_fs import open_private_file  # noqa: F401  # re-exported
 from .state import current_server_config
-
-
-def open_private_file(path: str | os.PathLike[str], mode: str = "w") -> TextIO:
-    """Open ``path`` for writing with its permissions guaranteed 0600, or raise.
-
-    Shared by the call log (``call_log.store``) and the E2E harness artifacts
-    (``scripts.ai_e2e_common``), which both hold account data (issue #804):
-    the file must not be group- or world-readable from the moment it exists.
-    ``open(..., "w")`` applies the process umask (often ``0022``) at creation;
-    ``os.open`` with an explicit mode does not, and the tightening ``fchmod``
-    covers a pre-existing permissive file. Fail closed: if 0600 cannot be
-    established, the descriptor is closed and the error propagates - an
-    artifact that cannot be made private is not written at all.
-
-    The descriptor is validated before the ``fchmod`` (issue #332):
-    ``O_NOFOLLOW`` refuses a symlink (ELOOP), ``O_NONBLOCK`` refuses a FIFO
-    with no reader before the open can hang, and ``fstat`` refuses anything
-    not regular. Both callers get the same guard from this one open.
-
-    ``mode`` is the text mode handed to ``os.fdopen``; append is chosen at
-    the ``os.open`` flag level so the mode and the flags cannot disagree.
-    """
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else os.O_TRUNC)
-    fd = os.open(os.fspath(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "private file is not a regular file", os.fspath(path))
-        os.fchmod(fd, 0o600)
-    except OSError:
-        os.close(fd)
-        raise
-    # os.fdopen is typed IO[Any]; the text mode chosen above makes it text.
-    return cast(TextIO, os.fdopen(fd, mode, encoding="utf-8"))
 
 
 def is_safe_profile_id(value: str | int) -> bool:

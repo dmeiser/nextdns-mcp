@@ -25,7 +25,8 @@ payload shape the server documents (the ``errors`` package):
 ``utils`` deliberately does not live here: it validates and normalizes values
 and imports no network layer at all. The dependency runs one way - transport
 imports client - and the call log, the client and the transport share their
-few names in common through ``constants``.
+few name definitions through ``constants`` and the payload predicates through
+``payload``, so the call log never imports this network layer.
 
 There is deliberately no rate limiter in this module: upstream 429 handling is
 never retried and the request/download bounds above cover the expensive axes;
@@ -57,6 +58,7 @@ from .errors import (
     response_body_text,
     upstream_error_codes,
 )
+from .payload import error_field_text, has_error_field  # noqa: F401  # re-exported
 
 logger = logging.getLogger(__name__)
 
@@ -350,26 +352,6 @@ async def api_request_payload(
 # name declares. Callers read it instead of comparing function objects, which
 # would tie every consumer of the ceiling to this exact callable.
 setattr(api_request_payload, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, True)
-
-
-def has_error_field(payload: Any) -> bool:
-    """True when ``payload`` is a dict carrying an ``error`` key.
-
-    The one ``error``-field inspection behind the error-payload predicates
-    (issue #804): the call log's row builder, the E2E harness and the
-    container runner each used to test the key themselves. A caller that must
-    tell a missing key from an empty value uses this; ``error_field_text``
-    reports only a payload that actually carries error text.
-    """
-    return isinstance(payload, dict) and "error" in payload
-
-
-def error_field_text(payload: Any) -> str | None:
-    """The text of a dict payload's non-empty ``error`` field, else None."""
-    if has_error_field(payload) and payload["error"]:
-        return str(payload["error"])
-    return None
-
 
 def is_error_payload(payload: Any) -> bool:
     """Say whether a payload from ``api_request_payload`` is a typed failure.

@@ -16,7 +16,7 @@ import stat
 import threading
 from typing import Any
 
-from ..utils import open_private_file
+from ..private_fs import open_private_file
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,7 @@ def _open_log_file(path: str) -> Any:
     The rows carry profile ids, entry names and bounded result content -
     account data - so the file must not be group- or world-readable from the
     moment it exists. The fail-closed open itself is the shared
-    ``utils.open_private_file`` (issue #804) - including the symlink/FIFO and
+    ``private_fs.open_private_file`` (issue #804) - including the symlink/FIFO and
     regular-file guard - ; this name stays because tests patch it here.
     A failure to enforce the mode propagates to
     ``_append_row``'s except path, which drops the row and warns - the
