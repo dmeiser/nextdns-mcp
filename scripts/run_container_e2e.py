@@ -28,6 +28,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from nextdns_mcp.constants import is_write_operation
+from nextdns_mcp.payload import has_error_field
 from nextdns_mcp.server import (
     generative_ui_content_tool_names,
     generative_ui_data_tool_names,
@@ -662,7 +663,7 @@ class ContainerE2ERunner:
     @staticmethod
     def _payload_error(parsed_json: Any) -> str | None:
         """Return the error message carried by a JSON payload, or None when there is none."""
-        if isinstance(parsed_json, dict) and "error" in parsed_json:
+        if has_error_field(parsed_json):
             return str(parsed_json["error"])
         return None
 

@@ -25,7 +25,8 @@ payload shape the server documents (the ``errors`` package):
 ``utils`` deliberately does not live here: it validates and normalizes values
 and imports no network layer at all. The dependency runs one way - transport
 imports client - and the call log, the client and the transport share their
-few names in common through ``constants``.
+few name definitions through ``constants`` and the payload predicates through
+``payload``, so the call log never imports this network layer.
 
 There is deliberately no rate limiter in this module: upstream 429 handling is
 never retried and the request/download bounds above cover the expensive axes;
@@ -57,6 +58,7 @@ from .errors import (
     response_body_text,
     upstream_error_codes,
 )
+from .payload import has_error_field
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +364,7 @@ def is_error_payload(payload: Any) -> bool:
     wrapper that produces those payloads, so the analytics fetchers cannot each
     keep their own copy of the contract and drift apart on it.
     """
-    return isinstance(payload, dict) and "code" in payload and "error" in payload and "data" not in payload
+    return has_error_field(payload) and "code" in payload and "data" not in payload
 
 
 async def fetch_analytics_payload(

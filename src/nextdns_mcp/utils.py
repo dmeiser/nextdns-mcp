@@ -3,11 +3,12 @@
 SPDX-License-Identifier: MIT
 
 This module validates and normalizes values - profile ids, time ranges,
-``partials`` spellings, query-param shapes - and nothing else. It imports no
-network layer: the request path lives in ``transport``, the access control in
-``client``, and the names those layers share (the profile-id shape, the hint
-its failures repeat) live in ``constants`` so no module here has to import a
-transport to describe an id.
+``partials`` spellings, query-param shapes. It imports no network layer: the
+request path lives in ``transport``, the access control in ``client``, and the
+names those layers share (the profile-id shape, the hint its failures repeat)
+live in ``constants`` so no module here has to import a transport to describe
+an id. The private-file open lives in dependency-free ``private_fs`` so the
+call log does not inherit this module's server state.
 """
 
 import math
@@ -88,6 +89,20 @@ def _defaulted_profile(profile_id: str | int | None) -> str | int | None:
     return profile_id
 
 
+def _invalid_profile_id_payload(profile_id: str | int) -> dict[str, Any]:
+    """The typed error for a profile id that fails the API-shape check.
+
+    Both resolution paths report a bad format through this one payload (issue
+    #804) so the message and hint cannot drift between the defaulted and the
+    required path.
+    """
+    return error_payload(
+        ErrorCode.INVALID_PROFILE_ID,
+        f"Invalid profile_id format: {profile_id}",
+        hint=PROFILE_ID_HINT,
+    )
+
+
 def resolve_profile_id(
     profile_id: str | int | None = None,
     *,
@@ -114,11 +129,7 @@ def resolve_profile_id(
         if target_profile is None or _profile_id_missing(target_profile):
             return None, _missing_profile_payload()
         if not is_safe_profile_id(target_profile):
-            return None, error_payload(
-                ErrorCode.INVALID_PROFILE_ID,
-                f"Invalid profile_id format: {target_profile}",
-                hint=PROFILE_ID_HINT,
-            )
+            return None, _invalid_profile_id_payload(target_profile)
         return str(target_profile), None
 
     return _resolve_required_profile_id(profile_id)
@@ -132,11 +143,7 @@ def _resolve_required_profile_id(profile_id: str | int | None) -> tuple[str | No
             "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation",
         )
     if not is_safe_profile_id(profile_id):
-        return None, error_payload(
-            ErrorCode.INVALID_PROFILE_ID,
-            f"Invalid profile_id format: {profile_id}",
-            hint=PROFILE_ID_HINT,
-        )
+        return None, _invalid_profile_id_payload(profile_id)
     return str(profile_id), None
 
 
