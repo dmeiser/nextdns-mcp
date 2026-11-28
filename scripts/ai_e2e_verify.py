@@ -260,7 +260,7 @@ _LIST_CHECKS = {
 
 
 async def _verify_list_steps(
-    m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    m: Any, _targets: Any, pid: str, step: Any, vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
     """list_read / list_replace / list_add / list_update / list_remove / list_remove_added.
 

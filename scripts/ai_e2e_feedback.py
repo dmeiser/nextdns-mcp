@@ -20,32 +20,31 @@ from ai_e2e_checklist import Step, _server_calls_text
 from ai_e2e_config import _known_tools, allowed_tools
 
 
-def _parsed_dicts(lines: Any) -> list[dict[str, Any]]:
-    """The JSON-object lines of a raw stream, skipping anything unparseable."""
-    out: list[dict[str, Any]] = []
-    for line in lines:
-        try:
-            ev = json.loads(line)
-        except (ValueError, TypeError):
-            continue
-        if isinstance(ev, dict):
-            out.append(ev)
-    return out
-
-
-def _error_events(raw_lines: list[str]) -> list[dict[str, Any]]:
-    """The ``{"type": "error"}`` events of a raw event stream."""
-    return [ev for ev in _parsed_dicts(raw_lines) if ev.get("type") == "error"]
-
-
 def _error_message(ev: dict[str, Any]) -> Any:
     error = ev.get("error") or {}
     return error.get("message") if isinstance(error, dict) else str(error)
 
 
+def _error_message_from_line(line: Any) -> str:
+    """The error message of one raw line, or "" when it is not an error event.
+
+    Decoded one line at a time and discarded by the caller: a verbose actor
+    transcript holds megabyte-scale events, and materialising every decoded
+    object before filtering for the rare error event made ordinary step
+    evaluation allocate the whole stream at once.
+    """
+    try:
+        ev = json.loads(line)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(ev, dict) or ev.get("type") != "error":
+        return ""
+    return str(_error_message(ev) or "")
+
+
 def _extract_error_events(run: ActorRun) -> list[str]:
     """Pull provider/actor error messages out of the raw event stream."""
-    errs = [str(message) for message in map(_error_message, _error_events(run.raw_lines)) if message]
+    errs = [message for line in run.raw_lines if (message := _error_message_from_line(line))]
     if run.error:
         errs.append(run.error)
     return errs

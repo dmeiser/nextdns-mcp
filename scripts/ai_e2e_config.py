@@ -139,6 +139,18 @@ def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
     return env
 
 
+def step_range(start: str | None, end: str | None, total: int) -> str:
+    """The start/end shorthand as an inclusive range, or "" when neither bound is set.
+
+    The pre-run selection echo and the run's own selection render the same
+    shorthand from the same args. Two copies would drift, and the printed
+    selection would then name a range the run never executed.
+    """
+    if not (start or end):
+        return ""
+    return f"{start or 1}-{end or total}"
+
+
 @dataclass
 class HarnessConfig:
     """Explicit, overridable description of the actor run.
@@ -176,9 +188,7 @@ class HarnessConfig:
 
     def _range_part(self, total: int) -> str:
         """The start_step/end_step shorthand as a range, or "" when unused."""
-        if not (self.start_step or self.end_step):
-            return ""
-        return f"{self.start_step or 1}-{self.end_step or total}"
+        return step_range(self.start_step, self.end_step, total)
 
     def step_selection(self, total: int) -> str:
         """The selection string for a checklist of ``total`` steps."""

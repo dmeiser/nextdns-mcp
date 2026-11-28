@@ -461,11 +461,18 @@ def _visited(chain: tuple[Any, ...], node: Any) -> bool:
     return any(entry is node for entry in chain)
 
 
-def _ref_cycle(spec: dict[str, Any], schema: dict[str, Any], chain: tuple[Any, ...]) -> str | None:
-    """The ``$ref`` this schema points at when it closes a same-instance loop."""
+def _ref_name(schema: dict[str, Any]) -> str | None:
     ref = schema.get("$ref")
-    if not isinstance(ref, str):
-        return None
+    return ref if isinstance(ref, str) else None
+
+
+def _ref_cycle(spec: dict[str, Any], ref: str, chain: tuple[Any, ...]) -> str | None:
+    """Follow a ``$ref``; the target stands alone, siblings are not walked.
+
+    The original traversal returned from the ``$ref`` branch. Scanning other
+    keywords afterwards made an inactive ``if``/``then`` cycle reject a valid
+    response: the conditional branch is never evaluated for that instance.
+    """
     target = _resolve_schema_ref(spec, ref)
     if isinstance(target, dict) and _visited(chain, target):
         return ref
@@ -509,9 +516,9 @@ def _non_consuming_ref_cycle(spec: dict[str, Any], schema: Any, chain: tuple[Any
     if not isinstance(schema, dict) or _visited(chain, schema):
         return None
     chain = chain + (schema,)
-    ref_cycle = _ref_cycle(spec, schema, chain)
-    if ref_cycle is not None:
-        return ref_cycle
+    ref = _ref_name(schema)
+    if ref is not None:
+        return _ref_cycle(spec, ref, chain)
     return _member_cycle(spec, schema, chain)
 
 

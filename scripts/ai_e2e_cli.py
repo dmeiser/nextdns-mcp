@@ -91,19 +91,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _step_span(args: Any, step_count: int) -> str:
-    return f"{args.start_step or 1}-{args.end_step or step_count}"
-
-
 def _join_selection(selection: str, span: str) -> str:
     return ",".join(part for part in (selection, span) if part)
 
 
 def _selection_from_args(args: Any, step_count: int) -> str:
     selection = args.steps or ""
-    if not args.start_step and not args.end_step:
-        return selection
-    return _join_selection(selection, _step_span(args, step_count))
+    span = harness.step_range(args.start_step, args.end_step, step_count)
+    return _join_selection(selection, span)
 
 
 def _chosen_ids(chosen: list[Any]) -> str:

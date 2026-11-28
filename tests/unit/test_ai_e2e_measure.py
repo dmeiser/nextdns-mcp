@@ -576,6 +576,37 @@ class TestTransientActorFailure:
         )
         assert h._provider_outage(run) is True
 
+    def test_error_extraction_streams_past_a_verbose_transcript(self, h):
+        """Error extraction decodes one line at a time, not the whole stream.
+
+        Step evaluation calls this on every failed attempt. Materialising all
+        decoded events before filtering for the rare error line made a verbose
+        transcript (many megabyte-scale events) inflate peak memory; the
+        streamed form retains only the error messages it actually returns.
+        """
+        import tracemalloc
+
+        blob = json.dumps({"type": "step", "blob": "x" * (1024 * 1024)})
+        error = json.dumps(
+            {
+                "type": "error",
+                "error": {"message": "Function id 'x': Specified function in account 'X' is not found"},
+            }
+        )
+        run = h.ActorRun(command=["x"], raw_lines=[blob] * 16 + [error])
+
+        tracemalloc.start()
+        try:
+            errs = h._extract_error_events(run)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert errs == ["Function id 'x': Specified function in account 'X' is not found"]
+        # 16 decoded 1 MiB objects retained at once would exceed 16 MiB here;
+        # one at a time stays far below the threshold.
+        assert peak < 8 * 1024 * 1024
+
     def test_a_model_answer_is_never_read_as_an_outage(self, h):
         """The same words inside a tool result mean the server answered."""
         run = h.ActorRun(command=["x"])

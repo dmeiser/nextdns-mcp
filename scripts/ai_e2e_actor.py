@@ -18,6 +18,7 @@ import re
 import shutil
 import signal
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -156,7 +157,7 @@ def _tool_event_name(part: dict[str, Any]) -> str:
 _OK_STATUSES = ("completed", "success", "succeeded")
 
 
-def _iter_events(lines: list[str]) -> Any:
+def _iter_events(lines: list[str]) -> Iterator[dict[str, Any]]:
     """The JSON-object events of a raw stream, skipping anything unparseable."""
     for line in lines:
         line = line.strip()
@@ -180,8 +181,11 @@ def _tool_call(name: str, raw_args: Any, result_text: str, status: str) -> ToolC
 
 
 def _tool_use_event(ev: dict[str, Any]) -> tuple[list[ToolCall], str]:
-    part = _or_dict(ev.get("part"), {})
-    state = _or_dict(part.get("state"), {})
+    # ``or {}``, not _or_dict: a *present but malformed* state/part must keep
+    # raising like the original event parser did. Coercing it to {} recorded a
+    # phantom completed call, which hid a provider outage and its retry signal.
+    part = ev.get("part") or {}
+    state = part.get("state") or {}
     call = _tool_call(
         _tool_event_name(part),
         state.get("input"),
@@ -209,7 +213,7 @@ def _block_text(block: dict[str, Any]) -> str:
     return _nonempty_str(block.get("text"))
 
 
-def _content_blocks(content: Any) -> Any:
+def _content_blocks(content: Any) -> Iterator[dict[str, Any]]:
     """The mapping content blocks of a message, in order, nothing else."""
     for block in content if isinstance(content, list) else []:
         if isinstance(block, dict):
@@ -239,16 +243,20 @@ def _result_event(ev: dict[str, Any]) -> tuple[list[ToolCall], str]:
 
 
 def _part_text_event(ev: dict[str, Any]) -> tuple[list[ToolCall], str]:
-    return [], _nonempty_str(_or_dict(ev.get("part"), {}).get("text"))
+    part = ev.get("part") or {}
+    return [], _nonempty_str(part.get("text"))
 
 
 def _no_event(_ev: dict[str, Any]) -> tuple[list[ToolCall], str]:
     return [], ""
 
 
-# One handler per event shape; an event type with no handler is ignored, exactly
-# as the chain of ``elif``s it replaces did.
-_EVENT_HANDLERS: dict[str, Any] = {
+# One handler per event shape; an event type with no handler is ignored,
+# exactly as the chain of ``elif``s it replaces did. The alias is what a
+# future handler must satisfy: take an event dict, return (calls, final text).
+_EventHandler = Callable[[dict[str, Any]], tuple[list[ToolCall], str]]
+
+_EVENT_HANDLERS: dict[str, _EventHandler] = {
     "tool_use": _tool_use_event,
     "message": _message_event,
     "assistant": _message_event,
@@ -406,14 +414,14 @@ async def run_actor(config: HarnessConfig, prompt: str, workdir: Path, retries: 
     """
     argv = config.render_argv(_argv_values(config, prompt, workdir))
     env = _child_env(workdir)
-    last_run = ActorRun(command=argv)
     for attempt in range(retries + 1):
         run, retryable = await _actor_attempt(argv, env, workdir, config.timeout_s)
-        last_run = run
         if not retryable or attempt >= retries:
             return run
         await asyncio.sleep(2)
-    return last_run
+    # A negative retry budget runs no attempt at all; answer with an empty run
+    # naming the command rather than carrying a phantom "last attempt".
+    return ActorRun(command=argv)
 
 
 def _missing_actor_error(argv: list[str]) -> str:
