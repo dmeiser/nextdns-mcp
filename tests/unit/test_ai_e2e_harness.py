@@ -1132,6 +1132,23 @@ class TestMeasureState:
         )
         assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == ""
 
+    def test_self_heal_refuses_an_id_from_a_failed_create(self, h):
+        """A create that answered an error carries no receipt, id or no id.
+
+        The recreated id becomes ``state.created_ids``, and teardown deletes
+        whatever is a member of it. An error answer that happens to name a
+        profile id is not proof this run made that profile, so adopting it
+        would delete a profile the run never created.
+        """
+        t = h.TaskTargets(profile_name="P", tag="abc")
+        import asyncio
+
+        m = _FakeClient(
+            by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}},
+            post_result={"status": 500, "ok": False, "body": {"data": {"id": "pid-not-mine"}}},
+        )
+        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == ""
+
     def test_self_heal_returns_empty_when_recreation_fails(self, h):
         t = h.TaskTargets(profile_name="P", tag="abc")
         import asyncio

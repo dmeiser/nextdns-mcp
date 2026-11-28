@@ -421,10 +421,13 @@ async def _sweep_stray_profiles(m: MeasureClient, created: set[str], keep: set[s
 def _self_heal_outcome(pid: str, created: Any) -> str:
     # No adopt-by-name fallback: a create whose response carried no id has no
     # proof of what (if anything) it produced, and a profile answering to the
-    # run's name could belong to anything. Failing the self-heal honestly is
-    # the fail-closed answer; the run reports the 404 cascade rather than
-    # writing to - and later deleting - a profile it never proved it made.
-    new_id = _id_from_data(_response_data(created))
+    # run's name could belong to anything. Only an ok create is a receipt: an
+    # error answer that happens to carry data.id names a profile this run did
+    # not make, and adopting it hands teardown a deletion it never earned.
+    # Failing the self-heal honestly is the fail-closed answer; the run reports
+    # the 404 cascade rather than writing to - and later deleting - a profile it
+    # never proved it made.
+    new_id = _id_from_data(_response_data(created)) if _response_ok(created) else ""
     if new_id:
         _progress(f"self-heal: test profile {pid} was deleted mid-run; recreated as {new_id}")
         return new_id
