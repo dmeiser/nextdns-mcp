@@ -77,6 +77,7 @@ from .stream import (
     _raise_for_streamed_status,  # noqa: F401
     _write_stream_to_tempfile,  # noqa: F401
     read_body_capped,
+    settle_task,
 )
 from .tool import (
     _download_error_details,  # noqa: F401
@@ -102,4 +103,5 @@ __all__ = [
     "downloads_owned",
     "read_body_capped",
     "redirect_client_owned",
+    "settle_task",
 ]
