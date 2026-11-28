@@ -8,11 +8,16 @@ same ``(status, error, reason, rest_verification)`` tuple the harness produced
 before the split. The harness module keeps the thin delegator; this module is
 the one that asks REST what actually happened.
 
-Dispatch is by EXACT verifier name, and every family handler ends with an
-unknown-name guard, so a verifier name nothing implements makes no REST call
-at all and fails with ``unknown verifier <name>``. A prefix test here would
-turn a typo such as ``logs_bogus`` into the ``logs_clear`` branch — a live
+Dispatch is by EXACT verifier name, and every family handler looks its name up
+in the check table it consults, so a verifier name nothing implements makes no
+REST call at all and fails with ``unknown verifier <name>``. A prefix test here
+would turn a typo such as ``logs_bogus`` into the ``logs_clear`` branch — a live
 ``DELETE /profiles/<id>/logs`` against the account, reported as a pass.
+
+Each family's check table is the single source of truth for the names it
+implements: the dispatcher matches against the same table the handler reads,
+so a check cannot be added to one and missed in the other — the pair a name
+list and a lookup dict would be.
 """
 
 from __future__ import annotations
@@ -23,22 +28,10 @@ from typing import Any
 import ai_e2e_common as common
 import ai_e2e_harness as harness
 
-# The verifier names each family below implements. The dispatcher matches these
-# exactly: an unknown name must reach the unknown-verifier answer, never a
-# neighbouring branch — one of which (logs_clear) is a destructive DELETE.
-_PROFILE_VERIFIERS = ("profile_exists", "profile_renamed", "profile_gone")
-_SETTINGS_VERIFIERS = ("settings_read", "settings_update")
-_LIST_VERIFIERS = (
-    "list_read",
-    "list_replace",
-    "list_add",
-    "list_update",
-    "list_remove",
-    "list_remove_added",
-)
-_REWRITE_VERIFIERS = ("rewrite_list", "rewrite_add", "rewrite_delete")
+# The only family whose names are not a check table: plots/dashboard share one
+# body of code rather than one check per name, so its names are listed here.
+# Every other family's names are the keys of its ``_*_CHECKS`` table below.
 _PLOT_VERIFIERS = ("plots", "dashboard")
-_LOG_VERIFIERS = ("logs_get", "logs_download", "logs_clear")
 
 
 def _unknown_verifier(verify: Any) -> tuple[str, str, str, dict[str, Any]]:
@@ -130,12 +123,18 @@ _PROFILE_CHECKS = {
 
 
 async def _verify_profile_steps(
-    m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    m: Any, targets: Any, pid: str, step: Any, _vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """profile_exists / profile_renamed / profile_gone."""
-    if step.verify not in _PROFILE_VERIFIERS:
+    """profile_exists / profile_renamed / profile_gone.
+
+    ``_vd`` is unread: profile checks read the profile document itself, so the
+    step's verification spec plays no part. The uniform family signature is what
+    lets the dispatcher call every family the same way.
+    """
+    check = _PROFILE_CHECKS.get(step.verify)
+    if check is None:
         return _unknown_verifier(step.verify)
-    return await _PROFILE_CHECKS[step.verify](m, targets, pid)
+    return await check(m, targets, pid)
 
 
 async def _settings_read_check(m: Any, pid: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
@@ -167,12 +166,13 @@ _SETTINGS_CHECKS = {
 
 
 async def _verify_settings_steps(
-    m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    m: Any, _targets: Any, pid: str, step: Any, vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """settings_read / settings_update."""
-    if step.verify not in _SETTINGS_VERIFIERS:
+    """settings_read / settings_update; ``_targets`` is unread (the path comes from vdata)."""
+    check = _SETTINGS_CHECKS.get(step.verify)
+    if check is None:
         return _unknown_verifier(step.verify)
-    return await _SETTINGS_CHECKS[step.verify](m, pid, vd)
+    return await check(m, pid, vd)
 
 
 def _list_read_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
@@ -262,12 +262,16 @@ _LIST_CHECKS = {
 async def _verify_list_steps(
     m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """list_read / list_replace / list_add / list_update / list_remove / list_remove_added."""
-    if step.verify not in _LIST_VERIFIERS:
+    """list_read / list_replace / list_add / list_update / list_remove / list_remove_added.
+
+    ``_targets`` is unread: the listed collection is named by the step's vdata.
+    """
+    check = _LIST_CHECKS.get(step.verify)
+    if check is None:
         return _unknown_verifier(step.verify)
     endpoint = _rest_endpoint(_profile_base(pid), vd["spec"]["path"])
     rest = await _get(m, f"{_profile_base(pid)}{vd['spec']['path']}")
-    return _LIST_CHECKS[step.verify](rest, vd, endpoint)
+    return check(rest, vd, endpoint)
 
 
 async def _rewrite_list_check(m: Any, endpoint: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
@@ -309,12 +313,13 @@ _REWRITE_CHECKS = {
 
 
 async def _verify_rewrite_steps(
-    m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    m: Any, _targets: Any, pid: str, step: Any, vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """rewrite_list / rewrite_add / rewrite_delete."""
-    if step.verify not in _REWRITE_VERIFIERS:
+    """rewrite_list / rewrite_add / rewrite_delete; ``_targets`` is unread."""
+    check = _REWRITE_CHECKS.get(step.verify)
+    if check is None:
         return _unknown_verifier(step.verify)
-    return await _REWRITE_CHECKS[step.verify](m, f"{_profile_base(pid)}/rewrites", vd)
+    return await check(m, f"{_profile_base(pid)}/rewrites", vd)
 
 
 def _analytics_params(metric: str, series: bool) -> dict[str, Any]:
@@ -348,9 +353,13 @@ async def _verify_analytics_step(
 
 
 async def _verify_plot_step(
-    m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    m: Any, _targets: Any, pid: str, _step: Any, _vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """plots / dashboard — the chart/widget is the payload; REST checks data."""
+    """plots / dashboard — the chart/widget is the payload; REST checks data.
+
+    Both names run the same body, so neither the step nor its vdata is read;
+    the profile whose analytics decide it is the plot profile, not the target.
+    """
     plot_pid = os.environ.get("NEXTDNS_PLOT_PROFILE") or pid
     rest = await _get(m, f"/profiles/{plot_pid}/analytics/status")
     has_data = common._analytics_has_data(rest)
@@ -428,24 +437,26 @@ _LOG_CHECKS = {
 
 
 async def _verify_log_steps(
-    m: Any, targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    m: Any, _targets: Any, pid: str, step: Any, _vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """logs_get / logs_download / logs_clear."""
-    if step.verify not in _LOG_VERIFIERS:
+    """logs_get / logs_download / logs_clear; ``_targets``/``_vd`` are unread."""
+    check = _LOG_CHECKS.get(step.verify)
+    if check is None:
         return _unknown_verifier(step.verify)
-    return await _LOG_CHECKS[step.verify](m, pid)
+    return await check(m, pid)
 
 
-# The verifier families and their handlers, in dispatch order. Names are matched
-# exactly, so a typo reaches the unknown-verifier answer instead of a
-# neighbouring branch.
+# The verifier families and their handlers, in dispatch order. Each family is
+# the very table its handler looks the name up in, matched exactly, so a typo
+# reaches the unknown-verifier answer instead of a neighbouring branch, and a
+# name cannot join a family in one place only.
 _VERIFIER_FAMILIES = (
-    (_PROFILE_VERIFIERS, _verify_profile_steps),
-    (_SETTINGS_VERIFIERS, _verify_settings_steps),
-    (_LIST_VERIFIERS, _verify_list_steps),
-    (_REWRITE_VERIFIERS, _verify_rewrite_steps),
+    (_PROFILE_CHECKS, _verify_profile_steps),
+    (_SETTINGS_CHECKS, _verify_settings_steps),
+    (_LIST_CHECKS, _verify_list_steps),
+    (_REWRITE_CHECKS, _verify_rewrite_steps),
     (_PLOT_VERIFIERS, _verify_plot_step),
-    (_LOG_VERIFIERS, _verify_log_steps),
+    (_LOG_CHECKS, _verify_log_steps),
 )
 
 

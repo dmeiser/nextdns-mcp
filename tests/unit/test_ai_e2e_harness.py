@@ -2953,12 +2953,12 @@ class TestVerifyStepVerdicts:
         """The catalog and the dispatcher must agree on the verifier names."""
         v = h._verify
         implemented = (
-            set(v._PROFILE_VERIFIERS)
-            | set(v._SETTINGS_VERIFIERS)
-            | set(v._LIST_VERIFIERS)
-            | set(v._REWRITE_VERIFIERS)
+            set(v._PROFILE_CHECKS)
+            | set(v._SETTINGS_CHECKS)
+            | set(v._LIST_CHECKS)
+            | set(v._REWRITE_CHECKS)
             | set(v._PLOT_VERIFIERS)
-            | set(v._LOG_VERIFIERS)
+            | set(v._LOG_CHECKS)
             | {"analytics", "tool_ok"}
         )
         named = {s.verify for s in all_steps}
