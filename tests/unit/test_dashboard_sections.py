@@ -820,3 +820,7 @@ class TestSanitizeLabel:
         assert summary == r"[Rendered Devices (2 devices, 7 queries): Office \[Guest\] (5), Lab (2)]"
         overview = fmt.overview_top_summary([{"domain": "Office [Guest]", "queries": 3}], [])
         assert overview == r"Top resolved: Office \[Guest\] (3); Top blocked: none"
+
+    def test_summaries_escape_existing_backslashes_before_brackets(self):
+        summary = fmt.format_items_summary("Devices", "devices", [(r"Office \[Guest]", 5)], 5)
+        assert summary == r"[Rendered Devices (1 devices, 5 queries): Office \\\[Guest\] (5)]"

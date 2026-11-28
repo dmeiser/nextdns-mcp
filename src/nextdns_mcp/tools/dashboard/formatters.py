@@ -15,8 +15,10 @@ from .data import domain_label, item_queries
 
 
 def _escape_summary_delimiters(name: str) -> str:
-    """Distinguish square brackets in a label from the summary's own brackets."""
-    return name.replace("[", r"\[").replace("]", r"\]")
+    """Make a label unambiguous inside the summary's bracket-delimited text."""
+    # Escape the escape character first: otherwise an upstream backslash before
+    # a bracket would combine with our own backslash into an ambiguous run.
+    return name.replace("\\", r"\\").replace("[", r"\[").replace("]", r"\]")
 
 
 def _format_top_items(items: list[tuple[str, int]], limit: int = 5) -> str:
