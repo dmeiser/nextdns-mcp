@@ -1206,6 +1206,24 @@ def test_bounded_stderr_rolls_bytes_across_lines_to_the_latest_tail():
     assert bounded.diagnostics.endswith(b"pyodide:ready\n")
 
 
+def test_bounded_stderr_bounds_the_line_buffer_as_it_is_read(monkeypatch):
+    raw = _ChunkedRaw(b"x" * 1_000, chunk_size=1)
+    bounded = sandbox_module._BoundedStderr(raw, limit=20)
+    largest_line = 0
+    original_append = bounded._append_line_piece
+
+    def observe_append(line: bytearray, piece: bytes) -> None:
+        nonlocal largest_line
+        original_append(line, piece)
+        largest_line = max(largest_line, len(line))
+
+    monkeypatch.setattr(bounded, "_append_line_piece", observe_append)
+
+    assert len(bounded.readline()) == 20
+    assert largest_line <= 20
+    assert len(bounded.diagnostics) == 20
+
+
 def test_bounded_stderr_rolls_partial_retention_across_chunks():
     raw = _ChunkedRaw(b"abcd" + b"efgh", chunk_size=4)
     bounded = sandbox_module._BoundedStderr(raw, limit=6)

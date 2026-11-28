@@ -334,18 +334,24 @@ class _BoundedStderr:
             return _DISCARDED_STDERR_LINE
         return b""
 
+    def _append_line_piece(self, line: bytearray, piece: bytes) -> None:
+        """Append bytes to the current line while retaining only its newest tail."""
+        if not piece or self._limit <= 0:
+            return
+        line += piece
+        if len(line) > self._limit:
+            del line[: len(line) - self._limit]
+
     def readline(self) -> bytes:
-        retained: list[bytes] = []
+        line = bytearray()
         eof = False
         while True:
             piece, complete, eof = self._next_piece()
-            retained.append(self._retain(piece))
+            self._retain(piece)
+            self._append_line_piece(line, piece)
             if complete:
                 break
-        line = b"".join(retained)
-        if line and self._limit:
-            line = line[-self._limit :]
-        return self._diagnostic_line(line, eof)
+        return self._diagnostic_line(bytes(line), eof)
 
 
 async def _read_startup_line(proc_stderr: Any) -> str:
