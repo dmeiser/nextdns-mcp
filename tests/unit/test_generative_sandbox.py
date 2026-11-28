@@ -1191,28 +1191,36 @@ def test_sandbox_startup_env_relocates_deno_cache(isolated_sandbox_deno_dir, mon
     assert "NEXTDNS_API_KEY" not in env
 
 
-def test_bounded_stderr_caps_bytes_across_lines_but_still_detects_ready():
+def test_bounded_stderr_rolls_bytes_across_lines_to_the_latest_tail():
     raw = _ChunkedRaw(b"first line\n" + b"x" * 100 + b"\npyodide:ready\n", chunk_size=16)
     bounded = sandbox_module._BoundedStderr(raw, limit=24)
 
     assert bounded.readline() == b"first line\n"
-    assert len(bounded.readline()) == 13  # the rest of the 24-byte budget
+    assert bounded.readline() == b"x" * 23 + b"\n"
+    assert bounded.diagnostics == b"x" * 23 + b"\n"
     assert bounded.ready is False
 
-    # The budget is spent, but draining continues so the readiness signal is seen.
-    assert bounded.readline() == b"pyodide:ready"
+    # Draining continues even though older bytes fell out of the retention tail.
+    assert bounded.readline() == b"pyodide:ready\n"
     assert bounded.ready is True
+    assert bounded.diagnostics.endswith(b"pyodide:ready\n")
 
 
-def test_bounded_stderr_treats_discarded_line_as_a_line_not_eof():
+def test_bounded_stderr_rolls_partial_retention_across_chunks():
+    raw = _ChunkedRaw(b"abcd" + b"efgh", chunk_size=4)
+    bounded = sandbox_module._BoundedStderr(raw, limit=6)
+
+    assert bounded.readline() == b"cdefgh"
+    assert bounded.diagnostics == b"cdefgh"
+
+
+def test_bounded_stderr_treats_zero_byte_lines_as_lines_not_eof():
     raw = _ChunkedRaw(b"x" * 30 + b"\ndiagnostic\npyodide:ready\n", chunk_size=16)
-    bounded = sandbox_module._BoundedStderr(raw, limit=20)
+    bounded = sandbox_module._BoundedStderr(raw, limit=0)
 
-    assert len(bounded.readline()) == 20
     assert bounded.readline() == sandbox_module._DISCARDED_STDERR_LINE
-    assert bounded.ready is False
-
-    assert bounded.readline() == b"pyodide:ready"
+    assert bounded.readline() == sandbox_module._DISCARDED_STDERR_LINE
+    assert bounded.readline() == sandbox_module._READY_SIGNAL
     assert bounded.ready is True
 
 
@@ -1254,20 +1262,16 @@ def test_bounded_stderr_works_with_read_only_streams():
 
 @pytest.mark.asyncio
 async def test_read_startup_line_replaces_bytes_cut_mid_character():
-    bounded = sandbox_module._BoundedStderr(_ChunkedRaw("αβγ\n".encode(), chunk_size=2), limit=3)
-    lines: list[str] = []
-    decoded = await sandbox_module._read_startup_line(bounded, lines)
-    assert "\ufffd" in decoded
-    assert lines == [decoded]
+    bounded = sandbox_module._BoundedStderr(_ChunkedRaw("αβ".encode(), chunk_size=2), limit=1)
+
+    assert await sandbox_module._read_startup_line(bounded) == "\ufffd"
 
 
 @pytest.mark.asyncio
 async def test_read_startup_line_skips_a_fully_discarded_diagnostic():
     bounded = sandbox_module._BoundedStderr(_ChunkedRaw(b"diagnostic\n", chunk_size=16), limit=0)
-    lines: list[str] = []
 
-    assert await sandbox_module._read_startup_line(bounded, lines) == ""
-    assert lines == []
+    assert await sandbox_module._read_startup_line(bounded) == ""
 
 
 @pytest.mark.asyncio
@@ -1308,6 +1312,22 @@ async def test_await_ready_raises_when_worker_dies():
 
 
 @pytest.mark.asyncio
+async def test_await_ready_startup_error_keeps_the_latest_stderr_tail():
+    """A fatal diagnostic after noisy startup output must reach the failure report."""
+    proc = _FakeProc(
+        [
+            b"x" * (sandbox_module.MAX_STARTUP_STDERR_BYTES + 1_000) + b"\n",
+            b"Traceback: fatal\n",
+            b"",
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start") as exc:
+        await sandbox_module._await_ready(proc)
+    assert str(exc.value).endswith("Traceback: fatal")
+
+
+@pytest.mark.asyncio
 async def test_await_ready_raises_on_stderr_eof_while_worker_alive():
     """A worker that closes stderr without signalling must fail startup, not spin.
 
@@ -1325,11 +1345,9 @@ async def test_await_ready_raises_on_stderr_eof_while_worker_alive():
 async def test_read_startup_line_raises_on_eof_while_worker_alive():
     """EOF on a live worker's stderr is a failed startup, the same as a dead one."""
     stderr = _FakeStderr([b""])
-    lines: list[str] = []
     with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start"):
-        await sandbox_module._read_startup_line(stderr, lines)
+        await sandbox_module._read_startup_line(stderr)
     assert stderr.reads == 1
-    assert lines == []
 
 
 @pytest.mark.asyncio

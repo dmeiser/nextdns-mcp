@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -243,23 +244,31 @@ def _startup_error(stderr_lines: list[str]) -> RuntimeError:
     return RuntimeError(f"Pyodide sandbox failed to start:\n{err}")
 
 
-class _BoundedStderr:
-    """File-like reader that retains at most ``limit`` startup stderr bytes.
+def _diagnostic_lines(tail: bytes) -> list[str]:
+    return tail.decode(errors="replace").splitlines()
 
-    Unlike ``readline`` on the raw pipe, this reads in chunks and stops
-    retaining bytes once the budget is spent, while still draining each line to
-    its newline. The readiness signal is detected independently of the retained
-    bytes, so a long boot log cannot hide it or stall the handshake. Extra
-    bytes past a chunk's newline are kept for the next line, as on a normal
-    stream.
+
+class _BoundedStderr:
+    """File-like reader that retains a rolling ``limit``-byte stderr tail.
+
+    Unlike ``readline`` on the raw pipe, this reads in chunks and keeps only the
+    newest ``limit`` startup bytes, while still draining each line to its
+    newline. Readiness is detected independently of retention, and a noisy early
+    boot log cannot evict a later fatal diagnostic from the failure report.
     """
 
     def __init__(self, raw: Any, limit: int = MAX_STARTUP_STDERR_BYTES) -> None:
         self._raw = raw
-        self._remaining = limit
+        self._limit = limit
         self._pending = b""
         self._tail = b""
+        self._parts: deque[bytes] = deque()
+        self._retained_bytes = 0
         self.ready = False
+
+    @property
+    def diagnostics(self) -> bytes:
+        return b"".join(self._parts)
 
     def _next_chunk(self) -> bytes:
         if self._pending:
@@ -279,6 +288,28 @@ class _BoundedStderr:
             self.ready = True
         self._tail = scanned[-(len(_READY_SIGNAL) - 1) :]
 
+    def _trim_retained(self) -> None:
+        """Drop the oldest bytes until the rolling retention is within budget."""
+        excess = self._retained_bytes - self._limit
+        while excess > 0:
+            first = self._parts[0]
+            drop = min(excess, len(first))
+            if drop == len(first):
+                self._parts.popleft()
+            else:
+                self._parts[0] = first[drop:]
+            self._retained_bytes -= drop
+            excess -= drop
+
+    def _retain(self, piece: bytes) -> bytes:
+        if not piece or self._limit <= 0:
+            return b""
+        kept = piece[-self._limit :]
+        self._parts.append(kept)
+        self._retained_bytes += len(kept)
+        self._trim_retained()
+        return kept
+
     def _next_piece(self) -> tuple[bytes, bool, bool]:
         chunk = self._next_chunk()
         if not chunk:
@@ -292,12 +323,11 @@ class _BoundedStderr:
         self._observe(piece)
         return piece, complete, eof
 
-    def _diagnostic_line(self, retained: list[bytes], eof: bool) -> bytes:
-        result = b"".join(retained)
-        if result:
-            return result
-        # A spent retention budget must not swallow the signal or a later
-        # diagnostic and turn either into a spurious EOF failure.
+    def _diagnostic_line(self, line: bytes, eof: bool) -> bytes:
+        if line:
+            return line
+        # A zero-byte retention budget must still distinguish a completed
+        # diagnostic from the pipe reaching EOF.
         if self.ready:
             return _READY_SIGNAL
         if not eof:
@@ -309,16 +339,16 @@ class _BoundedStderr:
         eof = False
         while True:
             piece, complete, eof = self._next_piece()
-            if self._remaining:
-                kept = piece[: self._remaining]
-                retained.append(kept)
-                self._remaining -= len(kept)
+            retained.append(self._retain(piece))
             if complete:
                 break
-        return self._diagnostic_line(retained, eof)
+        line = b"".join(retained)
+        if line and self._limit:
+            line = line[-self._limit :]
+        return self._diagnostic_line(line, eof)
 
 
-async def _read_startup_line(proc_stderr: Any, stderr_lines: list[str]) -> str:
+async def _read_startup_line(proc_stderr: Any) -> str:
     """Read one startup stderr line, raising if the worker stopped signalling before readiness.
 
     An empty read from a pipe is EOF, not a quiet moment: it means every write end of
@@ -330,13 +360,11 @@ async def _read_startup_line(proc_stderr: Any, stderr_lines: list[str]) -> str:
     loop = asyncio.get_event_loop()
     line = await loop.run_in_executor(None, proc_stderr.readline)
     if not line:
-        raise _startup_error(stderr_lines)
+        diagnostics = getattr(proc_stderr, "diagnostics", b"")
+        raise _startup_error(_diagnostic_lines(diagnostics))
     # A byte cap can end in the middle of a multi-byte character; keep the
     # diagnostics instead of failing startup on a decode error.
-    decoded = line.decode(errors="replace").rstrip()
-    if line != _DISCARDED_STDERR_LINE:
-        stderr_lines.append(decoded)
-    return decoded
+    return line.decode(errors="replace").rstrip()
 
 
 async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
@@ -346,10 +374,9 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
     assert proc.stderr is not None
-    stderr_lines: list[str] = []
     bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
-        decoded = await _read_startup_line(bounded_stderr, stderr_lines)
+        decoded = await _read_startup_line(bounded_stderr)
         if bounded_stderr.ready or _READY_SIGNAL_TEXT in decoded:
             break
 
