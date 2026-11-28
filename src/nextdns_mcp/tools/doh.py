@@ -130,7 +130,7 @@ def current_doh_client_owner() -> DohClientOwner:
     owner = resolve_owner(
         doh_client_owner,
         lambda resources: resources.doh_client,
-        StateOwnershipError(
+        lambda: StateOwnershipError(
             "No DoH client owner is active in this context. Server code runs inside a server "
             "lifespan, which publishes one; standalone callers must wrap the work in "
             "`with doh_module.doh_client_owned(doh_module.DohClientOwner()):`."

@@ -95,7 +95,7 @@ def request_resources() -> Any | None:
 
 
 def resolve_owner[OwnerT](
-    var: ContextVar[OwnerT | None], attribute: Callable[[Any], OwnerT], error: Exception
+    var: ContextVar[OwnerT | None], attribute: Callable[[Any], OwnerT], error: Callable[[], Exception]
 ) -> OwnerT:
     """The explicitly owned state holder for the current context (issue #804).
 
@@ -105,16 +105,17 @@ def resolve_owner[OwnerT](
     this request. An accessor instead of a string keeps the owner type tied to
     the resources field it comes from; a typo is then a typing error rather
     than an attribute lookup that silently bypasses the generic. An absent
-    owner raises ``error`` - the caller's own exception instance, so each
-    holder keeps its exact failure type and message.
+    owner raises the caller's ``error()`` - built only on the failure path, so
+    successful per-call resolutions allocate nothing, and each holder keeps
+    its exact failure type and message.
     """
-    owned = var.get()
+    owned = var.get(None)
     if owned is None:
         resources = request_resources()
         if resources is not None:
             owned = attribute(resources)
     if owned is None:
-        raise error
+        raise error()
     return owned
 
 

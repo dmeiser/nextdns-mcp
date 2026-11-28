@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 Testing whether a Python mapping carries an ``error`` field needs no client,
 transport or server runtime. Keeping the one copy here lets the call log's row
 builder and the E2E harness classify a payload without importing the network
-stack, and lets ``transport`` re-export the same functions to its callers.
+stack.
 """
 
 from typing import Any

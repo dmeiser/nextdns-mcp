@@ -30,6 +30,20 @@ def test_an_unsupported_mode_does_not_truncate_an_existing_file(tmp_path):
     assert path.read_text(encoding="utf-8") == "keep me\n"
 
 
+def test_a_failed_mode_change_does_not_truncate_an_existing_file(tmp_path, monkeypatch):
+    """Truncation happens only after 0600 is established, not in the open flags."""
+
+    def boom(fd: int, mode: int) -> None:
+        raise PermissionError("not ours")
+
+    monkeypatch.setattr(os, "fchmod", boom)
+    path = tmp_path / "artifact.jsonl"
+    path.write_text("keep me\n", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        open_private_file(path, "w")
+    assert path.read_text(encoding="utf-8") == "keep me\n"
+
+
 def test_both_supported_modes_are_still_private(tmp_path):
     path = tmp_path / "artifact.jsonl"
     with open_private_file(path, "w") as fh:

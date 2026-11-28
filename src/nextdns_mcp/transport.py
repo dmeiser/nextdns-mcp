@@ -58,7 +58,7 @@ from .errors import (
     response_body_text,
     upstream_error_codes,
 )
-from .payload import error_field_text, has_error_field  # noqa: F401  # re-exported
+from .payload import has_error_field
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +352,7 @@ async def api_request_payload(
 # name declares. Callers read it instead of comparing function objects, which
 # would tie every consumer of the ceiling to this exact callable.
 setattr(api_request_payload, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, True)
+
 
 def is_error_payload(payload: Any) -> bool:
     """Say whether a payload from ``api_request_payload`` is a typed failure.

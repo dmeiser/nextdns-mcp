@@ -4,15 +4,30 @@ SPDX-License-Identifier: MIT
 
 The call log and the E2E harness both hold account data, so both write through
 this function: a descriptor is created ``0600`` and validated before anything
-is written. It depends on the standard library only, so the call-log file
-contract stays importable without a server - ``utils`` re-exports the name for
-existing callers, but this is where the implementation lives.
+is written or truncated. It depends on the standard library only, so the
+call-log file contract stays importable without a server.
 """
 
 import errno
 import os
 import stat
 from typing import TextIO, cast
+
+
+def _private_fd(path: str | os.PathLike[str], append: bool, truncate: bool) -> int:
+    """A validated, 0600 write descriptor; close and re-raise if setup fails."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0)
+    fd = os.open(os.fspath(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "private file is not a regular file", os.fspath(path))
+        os.fchmod(fd, 0o600)
+        if truncate:
+            os.ftruncate(fd, 0)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
 
 
 def open_private_file(path: str | os.PathLike[str], mode: str = "w") -> TextIO:
@@ -29,21 +44,15 @@ def open_private_file(path: str | os.PathLike[str], mode: str = "w") -> TextIO:
     with no reader before the open can hang, and ``fstat`` refuses anything
     not regular. Both callers get the same guard from this one open.
 
-    ``mode`` is the text mode handed to ``os.fdopen``; only ``"w"`` (truncate)
-    and ``"a"`` (append) are supported, so the mode and the flags cannot
-    disagree. Any other mode - including binary modes - is rejected before
-    the file is touched.
+    ``mode`` is the text mode handed to ``os.fdopen``; only ``"w"`` (truncate
+    after the mode is established) and ``"a"`` (append) are supported, so the
+    mode and the flags cannot disagree. Any other mode - including binary
+    modes - is rejected before the file is touched. Truncation is deferred
+    until after validation: if 0600 cannot be established, an existing file
+    keeps its contents rather than being destroyed on the way out.
     """
     if mode not in ("w", "a"):
         raise ValueError(f"open_private_file supports only 'w' or 'a', not {mode!r}")
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == "a" else os.O_TRUNC)
-    fd = os.open(os.fspath(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "private file is not a regular file", os.fspath(path))
-        os.fchmod(fd, 0o600)
-    except OSError:
-        os.close(fd)
-        raise
+    fd = _private_fd(path, append=mode == "a", truncate=mode == "w")
     # os.fdopen is typed IO[Any]; the text mode chosen above makes it text.
     return cast(TextIO, os.fdopen(fd, mode, encoding="utf-8"))

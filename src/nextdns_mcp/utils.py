@@ -7,8 +7,8 @@ This module validates and normalizes values - profile ids, time ranges,
 request path lives in ``transport``, the access control in ``client``, and the
 names those layers share (the profile-id shape, the hint its failures repeat)
 live in ``constants`` so no module here has to import a transport to describe
-an id. The private-file open it re-exports lives in dependency-free
-``private_fs`` so the call log does not inherit this module's server state.
+an id. The private-file open lives in dependency-free ``private_fs`` so the
+call log does not inherit this module's server state.
 """
 
 import math
@@ -18,7 +18,6 @@ from typing import Any
 from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, get_default_profile
 from .constants import CONTROL_CHARS_PATTERN, PROFILE_ID_HINT, SAFE_PROFILE_ID_PATTERN
 from .errors import ErrorCode, cap_with_marker, error_payload
-from .private_fs import open_private_file  # noqa: F401  # re-exported
 from .state import current_server_config
 
 

@@ -18,10 +18,10 @@ Nothing in this module opens a network connection, builds the MCP server, or
 starts a subprocess. The package modules it imports from the server are
 ``nextdns_mcp.config``, for the shared API-base resolver,
 ``nextdns_mcp.tools.metrics``, the typed literal the plot tool validates its
-metric against, and - since issue #804 - ``nextdns_mcp.utils`` and
-``nextdns_mcp.transport``, the shared private-file open and error-field
-predicates - values and helpers that would otherwise be copies of something
-the server already owns. It is importable both as a sibling of
+metric against, and - since issue #804 - ``nextdns_mcp.payload``, the shared
+error-field predicates, and ``nextdns_mcp.private_fs``, the fail-closed
+private-file open - dependency-free helpers that would otherwise be copies of
+something the server already owns. It is importable both as a sibling of
 ``ai_e2e_harness.py`` (the harness inserts ``scripts/`` onto ``sys.path``) and
 directly by file path from the unit tests.
 """

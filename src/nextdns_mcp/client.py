@@ -811,7 +811,7 @@ def current_api_client_owner() -> ApiClientOwner:
     owner = resolve_owner(
         api_client_owner,
         lambda resources: resources.api_client,
-        StateOwnershipError(
+        lambda: StateOwnershipError(
             "No API client owner is active in this context. Server code runs inside a server "
             "lifespan, which publishes one; standalone callers must wrap the work in "
             "`with client_module.api_client_owned(client_module.ApiClientOwner()):`."
