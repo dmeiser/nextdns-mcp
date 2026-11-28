@@ -45,7 +45,7 @@ FastMCP's OpenAPI parser, with the transport kept ours.** In the shorthand the c
   and wraps each route as a `SpecApiTool`: the tool's name is the `operationId`, its
   description is the document's own summary/description, and its `inputSchema` is that
   endpoint's path, query, and request-body fields flattened one level.
-- `SpecApiTool.run()` executes through `transport._api_request_payload`, i.e. the
+- `SpecApiTool.run()` executes through `transport.api_request_payload`, i.e. the
   access-controlled client, and returns the server's typed error payloads. `Tool.run` is
   the only FastMCP behaviour the class relies on.
 - Arguments are validated against the endpoint's published schema before a request goes
@@ -65,7 +65,7 @@ The generator is a proxy for the document, with the exceptions below recorded he
 a silent exception is what makes a generated surface impossible to trust. They are also
 recorded where they are implemented: the query normalizers and the path-segment
 guard in `spec_arguments.py`, the withheld operation in `spec_routes.py`, and
-the delegation in `spec_tools.py`.
+the delegated handlers in `server.py`.
 
 1. **Query normalizers for the analytics window** (`_QUERY_NORMALIZERS`: `from`, `to`,
    `partials`). Two spellings callers reach for fail *silently* upstream rather than

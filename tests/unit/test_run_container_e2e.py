@@ -1,27 +1,26 @@
-"""Unit tests for the container E2E runner script."""
+"""Unit tests for the container E2E runner script.
+
+Covers tool/operation coverage, call execution and rate-limit handling,
+the documented write/read check sequences, and preflight behaviour. Health
+endpoint checks live in ``test_run_container_e2e_health.py`` and the
+generative-UI checks in ``test_run_container_e2e_generative_ui.py``.
+"""
 
 import asyncio
 import json
 import re
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
 from mcp.types import TextContent, Tool
 
 from scripts import ai_e2e_common, validate_schema
 from scripts.run_container_e2e import (
     EXPECTED_TOOLS,
-    PREFAB_UI_TOOL,
-    PREFAB_VIEW_CODE,
     SPEC_PATH,
     WRITE_CASES,
     ContainerE2ERunner,
-    _generative_ui_failure,
-    _missing_generative_ui_tools,
-    check_health_endpoint,
     parse_args,
 )
 
@@ -616,17 +615,20 @@ class TestE2EWorkflowReadinessWait:
 
 
 class TestE2EWorkflowLiveSerialization:
-    """The live suite is serialized repo-wide, not per-ref.
+    """The live suite is serialized per ref; refs never cancel each other.
 
-    The upstream quota is account-level, so a per-ref concurrency group
-    (``${{ github.ref }}``) serializes nothing across the many branches that
-    push to this repository at once; that is how runs came to answer 92-216
-    `429 Too Many Requests` while a neighbouring run held the quota. The
-    workflow holds a single constant group at workflow level so at most one E2E
-    run executes at a time across every branch/PR/event (without interleaving
-    matrix legs across runs), and it must not cancel a suite in progress: a
-    cancelled write phase never reaches its teardown, which is how test profiles
-    leaked. Non-E2E workflows stay free to run concurrently.
+    A single constant concurrency group (the previous shape) held one pending
+    run repo-wide, so ANY ref's arrival — a merge to main, another PR's push,
+    another lane's dispatch — superseded a pending run belonging to a
+    different ref. Under parallel PR load every pending run was cancelled
+    before its jobs started (``conclusion: cancelled, jobs: []``), which made
+    the required E2E contexts unattainable for every PR head (WORK-381).
+    Keying the group to ``${{ github.ref }}`` confines supersession to the
+    same ref: only a newer run for that ref replaces its pending run. The
+    account-level quota race this re-opens across refs is absorbed by the
+    suite's bounded 429 backoff, and a suite in progress must still never be
+    cancelled: a cancelled write phase never reaches its teardown, which is
+    how test profiles leaked. Non-E2E workflows stay free to run concurrently.
     """
 
     WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -640,11 +642,13 @@ class TestE2EWorkflowLiveSerialization:
     def _job(self) -> dict:
         return self._doc()["jobs"]["e2e"]
 
-    def test_the_workflow_queues_on_a_constant_group(self):
+    def test_the_workflow_queues_per_ref(self):
         concurrency = self._doc().get("concurrency")
-        assert concurrency is not None, "the E2E workflow has no shared concurrency group; runs overlap across refs"
-        # Constant: no ${{ github.ref }} in the key, or it is per-ref again.
-        assert "${{" not in concurrency["group"]
+        assert concurrency is not None, "the E2E workflow has no concurrency group; supersession is undefined"
+        # Per-ref: only a newer run for the SAME ref may supersede a pending
+        # run, so no run is ever cancelled by a run belonging to a different
+        # ref. A constant group is the WORK-381 regression.
+        assert concurrency["group"] == "nextdns-live-api-${{ github.ref }}"
 
     def test_the_workflow_never_cancels_a_suite_in_progress(self):
         assert self._doc()["concurrency"]["cancel-in-progress"] is False
@@ -690,7 +694,6 @@ def test_settings_write_payloads_are_the_shared_table():
     the endpoint), but the payload is imported, so the two suites drive the same
     writes from one table.
     """
-    from scripts import ai_e2e_common
 
     by_tool = dict(WRITE_CASES)
     for cat, tool in (
@@ -708,7 +711,6 @@ def test_settings_write_payloads_are_the_shared_table():
 
 def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
     """The plot sweep iterates the server's own nine chartable metrics, not a copy."""
-    from scripts import ai_e2e_common
 
     session = AsyncMock()
     mock_call_res = MagicMock()
@@ -1054,676 +1056,3 @@ def test_parse_args(monkeypatch):
         assert args.endpoint == "http://test:8000/mcp"
         assert args.variant == "alpine"
         assert args.allow_live_writes is True
-
-
-def _health_response(status_code: int, payload: str) -> MagicMock:
-    """Build a mock httpx response carrying a JSON body."""
-    response = MagicMock()
-    response.status_code = status_code
-    response.text = payload
-    response.json.return_value = json.loads(payload)
-    return response
-
-
-HEALTH_URL = "http://127.0.0.1:8000/health"
-API_KEY = "e2e-invalid-key-not-real"
-
-
-def test_check_health_endpoint_accepts_ready_200():
-    """A healthy probe returning exactly {"status": "ok"} passes."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(200, '{"status": "ok"}')
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
-
-    assert passed is True
-    assert "200" in detail
-
-
-def test_check_health_endpoint_rejects_health_body_with_extra_fields():
-    """A 200 carrying anything beyond {"status": "ok"} is not the documented shape."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(200, '{"status": "ok", "extra": 1}')
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
-
-    assert passed is False
-    assert "expected" in detail
-
-
-def test_check_health_endpoint_requires_200_when_credentials_are_expected_usable():
-    """Expecting readiness but getting 503 is a contract failure, not a pass."""
-    body = '{"status": "error"}'
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(503, body)
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
-
-    assert passed is False
-    assert "expected HTTP 200" in detail
-
-
-def test_check_health_endpoint_accepts_503_with_the_minimal_body():
-    """A 503 carrying exactly {"status": "error"} is the documented failure shape."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(503, '{"status": "error"}')
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
-
-    assert passed is True
-    assert "503" in detail
-
-
-@pytest.mark.parametrize(
-    ("failure_class", "reason"),
-    [
-        ("auth", "NextDNS API rejected the configured credentials (HTTP 401)"),
-        ("unreachable", "NextDNS API did not respond within 5s"),
-    ],
-)
-def test_check_health_endpoint_rejects_503_that_discloses_the_failure_class(failure_class, reason):
-    """A 503 that names the class or the reason is the #603 disclosure, not a pass.
-
-    The container E2E job runs this against a server started with an invalid
-    credential, so it is the check that the served image — not just the unit —
-    keeps the failure detail off an unauthenticated route.
-    """
-    payload = json.dumps({"status": "error", "class": failure_class, "reason": reason})
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(503, payload)
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
-
-    assert passed is False
-    assert failure_class in detail
-
-
-def test_check_health_endpoint_rejects_503_with_extra_fields():
-    """Any extra key in the 503 body is outside the documented minimal shape."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(503, '{"status": "error", "detail": "ConnectError"}')
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
-
-    assert passed is False
-    assert "ConnectError" in detail
-
-
-def test_check_health_endpoint_rejects_503_with_wrong_status_field():
-    """A 503 that is not shaped as an error payload is a failure."""
-    payload = '{"status": "ok"}'
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(503, payload)
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
-
-    assert passed is False
-    assert 'status "error"' in detail
-
-
-def test_check_health_endpoint_rejects_200_when_failure_is_expected():
-    """A 200 on the invalid-credential server means the probe stopped being real."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(200, '{"status": "ok"}')
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
-
-    assert passed is False
-    assert "expected HTTP 503" in detail
-
-
-def test_check_health_endpoint_fails_when_the_response_leaks_the_key():
-    """A body echoing the API key back is a hard failure, not a pass."""
-    payload = json.dumps({"status": "error", "class": "auth", "reason": f"bad key {API_KEY}"})
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = _health_response(503, payload)
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
-
-    assert passed is False
-    assert "leaked the API key" in detail
-
-
-def test_check_health_endpoint_rejects_non_json_body():
-    """A non-JSON body means something other than the server answered /health."""
-    response = MagicMock()
-    response.status_code = 200
-    response.text = "<html>nginx</html>"
-    response.json.side_effect = ValueError("not json")
-
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.return_value = response
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
-
-    assert passed is False
-    assert "non-JSON" in detail
-
-
-def test_check_health_endpoint_reports_transport_failure():
-    """An unreachable server is reported rather than raised."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
-        mock_get.side_effect = httpx.ConnectError("connection refused")
-        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
-
-    assert passed is False
-    assert "ConnectError" in detail
-
-
-def test_runner_health_url_is_derived_from_the_mcp_endpoint(runner):
-    """Without an explicit --health-url, /health is derived from the /mcp endpoint."""
-    assert runner.health_url == "http://127.0.0.1:8000/health"
-
-
-def test_runner_health_url_honors_explicit_override(tmp_path):
-    """An explicit health URL overrides the derived one."""
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        health_url="http://127.0.0.1:8001/health",
-    )
-
-    assert runner.health_url == "http://127.0.0.1:8001/health"
-
-
-def test_runner_check_health_reports_failure(runner):
-    """check_health() returns False when the served endpoint violates the contract."""
-    with patch("scripts.run_container_e2e.check_health_endpoint", return_value=(False, "boom")) as mock_check:
-        assert runner.check_health() is False
-
-    mock_check.assert_called_once_with(runner.health_url, runner.api_key, runner.expect_health_ok)
-
-
-def test_runner_check_health_reports_success(runner):
-    """check_health() returns True when the served endpoint conforms."""
-    with patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, "fine")) as mock_check:
-        assert runner.check_health() is True
-
-    mock_check.assert_called_once_with(runner.health_url, runner.api_key, runner.expect_health_ok)
-
-
-async def test_health_only_mode_skips_the_mcp_tool_suite(tmp_path):
-    """--health-only validates /health and returns without running the tool suite."""
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        health_only=True,
-    )
-
-    with (
-        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, "ok")) as mock_check,
-        patch.object(runner, "check_endpoint_readiness") as mock_ready,
-    ):
-        exit_code = await runner.run()
-
-    assert exit_code == 0
-    mock_check.assert_called_once()
-    mock_ready.assert_not_called()
-
-
-async def test_run_waits_for_the_mcp_endpoint_before_probing_health(runner):
-    """The retrying /mcp wait runs first, so the single-shot health probe never races startup."""
-    order: list[str] = []
-
-    async def _ready(*_args, **_kwargs) -> bool:
-        order.append("readiness")
-        return True
-
-    def _health(*_args, **_kwargs) -> tuple[bool, str]:
-        order.append("health")
-        return False, "stop here"
-
-    with (
-        patch.object(runner, "check_endpoint_readiness", side_effect=_ready),
-        patch("scripts.run_container_e2e.check_health_endpoint", side_effect=_health),
-    ):
-        assert await runner.run() == 1
-
-    assert order == ["readiness", "health"]
-
-
-async def test_health_failure_aborts_the_mcp_tool_suite(runner):
-    """A failing /health check returns non-zero without running the tool suite."""
-    with (
-        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(False, "boom")),
-        patch.object(runner, "check_endpoint_readiness", return_value=True) as mock_ready,
-        patch("scripts.run_container_e2e.streamable_http_client") as mock_client,
-    ):
-        exit_code = await runner.run()
-
-    assert exit_code == 1
-    mock_ready.assert_called_once()
-    mock_client.assert_not_called()
-
-
-def test_parse_args_health_defaults(monkeypatch):
-    """Health arguments default to deriving /health and expecting a 200."""
-    monkeypatch.setenv("MCP_ENDPOINT", "http://test:8000/mcp")
-    for var in ("HEALTH_URL", "API_KEY_UNUSED", "EXPECT_HEALTH", "HEALTH_ONLY"):
-        monkeypatch.delenv(var, raising=False)
-
-    with patch("sys.argv", ["run_container_e2e.py"]):
-        args = parse_args()
-        assert args.health_url == ""
-        assert args.expect_health == "ok"
-        assert args.health_only is False
-
-
-def test_parse_args_health_overrides(monkeypatch):
-    """Health arguments are overridable from the command line and the environment."""
-    monkeypatch.setenv("HEALTH_URL", "http://env:8000/health")
-    monkeypatch.setenv("EXPECT_HEALTH", "not-ok")
-    monkeypatch.setenv("HEALTH_ONLY", "true")
-
-    with patch("sys.argv", ["run_container_e2e.py", "--expect-health", "ok"]):
-        args = parse_args()
-        assert args.health_url == "http://env:8000/health"
-        assert args.health_only is True
-        # The command line wins over the environment.
-        assert args.expect_health == "ok"
-
-
-def test_runner_startup_fails_when_the_document_and_the_catalog_disagree(tmp_path: Path, monkeypatch):
-    """Grading a container against a document that does not describe its tools is an error.
-
-    A run whose spec and catalog disagree cannot report anything useful: the drift has
-    to stop the run at startup rather than degrade to SKIPPED, which the workflow counts
-    as neither pass nor fail.
-    """
-    empty_spec = tmp_path / "empty-spec.yaml"
-    empty_spec.write_text("{}\n", encoding="utf-8")
-    monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", empty_spec)
-
-    with pytest.raises(ValueError, match="published tools that name no operation"):
-        ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-        )
-
-
-def test_runner_startup_fails_when_a_published_read_has_no_response_schema(tmp_path: Path, monkeypatch):
-    """A read with no response schema in the document would validate as SKIPPED forever.
-
-    The document is what tells the run what a tool's answer should look like; a read it
-    describes without a schema is the silent gap this check exists to close.
-    """
-    spec = tmp_path / "one-read.yaml"
-    spec.write_text(
-        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n      responses:\n        '200': {}\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", spec)
-    monkeypatch.setattr("scripts.run_container_e2e.EXPECTED_TOOLS", ["getLogs"])
-
-    with pytest.raises(ValueError, match="published reads that resolve to no response schema"):
-        ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-        )
-
-
-class TestExecutionCoverageIsClosed:
-    """ARCH-3: published write operations must be executed or excluded by name.
-
-    Publication coverage alone cannot fail a whole-array replacement that no
-    case ever sends, so the gate is execution: every state-changing operation
-    in the shipped document either appears in WRITE_CASES or sits in
-    UNEXERCISED_WRITE_OPERATIONS with a stated reason.
-    """
-
-    def test_every_published_write_operation_is_exercised_or_excluded(self):
-        from scripts.run_container_e2e import uncovered_write_operations
-
-        assert uncovered_write_operations() == []
-
-    def test_every_exclusion_states_a_reason(self):
-        from scripts.run_container_e2e import UNEXERCISED_WRITE_OPERATIONS
-
-        assert all(reason.strip() for reason in UNEXERCISED_WRITE_OPERATIONS.values())
-
-    def test_whole_array_replacements_are_exercised(self):
-        exercised = {tool for tool, _ in WRITE_CASES}
-        for op in (
-            "replaceDenylist",
-            "replaceAllowlist",
-            "replaceSecurityTLDs",
-            "replacePrivacyNatives",
-            "replacePrivacyBlocklists",
-            "replaceParentalControlCategories",
-            "replaceParentalControlServices",
-        ):
-            assert op in exercised
-
-
-class TestPlaceholderSubstitution:
-    """Placeholders fill at any depth: a literal ``{ts}`` upstream is a broken domain.
-
-    The first live run with nested replace bodies proved it: the whole-array
-    cases carry their entries inside a list of objects, a top-level-only fill
-    sent ``e2e-{ts}-replace.example.com`` verbatim, and NextDNS answered 200
-    with an ``invalid`` error document.
-    """
-
-    def test_nested_body_entries_are_substituted(self, runner):
-        filled = runner._substitute(
-            {"profile_id": "{profile}", "body": [{"id": "e2e-{ts}-replace.example.com", "active": True}]},
-            "abc123",
-            1700000000,
-        )
-        assert filled == {
-            "profile_id": "abc123",
-            "body": [{"id": "e2e-1700000000-replace.example.com", "active": True}],
-        }
-
-    def test_no_write_case_sends_an_unfilled_placeholder(self, runner):
-        for tool, template in WRITE_CASES:
-            filled = runner._substitute(template, "abc123", 1700000000)
-            blob = json.dumps(filled)
-            assert "{profile}" not in blob and "{ts}" not in blob, f"{tool} sent {blob}"
-
-
-class TestPrivateArtifacts:
-    """Report artifacts carry profile ids and payloads: 0600, create or tighten."""
-
-    def test_new_artifact_is_created_private_and_existing_ones_are_tightened(self, tmp_path):
-        import os
-        import stat
-
-        path = tmp_path / "report.jsonl"
-        with ai_e2e_common.private_open(path, "a") as fh:
-            fh.write('{"x": 1}\n')
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        os.chmod(path, 0o644)
-        with ai_e2e_common.private_open(path, "a") as fh:
-            fh.write('{"x": 2}\n')
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        assert len(path.read_text().splitlines()) == 2
-
-
-def test_private_open_refuses_when_the_mode_cannot_be_established(tmp_path, monkeypatch):
-    """No 0600, no artifact: the report carries profile ids and payloads."""
-    import os
-
-    def boom(fd: int, mode: int) -> None:
-        raise PermissionError("not ours")
-
-    monkeypatch.setattr(os, "fchmod", boom)
-    path = tmp_path / "report.jsonl"
-    with pytest.raises(PermissionError), ai_e2e_common.private_open(path, "a"):
-        pass
-    assert not path.exists() or path.stat().st_size == 0
-
-
-class TestRateLimitPacingAndFullBackoff:
-    """Default retries walk all RATE_LIMIT_BACKOFF entries and pace read/write bursts."""
-
-    @pytest.mark.asyncio
-    async def test_default_max_retries_walks_entire_backoff_table(self, tmp_path: Path, monkeypatch):
-        from scripts.run_container_e2e import DEFAULT_MAX_RETRIES, RATE_LIMIT_BACKOFF
-
-        assert DEFAULT_MAX_RETRIES == len(RATE_LIMIT_BACKOFF) + 1
-        sleep_calls: list[float] = []
-
-        async def _fake_sleep(secs: float) -> None:
-            sleep_calls.append(secs)
-
-        monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
-        r = ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-            read_delay=0.0,
-        )
-        session = AsyncMock()
-        session.call_tool.return_value = _tool_result(RATE_LIMITED_PAYLOAD)
-
-        ok, _ = await r.execute_call(session, "updatePrivacySettings", {"profile_id": "p1"})
-        assert ok is False
-        assert session.call_tool.call_count == DEFAULT_MAX_RETRIES
-        assert sleep_calls == list(RATE_LIMIT_BACKOFF)
-
-    @pytest.mark.asyncio
-    async def test_pacing_transitions_from_read_to_write_and_bumps_on_429(self, tmp_path: Path, monkeypatch):
-        from scripts.run_container_e2e import ADAPTIVE_PACE_CAP_SECONDS
-
-        sleep_calls: list[float] = []
-
-        async def _fake_sleep(secs: float) -> None:
-            sleep_calls.append(secs)
-
-        monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
-        r = ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-            rate_limit_backoff=(5.0,),
-            read_delay=0.2,
-            write_delay=0.5,
-            phase_cooldown=2.5,
-        )
-        session = AsyncMock()
-        session.call_tool.side_effect = [
-            _tool_result({"data": []}),
-            _tool_result({"data": []}),
-            _tool_result(RATE_LIMITED_PAYLOAD),
-            _tool_result({"data": []}),
-        ]
-
-        # First call has no pre-call delay; second waits read_delay; third waits
-        # read_delay, hits 429 (doubles pace 0.2 -> 0.4), and sleeps 5.0 backoff.
-        assert (await r.execute_call(session, "listProfiles", {}))[0] is True
-        assert sleep_calls == []
-        assert (await r.execute_call(session, "getProfile", {"profile_id": "p1"}))[0] is True
-        assert sleep_calls == [0.2]
-        assert (await r.execute_call(session, "getProfile", {"profile_id": "p1"}, max_retries=2))[0] is True
-        assert sleep_calls == [0.2, 0.2, 5.0]
-        assert r._pace_seconds == pytest.approx(0.4)
-
-        # Entering write phase raises pace to write_delay and sleeps phase_cooldown.
-        await r._enter_write_phase()
-        assert sleep_calls[-1] == 2.5
-        assert r._pace_seconds == 0.5
-
-        # Repeated bumps cap cleanly at ADAPTIVE_PACE_CAP_SECONDS.
-        for _ in range(5):
-            r._bump_pace()
-        assert r._pace_seconds == ADAPTIVE_PACE_CAP_SECONDS
-
-    def test_bump_pace_is_noop_when_pacing_disabled(self, runner: ContainerE2ERunner):
-        assert runner._pace_seconds == 0.0
-        runner._bump_pace()
-        assert runner._pace_seconds == 0.0
-
-
-@pytest.mark.asyncio
-async def test_execute_call_plot_prefab_content_rejects_summary_only(runner: ContainerE2ERunner):
-    """A summary-only plotAnalytics answer must fail the visual check (issue #399).
-
-    The reporter's own inputs — text carrying "Analytics:" / "[Rendered " with no
-    $prefab envelope — passed under the old predicate, so the E2E could not detect
-    a regressed UI payload. This test fails on that predicate and passes on the
-    new one, which requires an image block or a $prefab envelope with a view.
-    """
-    for text in ("NextDNS Analytics: status", "[Rendered NextDNS dashboard]"):
-        session = AsyncMock()
-        mock_result = MagicMock()
-        mock_result.is_error = False
-        mock_result.content = [TextContent(type="text", text=text)]
-        mock_result.structured_content = None
-        session.call_tool.return_value = mock_result
-
-        ok, _ = await runner.execute_call(session, "plotAnalytics", {"metric": "status"})
-
-        assert ok is False
-
-    # $prefab without a view is still rejected.
-    session = AsyncMock()
-    mock_result = MagicMock()
-    mock_result.is_error = False
-    mock_result.content = [TextContent(type="text", text="NextDNS Analytics: status")]
-    mock_result.structured_content = {"$prefab": {"version": "0.3"}}
-    session.call_tool.return_value = mock_result
-
-    ok, _ = await runner.execute_call(session, "plotAnalytics", {"metric": "status"})
-
-    assert ok is False
-
-
-# --- Issue #400: the enabled-container test for the generative-UI tool ------------
-
-
-def _prefab_result(payload: dict | None = None, *, is_error: bool = False, text: str = "") -> SimpleNamespace:
-    """A tools/call answer: a structured $prefab document, or whatever the sandbox said."""
-    structured = {"$prefab": {"type": "view"}} if payload is None else payload
-    return SimpleNamespace(
-        is_error=is_error,
-        structured_content=structured if not text else None,
-        content=[TextContent(type="text", text=text or json.dumps(structured))],
-    )
-
-
-def test_generative_ui_failure_accepts_a_prefab_document():
-    """A $prefab payload with no error flag is an executed UI document."""
-    assert _generative_ui_failure(_prefab_result(), json.dumps({"$prefab": {"type": "view"}})) == ""
-
-
-def test_generative_ui_failure_names_the_missing_deno_runtime():
-    """The sandbox's Deno error is reported as an image regression, not a generic failure."""
-    text = '{"error": "RuntimeError: Deno is required for the Prefab sandbox"}'
-    failure = _generative_ui_failure(_prefab_result(payload={}, text=text), text)
-    assert "no runnable Deno" in failure
-
-
-def test_generative_ui_failure_rejects_an_error_result_and_a_missing_payload():
-    """Either half of a broken answer fails: the error flag, or no $prefab document."""
-    assert "error result" in _generative_ui_failure(_prefab_result(is_error=True, text="{}"), "{}")
-    assert "no $prefab payload" in _generative_ui_failure(_prefab_result(payload={}), "{}")
-
-
-def test_missing_generative_ui_tools_reports_the_pair():
-    """tools/list without the generative-UI pair is the first half of the #400 contract."""
-    assert _missing_generative_ui_tools({"listProfiles", PREFAB_UI_TOOL, "search_prefab_components"}) == []
-    assert _missing_generative_ui_tools({"listProfiles"}) == ["generate_prefab_ui", "search_prefab_components"]
-
-
-def _ui_runner(tmp_path: Path) -> ContainerE2ERunner:
-    """A runner in generative-UI-only mode against the credential-free container."""
-    return ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8002/mcp",
-        variant="alpine",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        expect_health_ok=False,
-        generative_ui_only=True,
-    )
-
-
-async def test_generative_ui_only_calls_the_tool_in_the_container(tmp_path):
-    """--generative-ui-only lists the catalog, calls generate_prefab_ui, and passes on $prefab."""
-    runner = _ui_runner(tmp_path)
-    session = AsyncMock()
-    session.list_tools.return_value = MagicMock(
-        tools=[SimpleNamespace(name=t) for t in ("listProfiles", PREFAB_UI_TOOL, "search_prefab_components")]
-    )
-    text = json.dumps({"$prefab": {"type": "view"}})
-    session.call_tool.return_value = _prefab_result(text=text)
-
-    with (
-        patch.object(runner, "check_endpoint_readiness", AsyncMock(return_value=True)),
-        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, '503 {"status": "error"}')),
-        patch.object(runner, "_open_session") as open_session,
-    ):
-        open_session.return_value.__aenter__ = AsyncMock(return_value=session)
-        open_session.return_value.__aexit__ = AsyncMock(return_value=False)
-        exit_code = await runner.run()
-
-    assert exit_code == 0
-    assert session.call_tool.await_args.args == (PREFAB_UI_TOOL,)
-    assert session.call_tool.await_args.kwargs["arguments"]["code"] == PREFAB_VIEW_CODE
-    assert runner.executed_count == 1 and runner.failed_count == 0
-
-
-async def test_generative_ui_only_fails_when_the_tool_is_not_served(tmp_path):
-    """NEXTDNS_GENERATIVE_UI=on but no generate_prefab_ui in tools/list: the run fails."""
-    runner = _ui_runner(tmp_path)
-    session = AsyncMock()
-    session.list_tools.return_value = SimpleNamespace(tools=[SimpleNamespace(name="listProfiles")])
-
-    with (
-        patch.object(runner, "check_endpoint_readiness", AsyncMock(return_value=True)),
-        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, '503 {"status": "error"}')),
-        patch.object(runner, "_open_session") as open_session,
-        patch.object(runner, "execute_call", AsyncMock()) as execute,
-    ):
-        open_session.return_value.__aenter__ = AsyncMock(return_value=session)
-        open_session.return_value.__aexit__ = AsyncMock(return_value=False)
-        exit_code = await runner.run()
-
-    assert exit_code == 1
-    execute.assert_not_called()
-
-
-async def test_generative_ui_only_fails_when_the_sandbox_has_no_deno(tmp_path):
-    """The call-time Deno crash #400 was filed for fails the run, not just the tool."""
-    runner = _ui_runner(tmp_path)
-    session = AsyncMock()
-    session.list_tools.return_value = SimpleNamespace(
-        tools=[SimpleNamespace(name=t) for t in (PREFAB_UI_TOOL, "search_prefab_components")]
-    )
-    text = '{"error": "RuntimeError: Deno is required for the Prefab sandbox"}'
-    session.call_tool.return_value = _prefab_result(payload={}, text=text)
-
-    with (
-        patch.object(runner, "check_endpoint_readiness", AsyncMock(return_value=True)),
-        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, '503 {"status": "error"}')),
-        patch.object(runner, "_open_session") as open_session,
-    ):
-        open_session.return_value.__aenter__ = AsyncMock(return_value=session)
-        open_session.return_value.__aexit__ = AsyncMock(return_value=False)
-        exit_code = await runner.run()
-
-    assert exit_code == 1
-    assert runner.failed_count == 1
-
-
-async def test_generative_ui_only_needs_no_endpoint_and_no_credential(tmp_path):
-    """The health probe is skipped once the endpoint fails to come up; that run still fails."""
-    runner = _ui_runner(tmp_path)
-    with (
-        patch.object(runner, "check_endpoint_readiness", AsyncMock(return_value=False)),
-        patch("scripts.run_container_e2e.check_health_endpoint") as health,
-    ):
-        assert await runner.run() == 1
-    health.assert_not_called()
-
-
-def test_parse_args_generative_ui(monkeypatch):
-    """--generative-ui-only is off by default and settable from the environment or CLI."""
-    monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
-    with patch("sys.argv", ["run_container_e2e.py"]):
-        assert parse_args().generative_ui_only is False
-
-    monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
-    with patch("sys.argv", ["run_container_e2e.py"]):
-        assert parse_args().generative_ui_only is True
-
-
-def test_execute_call_names_the_deno_regression_for_the_prefab_tool(runner):
-    """A generate_prefab_ui answer without a $prefab document fails, named as an image regression."""
-    deno_error = "Code execution failed: Deno is required for the Prefab sandbox"
-    text = json.dumps({"error": deno_error})
-    result = _prefab_result(payload={"error": deno_error}, text=text)
-    session = AsyncMock()
-    session.call_tool.return_value = result
-
-    ok, _parsed = asyncio.run(runner.execute_call(session, PREFAB_UI_TOOL, {"code": PREFAB_VIEW_CODE}, max_retries=1))
-
-    assert ok is False and runner.failed_count == 1
-    assert "no runnable Deno" in runner._call_failure(result, PREFAB_UI_TOOL)[0]

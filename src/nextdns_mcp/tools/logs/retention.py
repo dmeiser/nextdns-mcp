@@ -8,7 +8,7 @@ removes everything in its registry at shutdown, so successful downloads no
 longer accumulate on disk for the life of the container.
 
 Ownership is PER SERVER, not per process. The registry a download registers
-with is the one the current server lifespan owns (the ``_download_registry``
+with is the one the current server lifespan owns (the ``download_registry``
 context var, set by ``nextdns_mcp.lifespan.server_lifespan``, or the
 resources of the FastMCP server serving this request); there is no
 process-global fallback, so a download outside any owner fails fast (see
@@ -29,7 +29,7 @@ import logging
 import os
 from collections.abc import Iterator
 
-from ...state import request_resources
+from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,8 @@ def _remove_temp_file(path: str) -> bool:
     Returns True when the file is gone (or never existed) and False when the
     unlink failed. A failed unlink is logged, never raised, so it cannot mask
     the download's own error; the caller that tracks the path (the download
-    registry) keeps a False path registered so a later cleanup can retry.
+    registry) keeps a False path registered so a later cleanup can retry, and
+    the failed-download path ignores the flag and cleans up fire-and-forget.
     Parent-directory removal is attempted on every exit and its errors are
     tolerated: another download may be writing in the same parent, and that is
     not worth replacing the download's own error with an unrelated one about a
@@ -64,11 +65,6 @@ def _remove_temp_file(path: str) -> bool:
     return removed
 
 
-def _unlink_temp_file(path: str) -> None:
-    """Fire-and-forget cleanup of a failed download's temp file; ignores the outcome."""
-    _remove_temp_file(path)
-
-
 class MissingDownloadRegistryError(RuntimeError):
     """A download has no owning server lifespan to register with.
 
@@ -87,7 +83,7 @@ class MissingDownloadRegistryError(RuntimeError):
 # accumulate on disk for the life of the container.
 #
 # Ownership is PER SERVER, not per process. The registry a download registers
-# with is the one the current server lifespan owns (the ``_download_registry``
+# with is the one the current server lifespan owns (the ``download_registry``
 # context var, set by ``nextdns_mcp.lifespan.server_lifespan``). There is no
 # process-global fallback: a download handled outside any lifespan has no
 # owner that could ever reclaim it, so registration fails fast with
@@ -121,7 +117,7 @@ class DownloadRegistry:
         self._paths[path] = None
         while len(self._paths) > MAX_RETAINED_DOWNLOADS:
             oldest = next(iter(self._paths))
-            if not _remove_downloaded_file(oldest):
+            if not _remove_temp_file(oldest):
                 break  # cannot evict: leave the overflow for shutdown reclaim rather than spin
             self._paths.pop(oldest, None)
 
@@ -135,7 +131,7 @@ class DownloadRegistry:
         nothing.
         """
         for path in list(self._paths):
-            if _remove_downloaded_file(path):
+            if _remove_temp_file(path):
                 self._paths.pop(path, None)
 
     def __contains__(self, path: object) -> bool:
@@ -145,9 +141,13 @@ class DownloadRegistry:
         return len(self._paths)
 
 
-_download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars.ContextVar(
+download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars.ContextVar(
     "nextdns_download_registry", default=None
 )
+
+# Pre-rename private name, kept bound for the package's compatibility
+# re-export and its callers; lifespan takes the public name (issue #783).
+_download_registry = download_registry
 
 # A long-lived server would otherwise keep every CSV it ever handed out until
 # shutdown - and shutdown never runs at all under SIGKILL. Retaining at most
@@ -170,17 +170,15 @@ def current_download_registry() -> DownloadRegistry:
             the caller is told instead of the path joining an unowned
             registry.
     """
-    owned = _download_registry.get()
-    if owned is None:
-        resources = request_resources()
-        if resources is not None:
-            owned = resources.downloads
-    if owned is None:
-        raise MissingDownloadRegistryError(
+    owned = resolve_owner(
+        download_registry,
+        lambda resources: resources.downloads,
+        lambda: MissingDownloadRegistryError(
             "No server lifespan owns this call: the downloaded CSV has no registry to be "
             "reclaimed from. Server code runs inside a server lifespan, which publishes one; "
             "standalone callers must wrap the work in `downloads_owned()`."
-        )
+        ),
+    )
     return owned
 
 
@@ -192,16 +190,8 @@ def downloads_owned(registry: DownloadRegistry | None = None) -> Iterator[Downlo
     caller's explicit decision via ``registry.cleanup()``.
     """
     owner = registry if registry is not None else DownloadRegistry()
-    token = _download_registry.set(owner)
-    try:
-        yield owner
-    finally:
-        _download_registry.reset(token)
-
-
-def _remove_downloaded_file(path: str) -> bool:
-    """Registry-side cleanup of a finished download; see ``_remove_temp_file``."""
-    return _remove_temp_file(path)
+    with publish_owner(download_registry, owner) as published:
+        yield published
 
 
 def cleanup_successful_downloads() -> None:

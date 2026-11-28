@@ -198,6 +198,36 @@ def test_pure_ref_cycle_is_reported_as_a_violation():
     assert any("recurses back to itself" in error for error in errors)
 
 
+def test_ref_with_inactive_conditional_is_not_a_cycle():
+    """A $ref resolves on its own: sibling keywords are not walked after it.
+
+    A schema can name a base type and add a conditional whose `then` points
+    back at itself. For data the `if` does not match, that branch is inert;
+    scanning it after the $ref resolved made a valid integer response INVALID.
+    The same-instance cycle guards are pinned by the allOf/pure-ref tests.
+    """
+    spec = {
+        **_spec_with_get_operation(
+            "getCount",
+            {"$ref": "#/components/schemas/MaybeCount"},
+        ),
+        "components": {
+            "schemas": {
+                "Count": {"type": "integer"},
+                "MaybeCount": {
+                    "$ref": "#/components/schemas/Count",
+                    "if": {"type": "string"},
+                    "then": {"$ref": "#/components/schemas/MaybeCount"},
+                },
+            }
+        },
+    }
+
+    status, errors = validate_tool_response("getCount", 42, spec)
+    assert status == "VALID", errors
+    assert errors == []
+
+
 def test_allof_self_cycle_is_reported_as_a_violation():
     """A component that is only an allOf of itself is the same non-consuming cycle."""
     spec = {
@@ -372,6 +402,37 @@ def test_response_index_is_built_once_per_spec_object():
     assert get_operation_response_schema(other, "listProfiles") is None
     assert get_operation_response_schema(other, "getX") == {"type": "array"}
     assert get_operation_response_schema(spec, "listProfiles") == {"type": "object"}
+
+
+def test_spec_readers_share_one_operation_traversal():
+    """All three spec consumers see the same operations, including odd path items.
+
+    The schema index, the published catalog and the container runner's write gate
+    used to each spell the method filter differently, and only one tolerated a
+    non-mapping entry in ``paths``. A shared walk keeps them from disagreeing
+    about what the document publishes.
+    """
+    from scripts import run_container_e2e, validate_schema
+
+    get_op = {
+        "operationId": "getThing",
+        "responses": {"200": {"content": {"application/json": {"schema": {"type": "object"}}}}},
+    }
+    post_op = {
+        "operationId": "replaceThing",
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "title": "Thing"}}}},
+    }
+    spec = {
+        "paths": {
+            "/things": {"get": get_op, "post": post_op, "summary": "not an operation", "trace": None},
+            "/not-a-mapping": None,
+        }
+    }
+
+    assert list(validate_schema._iter_spec_operations(spec)) == [("get", get_op), ("post", post_op)]
+    assert validate_schema.spec_operations(spec) == {"getThing": "get", "replaceThing": "post"}
+    assert validate_schema.get_operation_response_schema(spec, "getThing") == {"type": "object"}
+    assert run_container_e2e._spec_write_operations(spec) == {"replaceThing"}
 
 
 def test_catalog_constants_are_imported_not_restated():
@@ -710,4 +771,27 @@ def test_search_prefab_components_not_content_tool():
 
     assert "search_prefab_components" not in validate_schema.CONTENT_TOOLS
     assert "search_prefab_components" in validate_schema.TOOL_RESPONSE_SCHEMAS
-    assert validate_schema.TOOL_RESPONSE_SCHEMAS["search_prefab_components"] == {"type": "string"}
+    assert validate_schema.TOOL_RESPONSE_SCHEMAS["search_prefab_components"] == {
+        "type": "object",
+        "required": ["result"],
+        "properties": {"result": {"type": "string"}},
+    }
+
+
+def test_search_prefab_components_pin_describes_the_wrapped_payload():
+    """The pin matches FastMCP's x-fastmcp-wrap-result shape, not the bare markdown.
+
+    The tool returns a markdown string; FastMCP wraps a scalar return as
+    {"result": <string>} on the wire (structured_content = {"result": ...},
+    x-fastmcp-wrap-result: True), so the wrapped object validates while the bare
+    string, a missing result key, or a non-string result are all rejected.
+    """
+    from scripts.validate_schema import load_openapi_spec
+
+    spec = load_openapi_spec(str(REAL_SPEC_PATH))
+    status, errors = validate_tool_response("search_prefab_components", {"result": "# Card"}, spec)
+    assert status == "VALID", errors
+    for payload in ("# Card", {}, {"result": 7}):
+        status, errors = validate_tool_response("search_prefab_components", payload, spec)
+        assert status == "INVALID", payload
+        assert errors

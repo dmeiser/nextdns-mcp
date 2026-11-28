@@ -31,7 +31,7 @@ SPDX-License-Identifier: MIT
 
 import logging
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import Any
 
 import mcp.types
@@ -40,7 +40,7 @@ from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
 
-from .constants import SYNTHETIC_TOOL_NAMES
+from .constants import SYNTHETIC_TOOL_NAMES, escape_control_chars
 from .utils import BARE_NEGATIVE_RE, NOW_OFFSET_RE, is_float_shaped, is_integer_shaped
 
 logger = logging.getLogger(__name__)
@@ -109,7 +109,37 @@ def _render_owner_hint(base: str, grouped: dict[str, list[str]], unowned: list[s
     return f"{base}. {where}{tail}"
 
 
-def _owner_hint(ignored: list[str], tool_name: str, index: dict[str, tuple[str, ...]]) -> str:
+def _split_time_aliases(ignored: list[str], own_params: Collection[str]) -> tuple[dict[str, str], list[str]]:
+    """Split dropped args the called tool spells with a ``_time`` suffix from the rest.
+
+    ``from`` and ``to`` belong to the generated series tools, so the owner
+    index cannot name one owner for them; the UI tools declare the same window
+    as ``from_time``/``to_time``. That is the correction a caller needs, and no
+    cross-tool guess can produce it.
+    """
+    aliases: dict[str, str] = {}
+    rest: list[str] = []
+    for arg in ignored:
+        alias = f"{arg}_time"
+        if alias in own_params:
+            aliases[arg] = alias
+        else:
+            rest.append(arg)
+    return aliases, rest
+
+
+def _render_time_alias_note(aliases: dict[str, str]) -> str:
+    """Say which dropped argument the called tool spells with a ``_time`` suffix."""
+    named = "; ".join(f"{arg} is this tool's `{alias}` parameter" for arg, alias in sorted(aliases.items()))
+    return f"{named} — resend under that name"
+
+
+def _owner_hint(
+    ignored: list[str],
+    tool_name: str,
+    index: dict[str, tuple[str, ...]],
+    own_params: Collection[str] = (),
+) -> str:
     """Name the tool that actually declares each dropped argument.
 
     'check the parameter list' left the caller to rediscover what it had
@@ -118,10 +148,17 @@ def _owner_hint(ignored: list[str], tool_name: str, index: dict[str, tuple[str, 
     the wrong endpoint changed (live, target-model run). Naming the owning
     tool turns the ignored-arguments annotation into a correction the caller
     can act on; arguments no single other tool declares stay a generic note.
+    A dropped ``from``/``to`` that this tool declares as ``from_time``/``to_time``
+    is an alias of its own window, not another tool's argument.
     """
-    grouped, unowned = _group_owners(ignored, tool_name, index)
+    aliases, rest = _split_time_aliases(ignored, own_params)
+    grouped, unowned = _group_owners(rest, tool_name, index)
     base = "these arguments are not parameters of this tool and were not applied"
+    if aliases:
+        base += "; " + _render_time_alias_note(aliases)
     if not grouped:
+        if aliases and not unowned:
+            return base
         return base + "; check the tool's parameter list before assuming the change happened"
     return _render_owner_hint(base, grouped, unowned)
 
@@ -169,6 +206,10 @@ def _report_ignored_arguments(
     merged set instead of concatenating the two passes' sentences: a name
     the inner pass and the outer pass both dropped would otherwise be
     attributed twice.
+
+    A Prefab result (``$prefab`` in the payload) is the renderer's wire
+    document, not this server's response shape: the note is said in the
+    content and the document is left exactly as the tool emitted it.
     """
     structured = getattr(result, "structured_content", None)
     if not isinstance(structured, dict):
@@ -176,6 +217,7 @@ def _report_ignored_arguments(
         return
     if "$prefab" in structured:
         _annotate_content_only(result, ignored, hint)
+        return
     _annotate_structured_ignored(structured, ignored, hint, hint_for)
 
 
@@ -208,27 +250,36 @@ def _merge_ignored_hints(structured: dict[str, Any], hint: str) -> None:
     _merge_result_hint(structured, hint)
 
 
+def _append_content_note(result: Any, text: str) -> None:
+    """Append a text note to the result's content, best-effort.
+
+    A middleware report whose payload cannot carry it - a Prefab wire
+    document, an image-only answer - says itself in the content instead,
+    beside what the tool produced. The append never raises: losing the note is
+    recoverable, replacing the tool's own answer with a failure because its
+    content is not a list is not. It lives here because this module owns the
+    ignored-arguments note; the call-shape middleware reuses it rather than
+    growing a second copy of the try.
+    """
+    try:
+        result.content.append(mcp.types.TextContent(type="text", text=text))
+    except Exception:
+        logger.debug("middleware note could not be appended to the result content", exc_info=True)
+
+
 def _annotate_content_only(result: ToolResult, ignored: list[str], hint: str) -> None:
     """Say the annotation in the content when no plain-dict payload can carry it.
 
-    Prefab answers (plotAnalytics, overviewDashboard) arrive as a model rather
-    than a dict, so the dict-merge path cannot touch them, and a result with
-    no structured payload at all has nothing else to carry the note; without
-    this the argument drop would be silent for exactly the tools whose names
-    (from/to on the series endpoints) differ from this one's
-    (from_time/to_time).
+    A Prefab answer (plotAnalytics, overviewDashboard) is the renderer's wire
+    document: its keys belong to that document, so a note added to it is not
+    this server's response shape. A result with no structured payload at all
+    has nothing else to carry the note either; without this the argument drop
+    would be silent for exactly the tools whose names (from/to on the series
+    endpoints) differ from this one's (from_time/to_time).
     """
     if not ignored:
         return
-    try:
-        result.content.append(
-            mcp.types.TextContent(
-                type="text",
-                text=f"Note: the server ignored argument(s) {', '.join(ignored)}; {hint}",
-            )
-        )
-    except Exception:
-        logger.debug("ignored-arguments annotation could not be appended", exc_info=True)
+    _append_content_note(result, f"Note: the server ignored argument(s) {', '.join(ignored)}; {hint}")
 
 
 def _merge_result_hint(structured: dict[str, Any], hint: str) -> None:
@@ -401,16 +452,19 @@ class StripExtraFieldsMiddleware(Middleware):
     def _coerce_value(self, value: Any, prop_schema: dict[str, Any] | None = None) -> Any:
         """Coerce a value using its property schema.
 
-        Top-level values are coerced according to the declared schema. Nested
-        dict/list values are recursed without schema context to avoid coercing
-        identifier-like strings inside opaque objects.
+        A value with no schema comes back as it went in: there is nothing to
+        coerce against, and rebuilding its nested dicts/lists allocated deep
+        copies of containers the caller already held. Top-level values are
+        coerced according to the declared schema. A dict is returned
+        untouched - nested values carry no schema context, so identifier-like
+        strings inside opaque objects were never coerced anyway.
         """
+        if prop_schema is None:
+            return value
         if isinstance(value, str):
             return self._coerce_string_value(value, self._get_schema_property_types(prop_schema))
         if isinstance(value, list):
             return self._coerce_list_value(value, prop_schema)
-        if isinstance(value, dict):
-            return {k: self._coerce_value(v, None) for k, v in value.items()}
         return value
 
     def _coerce_list_value(self, value: list[Any], prop_schema: dict[str, Any] | None) -> list[Any]:
@@ -451,7 +505,10 @@ class StripExtraFieldsMiddleware(Middleware):
         except Exception as e:
             # Schema fetch/parse failure: fail closed so callers get a clear error
             # instead of downstream validation failures from unstripped args.
-            logger.exception(f"Failed to prepare arguments for tool '{tool_name}'; aborting call")
+            logger.exception(
+                "Failed to prepare arguments for tool '%s'; aborting call",
+                escape_control_chars(tool_name),
+            )
             raise ToolError(
                 f"Tool call for '{tool_name}' failed closed: could not fetch its parameter "
                 f"schema to validate arguments (root cause: {e})"
@@ -516,9 +573,17 @@ class StripExtraFieldsMiddleware(Middleware):
         """
         server = context.fastmcp_context.fastmcp if context.fastmcp_context else None
         index = await self._owner_index(server) if server is not None else {}
+        own_params = await self._own_property_names(server, context.message.name) if server is not None else ()
         _report_ignored_arguments(
             result,
             ignored,
-            _owner_hint(ignored, context.message.name, index),
-            hint_for=lambda names: _owner_hint(names, context.message.name, index),
+            _owner_hint(ignored, context.message.name, index, own_params),
+            hint_for=lambda names: _owner_hint(names, context.message.name, index, own_params),
         )
+
+    async def _own_property_names(self, server: FastMCP, tool_name: str) -> tuple[str, ...]:
+        """The called tool's own parameter names, read from its cached schema."""
+        parameters = await self._tool_parameters(server, tool_name)
+        if not parameters:
+            return ()
+        return tuple((parameters.get("properties") or {}).keys())

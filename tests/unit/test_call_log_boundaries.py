@@ -23,11 +23,13 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 # One concern per module, with the line budget each one carries. A split costs
 # lines over the module it replaces (a docstring and an import block per
-# module), so the 560 total is the honest cost of the 498-line file, not a
-# number to squeeze the code under.
+# module), so the total is the honest cost of the split file plus the SEC-8
+# checked-open growth noted below, not a number to squeeze the code under.
 PACKAGE_MODULES = {
     "__init__.py": 45,
-    "store.py": 110,
+    # 110 -> 125 for SEC-8 (#766): every read and append now goes through the
+    # O_NOFOLLOW + S_ISREG checked open (`_checked_fd`); the check is the growth.
+    "store.py": 125,
     "projection.py": 110,
     "evidence.py": 150,
     "record.py": 100,
@@ -51,8 +53,9 @@ PUBLIC_SURFACE = (
 # hook that only has to observe a call.
 ROW_COLUMNS = ('"ts":', '"tool":', '"profile_id":', '"args":', '"ok":', '"error":', '"result":', '"write":')
 
-# Reading or writing the log file. `store.py` owns the ``0600`` fail-closed open
-# and the lock that keeps concurrent records whole; a second module holding an
+# Reading or writing the log file. `store.py` owns the lock that keeps
+# concurrent records whole and opens the log through the shared fail-closed
+# opener (`private_fs.open_private_file`, issue #804); a second module holding an
 # `open()` is a second writer free to skip both.
 DISK_MARKERS = ("open(", "os.open", "os.fdopen", "os.fchmod", "threading", "_write_lock")
 
@@ -109,7 +112,10 @@ def test_each_module_stays_inside_its_line_budget():
         lines = len(_source(name).splitlines())
         total += lines
         assert lines <= budget, f"{name} is {lines} lines, over its {budget}-line budget"
-    assert total <= 560, f"the package is {total} lines, over the 560-line total"
+    # 560 -> 595 for SEC-8 (#766): the O_NOFOLLOW + S_ISREG checked open
+    # (store.py), the iterative depth-capped identity walk (evidence.py) and
+    # the bounded profile_id (record.py) cost 34 lines of real code.
+    assert total <= 595, f"the package is {total} lines, over the 595-line total"
 
 
 def test_middleware_is_the_only_module_that_knows_fastmcp():
@@ -128,10 +134,39 @@ def test_middleware_is_the_only_module_that_knows_fastmcp():
         )
 
 
+def test_record_does_not_import_the_network_stack():
+    """The row builder stays pure: no transitive client/transport/state edge.
+
+    The direct-fastmcp check above cannot see ``record -> transport -> client
+    -> state -> fastmcp``. Payload predicates live in dependency-free
+    ``payload`` precisely so the row builder can classify an error field
+    without pulling in the request stack.
+    """
+    reached = _imported_modules("record.py")
+    forbidden = {"..transport", "..client", "..state", "..config", "httpx", "fastmcp"}
+    assert not reached & forbidden, f"record.py reaches the network stack through {sorted(reached & forbidden)}"
+
+
 def test_store_is_the_only_module_that_touches_the_log_file():
-    """One module owns the ``0600`` open, the mode check, and the write lock."""
-    for marker in ("os.open", "os.fchmod", "_write_lock"):
-        assert marker in _source("store.py"), f"store.py no longer holds {marker}"
+    """One module owns the log file: the write lock and the shared fail-closed open.
+
+    The ``0600`` open itself lives in dependency-free ``private_fs`` since
+    issue #804, shared with the E2E harness; store.py keeps the write lock and
+    the delegation, and no package module re-inlines the mode enforcement.
+    """
+    store = _source("store.py")
+    assert "_write_lock" in store, "store.py no longer holds the write lock"
+    assert "open_private_file" in store, "store.py must open the log through the shared fail-closed opener"
+    opener_source = (REPO_ROOT / "src" / "nextdns_mcp" / "private_fs.py").read_text(encoding="utf-8")
+    # store.py keeps _checked_fd for the read path (issue #332); only the
+    # private WRITE path must not re-inline the shared open.
+    tree = ast.parse(store)
+    writer = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_open_log_file"), None)
+    assert writer is not None, "store.py lost _open_log_file"
+    writer_body = ast.get_source_segment(store, writer) or ""
+    for marker in ("os.open", "os.fchmod"):
+        assert marker in opener_source, f"private_fs.py lost the shared private open: {marker}"
+        assert marker not in writer_body, f"the log writer re-inlined the private open: {marker}"
     for name in PACKAGE_MODULES:
         if name == "store.py":
             continue

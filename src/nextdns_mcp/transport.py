@@ -10,21 +10,23 @@ profile read/write allowlists, read-only mode and the protected-profile
 denylist - and turning every way a request can fail into the standardized
 payload shape the server documents (the ``errors`` package):
 
-- an ``AccessDeniedError`` from the ACL layer becomes the typed denial payload
-  (never a network request was made at that point);
+- an ``AccessDeniedError`` from the ACL layer (no network request was made at
+  that point) is logged with redaction and raised like every other failure;
 - an upstream HTTP failure becomes the typed exception matching its status
-  (auth / rate-limit / server), and through ``_api_request_payload`` the
-  matching error payload;
+  (auth / rate-limit / server);
 - a 2xx that carries an error document instead of a payload is normalized into
   the same typed failure, because returning it as data would make an error
   look like a success;
+- ``api_request_payload`` is the one place that turns those raised failures -
+  including the ACL denial - into the standardized payloads;
 - a 404 under ``/profiles/<id>`` gets the hint naming both ids it could be
   blaming, because upstream does not say which one is wrong.
 
 ``utils`` deliberately does not live here: it validates and normalizes values
 and imports no network layer at all. The dependency runs one way - transport
 imports client - and the call log, the client and the transport share their
-few names in common through ``constants``.
+few name definitions through ``constants`` and the payload predicates through
+``payload``, so the call log never imports this network layer.
 
 There is deliberately no rate limiter in this module: upstream 429 handling is
 never retried and the request/download bounds above cover the expensive axes;
@@ -43,7 +45,7 @@ from typing import Any
 import httpx
 
 from . import client
-from .client import AccessDeniedError, _log_safe_error, _redacted
+from .client import AccessDeniedError, log_safe_error, redacted
 from .errors import (
     ErrorCode,
     NextDNSAuthError,
@@ -56,6 +58,7 @@ from .errors import (
     response_body_text,
     upstream_error_codes,
 )
+from .payload import has_error_field
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +68,16 @@ logger = logging.getLogger(__name__)
 # importing it from `spec_tools` kept a plots<->spec_tools import cycle alive
 # (issue review, cycle finding).
 MAX_SERIES_RESPONSE_BYTES = 512_000
+
+# The attribute a transport sets to declare that it enforces a response byte
+# ceiling itself. ``_request_capped`` streams the body and refuses the
+# overshoot, so a payload from this module's request function is a body the
+# wire already held under the ceiling, and the caller does not have to measure
+# it again. The declaration is the transport's claim, not the caller's guess:
+# a callable that merely names ``max_response_bytes`` in its signature says
+# nothing about what it does with it, and gets no credit for a measurement it
+# never made.
+RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE = "enforces_response_cap"
 
 
 def access_denied_payload(code: str, message: str, profile_id: str) -> dict[str, Any]:
@@ -84,7 +97,14 @@ def access_denied_payload(code: str, message: str, profile_id: str) -> dict[str,
 
 
 def access_denied_payload_for(exc: AccessDeniedError) -> dict[str, Any]:
-    """The standardized denial payload for a raised :class:`AccessDeniedError`."""
+    """The standardized denial payload for a raised :class:`AccessDeniedError`.
+
+    A refusal that carries its own payload (the collection-create refusal,
+    whose contract predates the typed 403 denial) is passed through instead of
+    being restyled as a profile denial.
+    """
+    if exc.payload is not None:
+        return dict(exc.payload)
     return access_denied_payload(exc.code, exc.message, exc.profile_id)
 
 
@@ -110,15 +130,16 @@ async def _api_request(
 ) -> dict[str, Any]:
     """Make an HTTP request through the access-controlled client and return JSON.
 
-    Access-control denials raised by the ACL layer are reported as standardized
-    error payloads (see the ``errors`` package) rather than raised exceptions, so callers
-    get a consistent, typed failure shape:
+    Every failure is raised as a typed exception: an ACL denial raises the
+    original ``AccessDeniedError`` (with its denial code and profile id), and
+    all other failures raise a ``NextDNSError`` subclass with status_code and
+    response_body attributes, so callers can implement retry-with-backoff for
+    429 or circuit-breaking for 5xx. Callers that want payloads await
+    ``api_request_payload``, where the denial becomes
     ``{"error": ..., "code": "read_access_denied" | "write_access_denied" | "access_denied", "status_code": 403, ...}``.
-
-    All other failures are raised as typed exceptions with status_code and response_body attributes, so callers can implement retry-with-backoff for 429 or circuit-breaking for 5xx.
     ``NextDNSError`` is the base exception, with subclasses ``NextDNSAuthError`` (401/403), ``NextDNSRateLimitError`` (429), and ``NextDNSServerError`` (5xx).
     For non-HTTP failures, a ``NextDNSError`` is raised with status_code=None.
-    Tools that report failures as payloads should await ``_api_request_payload``,
+    Tools that report failures as payloads should await ``api_request_payload``,
     which applies this conversion.
 
     ``max_response_bytes`` caps the response body at the caller's ceiling: the
@@ -131,21 +152,22 @@ async def _api_request(
             method, url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
         )
     except AccessDeniedError as e:
-        # Raised by the ACL layer before any network request. Kept out of the
-        # httpx.HTTPError branch: a real upstream 403 (raise_for_status) must
-        # keep its existing http_error path.
-        logger.warning(f"Access denied in {method} {_redacted(url)}: {_log_safe_error(e)}")
-        return access_denied_payload_for(e)
+        # Raised by the ACL layer before any network request. Logged redacted
+        # here and re-raised like every other failure; a real upstream 403
+        # (raise_for_status) still takes the httpx.HTTPError branch, and the
+        # payload translation lives in api_request_payload.
+        logger.warning(f"Access denied in {method} {redacted(url)}: {log_safe_error(e)}")
+        raise
     except NextDNSError:
         # Already typed (including the 2xx-with-error-document case in
         # _api_request_json); re-raised so the generic branch cannot strip its
         # status/response.
         raise
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error in {method} {_redacted(url)}: {_log_safe_error(e)}")
+        logger.error(f"HTTP error in {method} {redacted(url)}: {log_safe_error(e)}")
         raise _typed_http_error(f"HTTP error in {method} {url}: {e}", *_http_error_parts(e)) from e
     except Exception as e:
-        logger.error(f"Unexpected error in {method} {_redacted(url)}: {_log_safe_error(e)}")
+        logger.error(f"Unexpected error in {method} {redacted(url)}: {log_safe_error(e)}")
         raise NextDNSError(f"Unexpected error in {method} {url}: {e}", status_code=None) from e
 
 
@@ -298,33 +320,42 @@ def _typed_http_error(message: str, status_code: int | None, response_body: str 
     return NextDNSError(message, status_code=status_code, response_body=response_body)
 
 
-async def _api_request_payload(
+async def api_request_payload(
     method: str,
     url: str,
     params: dict[str, Any] | None = None,
     json_body: Any = None,
     max_response_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """Perform an API request, reporting typed upstream failures as error payloads.
+    """Perform an API request, reporting every raised failure as an error payload.
 
-    Equivalent to awaiting ``_api_request`` and passing any raised
-    ``NextDNSError`` through ``_handle_api_error``, so every tool reports the
-    same standardized failure shape. A response that crosses
-    ``max_response_bytes`` - refused while streaming, before parsing - comes
-    back as the typed ``response_too_large`` payload.
+    Awaits ``_api_request`` and translates both of its failure surfaces: an
+    ``AccessDeniedError`` through ``access_denied_payload_for``, and the typed
+    ``NextDNSError`` hierarchy through ``_handle_api_error``. Every tool
+    therefore reports the same standardized failure shape. A response that
+    crosses ``max_response_bytes`` - refused while streaming, before parsing -
+    comes back as the typed ``response_too_large`` payload.
     """
     try:
         return await _api_request(
             method, url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
         )
+    except AccessDeniedError as e:
+        return access_denied_payload_for(e)
     except NextDNSResponseTooLargeError as e:
         return error_payload(ErrorCode.RESPONSE_TOO_LARGE, str(e), max_response_bytes=e.max_response_bytes)
     except NextDNSError as e:
         return _note_404_on_a_profile_path(_handle_api_error(e), url)
 
 
+# This transport streams under ``max_response_bytes``, so it makes the claim its
+# name declares. Callers read it instead of comparing function objects, which
+# would tie every consumer of the ceiling to this exact callable.
+setattr(api_request_payload, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, True)
+
+
 def is_error_payload(payload: Any) -> bool:
-    """Say whether a payload from ``_api_request_payload`` is a typed failure.
+    """Say whether a payload from ``api_request_payload`` is a typed failure.
 
     The whole classification behind the ``(payload, error)`` convention the
     analytics tools use (AGENT.md, issue #181): a typed failure carries a
@@ -333,7 +364,7 @@ def is_error_payload(payload: Any) -> bool:
     wrapper that produces those payloads, so the analytics fetchers cannot each
     keep their own copy of the contract and drift apart on it.
     """
-    return isinstance(payload, dict) and "code" in payload and "error" in payload and "data" not in payload
+    return has_error_field(payload) and "code" in payload and "data" not in payload
 
 
 async def fetch_analytics_payload(
@@ -344,7 +375,7 @@ async def fetch_analytics_payload(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Fetch an analytics payload and split success from typed failure.
 
-    Awaits ``_api_request_payload`` and classifies the result with
+    Awaits ``api_request_payload`` and classifies the result with
     ``is_error_payload``, returning ``(payload, None)`` on success and
     ``(None, error_payload)`` on a typed failure - the one place that shape is
     built. ``max_response_bytes`` is passed through unchanged, because the cap
@@ -354,7 +385,7 @@ async def fetch_analytics_payload(
     (``tools/dashboard/data.py``, issue #550). A caller that names no cap
     gets no cap.
     """
-    payload = await _api_request_payload("GET", url, params=params, max_response_bytes=max_response_bytes)
+    payload = await api_request_payload("GET", url, params=params, max_response_bytes=max_response_bytes)
     if is_error_payload(payload):
         return None, payload
     return payload, None

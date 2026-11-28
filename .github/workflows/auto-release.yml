@@ -113,10 +113,12 @@ jobs:
       - name: Generate Release Notes and Create Release
         if: steps.pr.outputs.proceed == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const tagName = '${{ steps.version.outputs.tag }}';
+            const tagName = process.env.TAG_NAME;
             const headSha = context.payload.workflow_run.head_sha;
             console.log(`Creating release for ${tagName} at commit ${headSha}...`);
 
