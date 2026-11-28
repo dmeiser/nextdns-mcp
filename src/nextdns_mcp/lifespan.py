@@ -1,9 +1,11 @@
 """Server lifespan and the per-server state it owns.
 
-``create_mcp_server`` (``nextdns_mcp.openapi``) attaches one
+``create_mcp_server`` (``nextdns_mcp.openapi``) registers one
 ``ServerResources`` — the API client owner, probe transport owner, DoH
 client owner, download registry, and redirect client owner — to each
-``FastMCP`` instance and hands ``server_lifespan`` to FastMCP as the
+``FastMCP`` instance (in :data:`_server_resources`, a weak-key registry, so
+the state never hangs off the third-party object and is reachable exactly as
+long as the server that owns it) and hands ``server_lifespan`` to FastMCP as the
 server's lifespan. The lifespan publishes the resources two ways, both
 explicit: into each module's owner context var for same-task callers, and
 into the lifespan context FastMCP hands every request this server serves
@@ -25,6 +27,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from fastmcp import FastMCP
 
@@ -68,7 +71,7 @@ class ServerResources:
     module singletons any caller could reach. Every client and download
     consumer reads the snapshot this server was created with rather than the
     process environment. ``create_mcp_server()`` builds one per ``FastMCP``
-    instance and attaches it to the instance, so two embedded servers never
+    instance and registers it for that instance in the weak-key registry, so two embedded servers never
     read or reset each other's state. :meth:`aclose` closes the clients and
     reclaims the downloads - one server's shutdown cannot reach into a
     sibling server's connections or tracked CSVs.
@@ -123,16 +126,36 @@ class ServerResources:
                 raise asyncio.CancelledError()
 
 
+# The state each server this package creates owns, keyed on the server itself.
+# Keyed WEAKLY on purpose: the package keeps no strong handle on a server's
+# resources, so an embedded server that goes out of scope takes its clients and
+# its download registry with it instead of parking them for the life of the
+# process. The alternative - hanging the resources on the ``FastMCP`` object as
+# a private attribute of ours - widened a third-party class, and that is what
+# this registry replaces.
+_server_resources: WeakKeyDictionary[FastMCP, ServerResources] = WeakKeyDictionary()
+
+
+def register_server_resources(mcp: FastMCP, resources: ServerResources) -> None:
+    """Record that ``mcp`` owns ``resources`` for as long as ``mcp`` lives.
+
+    Called once per server by ``create_mcp_server``; :func:`server_resources`
+    is how the lifespan reads it back.
+    """
+    _server_resources[mcp] = resources
+
+
 def server_resources(mcp: FastMCP) -> ServerResources:
-    """The resources attached to this FastMCP instance at creation.
+    """The resources registered for this FastMCP instance at creation.
 
     Raises:
-        RuntimeError: When the instance carries no resources - every server
-            this package creates attaches them in ``create_mcp_server``.
+        RuntimeError: When no resources are registered for the instance -
+            every server this package creates registers them in
+            ``create_mcp_server``.
     """
-    resources = getattr(mcp, "_nextdns_resources", None)
+    resources = _server_resources.get(mcp)
     if resources is None:
-        raise RuntimeError("FastMCP instance carries no nextdns_mcp ServerResources")
+        raise RuntimeError("No nextdns_mcp ServerResources registered for this FastMCP instance")
     return resources
 
 
@@ -141,7 +164,7 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     """Manage server lifespan: own the server's state explicitly, release it on shutdown.
 
     Own the state THIS server hands out: the API client, probe transport, DoH
-    client, download registry, and redirect client attached to the instance
+    client, download registry, and redirect client registered for the instance
     by ``create_mcp_server``. The
     lifespan publishes them two ways, both explicit: into each module's owner
     context var for same-task callers, and into the lifespan context FastMCP
