@@ -114,13 +114,17 @@ jobs:
 
       # A workflow_run uses this workflow from the default branch but checks out
       # the triggering commit, which can predate scripts/version_sync.py. Load
-      # the helper from the revision supplying the workflow (github.sha) while
-      # pyproject.toml keeps coming from the release tree at the workspace root.
+      # the helper from the default branch, which supplies the workflow for every
+      # trigger; github.sha would be the dispatched ref for workflow_dispatch,
+      # where an older tag has no CLI at all. The version still comes from the
+      # release tree at the workspace root.
       - name: Checkout workflow revision (version helper)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           path: workflow-ref
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3

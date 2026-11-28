@@ -14,8 +14,10 @@ CLI yet, which QA caught on PR #838:
 * ``docker-publish.yml`` and ``auto-release.yml`` run as ``workflow_run``
   workflows: the workflow comes from the default branch while the checkout is
   the triggering commit, which may predate the CLI. They load the helper from
-  the workflow-supplying revision (``github.sha``) and read the version from
-  the release checkout.
+  the default branch that supplies the workflow and read the version from the
+  release checkout. ``github.sha`` is not safe here: ``workflow_dispatch``
+  resolves it to the dispatched ref, so rebuilding an older tag would check
+  out a tree with no CLI.
 """
 
 from __future__ import annotations
@@ -82,18 +84,27 @@ PUBLISH_CALLERS = (
 
 
 @pytest.mark.parametrize(("workflow", "job_id", "step_name", "expected"), PUBLISH_CALLERS)
-def test_publish_callers_checkout_the_workflow_revision(
+def test_publish_callers_load_the_cli_from_the_default_branch(
     workflow: str, job_id: str, step_name: str, expected: dict[str, str]
 ) -> None:
-    """workflow_run uses the default branch's workflow; get the CLI from that revision."""
+    """A dispatched pre-CLI ref has no helper; the default branch always does."""
     doc = yaml.safe_load((WORKFLOWS_DIR / workflow).read_text())
     checkouts = [
         step for step in doc["jobs"][job_id]["steps"] if str(step.get("uses", "")).startswith("actions/checkout")
     ]
-    assert any(
-        step.get("with", {}).get("path") == "workflow-ref" and step.get("with", {}).get("ref") == "${{ github.sha }}"
-        for step in checkouts
-    ), f"{workflow}:{job_id} must check out the workflow-supplying revision into workflow-ref"
+    helpers = [step.get("with", {}) for step in checkouts if step.get("with", {}).get("path") == "workflow-ref"]
+    assert helpers, f"{workflow}:{job_id} has no helper checkout at workflow-ref"
+    helper = helpers[0]
+    assert helper.get("ref") == "${{ github.event.repository.default_branch }}", (
+        f"{workflow}:{job_id} must check out the default branch, which supplies the workflow and the CLI; "
+        "github.sha is the dispatched ref for workflow_dispatch and can predate the CLI"
+    )
+    assert helper.get("sparse-checkout") == "scripts", (
+        f"{workflow}:{job_id} fetches the whole repository just to read one script"
+    )
+    assert helper.get("persist-credentials") is False, (
+        f"{workflow}:{job_id} persists the token into workflow-ref/.git/config inside the Docker context"
+    )
 
 
 @pytest.mark.parametrize(("workflow", "job_id", "step_name", "expected"), PUBLISH_CALLERS)
