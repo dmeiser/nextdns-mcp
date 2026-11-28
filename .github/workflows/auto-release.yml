@@ -92,13 +92,14 @@ jobs:
 
       # workflow_run executes the default branch's workflow against the
       # triggering commit, which can predate scripts/version_sync.py. The CLI
-      # comes from the default branch that supplies this workflow; the version
-      # still comes from the release tree at the workspace root.
+      # comes from the workflow's own revision (workflow_sha), so a queued run
+      # keeps the helper that shipped with its workflow; the version still comes
+      # from the release tree at the workspace root.
       - name: Checkout workflow revision (version helper)
         if: steps.pr.outputs.proceed == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.workflow_sha }}
           path: workflow-ref
           sparse-checkout: scripts
           persist-credentials: false

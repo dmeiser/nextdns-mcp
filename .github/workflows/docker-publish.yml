@@ -112,16 +112,16 @@ jobs:
           # For schedule events, checkout main (stable release code)
           ref: ${{ github.event.workflow_run.head_sha || (github.event_name == 'schedule' && 'main') || github.sha }}
 
-      # A workflow_run uses this workflow from the default branch but checks out
-      # the triggering commit, which can predate scripts/version_sync.py. Load
-      # the helper from the default branch, which supplies the workflow for every
-      # trigger; github.sha would be the dispatched ref for workflow_dispatch,
-      # where an older tag has no CLI at all. The version still comes from the
-      # release tree at the workspace root.
+      # A workflow_run runs the default branch's workflow against the triggering
+      # commit, which can predate scripts/version_sync.py; a workflow_dispatch of
+      # a branch runs that branch's workflow. workflow_sha is the revision of the
+      # workflow being run, so it carries the helper for every trigger, and a
+      # queued run keeps the helper that shipped with its own workflow. The
+      # version still comes from the release tree at the workspace root.
       - name: Checkout workflow revision (version helper)
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.workflow_sha }}
           path: workflow-ref
           sparse-checkout: scripts
           persist-credentials: false

@@ -14,10 +14,12 @@ CLI yet, which QA caught on PR #838:
 * ``docker-publish.yml`` and ``auto-release.yml`` run as ``workflow_run``
   workflows: the workflow comes from the default branch while the checkout is
   the triggering commit, which may predate the CLI. They load the helper from
-  the default branch that supplies the workflow and read the version from the
-  release checkout. ``github.sha`` is not safe here: ``workflow_dispatch``
-  resolves it to the dispatched ref, so rebuilding an older tag would check
-  out a tree with no CLI.
+  ``github.workflow_sha`` — the revision of the workflow being run — and read
+  the version from the release checkout. That revision can differ from the
+  current default-branch tip: a manual dispatch of a branch uses that branch's
+  workflow (which may still be the only tree carrying the CLI before merge),
+  and a queued run keeps the workflow revision it was selected with. Neither
+  ``github.sha`` (the dispatched ref) nor the default branch names that revision.
 """
 
 from __future__ import annotations
@@ -84,10 +86,10 @@ PUBLISH_CALLERS = (
 
 
 @pytest.mark.parametrize(("workflow", "job_id", "step_name", "expected"), PUBLISH_CALLERS)
-def test_publish_callers_load_the_cli_from_the_default_branch(
+def test_publish_callers_pin_the_helper_to_the_workflow_revision(
     workflow: str, job_id: str, step_name: str, expected: dict[str, str]
 ) -> None:
-    """A dispatched pre-CLI ref has no helper; the default branch always does."""
+    """A dispatched branch or a queued run must use its own workflow's helper."""
     doc = yaml.safe_load((WORKFLOWS_DIR / workflow).read_text())
     checkouts = [
         step for step in doc["jobs"][job_id]["steps"] if str(step.get("uses", "")).startswith("actions/checkout")
@@ -95,15 +97,24 @@ def test_publish_callers_load_the_cli_from_the_default_branch(
     helpers = [step.get("with", {}) for step in checkouts if step.get("with", {}).get("path") == "workflow-ref"]
     assert helpers, f"{workflow}:{job_id} has no helper checkout at workflow-ref"
     helper = helpers[0]
-    assert helper.get("ref") == "${{ github.event.repository.default_branch }}", (
-        f"{workflow}:{job_id} must check out the default branch, which supplies the workflow and the CLI; "
-        "github.sha is the dispatched ref for workflow_dispatch and can predate the CLI"
+    ref = str(helper.get("ref", ""))
+    assert ref == "${{ github.workflow_sha }}", (
+        f"{workflow}:{job_id} must check out the workflow's own revision: a manual dispatch of a branch runs "
+        "that branch's workflow, whose helper may not be on the default branch yet, and a queued run must keep "
+        "the helper that shipped with its workflow. A branch name resolves to a different commit later."
+    )
+    assert "default_branch" not in ref and "github.sha" not in ref, (
+        f"{workflow}:{job_id} resolves the helper from a ref that is not the workflow revision"
     )
     assert helper.get("sparse-checkout") == "scripts", (
         f"{workflow}:{job_id} fetches the whole repository just to read one script"
     )
     assert helper.get("persist-credentials") is False, (
         f"{workflow}:{job_id} persists the token into workflow-ref/.git/config inside the Docker context"
+    )
+    body = _run_body(workflow, job_id, step_name)
+    assert "python3 workflow-ref/scripts/version_sync.py" in body and "--root ." in body, (
+        f"{workflow}:{job_id} must still read the version from the release checkout, not the helper"
     )
 
 
