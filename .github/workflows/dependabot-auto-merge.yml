@@ -42,7 +42,7 @@ jobs:
         id: check-workflows
         with:
           script: |
-            const required_workflows = ['Unit Tests', 'CodeQL'];
+            const required_workflows = ['Unit Tests', 'CodeQL', 'Dependency Audit', 'OpenAPI Lint'];
             const pr_number = context.issue.number;
             const max_wait_minutes = 20;
             const check_interval_seconds = 30;
@@ -51,33 +51,48 @@ jobs:
             console.log(`Waiting for required workflows on PR #${pr_number}`);
             console.log(`Required: ${required_workflows.join(', ')}`);
 
-            // Workflow and composite-action changes are executable CI code. They
-            // require manual review even when their normal CI is green. This set
-            // is fixed for the PR's current head, so inspect it once before polling.
-            const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
-            for (let page = 1; ; page++) {
-              const changed_files = await github.rest.pulls.listFiles({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                pull_number: pr_number,
-                per_page: 100,
-                page
-              });
-              const ci_files = changed_files.data.filter(
-                file => manual_review_path_prefixes.some(prefix => file.filename.startsWith(prefix))
-              );
-              if (ci_files.length > 0) {
-                const paths = ci_files.map(file => file.filename).join(', ');
-                console.log(`Manual review required for CI configuration: ${paths}`);
-                return {
-                  success: false,
-                  reason: `Dependabot PR changes CI configuration and requires manual review: ${paths}`
-                };
+            const initial_pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr_number
+            });
+            const reviewed_head_sha = initial_pr.data.head.sha;
+
+            try {
+              // Workflow and composite-action changes are executable CI code. They
+              // require manual review even when their normal CI is green. This set
+              // is fixed for the PR's current head; approving head is checked below.
+              const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
+              for (let page = 1; ; page++) {
+                const changed_files = await github.rest.pulls.listFiles({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page
+                });
+                const changed_paths = changed_files.data.flatMap(file => {
+                  const paths = [file.filename];
+                  if (file.previous_filename) {
+                    paths.push(file.previous_filename);
+                  }
+                  return paths;
+                });
+                const ci_paths = [...new Set(changed_paths.filter(
+                  path => manual_review_path_prefixes.some(prefix => path.startsWith(prefix))
+                ))];
+                if (ci_paths.length > 0) {
+                  const paths = ci_paths.join(', ');
+                  console.log(`Manual review required for CI configuration: ${paths}`);
+                  return {
+                    success: false,
+                    reason: `Dependabot PR changes CI configuration and requires manual review: ${paths}`
+                  };
+                }
+                if (changed_files.data.length < 100) {
+                  break;
+                }
               }
-              if (changed_files.data.length < 100) {
-                break;
-              }
-            }
 
             for (let check = 0; check < max_checks; check++) {
               // Get the PR to find the head SHA
@@ -88,7 +103,14 @@ jobs:
               });
               
               const head_sha = pr.data.head.sha;
-              
+              if (head_sha !== reviewed_head_sha) {
+                console.log(`⚠️ PR head changed from ${reviewed_head_sha} to ${head_sha}; refusing to approve an unreviewed head`);
+                return {
+                  success: false,
+                  reason: `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`
+                };
+              }
+
               // Get all workflow runs for this SHA
               const workflows = await github.rest.actions.listWorkflowRunsForRepo({
                 owner: context.repo.owner,
@@ -156,6 +178,7 @@ jobs:
                 return { 
                   success: true, 
                   pr_number, 
+                  reviewed_head_sha,
                   pr_title: pr.data.title,
                   approval_body
                 };
@@ -184,6 +207,12 @@ jobs:
               success: false, 
               reason: 'Timeout waiting for workflows to complete' 
             };
+            } catch (error) {
+              return {
+                success: false,
+                reason: `Workflow gate error: ${error.message}`
+              };
+            }
 
       - name: Approve and enable auto-merge
         if: fromJSON(steps.check-workflows.outputs.result).success == true
@@ -206,6 +235,21 @@ jobs:
           # Enable auto-merge
           gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash
 
+      - name: Disarm a stale auto-merge before any rejection comment
+        if: fromJSON(steps.check-workflows.outputs.result).success == false
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr_number = context.issue.number;
+            const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
+            if (pr.data.autoMergeRequest) {
+              await github.rest.pulls.disablePullRequestAutoMerge({ owner, repo, pull_number: pr_number });
+              core.info(`Disarmed auto-merge for PR #${pr_number}`);
+            } else {
+              core.info(`No auto-merge was enabled for PR #${pr_number}`);
+            }
+
       - name: Comment on failed workflows
         if: fromJSON(steps.check-workflows.outputs.result).success == false
         env:
@@ -216,9 +260,3 @@ jobs:
         run: |
           gh pr comment "$PR_NUMBER" --repo "$REPO" \
             --body "❌ Auto-merge cancelled: $REASON"
-
-          # Auto-merge is persistent PR state: an earlier run may have armed it
-          # for the previous head. Disarm it so a later synchronize event cannot
-          # merge this PR after the gate rejected the new head.
-          gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto || \
-            echo "No auto-merge was enabled for PR #$PR_NUMBER"

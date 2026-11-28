@@ -201,6 +201,11 @@ ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.createReview": ("POST", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:write"),
     "pulls.update": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:write"),
     "pulls.merge": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}/merge", "pull-requests:write"),
+    "pulls.disablePullRequestAutoMerge": (
+        "DELETE",
+        "/repos/{owner}/{repo}/pulls/{pull_number}/auto-merge",
+        "pull-requests:write",
+    ),
     "issues.createComment": ("POST", "/repos/{owner}/{repo}/issues/{issue_number}/comments", "pull-requests:write"),
     # Write paths a token with ``contents: write`` could use to push code.
     "repos.createOrUpdateFileContents": ("PUT", "/repos/{owner}/{repo}/contents/{path}", "contents:write"),
@@ -304,7 +309,13 @@ function makeClient() {
                   err.response = {status: 403, data: {message: 'Resource not accessible by integration'}};
                   throw err;
                 }
-                return {status: ok ? 200 : 403, data: spec.responses[group + '.' + method]};
+                const key = group + '.' + method;
+                let data = spec.responses[key];
+                if (data && data.__sequence__) {
+                  const queue = data.__sequence__;
+                  data = queue.length ? queue.shift() : undefined;
+                }
+                return {status: ok ? 200 : 403, data};
               };
             }
           });
@@ -363,7 +374,7 @@ const wrapped = new Function(
   if (returned !== undefined) {
     core.setOutput('result', returned);
   }
-  console.log('__RESULT__' + JSON.stringify({returned, error, outputs, calls, logs, pushProbe}));
+  console.log('__RESULT__' + JSON.stringify({returned: returned ?? null, error, outputs, calls, logs, pushProbe}));
 })();
 """
 
@@ -582,6 +593,8 @@ def run_workflow(
     check_conclusion: str = "success",
     context: dict | None = None,
     changed_files: list[dict[str, str]] | None = None,
+    auto_merge_request: dict[str, Any] | None = None,
+    response_overrides: dict[str, Any] | None = None,
 ) -> WorkflowRun:
     """Execute the job the way a runner would, against a permission-enforcing API.
 
@@ -601,7 +614,11 @@ def run_workflow(
     }
     head_sha = "deadbeefcafe"
     responses = {
-        "pulls.get": {"head": {"sha": head_sha}, "title": "chore(deps): bump pyyaml to 6.0.3"},
+        "pulls.get": {
+            "head": {"sha": head_sha},
+            "title": "chore(deps): bump pyyaml to 6.0.3",
+            "autoMergeRequest": auto_merge_request,
+        },
         "pulls.listFiles": changed_files or [{"filename": "pyproject.toml"}],
         "actions.listWorkflowRunsForRepo": {
             "workflow_runs": [
@@ -612,13 +629,15 @@ def run_workflow(
                     "conclusion": check_conclusion,
                     "created_at": "2024-01-01T00:00:00Z",
                 }
-                for name in ("Unit Tests", "CodeQL", "E2E Container")
+                for name in ("Unit Tests", "CodeQL", "Dependency Audit", "OpenAPI Lint", "E2E Container")
             ]
         },
         "pulls.createReview": {"id": 1, "state": "APPROVED"},
         "pulls.merge": {"merged": True, "merge_commit_sha": "c0ffee"},
+        "pulls.disablePullRequestAutoMerge": {"candidateMergeMethod": "squash"},
         "issues.createComment": {"id": 9},
     }
+    responses.update(response_overrides or {})
 
     calls: list[ApiCall] = []
     executed: list[Step] = []
@@ -723,21 +742,50 @@ def test_ci_configuration_changes_are_not_auto_merged(workflow: Workflow) -> Non
         "auto-merge",
         check_conclusion="success",
         changed_files=[{"filename": ".github/actions/setup-python-uv/action.yml"}],
+        auto_merge_request={"merge_method": "squash"},
     )
     assert run.denied == [], "least-privilege token blocked the manual-review check:\n" + _report(run)
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
-    assert gh_ops == ["gh pr comment", "gh pr merge"], (
-        f"CI config must be commented on and any previously armed auto-merge disarmed: {gh_ops}"
+    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
+    assert gh_ops == ["gh pr comment"], f"a rejected CI-config PR must not approve or arm auto-merge: {gh_ops}"
+    assert "pulls.disablePullRequestAutoMerge" in api_ops, f"a previously armed auto-merge survived: {api_ops}"
+    assert "pulls.createReview" not in gh_ops and "pulls.merge" not in gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "CI configuration" in comment_step.stdout
+
+
+@requires_node
+def test_ci_configuration_rename_is_not_auto_merged(workflow: Workflow) -> None:
+    """Renaming a workflow away from its old path still changes executable CI."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        changed_files=[{"filename": "docs/retired-workflow.md", "previous_filename": ".github/workflows/e2e.yml"}],
     )
-    assert "CI configuration" in run.steps[-2].stdout
+    assert run.denied == [], "least-privilege token blocked the manual-review check:\n" + _report(run)
+    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert "pulls.createReview" not in gh_ops and "pulls.merge" not in gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert ".github/workflows/e2e.yml" in comment_step.stdout, comment_step.stdout
+    assert api_ops.count("pulls.listFiles") == 1
 
 
 @requires_node
 def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
-    """A failed check must still post its explanatory comment."""
-    run = run_workflow(workflow, "auto-merge", check_conclusion="failure")
+    """A failed check disarms a stale arm and then posts its comment."""
+    run = run_workflow(
+        workflow, "auto-merge", check_conclusion="failure", auto_merge_request={"merge_method": "squash"}
+    )
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
-    assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment", "gh pr merge"], _report(run)
+    assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
+    assert "pulls.disablePullRequestAutoMerge" in [c.operation for c in run.calls if c.source == "github-script"], (
+        _report(run)
+    )
+    assert "pulls.createReview" not in [c.operation for c in run.calls] and "pulls.merge" not in [
+        c.operation for c in run.calls
+    ]
     if WORKFLOW_PATH in CONTENTS_WRITE_EXCEPTION_PATHS:
         # Same documented exception as the happy path: the grant exists, the
         # workflow must never use it.
@@ -749,6 +797,31 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
         )
     else:
         assert run.push_probe_status == 403, _report(run)
+
+
+@requires_node
+def test_head_moved_after_file_scan_is_not_auto_merged(workflow: Workflow) -> None:
+    """The head approved by the gate must be the head whose files were scanned."""
+    base = {"title": "chore(deps): bump pyyaml", "autoMergeRequest": None}
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        response_overrides={
+            "pulls.get": {
+                "__sequence__": [
+                    {**base, "head": {"sha": "aaaa"}},
+                    {**base, "head": {"sha": "bbbb"}},
+                    {**base, "head": {"sha": "bbbb"}},
+                ]
+            }
+        },
+    )
+    assert run.denied == [], _report(run)
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], f"moved head must not be approved or auto-merged: {gh_ops}"
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "PR head changed" in comment_step.stdout
 
 
 def _approval_body(run: WorkflowRun) -> str:

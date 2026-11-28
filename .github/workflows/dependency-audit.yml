@@ -58,6 +58,7 @@ jobs:
   npm-audit:
     name: npm-audit (package-lock.json)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout

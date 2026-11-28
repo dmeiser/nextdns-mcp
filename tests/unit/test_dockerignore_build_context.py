@@ -26,14 +26,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 DOCKERFILES = (REPO_ROOT / "Dockerfile", REPO_ROOT / "Dockerfile.alpine")
 
-# The two largest local cache directories the issue reported as missing.
-TOOL_CACHE_DIRS = (".mypy_cache", ".ruff_cache")
+# Local dependency and cache directories that must stay out of the build context.
+TOOL_CACHE_DIRS = (".mypy_cache", ".ruff_cache", "node_modules")
 
 # Representative files a local tool run leaves behind (see the issue).
 TOOL_CACHE_FILES = (
     ".mypy_cache/3.12/nextdns_mcp/server.data.db",
     ".ruff_cache/0.14.0/CACHEDIR.TAG",
     ".mypy_cache/CACHEDIR.TAG",
+    "node_modules/@stoplight/spectral-cli/package.json",
 )
 
 # Files the image build genuinely needs; excluding a cache dir must not
