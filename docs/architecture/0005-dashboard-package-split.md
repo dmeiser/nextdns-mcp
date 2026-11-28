@@ -41,7 +41,7 @@ needs a card in a hurry.**
   `tool` (one implementation per section, the `section` dispatch, and the single
   published wrapper). Names beginning with `_` are
   package-internal; the surface is imported from the package
-  (`src/nextdns_mcp/tools/dashboard/__init__.py:29-47`).
+  (`src/nextdns_mcp/tools/dashboard/__init__.py:27-53`).
 - **The shared primitives** live outside both analytics surfaces: `src/nextdns_mcp/charts.py`
   is pure — range resolution, payload shape, rows, series budgets — and imports nothing
   from the Prefab UI component library; `src/nextdns_mcp/chart_ui.py` holds the Prefab
