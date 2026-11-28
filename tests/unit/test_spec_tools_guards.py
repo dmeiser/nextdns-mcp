@@ -9,6 +9,7 @@ creation guards, and tool annotations. The catalog half lives in
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 import inspect
 import json
 from types import SimpleNamespace

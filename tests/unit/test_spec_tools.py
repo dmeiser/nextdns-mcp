@@ -501,4 +501,3 @@ class TestRegistration:
                 "call_tool", {"name": "addToDenylist", "arguments": {"profile_id": "abc123", "id": "example.com"}}
             )
             assert called.structured_content == {"data": [{"id": "zip"}]}
-
