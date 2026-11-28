@@ -1083,6 +1083,22 @@ class TestQuerySeriesNumericHardening:
         _, out_series = charts_module.downsample_chart_series(times, [{"queries": [huge, 1]}], max_points=1)
         assert out_series[0]["queries"] == [huge + 1]
 
+    def test_downsample_overflowing_mixed_numeric_bucket_falls_back_to_zero(self):
+        times = ["2024-01-01T00:00:00Z"] * 2
+        out_times, out_series = charts_module.downsample_chart_series(
+            times, [{"queries": [10**400, 1.5]}], max_points=1
+        )
+        assert out_series[0]["queries"] == [0]
+        assert charts_module.build_chart_data(out_times, out_series)[0]["series_0"] == 0
+
+    def test_downsample_finite_float_bucket_that_overflows_falls_back_to_zero(self):
+        times = ["2024-01-01T00:00:00Z"] * 2
+        out_times, out_series = charts_module.downsample_chart_series(
+            times, [{"queries": [1e308, 1e308]}], max_points=1
+        )
+        assert out_series[0]["queries"] == [0]
+        assert charts_module.build_chart_data(out_times, out_series)[0]["series_0"] == 0
+
     def test_queries_card_renders_only_finite_numbers(self):
         times = ["2024-01-01T00:00:00Z"] * 3
         series_data = [{"name": "blocked", "queries": [5, "5", float("inf")]}]
