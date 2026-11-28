@@ -23,10 +23,14 @@ list and a lookup dict would be.
 from __future__ import annotations
 
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import ai_e2e_common as common
-import ai_e2e_harness as harness
+if TYPE_CHECKING:
+    from scripts import ai_e2e_common as common
+    from scripts import ai_e2e_harness as harness
+else:
+    import ai_e2e_common as common
+    import ai_e2e_harness as harness
 
 # The only family whose names are not a check table: plots/dashboard share one
 # body of code rather than one check per name, so its names are listed here.
