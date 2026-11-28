@@ -801,8 +801,11 @@ class TestSanitizeLabel:
         assert utils_mod.sanitize_label(label) == "abcdefghijkl"
 
     def test_sanitize_label_strips_zero_width_and_invisible_format_controls(self):
-        label = "a\u061cb\u200bc\u200cd\u200de\u2060f\ufeffg\u200eh\u2066i\u2028j"
-        assert utils_mod.sanitize_label(label) == "abcdefghij"
+        label = (
+            "a\u061cb\u180ec\u200bd\u200ce\u200df\u2060g\u206ah\u206fi\ufeffj"
+            "\U000e0000k\U000e007fl\u200em\u2066n\u2028o"
+        )
+        assert utils_mod.sanitize_label(label) == "abcdefghijklmno"
 
     def test_sanitize_label_neutralizes_prefab_template_delimiters(self):
         assert utils_mod.sanitize_label("{{ secret }}") == "{ { secret } }"

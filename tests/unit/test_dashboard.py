@@ -1075,21 +1075,31 @@ class TestQuerySeriesNumericHardening:
         _, out_series = charts_module.downsample_chart_series(times, series_data, max_points=1)
         assert out_series[0]["queries"] == [2]
 
-    def test_arbitrarily_large_json_integers_stay_finite(self):
+    def test_json_unsafe_integers_are_coalesced_to_zero(self):
         huge = 10**400
         times = ["2024-01-01T00:00:00Z"] * 2
         rows = charts_module.build_chart_data(times, [{"queries": [huge, 1]}])
-        assert [row["series_0"] for row in rows] == [huge, 1]
+        assert [row["series_0"] for row in rows] == [0, 1]
         _, out_series = charts_module.downsample_chart_series(times, [{"queries": [huge, 1]}], max_points=1)
-        assert out_series[0]["queries"] == [huge + 1]
+        assert out_series[0]["queries"] == [1]
 
-    def test_downsample_overflowing_mixed_numeric_bucket_falls_back_to_zero(self):
+    def test_exact_json_integer_boundary_is_preserved(self):
+        safe = 2**53 - 1
+        unsafe = safe + 1
+        times = ["2024-01-01T00:00:00Z"] * 2
+        rows = charts_module.build_chart_data(times, [{"queries": [safe, unsafe]}])
+        assert [row["series_0"] for row in rows] == [safe, 0]
+
+    def test_downsample_keeps_valid_floats_when_an_unsafe_int_is_coalesced(self):
         times = ["2024-01-01T00:00:00Z"] * 2
         out_times, out_series = charts_module.downsample_chart_series(
             times, [{"queries": [10**400, 1.5]}], max_points=1
         )
-        assert out_series[0]["queries"] == [0]
-        assert charts_module.build_chart_data(out_times, out_series)[0]["series_0"] == 0
+        assert out_series[0]["queries"] == [1.5]
+        assert charts_module.build_chart_data(out_times, out_series)[0]["series_0"] == 1.5
+
+    def test_bucket_sum_guard_survives_a_direct_mixed_overflow(self):
+        assert charts_module._sum_query_bucket([10**400, 1.5]) == 0
 
     def test_downsample_finite_float_bucket_that_overflows_falls_back_to_zero(self):
         times = ["2024-01-01T00:00:00Z"] * 2

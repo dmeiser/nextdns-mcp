@@ -406,7 +406,9 @@ def schema_required(schema: dict[str, Any] | None) -> list[str]:
 # in an upstream label, not formatting the dashboard is allowed to honour
 # (issue #763). The shared pattern covers ordinary controls; labels strip the
 # wider bidi/zero-width set here.
-_LABEL_BIDI_CHARS_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u2069\ufeff]")
+_LABEL_BIDI_CHARS_RE = re.compile(
+    r"[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
+)
 # Collapse each maximal brace run in one pass: inserting a space between every
 # adjacent pair is idempotent, while replace("{{", ...) can re-form a delimiter
 # from the trailing brace of its own replacement on a run of three or more.

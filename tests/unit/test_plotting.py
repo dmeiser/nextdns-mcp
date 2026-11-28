@@ -445,15 +445,18 @@ class TestChartSeriesRenderCap:
         # One kept-budget series, the short one and the null one are the omitted set.
         assert rollup["queries"] == [11, 2]
 
-    def test_rollup_uses_a_zero_bucket_for_mixed_overflow(self):
+    def test_rollup_zeroes_the_whole_interval_after_overflow(self):
+        max_float = 1.7976931348623157e308
         series_data = [
-            {"name": "kept", "queries": [10**500, 0]},
-            {"name": "huge", "queries": [10**400, 0]},
-            {"name": "float", "queries": [1.5, 0]},
+            {"name": "kept", "queries": [max_float, 0]},
+            {"name": "a", "queries": [1e308, 0]},
+            {"name": "b", "queries": [1e308, 0]},
+            {"name": "late", "queries": [5, 0]},
         ]
         capped = charts_module.cap_chart_series(series_data, max_series=2)
         assert [series["name"] for series in capped] == ["kept", charts_module.CHART_ROLLUP_LABEL]
-        # The omitted huge int and float meet at interval 0; their aggregate cannot be plotted.
+        # All omitted values for interval 0 are summed at once: a late small
+        # series cannot resurrect a bucket that already overflowed.
         assert capped[-1]["queries"] == [0, 0]
 
     def test_non_numeric_counts_do_not_break_ranking_or_rollup(self):

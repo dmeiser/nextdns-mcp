@@ -44,6 +44,12 @@ PLOT_MAX_POINTS = 2000
 # there is worse, not better, than in a single-chart result (issue #550).
 PLOT_CHART_MAX_POINTS = 250
 
+# JSON numbers beyond 2**53 - 1 lose integer precision when a browser parses
+# the rendered payload with JSON.parse, and very large ints can arrive as
+# Infinity there. Counts outside this exact-integer range are upstream data,
+# not plottable values (issue #763).
+_MAX_EXACT_JSON_INTEGER = 2**53 - 1
+
 # Visual cap on the categories (bars, slices, legend entries) one rendered chart
 # carries. ``limit`` bounds what an analytics endpoint may answer - up to 500 rows
 # - and every answered row used to be embedded in the rendered ``PrefabApp``, so a
@@ -92,19 +98,25 @@ def _parse_series_timestamp(value: str) -> datetime:
     return parsed
 
 
-def _finite_query_count(value: Any) -> int | float:
-    """Return a finite numeric query count, or 0 for anything else.
+def _bounded_int_count(value: int) -> int:
+    """Keep only integers a JSON client can read exactly."""
+    return value if abs(value) <= _MAX_EXACT_JSON_INTEGER else 0
 
-    Non-numeric strings and NaN/Infinity are upstream data, not plottable
-    counts. Coalescing them to 0 keeps the series shape intact without handing
-    a value the chart renderer cannot draw (issue #763).
+
+def _finite_query_count(value: Any) -> int | float:
+    """Return a JSON-plottable numeric query count, or 0 for anything else.
+
+    Non-numeric strings, NaN/Infinity, and integers too large to survive JSON
+    parsing are upstream data, not plottable counts. Coalescing them to 0 keeps
+    the series shape intact without handing a value the chart renderer cannot
+    draw (issue #763).
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
-    # Python ints are finite even beyond the C-double range; math.isfinite
-    # would overflow them during conversion (issue #763).
+    # Python ints stay finite beyond the C-double range, but a JSON client
+    # cannot represent them exactly. math.isfinite would overflow on conversion.
     if isinstance(value, int):
-        return value
+        return _bounded_int_count(value)
     return value if math.isfinite(value) else 0
 
 
@@ -166,13 +178,12 @@ def build_chart_data(
 
 
 def _sum_query_bucket(values: list[int | float]) -> int | float:
-    """Sum one downsample bucket, falling back to 0 when the aggregate is unplottable.
+    """Sum one bucket, falling back to 0 when the aggregate is unplottable.
 
-    Valid individual counts may include Python integers beyond the C-double
-    range. Adding such an integer to a float can raise during conversion, and a
-    bucket of finite floats can aggregate to infinity. Neither is plottable, so
-    the whole bucket falls back to zero instead of crashing or retaining an
-    infinite total (issue #763).
+    Valid counts are JSON-safe integers or finite floats. Adding a large int
+    to a float at the edge of the double range can raise during conversion, and
+    a sum of finite floats can reach infinity. Either makes the whole bucket
+    unplottable, so it falls back to zero (issue #763).
     """
     total: int | float = 0
     for value in values:
@@ -257,10 +268,10 @@ def _series_query_total(series: dict[str, Any]) -> int | float:
 
 def _series_rollup(omitted: list[dict[str, Any]], width: int, rollup_label: str) -> dict[str, Any]:
     """Sum the omitted series into the one rollup series, interval by interval."""
-    totals: list[int | float] = [0] * width
-    for series in omitted:
-        for index, count in enumerate(_validated_series_queries(series)):
-            totals[index] = _sum_query_bucket([totals[index], count])
+    per_series = [_validated_series_queries(series) for series in omitted]
+    totals: list[int | float] = [
+        _sum_query_bucket([values[index] for values in per_series if index < len(values)]) for index in range(width)
+    ]
     return {"name": rollup_label, "queries": totals}
 
 
@@ -282,7 +293,7 @@ def cap_chart_series(
         return series_data
     ranked = sorted(series_data, key=_series_query_total, reverse=True)
     kept, omitted = ranked[: max_series - 1], ranked[max_series - 1 :]
-    width = max((len(_validated_series_queries(series)) for series in series_data), default=0)
+    width = max((len(_query_values(series)) for series in series_data), default=0)
     return [*kept, _series_rollup(omitted, width, rollup_label)]
 
 
