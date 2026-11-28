@@ -139,6 +139,20 @@ class TestProductionServerTools:
         assert not hasattr(server_module, "plotAnalytics")
         assert getattr(server_module, "plotAnalytics", None) is None
 
+    def test_unimportable_composite_attribute_raises_attribute_error(self, monkeypatch):
+        """An ImportError from the lazy tool layer is an absent module attribute too."""
+        from nextdns_mcp import server as server_module
+
+        def _unimportable():
+            raise ImportError("tool layer unavailable")
+
+        monkeypatch.setattr(server_module, "_composite_tools", _unimportable)
+        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'") as excinfo:
+            _ = server_module.plotAnalytics
+        assert isinstance(excinfo.value.__cause__, ImportError)
+        assert not hasattr(server_module, "plotAnalytics")
+        assert getattr(server_module, "plotAnalytics", None) is None
+
     def test_reading_the_catalog_imports_no_prefab_ui(self):
         """``published_tool_names()`` is metadata: reading it renders nothing (issue #780).
 

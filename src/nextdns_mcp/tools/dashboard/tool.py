@@ -84,7 +84,7 @@ class _CardSpec:
     summary_title: str
     summary_noun: str
     items: Callable[[list[dict[str, Any]]], list[tuple[str, int]]]
-    build_card: Callable[[list[dict[str, Any]], str], "Card"]
+    build_card: Callable[[list[dict[str, Any]], str], Card]
     fetch_extra: Mapping[str, Any] = field(default_factory=dict)
 
 

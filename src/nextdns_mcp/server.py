@@ -410,7 +410,13 @@ def _composite_tool_attr(name: str) -> Any:
     """Resolve one composite tool function by name, or raise ``AttributeError``."""
     if name not in composite_tool_names():
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    for composite in _composite_tools():
+    try:
+        composites = _composite_tools()
+    except ImportError as err:
+        # A module __getattr__ may only raise AttributeError; a partially
+        # installed tool layer must still leave hasattr/getattr usable.
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from err
+    for composite in composites:
         if composite.tool.__name__ == name:
             return composite.tool
     # The name may be catalogued while the imported function has been renamed.
