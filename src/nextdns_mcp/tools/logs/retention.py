@@ -104,6 +104,12 @@ class DownloadRegistry:
 
     def __init__(self) -> None:
         self._paths: dict[str, None] = {}
+        # A download that registered but has not handed its payload back yet
+        # lives here, outside the retained set. Only committed paths count
+        # against MAX_RETAINED_DOWNLOADS: otherwise a cancelled in-flight
+        # registration could push another download's commit into evicting a
+        # CSV that was already returned to a caller.
+        self._in_flight: dict[str, None] = {}
         # Registration and reclaim no longer run on the caller's event loop:
         # they run on worker threads (see the download tool and the lifespan
         # shutdown paths), so two servers' downloads - or one server's downloads
@@ -123,29 +129,50 @@ class DownloadRegistry:
         disk use stays bounded. A download tool passes ``evict=False``: its
         handoff commits only after the shielded registration await settles,
         and evicting at registration time could delete an already returned CSV
-        if a cancellation lands while that await is queued. ``commit`` does
-        the eviction at the committed handoff instead.
+        if a cancellation lands while that await is queued. ``evict_excess``
+        (via ``_commit_download``) moves the path into the retained set and
+        does the eviction at the committed handoff instead.
         """
         if not downloaded:
             return
         with self._lock:
-            self._paths[path] = None
-        if evict:
-            self.evict_excess()
+            if evict:
+                self._in_flight.pop(path, None)
+                self._paths[path] = None
+                self._evict_excess_locked()
+            else:
+                self._in_flight[path] = None
 
-    def evict_excess(self) -> None:
-        """Unlink the oldest registrations past ``MAX_RETAINED_DOWNLOADS``.
+    def commit(self, path: str) -> None:
+        """Move an in-flight download into the retained set and evict overflow.
 
-        Called at handoff commit, after a successful download has settled its
-        registration. The unlink happens under the same lock as insertion so
-        a concurrent registration cannot mutate ``_paths`` mid-sweep.
+        Both steps share the registry lock: a cancel that forgets the path and
+        a concurrent commit cannot interleave into a double eviction.
         """
         with self._lock:
-            while len(self._paths) > MAX_RETAINED_DOWNLOADS:
-                oldest = next(iter(self._paths))
-                if not _remove_temp_file(oldest):
-                    break  # cannot evict: leave the overflow for shutdown reclaim rather than spin
-                self._paths.pop(oldest, None)
+            if path not in self._in_flight:
+                return  # already forgotten by a cancelled download
+            del self._in_flight[path]
+            self._paths[path] = None
+            self._evict_excess_locked()
+
+    def evict_excess(self) -> None:
+        """Unlink the oldest retained CSVs past ``MAX_RETAINED_DOWNLOADS``.
+
+        In-flight registrations are deliberately not counted: they have no
+        caller yet, and a cancellation can remove them without any eviction.
+        The unlink happens under the same lock as insertion so a concurrent
+        registration cannot mutate ``_paths`` mid-sweep.
+        """
+        with self._lock:
+            self._evict_excess_locked()
+
+    def _evict_excess_locked(self) -> None:
+        while len(self._paths) > MAX_RETAINED_DOWNLOADS:
+            oldest = next(iter(self._paths))
+            if not _remove_temp_file(oldest):
+                break  # cannot evict: leave the overflow for shutdown reclaim rather than spin
+            self._paths.pop(oldest, None)
 
     def cleanup(self) -> None:
         """Remove every registered temp file and its directory.
@@ -157,9 +184,10 @@ class DownloadRegistry:
         nothing.
         """
         with self._lock:
-            for path in list(self._paths):
+            for path in list(self._paths) + list(self._in_flight):
                 if _remove_temp_file(path):
                     self._paths.pop(path, None)
+                    self._in_flight.pop(path, None)
 
     def forget(self, path: str) -> None:
         """Drop a registration whose download was cancelled before handoff.
@@ -171,14 +199,15 @@ class DownloadRegistry:
         """
         with self._lock:
             self._paths.pop(path, None)
+            self._in_flight.pop(path, None)
 
     def __contains__(self, path: object) -> bool:
         with self._lock:
-            return path in self._paths
+            return path in self._paths or path in self._in_flight
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._paths)
+            return len(self._paths) + len(self._in_flight)
 
 
 download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars.ContextVar(
@@ -272,9 +301,9 @@ def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True
     current_download_registry().note(path, downloaded, evict=evict)
 
 
-def _commit_download() -> None:
-    """Commit a successful handoff by evicting the registrations past the cap."""
-    current_download_registry().evict_excess()
+def _commit_download(path: str) -> None:
+    """Commit a successful handoff by evicting the retained CSVs past the cap."""
+    current_download_registry().commit(path)
 
 
 def _forget_download(path: str) -> None:

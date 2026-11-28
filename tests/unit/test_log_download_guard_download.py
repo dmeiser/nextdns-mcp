@@ -1045,9 +1045,9 @@ class TestFilesystemCallsLeaveTheLoop:
                 notes.append(threading.get_ident() == loop_thread)
                 super().note(path, downloaded, evict=evict)
 
-            def evict_excess(self) -> None:
+            def commit(self, path: str) -> None:
                 notes.append(threading.get_ident() == loop_thread)
-                super().evict_excess()
+                super().commit(path)
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with (
@@ -1736,10 +1736,10 @@ class TestCancellationDuringCommit:
         release = threading.Event()
         original_commit = retention._commit_download
 
-        def parked_commit() -> None:
+        def parked_commit(path: str) -> None:
             entered.set()
             release.wait(_RELEASE_SECONDS)
-            original_commit()
+            original_commit(path)
 
         monkeypatch.setattr(retention, "_commit_download", parked_commit)
         created: list[str] = []
@@ -1880,3 +1880,45 @@ class TestPlainShutdownCancellation:
         with pytest.raises(asyncio.CancelledError):
             await closing
         assert "Releasing server resources failed during shutdown" not in caplog.text
+
+
+class TestInFlightRegistrationsAreNotRetained:
+    """Only committed handoffs count against the retention cap."""
+
+    def test_an_in_flight_path_does_not_inflate_another_commits_eviction(self, tmp_path):
+        with logs_module.downloads_owned() as registry:
+            returned = []
+            for index in range(retention.MAX_RETAINED_DOWNLOADS):
+                csv = tmp_path / f"returned{index}.csv"
+                csv.write_text("csv")
+                registry.note(str(csv), True)
+                returned.append(csv)
+
+            in_flight = tmp_path / "in-flight.csv"
+            in_flight.write_text("csv")
+            registry.note(str(in_flight), True, evict=False)
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS + 1
+
+            committed = tmp_path / "committed.csv"
+            committed.write_text("csv")
+            registry.note(str(committed), True, evict=False)
+            retention._commit_download(str(committed))
+
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS + 1
+            assert not returned[0].exists(), "the committing download did not evict exactly one old CSV"
+            assert all(csv.exists() for csv in returned[1:]), "an in-flight registration caused a second eviction"
+
+            registry.forget(str(in_flight))  # cancellation reclaims it without another eviction
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
+            assert all(csv.exists() for csv in returned[1:])
+            assert in_flight.exists(), "a cancelled in-flight path was evicted instead of reclaimed by its owner"
+
+
+class TestRegistryEvictionEntryPoints:
+    """The direct eviction entry points stay callable and idempotent."""
+
+    def test_evicting_an_empty_registry_is_a_no_op(self):
+        retention.DownloadRegistry().evict_excess()
+
+    def test_committing_an_unknown_path_is_a_no_op(self):
+        retention.DownloadRegistry().commit("/tmp/never-registered.csv")
