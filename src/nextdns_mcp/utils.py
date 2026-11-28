@@ -401,11 +401,12 @@ def schema_required(schema: dict[str, Any] | None) -> list[str]:
     return [str(name) for name in ((schema or {}).get("required") or [])]
 
 
-# Bidi controls can reorder text without changing its bytes, and U+2028/U+2029
-# render as line breaks in some clients. Both are data in an upstream label,
-# not formatting the dashboard is allowed to honour (issue #763). The shared
-# pattern covers ordinary controls; labels additionally strip these ranges.
-_LABEL_BIDI_CHARS_RE = re.compile(r"[\u200e-\u200f\u202a-\u202e\u2028-\u2029\u2066-\u2069]")
+# Invisible format controls can reorder text or alter joining without changing
+# bytes, and U+2028/U+2029 render as line breaks in some clients. All are data
+# in an upstream label, not formatting the dashboard is allowed to honour
+# (issue #763). The shared pattern covers ordinary controls; labels strip the
+# wider bidi/zero-width set here.
+_LABEL_BIDI_CHARS_RE = re.compile(r"[\u061c\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u2069\ufeff]")
 # Collapse each maximal brace run in one pass: inserting a space between every
 # adjacent pair is idempotent, while replace("{{", ...) can re-form a delimiter
 # from the trailing brace of its own replacement on a run of three or more.

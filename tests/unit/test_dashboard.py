@@ -1107,3 +1107,14 @@ class TestQuerySeriesNumericHardening:
         chart = _find_component(ui._build_queries_series_card(*prepared), "AreaChart")
         assert chart is not None
         assert [row["series_0"] for row in chart.data] == [5, 0, 0]
+
+    def test_prepare_queries_series_survives_invalid_counts_during_series_cap(self):
+        times = ["2024-01-01T00:00:00Z"] * 2
+        series_data = [{"name": f"s{i}", "queries": [i + 1, 1]} for i in range(charts_module.CHART_MAX_SERIES)] + [
+            {"name": "bad", "queries": ["oops", None]}
+        ]
+        prepared = data_mod.prepare_queries_series({"meta": {"series": {"times": times}}, "data": series_data})
+        assert prepared is not None
+        chart = _find_component(ui._build_queries_series_card(*prepared), "AreaChart")
+        assert chart is not None
+        assert len(chart.data) == 2

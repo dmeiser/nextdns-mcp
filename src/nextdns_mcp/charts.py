@@ -114,6 +114,11 @@ def _query_values(series: dict[str, Any]) -> list[Any]:
     return list(queries) if isinstance(queries, (list, tuple)) else []
 
 
+def _validated_series_queries(series: dict[str, Any]) -> list[int | float]:
+    """Return one series' query entries as finite numbers, in interval order."""
+    return [_finite_query_count(value) for value in _query_values(series)]
+
+
 def _extract_series_queries(series_data: list[dict[str, Any]]) -> list[list[int | float]]:
     """Read and validate each series' query list once, in series order.
 
@@ -122,7 +127,7 @@ def _extract_series_queries(series_data: list[dict[str, Any]]) -> list[list[int 
     Every retained entry is a finite number so neither this builder nor the
     bucketer downstream can put an unplottable value in the chart.
     """
-    return [[_finite_query_count(value) for value in _query_values(series)] for series in series_data]
+    return [_validated_series_queries(series) for series in series_data]
 
 
 def _build_chart_point(
@@ -245,17 +250,17 @@ def cap_chart_categories(
     return [*kept, rollup]
 
 
-def _series_query_total(series: dict[str, Any]) -> int:
-    """Total queries one series carries across its intervals; a null series counts as zero."""
-    return sum(series.get("queries") or [])
+def _series_query_total(series: dict[str, Any]) -> int | float:
+    """Total one series' validated queries; an unplottable total counts as zero."""
+    return _sum_query_bucket(_validated_series_queries(series))
 
 
 def _series_rollup(omitted: list[dict[str, Any]], width: int, rollup_label: str) -> dict[str, Any]:
     """Sum the omitted series into the one rollup series, interval by interval."""
-    totals = [0] * width
+    totals: list[int | float] = [0] * width
     for series in omitted:
-        for index, count in enumerate(series.get("queries") or []):
-            totals[index] += count
+        for index, count in enumerate(_validated_series_queries(series)):
+            totals[index] = _sum_query_bucket([totals[index], count])
     return {"name": rollup_label, "queries": totals}
 
 
@@ -277,7 +282,7 @@ def cap_chart_series(
         return series_data
     ranked = sorted(series_data, key=_series_query_total, reverse=True)
     kept, omitted = ranked[: max_series - 1], ranked[max_series - 1 :]
-    width = max((len(series.get("queries") or []) for series in series_data), default=0)
+    width = max((len(_validated_series_queries(series)) for series in series_data), default=0)
     return [*kept, _series_rollup(omitted, width, rollup_label)]
 
 

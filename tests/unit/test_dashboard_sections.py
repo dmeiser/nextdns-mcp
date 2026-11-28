@@ -800,6 +800,10 @@ class TestSanitizeLabel:
         label = "a\u200eb\u200fc\u202ad\u202be\u202cf\u2066g\u2067h\u2068i\u2069j\u2028k\u2029l"
         assert utils_mod.sanitize_label(label) == "abcdefghijkl"
 
+    def test_sanitize_label_strips_zero_width_and_invisible_format_controls(self):
+        label = "a\u061cb\u200bc\u200cd\u200de\u2060f\ufeffg\u200eh\u2066i\u2028j"
+        assert utils_mod.sanitize_label(label) == "abcdefghij"
+
     def test_sanitize_label_neutralizes_prefab_template_delimiters(self):
         assert utils_mod.sanitize_label("{{ secret }}") == "{ { secret } }"
         assert utils_mod.sanitize_label("a}}b{{c") == "a} }b{ {c"
