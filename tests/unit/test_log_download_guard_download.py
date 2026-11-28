@@ -1041,9 +1041,13 @@ class TestFilesystemCallsLeaveTheLoop:
         notes: list[bool] = []
 
         class RecordingRegistry(logs_module.DownloadRegistry):
-            def note(self, path: str, downloaded: bool) -> None:
+            def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
                 notes.append(threading.get_ident() == loop_thread)
-                super().note(path, downloaded)
+                super().note(path, downloaded, evict=evict)
+
+            def evict_excess(self) -> None:
+                notes.append(threading.get_ident() == loop_thread)
+                super().evict_excess()
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with (
@@ -1055,7 +1059,7 @@ class TestFilesystemCallsLeaveTheLoop:
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             payload = await logs_module._download_logs_to_tempfile("abc123")
 
-        assert notes == [False], "registration (and any eviction it performs) must run on a worker"
+        assert notes == [False, False], "registration and its committed eviction must both run on a worker"
         assert payload["row_count"] == 2
 
     async def test_shutdown_reclaim_runs_off_the_loop(self, monkeypatch):
@@ -1667,3 +1671,110 @@ class TestRegistryFailureEdges:
             rejection = await tool._register_successful_download("/tmp/download.csv", True)
         assert rejection is not None
         assert rejection["code"] == ErrorCode.INTERNAL_ERROR
+
+
+class TestCancellationAtRetentionCap:
+    """A queued registration must not evict a CSV that was already handed out."""
+
+    async def test_a_cancelled_registration_preserves_every_returned_csv(
+        self, tmp_path, monkeypatch, unauthenticated, owned_api_client
+    ):
+        original = tool._register_successful_download
+        started = asyncio.Event()
+        gate: asyncio.Future[dict[str, Any] | None] = asyncio.get_running_loop().create_future()
+
+        async def gated_register(path: str, downloaded: bool) -> dict[str, Any] | None:
+            started.set()
+            await gate  # the handoff is cancelled while registration is still queued
+            return await original(path, downloaded)
+
+        monkeypatch.setattr(tool, "_register_successful_download", gated_register)
+        created: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made = real_mkdtemp(*args, **kwargs)
+            created.append(made)
+            return made
+
+        monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        with (
+            logs_module.downloads_owned() as registry,
+            owned_api_client(
+                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+            ),
+        ):
+            returned = []
+            for index in range(retention.MAX_RETAINED_DOWNLOADS):
+                csv = tmp_path / f"returned{index}.csv"
+                csv.write_text("host,reason\na.com,blocked\n")
+                registry.note(str(csv), True)
+                returned.append(csv)
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
+
+            unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
+            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            await asyncio.wait_for(started.wait(), _WRITE_START_SECONDS)
+            download.cancel()
+            gate.set_result(None)
+            with pytest.raises(asyncio.CancelledError):
+                await download
+
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
+            assert all(csv.exists() for csv in returned), "an abandoned registration evicted a returned CSV"
+            assert created and not os.path.exists(created[0]), "the cancelled download left its own CSV behind"
+
+
+class TestCancellationDuringCommit:
+    """Once eviction commits, the new CSV stays registered and cancellations still surface."""
+
+    async def test_a_cancel_landing_in_eviction_keeps_the_committed_csv(
+        self, tmp_path, monkeypatch, unauthenticated, owned_api_client
+    ):
+        entered = threading.Event()
+        release = threading.Event()
+        original_commit = retention._commit_download
+
+        def parked_commit(path: str) -> None:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            original_commit(path)
+
+        monkeypatch.setattr(retention, "_commit_download", parked_commit)
+        created: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made = real_mkdtemp(*args, **kwargs)
+            created.append(made)
+            return made
+
+        monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        with (
+            logs_module.downloads_owned() as registry,
+            owned_api_client(
+                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+            ),
+        ):
+            returned = []
+            for index in range(retention.MAX_RETAINED_DOWNLOADS):
+                csv = tmp_path / f"returned{index}.csv"
+                csv.write_text("host,reason\na.com,blocked\n")
+                registry.note(str(csv), True)
+                returned.append(csv)
+
+            unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
+            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+            download.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await download
+
+            assert not returned[0].exists(), "the committed eviction did not reclaim the oldest returned CSV"
+            assert created and os.path.exists(os.path.join(created[0], "download.csv")), (
+                "a committed CSV was removed although no caller received the cancellation"
+            )
+            assert len(registry) == retention.MAX_RETAINED_DOWNLOADS

@@ -115,18 +115,32 @@ class DownloadRegistry:
         # succeeded.
         self._lock = threading.Lock()
 
-    def note(self, path: str, downloaded: bool) -> None:
+    def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
         """Register a fully-written CSV for reclaim; failures stay unregistered.
 
-        Registration is insertion-ordered, and past ``MAX_RETAINED_DOWNLOADS``
-        the oldest CSV is evicted and unlinked, so disk use stays bounded
-        across a long server lifetime even when shutdown (the other reclaim
-        point) is far away or never comes (SIGKILL).
+        Registration is insertion-ordered. By default, past
+        ``MAX_RETAINED_DOWNLOADS`` the oldest CSV is evicted and unlinked, so
+        disk use stays bounded. A download tool passes ``evict=False``: its
+        handoff commits only after the shielded registration await settles,
+        and evicting at registration time could delete an already returned CSV
+        if a cancellation lands while that await is queued. ``commit`` does
+        the eviction at the committed handoff instead.
         """
         if not downloaded:
             return
         with self._lock:
             self._paths[path] = None
+        if evict:
+            self.evict_excess()
+
+    def evict_excess(self) -> None:
+        """Unlink the oldest registrations past ``MAX_RETAINED_DOWNLOADS``.
+
+        Called at handoff commit, after a successful download has settled its
+        registration. The unlink happens under the same lock as insertion so
+        a concurrent registration cannot mutate ``_paths`` mid-sweep.
+        """
+        with self._lock:
             while len(self._paths) > MAX_RETAINED_DOWNLOADS:
                 oldest = next(iter(self._paths))
                 if not _remove_temp_file(oldest):
@@ -238,13 +252,15 @@ def cleanup_successful_downloads() -> None:
     current_download_registry().cleanup()
 
 
-def _note_successful_download(path: str, downloaded: bool) -> None:
+def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True) -> None:
     """Register a fully-written CSV for lifespan reclaim; failures stay unregistered.
 
     Registration is insertion-ordered, and past ``MAX_RETAINED_DOWNLOADS`` the
     oldest CSV is evicted and unlinked, so disk use stays bounded across a
     long server lifetime even when shutdown (the other reclaim point) is far
-    away or never comes (SIGKILL).
+    away or never comes (SIGKILL). The download tool defers that eviction to
+    ``_commit_download`` so a cancelled registration cannot evict a CSV that
+    was already handed to another caller.
 
     Raises:
         MissingDownloadRegistryError: when the download succeeded outside any
@@ -253,7 +269,12 @@ def _note_successful_download(path: str, downloaded: bool) -> None:
     """
     if not downloaded:
         return
-    current_download_registry().note(path, downloaded)
+    current_download_registry().note(path, downloaded, evict=evict)
+
+
+def _commit_download(path: str) -> None:
+    """Commit a successful handoff by evicting the registrations past the cap."""
+    current_download_registry().evict_excess()
 
 
 def _forget_download(path: str) -> None:

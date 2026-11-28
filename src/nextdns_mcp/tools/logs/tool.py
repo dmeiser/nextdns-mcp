@@ -211,7 +211,7 @@ async def _register_successful_download(path: str, downloaded: bool) -> dict[str
         # Registration is where past-MAX_RETAINED_DOWNLOADS eviction unlinks the
         # oldest CSV, and that unlink is a filesystem call: it runs on a worker
         # thread so the next request is not queued behind it.
-        await asyncio.to_thread(retention._note_successful_download, path, True)
+        await asyncio.to_thread(retention._note_successful_download, path, downloaded, evict=False)
     except Exception as e:
         # A registry that answered with anything else still did not take the
         # path, so handing the CSV out would leave it unregistered - invisible
@@ -235,21 +235,48 @@ def _http_error_payload(e: httpx.HTTPError) -> dict[str, Any]:
 
 
 async def _register_or_reject(
-    path: str, downloaded: bool, registrations: list[asyncio.Future[dict[str, Any] | None]]
+    path: str,
+    downloaded: bool,
+    registrations: list[asyncio.Future[dict[str, Any] | None]],
+    absorbed: list[bool],
 ) -> dict[str, Any] | None:
-    """Register a complete download, returning its rejection, if any.
+    """Register a complete download and commit its eviction, or return a rejection.
 
     A failed download has nothing to register: starting a task for it would
     only schedule a redundant unregister in the caller's finally. The task is
     recorded before it is awaited so a cancellation *inside* this helper still
     leaves the caller's cleanup guard able to settle and undo the registration
-    that landed. The await is shielded for that same reason.
+    that landed. The await is shielded for that same reason. Registration only
+    records the path: eviction of an older CSV is committed here, after the
+    registration has settled, so a cancellation while registration was queued
+    cannot delete a CSV that was already handed to another caller. A
+    cancellation landing during the commit is absorbed and reported; the
+    registration is kept, because an eviction has already happened and the
+    new CSV must remain reclaimable.
     """
     if not downloaded:
         return None
     registration = asyncio.ensure_future(_register_successful_download(path, downloaded))
     registrations.append(registration)
-    return await asyncio.shield(registration)
+    rejection = await asyncio.shield(registration)
+    if rejection is not None:
+        return rejection
+    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download, path))
+    await stream.settle_task(committing, absorbed)
+    return None
+
+
+async def _finish_download_cleanup(
+    path: str,
+    registrations: list[asyncio.Future[dict[str, Any] | None]],
+    handed_off: bool,
+    absorbed: list[bool],
+) -> None:
+    """Reclaim what was not handed out, then re-raise an absorbed cancellation."""
+    if not handed_off:
+        await _finish_abandoned_download(path, next(iter(registrations), None))
+    if any(absorbed):
+        raise asyncio.CancelledError()
 
 
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
@@ -277,6 +304,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     path = await _create_download_path()
     downloaded = False
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
+    absorbed: list[bool] = []
     handed_off = False
     try:
         payload, downloaded = await _download_logs_controlled(profile_id, path)
@@ -289,7 +317,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # the download keeps ownership of the path until the payload is handed
         # back, so a cancellation while the registry call is queued cannot stop
         # the call from settling and undoing whatever it did.
-        rejection = await _register_or_reject(path, downloaded, registrations)
+        rejection = await _register_or_reject(path, downloaded, registrations, absorbed)
         if rejection is not None:
             return rejection
         handed_off = downloaded
@@ -306,5 +334,4 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # mkdtemp parent. A registration that raced the cancellation is settled
         # and undone first, so no caller-less CSV is left for the registry to
         # claim or for shutdown to miss.
-        if not handed_off:
-            await _finish_abandoned_download(path, next(iter(registrations), None))
+        await _finish_download_cleanup(path, registrations, handed_off, absorbed)
