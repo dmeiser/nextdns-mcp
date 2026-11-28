@@ -1856,3 +1856,27 @@ class TestFinalCleanupAwaits:
         with pytest.raises(asyncio.CancelledError):
             await download
         assert closed, "a second cancellation skipped the abandoned handle's close"
+
+
+class TestPlainShutdownCancellation:
+    """A cancellation that reaches the stack directly is passed through, not logged as a failure."""
+
+    async def test_a_cancellation_before_cleanup_is_not_treated_as_a_close_failure(self, monkeypatch, caplog):
+        from nextdns_mcp import lifespan as lifespan_module
+
+        resources = lifespan_module.ServerResources()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def parked_close() -> None:
+            entered.set()
+            await release.wait()
+
+        monkeypatch.setattr(resources.api_client, "aclose", parked_close)
+        closing = asyncio.create_task(resources.aclose())
+        await asyncio.wait_for(entered.wait(), _WRITE_START_SECONDS)
+        closing.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        assert "Releasing server resources failed during shutdown" not in caplog.text
