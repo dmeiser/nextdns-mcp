@@ -60,6 +60,33 @@ jobs:
               });
               
               const head_sha = pr.data.head.sha;
+
+              // Workflow and composite-action changes are executable CI code. They
+              // require manual review even when their normal CI is green.
+              const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
+              for (let page = 1; ; page++) {
+                const changed_files = await github.rest.pulls.listFiles({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page
+                });
+                const ci_files = changed_files.data.filter(
+                  file => manual_review_path_prefixes.some(prefix => file.filename.startsWith(prefix))
+                );
+                if (ci_files.length > 0) {
+                  const paths = ci_files.map(file => file.filename).join(', ');
+                  console.log(`Manual review required for CI configuration: ${paths}`);
+                  return {
+                    success: false,
+                    reason: `Dependabot PR changes CI configuration and requires manual review: ${paths}`
+                  };
+                }
+                if (changed_files.data.length < 100) {
+                  break;
+                }
+              }
               
               // Get all workflow runs for this SHA
               const workflows = await github.rest.actions.listWorkflowRunsForRepo({

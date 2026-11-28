@@ -285,3 +285,24 @@ def test_the_sha256_of_a_tampered_archive_does_not_match_the_pin() -> None:
         f"the architectures must pin distinct digests, or a wrong-architecture or tampered archive would match: {hashes}"
     )
     assert all(_SHA256.match(value) for value in hashes.values()), f"checksums are not 64-digit hex SHA256: {hashes}"
+
+
+def test_ci_and_alpine_install_the_same_deno_release() -> None:
+    """CI Deno setup and the Alpine image cannot drift to different releases."""
+    alpine_text = (REPO_ROOT / "Dockerfile.alpine").read_text(encoding="utf-8")
+    alpine_match = re.search(r"\bdeno=([0-9]+\.[0-9]+\.[0-9]+)-[0-9A-Za-z]+", alpine_text)
+    assert alpine_match, "Dockerfile.alpine must pin Deno to an exact APK version"
+    alpine_version = alpine_match.group(1)
+
+    mismatches: list[str] = []
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        text = workflow.read_text(encoding="utf-8")
+        if "denoland/setup-deno@" not in text:
+            continue
+        versions = re.findall(r"deno-version:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)", text)
+        if not versions:
+            mismatches.append(f"{workflow.name}: installs Deno without an exact version")
+            continue
+        mismatches.extend(f"{workflow.name}: {version}" for version in versions if version != alpine_version)
+
+    assert mismatches == [], f"Deno release drift between CI and Alpine image: {mismatches}"

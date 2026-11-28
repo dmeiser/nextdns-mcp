@@ -37,6 +37,10 @@ env.bak/
 venv.bak/
 .temp/
 
+# Node.js
+node_modules/
+npm-debug.log*
+
 # Testing
 .pytest_cache/
 .coverage

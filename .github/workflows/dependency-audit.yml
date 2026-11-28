@@ -1,7 +1,8 @@
 name: Dependency Audit
 
 # Scans the Python dependency versions resolved in uv.lock for published
-# advisories (PyPI/OSV sources) with pip-audit. Runs on every PR and every
+# advisories (PyPI/OSV sources) with pip-audit, and the OpenAPI lint toolchain
+# resolved in package-lock.json with npm audit. Runs on every PR and every
 # main push, so a dependency bump is audited at the moment it lands.
 #
 # pip-audit reads requirements files, not uv.lock, so the exact locked pins are
@@ -53,3 +54,23 @@ jobs:
         run: |
           uvx --from 'pip-audit==2.10.1' pip-audit \
             --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
+
+  npm-audit:
+    name: npm-audit (package-lock.json)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install locked npm dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Run npm audit
+        run: npm audit --audit-level=high --no-fund

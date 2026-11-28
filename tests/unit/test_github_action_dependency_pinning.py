@@ -1,0 +1,47 @@
+"""All third-party Actions must resolve to immutable commit SHAs.
+
+A mutable branch or major tag can move to different code without a repository
+change. Pinning the exact commit makes the runner's code review target clear;
+the trailing tag is human-facing provenance, not the resolution source.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+GITHUB_CONFIG_ROOT = REPO_ROOT / ".github"
+
+_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s+(?P<ref>[^\s#]+)(?:\s+#\s*(?P<tag>[^\s#]+))?\s*$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def test_third_party_github_actions_use_pinned_commit_shas() -> None:
+    failures: list[str] = []
+
+    for path in sorted(GITHUB_CONFIG_ROOT.rglob("*.yml")):
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            match = _USES_RE.match(line)
+            if match is None:
+                continue
+
+            uses = match.group("ref")
+            if uses.startswith(("./", "docker://")):
+                continue
+
+            action_name, separator, ref = uses.partition("@")
+            if not separator or not action_name:
+                failures.append(f"{path.relative_to(REPO_ROOT)}:{line_number}: {uses!r} has no action reference")
+                continue
+
+            location = f"{path.relative_to(REPO_ROOT)}:{line_number}"
+            if not _SHA_RE.fullmatch(ref):
+                failures.append(f"{location}: {ref!r} is not a full commit SHA")
+                continue
+
+            tag = match.group("tag")
+            if tag is None:
+                failures.append(f"{location}: pinned SHA {ref} has no human-readable release comment")
+
+    assert failures == [], "Unpinned or unannotated third-party Actions:\n" + "\n".join(failures)

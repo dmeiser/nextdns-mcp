@@ -195,6 +195,7 @@ def has_scope(permissions: dict[str, str], scope: str, level: str) -> bool:
 # Every endpoint the workflow can reach, with the token scope GitHub requires.
 ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.get": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:read"),
+    "pulls.listFiles": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}/files", "pull-requests:read"),
     "actions.listWorkflowRunsForRepo": ("GET", "/repos/{owner}/{repo}/actions/runs", "actions:read"),
     "checks.listForRef": ("GET", "/repos/{owner}/{repo}/commits/{ref}/check-runs", "checks:read"),
     "pulls.createReview": ("POST", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:write"),
@@ -580,6 +581,7 @@ def run_workflow(
     *,
     check_conclusion: str = "success",
     context: dict | None = None,
+    changed_files: list[dict[str, str]] | None = None,
 ) -> WorkflowRun:
     """Execute the job the way a runner would, against a permission-enforcing API.
 
@@ -600,6 +602,7 @@ def run_workflow(
     head_sha = "deadbeefcafe"
     responses = {
         "pulls.get": {"head": {"sha": head_sha}, "title": "chore(deps): bump pyyaml to 6.0.3"},
+        "pulls.listFiles": changed_files or [{"filename": "pyproject.toml"}],
         "actions.listWorkflowRunsForRepo": {
             "workflow_runs": [
                 {
@@ -710,6 +713,21 @@ def test_auto_merge_succeeds_with_least_privilege_token(workflow: Workflow) -> N
         assert run.push_probe_status == 403, (
             f"token with contents write could push README.md to main (probe status {run.push_probe_status}): {_report(run)}"
         )
+
+
+@requires_node
+def test_ci_configuration_changes_are_not_auto_merged(workflow: Workflow) -> None:
+    """A green CI check must not auto-approve a Dependabot CI config rewrite."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        changed_files=[{"filename": ".github/actions/setup-python-uv/action.yml"}],
+    )
+    assert run.denied == [], "least-privilege token blocked the manual-review check:\n" + _report(run)
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], f"CI config was auto-approved or merged: {gh_ops}"
+    assert "CI configuration" in run.steps[-1].stdout
 
 
 @requires_node
