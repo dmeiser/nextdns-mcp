@@ -521,7 +521,7 @@ class StripExtraFieldsMiddleware(Middleware):
 
         The stripped names are returned so the caller can report them instead of
         losing them silently: silently dropping e.g. a `disguisedTrackers` field
-        from an updatePrivacySettings call leaves the model believing it acted.
+        from an updateSettings call leaves the model believing it acted.
         """
         properties = parameters.get("properties", {})
         known_params = set(properties.keys())
