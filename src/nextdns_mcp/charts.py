@@ -44,6 +44,12 @@ PLOT_MAX_POINTS = 2000
 # there is worse, not better, than in a single-chart result (issue #550).
 PLOT_CHART_MAX_POINTS = 250
 
+# JSON numbers beyond 2**53 - 1 lose integer precision when a browser parses
+# the rendered payload with JSON.parse, and very large ints can arrive as
+# Infinity there. Counts outside this exact-integer range are upstream data,
+# not plottable values (issue #763).
+_MAX_EXACT_JSON_INTEGER = 2**53 - 1
+
 # Visual cap on the categories (bars, slices, legend entries) one rendered chart
 # carries. ``limit`` bounds what an analytics endpoint may answer - up to 500 rows
 # - and every answered row used to be embedded in the rendered ``PrefabApp``, so a
@@ -92,19 +98,54 @@ def _parse_series_timestamp(value: str) -> datetime:
     return parsed
 
 
-def _extract_series_queries(series_data: list[dict[str, Any]]) -> list[list[Any]]:
-    """Read each series' query list once, in series order.
+def _bounded_int_count(value: int) -> int:
+    """Keep only integers a JSON client can read exactly."""
+    return value if abs(value) <= _MAX_EXACT_JSON_INTEGER else 0
+
+
+def _finite_query_count(value: Any) -> int | float:
+    """Return a JSON-plottable numeric query count, or 0 for anything else.
+
+    Non-numeric strings, NaN/Infinity, and integers too large to survive JSON
+    parsing are upstream data, not plottable counts. Coalescing them to 0 keeps
+    the series shape intact without handing a value the chart renderer cannot
+    draw (issue #763).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    # Python ints stay finite beyond the C-double range, but a JSON client
+    # cannot represent them exactly. math.isfinite would overflow on conversion.
+    if isinstance(value, int):
+        return _bounded_int_count(value)
+    return value if math.isfinite(value) else 0
+
+
+def _query_values(series: dict[str, Any]) -> list[Any]:
+    """Return a series' query entries as a list, tolerating a missing/null field."""
+    queries = series.get("queries")
+    return list(queries) if isinstance(queries, (list, tuple)) else []
+
+
+def _validated_series_queries(series: dict[str, Any]) -> list[int | float]:
+    """Return one series' query entries as finite numbers, in interval order."""
+    return [_finite_query_count(value) for value in _query_values(series)]
+
+
+def _extract_series_queries(series_data: list[dict[str, Any]]) -> list[list[int | float]]:
+    """Read and validate each series' query list once, in series order.
 
     A missing or null ``queries`` value becomes an empty list here, which is the
     same coalescing the per-point build used to repeat for every timestamp.
+    Every retained entry is a finite number so neither this builder nor the
+    bucketer downstream can put an unplottable value in the chart.
     """
-    return [series.get("queries") or [] for series in series_data]
+    return [_validated_series_queries(series) for series in series_data]
 
 
 def _build_chart_point(
     time_str: str,
     time_index: int,
-    query_lists: list[list[Any]],
+    query_lists: list[list[int | float]],
     series_keys: list[str],
 ) -> dict[str, Any]:
     """Validate timestamp and return a single time-aligned data point.
@@ -116,7 +157,8 @@ def _build_chart_point(
     _parse_series_timestamp(time_str)
     point: dict[str, Any] = {"time": time_str}
     for key, queries in zip(series_keys, query_lists, strict=True):
-        point[key] = queries[time_index] if time_index < len(queries) else 0
+        value = queries[time_index] if time_index < len(queries) else 0
+        point[key] = _finite_query_count(value)
     return point
 
 
@@ -135,10 +177,29 @@ def build_chart_data(
     return [_build_chart_point(t, idx, query_lists, series_keys) for idx, t in enumerate(times)]
 
 
-def _bucket_series_queries(queries: list[int] | None, n: int, bucket_size: int) -> list[int]:
-    """Sum a single series' query counts into chunks of ``bucket_size``."""
-    q = queries or []
-    return [sum(q[start : min(start + bucket_size, n)]) for start in range(0, n, bucket_size)]
+def _sum_query_bucket(values: list[int | float]) -> int | float:
+    """Sum one bucket, falling back to 0 when the aggregate is unplottable.
+
+    Valid counts are JSON-safe integers or finite floats. Adding a large int
+    to a float at the edge of the double range can raise during conversion, and
+    a sum of finite floats can reach infinity. Either makes the whole bucket
+    unplottable, so it falls back to zero (issue #763).
+    """
+    total: int | float = 0
+    for value in values:
+        try:
+            total += value
+        except OverflowError:
+            return 0
+        if isinstance(total, float) and not math.isfinite(total):
+            return 0
+    return total
+
+
+def _bucket_series_queries(queries: list[Any] | None, n: int, bucket_size: int) -> list[int | float]:
+    """Sum a single series' valid query counts into chunks of ``bucket_size``."""
+    q = [_finite_query_count(value) for value in (queries or [])]
+    return [_sum_query_bucket(q[start : min(start + bucket_size, n)]) for start in range(0, n, bucket_size)]
 
 
 def _bucket_single_series(series: dict[str, Any], n: int, bucket_size: int) -> dict[str, Any]:
@@ -200,17 +261,17 @@ def cap_chart_categories(
     return [*kept, rollup]
 
 
-def _series_query_total(series: dict[str, Any]) -> int:
-    """Total queries one series carries across its intervals; a null series counts as zero."""
-    return sum(series.get("queries") or [])
+def _series_query_total(series: dict[str, Any]) -> int | float:
+    """Total one series' validated queries; an unplottable total counts as zero."""
+    return _sum_query_bucket(_validated_series_queries(series))
 
 
 def _series_rollup(omitted: list[dict[str, Any]], width: int, rollup_label: str) -> dict[str, Any]:
     """Sum the omitted series into the one rollup series, interval by interval."""
-    totals = [0] * width
-    for series in omitted:
-        for index, count in enumerate(series.get("queries") or []):
-            totals[index] += count
+    per_series = [_validated_series_queries(series) for series in omitted]
+    totals: list[int | float] = [
+        _sum_query_bucket([values[index] for values in per_series if index < len(values)]) for index in range(width)
+    ]
     return {"name": rollup_label, "queries": totals}
 
 
@@ -232,7 +293,7 @@ def cap_chart_series(
         return series_data
     ranked = sorted(series_data, key=_series_query_total, reverse=True)
     kept, omitted = ranked[: max_series - 1], ranked[max_series - 1 :]
-    width = max((len(series.get("queries") or []) for series in series_data), default=0)
+    width = max((len(_query_values(series)) for series in series_data), default=0)
     return [*kept, _series_rollup(omitted, width, rollup_label)]
 
 

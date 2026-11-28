@@ -795,3 +795,35 @@ class TestSanitizeLabel:
         capped = utils_mod.sanitize_label("x" * 300)  # 200 x's plus the ellipsis
         out = fmt._format_top_items([(capped, 5)])
         assert f"{capped} (5)" in out
+
+    def test_sanitize_label_strips_bidi_and_separator_controls(self):
+        label = "a\u200eb\u200fc\u202ad\u202be\u202cf\u2066g\u2067h\u2068i\u2069j\u2028k\u2029l"
+        assert utils_mod.sanitize_label(label) == "abcdefghijkl"
+
+    def test_sanitize_label_strips_zero_width_and_invisible_format_controls(self):
+        label = (
+            "a\u061cb\u180ec\u200bd\u200ce\u200df\u2060g\u206ah\u206fi\ufeffj"
+            "\U000e0000k\U000e007fl\u200em\u2066n\u2028o"
+        )
+        assert utils_mod.sanitize_label(label) == "abcdefghijklmno"
+
+    def test_sanitize_label_neutralizes_prefab_template_delimiters(self):
+        assert utils_mod.sanitize_label("{{ secret }}") == "{ { secret } }"
+        assert utils_mod.sanitize_label("a}}b{{c") == "a} }b{ {c"
+        assert utils_mod.sanitize_label("{ { literal } }") == "{ { literal } }"
+
+    def test_sanitize_label_neutralizes_brace_runs_of_any_length(self):
+        assert utils_mod.sanitize_label("{{{x}}}") == "{ { {x} } }"
+        assert utils_mod.sanitize_label("{{{{a:1}}}}") == "{ { { {a:1} } } }"
+        long_run = utils_mod.sanitize_label("{{" * 20)
+        assert "{{" not in long_run and "}}" not in long_run
+
+    def test_summaries_escape_bracket_delimiters(self):
+        summary = fmt.format_items_summary("Devices", "devices", [("Office [Guest]", 5), ("Lab", 2)], 7)
+        assert summary == r"[Rendered Devices (2 devices, 7 queries): Office \[Guest\] (5), Lab (2)]"
+        overview = fmt.overview_top_summary([{"domain": "Office [Guest]", "queries": 3}], [])
+        assert overview == r"Top resolved: Office \[Guest\] (3); Top blocked: none"
+
+    def test_summaries_escape_existing_backslashes_before_brackets(self):
+        summary = fmt.format_items_summary("Devices", "devices", [(r"Office \[Guest]", 5)], 5)
+        assert summary == r"[Rendered Devices (1 devices, 5 queries): Office \\\[Guest\] (5)]"
