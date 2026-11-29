@@ -198,6 +198,36 @@ def test_pure_ref_cycle_is_reported_as_a_violation():
     assert any("recurses back to itself" in error for error in errors)
 
 
+def test_ref_with_inactive_conditional_is_not_a_cycle():
+    """A $ref resolves on its own: sibling keywords are not walked after it.
+
+    A schema can name a base type and add a conditional whose `then` points
+    back at itself. For data the `if` does not match, that branch is inert;
+    scanning it after the $ref resolved made a valid integer response INVALID.
+    The same-instance cycle guards are pinned by the allOf/pure-ref tests.
+    """
+    spec = {
+        **_spec_with_get_operation(
+            "getCount",
+            {"$ref": "#/components/schemas/MaybeCount"},
+        ),
+        "components": {
+            "schemas": {
+                "Count": {"type": "integer"},
+                "MaybeCount": {
+                    "$ref": "#/components/schemas/Count",
+                    "if": {"type": "string"},
+                    "then": {"$ref": "#/components/schemas/MaybeCount"},
+                },
+            }
+        },
+    }
+
+    status, errors = validate_tool_response("getCount", 42, spec)
+    assert status == "VALID", errors
+    assert errors == []
+
+
 def test_allof_self_cycle_is_reported_as_a_violation():
     """A component that is only an allOf of itself is the same non-consuming cycle."""
     spec = {
@@ -413,15 +443,16 @@ def test_catalog_constants_are_imported_not_restated():
     invisible until a container and the validator disagree about the catalog.
     """
     from nextdns_mcp import spec_tools
+    from nextdns_mcp.catalog import composite_tool_names
     from nextdns_mcp.config import is_generative_ui_enabled
-    from nextdns_mcp.server import _COMPOSITE_TOOLS, published_tool_names
+    from nextdns_mcp.server import published_tool_names
     from scripts import validate_schema
 
     assert validate_schema.WITHHELD_OPERATIONS is spec_tools.WITHHELD_OPERATIONS
     assert validate_schema.SPEC_PATH == spec_tools.SPEC_PATH
     published = set(published_tool_names())
     assert validate_schema.local_tool_names() == published - set(spec_tools.spec_tool_names())
-    expected_local = {tool.__name__ for tool, _ in _COMPOSITE_TOOLS}
+    expected_local = set(composite_tool_names())
     if is_generative_ui_enabled():
         from nextdns_mcp.server import generative_ui_tool_names
 

@@ -15,14 +15,13 @@ from __future__ import annotations
 import inspect
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastmcp.utilities.openapi import HTTPRoute
 
-from . import transport as _transport
 from .charts import current_time, resolve_time_point, series_budget_error
 from .errors import ErrorCode, error_payload
-from .transport import MAX_SERIES_RESPONSE_BYTES
+from .transport import MAX_SERIES_RESPONSE_BYTES, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE
 
 # The endpoint's adaptive series-interval default, priced for calls that state
 # no interval. Probed live 2026-11: windows over 7 days answer at 86400s with
@@ -44,7 +43,7 @@ def _interval_seconds(value: Any) -> int | None:
     return seconds if seconds > 0 else None
 
 
-def _series_budget_for_generated_call(route: HTTPRoute, query: dict[str, Any]) -> dict[str, Any] | None:
+def series_budget_for_generated_call(route: HTTPRoute, query: dict[str, Any]) -> dict[str, Any] | None:
     """Refuse a generated ``;series`` call whose range, interval or row count outpoint the budget.
 
     Two ceilings are enforced before the request is constructed, on every
@@ -103,35 +102,53 @@ def _default_interval_estimate(from_time: Any, to_time_raw: Any) -> int | None:
     )
 
 
-def _capped_transport_kwargs(route: HTTPRoute, request: Callable[..., Any]) -> dict[str, Any]:
+class TransportCapabilities(NamedTuple):
+    """What one transport callable can be trusted with a response byte ceiling.
+
+    ``accepts_cap`` is the call shape: whether the transport can be handed
+    ``max_response_bytes`` at all. ``enforces_cap`` is who measured the body:
+    only a transport that declares the capability (see
+    ``transport.RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE``) streams under the ceiling,
+    so a callable that names the keyword and ignores it keeps the serialized
+    backstop in :func:`_series_response_ceiling_error`.
+
+    Both answers belong to the callable and cannot change while it lives, so a
+    tool reads them once instead of on every dispatch.
+    """
+
+    accepts_cap: bool
+    enforces_cap: bool
+
+
+def transport_capabilities(request: Callable[..., Any]) -> TransportCapabilities:
+    """Read both capabilities out of one transport callable."""
+    return TransportCapabilities(_transport_accepts_cap(request), _transport_enforces_cap(request))
+
+
+def _transport_enforces_cap(request: Callable[..., Any]) -> bool:
+    """Whether the transport declares that it holds the response under the ceiling itself."""
+    return bool(getattr(request, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, False))
+
+
+def capped_transport_kwargs(route: HTTPRoute, capabilities: TransportCapabilities) -> dict[str, Any]:
     """The transport kwargs a call needs: the cap only for routes that want it and transports that take it."""
-    if ";series" in route.path and _transport_accepts_cap(request):
+    if ";series" in route.path and capabilities.accepts_cap:
         return {"max_response_bytes": MAX_SERIES_RESPONSE_BYTES}
     return {}
 
 
-# A capability answer belongs to one transport object, so the memo is keyed on
-# identity rather than equality: a transport whose class defines __eq__ would
-# otherwise let one transport answer for another. The callable is kept beside
-# its answer so the key's id cannot be recycled while the entry lives.
-_CAP_SUPPORT_BY_REQUEST: dict[int, tuple[Callable[..., Any], bool]] = {}
-
-
-def _ceiling_measured_on_the_wire(request: Callable[..., Any], transport_kwargs: dict[str, Any]) -> bool:
+def ceiling_measured_on_the_wire(capabilities: TransportCapabilities, transport_kwargs: dict[str, Any]) -> bool:
     """Whether the transport that answered already held the body under the ceiling.
 
-    Only the transport this package ships enforces the cap: it streams under
-    ``max_response_bytes`` and refuses the overshoot (see
-    ``transport._request_capped``), so the byte count of anything it hands back
-    is a fact established on the wire, and re-serializing that payload to price
-    it again measures a bound the wire already proved. A signature is not that
-    evidence - :func:`_transport_accepts_cap` decides only how the call is
-    *shaped*, and an injected callable can name ``max_response_bytes`` and
-    ignore it - so the serialized backstop in
-    :func:`_series_response_ceiling_error` stays in charge of every other
-    transport, and of this one when a test replaces it by attribute.
+    Two facts have to hold: the call was actually given the cap, and the
+    transport answers for enforcing it. A signature is not the second fact -
+    :func:`_transport_accepts_cap` decides only how the call is *shaped*, and an
+    injected callable can name ``max_response_bytes`` and ignore it - so the
+    serialized backstop in :func:`_series_response_ceiling_error` stays in
+    charge of every transport that does not declare the capability, including
+    this package's own when a test replaces it by attribute.
     """
-    return bool(transport_kwargs) and request is _transport._api_request_payload
+    return bool(transport_kwargs) and capabilities.enforces_cap
 
 
 def _transport_accepts_cap(request: Callable[..., Any]) -> bool:
@@ -143,21 +160,16 @@ def _transport_accepts_cap(request: Callable[..., Any]) -> bool:
     such a callable would raise ``TypeError`` before its first line runs, so
     the capability is probed from the signature instead: a legacy transport
     keeps the old call shape, and its oversized ``;series`` answers are still
-    refused by the serialized backstop in :func:`_series_refusal`. A callable
+    refused by the serialized backstop in :func:`series_refusal`. A callable
     whose signature cannot be introspected is treated as legacy for the same
     reason - the unpriced path still enforces the ceiling, the priced one
     must not guess.
 
-    The transport is fixed per route and a callable's signature cannot change
-    while the callable lives, so the answer is memoized per callable: reading
-    the signature again on every dispatch can only return what was just read.
+    This is a pure read of one callable, not a memo: the answer is taken once
+    per tool, where the transport is fixed, instead of being cached for the
+    whole process against a key that keeps every transport callable alive.
     """
-    cached = _CAP_SUPPORT_BY_REQUEST.get(id(request))
-    if cached is not None and cached[0] is request:
-        return cached[1]
-    accepted = _probe_transport_cap(request)
-    _CAP_SUPPORT_BY_REQUEST[id(request)] = (request, accepted)
-    return accepted
+    return _probe_transport_cap(request)
 
 
 def _probe_transport_cap(request: Callable[..., Any]) -> bool:
@@ -172,9 +184,7 @@ def _probe_transport_cap(request: Callable[..., Any]) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
 
 
-def _series_refusal(
-    route: HTTPRoute, payload: Any, ceiling_measured_on_the_wire: bool = False
-) -> dict[str, Any] | None:
+def series_refusal(route: HTTPRoute, payload: Any, ceiling_measured_on_the_wire: bool = False) -> dict[str, Any] | None:
     """The typed ceiling refusal for a ``;series`` result, from either layer.
 
     The transport enforces the cap while streaming and answers with the typed
@@ -183,7 +193,7 @@ def _series_refusal(
     wire). The serialized check is the backstop for a transport that was never
     asked to cap the body, and ``ceiling_measured_on_the_wire`` says whether
     this call's transport was (see
-    :func:`_ceiling_measured_on_the_wire`): a payload the shipped transport
+    :func:`ceiling_measured_on_the_wire`): a payload the shipped transport
     streamed in under the cap needs no second measurement, because the second
     measurement re-serializes the whole answer to price a bound the wire
     already enforced. The ceiling is a ``;series`` policy only: aggregate
@@ -230,7 +240,7 @@ def _series_response_ceiling_error(route: HTTPRoute, payload: Any) -> dict[str, 
     cap the body (a legacy injected double, a future custom transport): a
     payload whose JSON is over the ceiling is refused as a typed error rather
     than dumped into the caller's context. Only reached for ``;series``
-    routes, and only when :func:`_ceiling_measured_on_the_wire` says the
+    routes, and only when :func:`ceiling_measured_on_the_wire` says the
     answering transport did no measuring of its own.
 
     What it prices is the re-serialized payload, not the bytes that arrived:

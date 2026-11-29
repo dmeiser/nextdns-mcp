@@ -17,14 +17,15 @@ import httpx
 from .config import (
     ConfigurationError,
     ProfileAccessControl,
+    ServerConfig,
     get_api_base,
     get_api_key,
     get_http_timeout,
     load_profile_access_control,
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
-from .errors import ErrorCode, StateOwnershipError
-from .state import request_resources
+from .errors import ErrorCode, StateOwnershipError, error_payload
+from .state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ def _allowed_destination_hosts(configured_base: str = "") -> frozenset[str]:
     return result
 
 
-def _redacted(url: str) -> str:
+def redacted(url: str) -> str:
     """Return the URL with any query string removed (issue #139).
 
     Query strings can carry sensitive data (DNS search terms, device IDs, cursor
@@ -123,12 +124,12 @@ def _redacted(url: str) -> str:
     return escape_control_chars(str(url).split("?", 1)[0])
 
 
-def _log_safe_error(error: Exception) -> str:
+def log_safe_error(error: Exception) -> str:
     """Return exception text that is safe to log at INFO or above (issue #139).
 
     httpx builds ``HTTPStatusError`` messages from the fully merged request
     URL, so only the status is logged for those. Every other message keeps its
-    wording but goes through :func:`_redacted`, because an exception raised by
+    wording but goes through :func:`redacted`, because an exception raised by
     the ACL layer names the URL the caller asked for verbatim. The exception
     itself is never rewritten: the caller still receives the full text.
     The status branch escapes the reason phrase as well: it comes from the
@@ -136,7 +137,14 @@ def _log_safe_error(error: Exception) -> str:
     """
     if isinstance(error, httpx.HTTPStatusError):
         return escape_control_chars(f"{error.response.status_code} {error.response.reason_phrase}")
-    return _redacted(str(error))
+    return redacted(str(error))
+
+
+# Pre-rename private names, kept bound for the callers this rename does not
+# move (tools/doh.py, tools/logs/tool.py); transport takes the public names
+# (issue #783).
+_redacted = redacted
+_log_safe_error = log_safe_error
 
 
 # Match the first path segment case-insensitively; anything under a
@@ -233,13 +241,25 @@ class AccessDeniedError(Exception):
     synthetic 403 ``httpx.Response`` the ACL used to return, which had no
     transport or stream and made an ACL denial indistinguishable from a real
     upstream 403.
+
+    ``payload`` is set only for a refusal whose caller-facing shape predates the
+    typed 403 denial (the collection-create refusal): the transport passes it
+    through, so the ACL layer owns both the decision and its exact contract.
     """
 
-    def __init__(self, message: str, *, code: str = ErrorCode.ACCESS_DENIED, profile_id: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = ErrorCode.ACCESS_DENIED,
+        profile_id: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.profile_id = profile_id
         self.message = message
+        self.payload = payload
 
 
 def _is_unclassifiable_profiles_path(path: str) -> bool:
@@ -320,44 +340,25 @@ def _check_destination(base_url: Any, method: str, url: Any, configured_base: st
     raise AccessDeniedError(error_msg, code=ErrorCode.ACCESS_DENIED)
 
 
-class AccessControlledClient:
-    """HTTP client that enforces profile access control (issue #639).
+class _WrappedHttpxClient:
+    """Shared surface of the wrappers that compose a private ``httpx.AsyncClient`` (issue #804).
 
-    Composition wrapper around a private ``httpx.AsyncClient`` — the ACL
-    client used to subclass the concrete httpx class, which leaked the
-    base's whole public transport surface (``send``, ``build_request``, ...)
-    past the ACL door. Here the wrapped client is private, and the only ways
-    to move a request through this class are :meth:`request` and
-    :meth:`stream` plus the method conveniences built on ``request()``;
-    every one of them runs the single :meth:`_authorize` decision, so the
-    ACL is the one doorway rather than an inheritance-narrowed one.
+    Both wrappers - :class:`AccessControlledClient` and :class:`RawProbeTransport` -
+    hold the real client privately and forward the same read-only views of it;
+    keeping the forwarding here is what stops the two copies from drifting.
+    Each wrapper keeps its own exposed extras and its own request checks.
     """
 
-    def __init__(
-        self,
-        *,
-        base_url: str | httpx.URL | None = None,
-        headers: dict[str, str] | None = None,
-        timeout: Any = None,
-        transport: Any = None,
-        follow_redirects: bool = False,
-        configured_base: str | None = None,
-    ) -> None:
-        kwargs: dict[str, Any] = {"headers": headers, "follow_redirects": follow_redirects}
-        if base_url is not None:
-            kwargs["base_url"] = base_url
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        if transport is not None:
-            kwargs["transport"] = transport
-        self._client = httpx.AsyncClient(**kwargs)
-        # The destination allowance is the API base this client was created on,
-        # so changing NEXTDNS_API_BASE later cannot move the guard off the host
-        # this client is still sending to. Pass configured_base alongside
-        # base_url whenever both come from one configuration read: resolving the
-        # environment a second time here could name a different base from the one
-        # the client is actually aimed at, which is the drift this field exists to
-        # prevent. Unset (a hand-built client) falls back to one read here.
+    def __init__(self, client: httpx.AsyncClient, configured_base: str | None = None) -> None:
+        self._client = client
+        # The destination allowance is the API base this client was created
+        # on, so changing NEXTDNS_API_BASE later cannot move the guard off the
+        # host this client is still sending to. Pass configured_base alongside
+        # base_url whenever both come from one configuration read: resolving
+        # the environment a second time here could name a different base from
+        # the one the client is actually aimed at, which is the drift this
+        # field exists to prevent. Unset (a hand-built client) falls back to
+        # one read here.
         self._configured_base = _configured_destination_base() if configured_base is None else configured_base
 
     async def __aenter__(self) -> Self:
@@ -387,6 +388,46 @@ class AccessControlledClient:
         return self._client.headers
 
     @property
+    def is_closed(self) -> bool:
+        """Whether the wrapped client has been closed."""
+        return self._client.is_closed
+
+
+class AccessControlledClient(_WrappedHttpxClient):
+    """HTTP client that enforces profile access control (issue #639).
+
+    Composition wrapper around a private ``httpx.AsyncClient`` — the ACL
+    client used to subclass the concrete httpx class, which leaked the
+    base's whole public transport surface (``send``, ``build_request``, ...)
+    past the ACL door. Here the wrapped client is private, and the only ways
+    to move a request through this class are :meth:`request` and
+    :meth:`stream` plus the method conveniences built on ``request()``;
+    every one of them runs the single :meth:`_authorize` decision, so the
+    ACL is the one doorway rather than an inheritance-narrowed one.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str | httpx.URL | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: Any = None,
+        transport: Any = None,
+        follow_redirects: bool = False,
+        configured_base: str | None = None,
+    ) -> None:
+        kwargs: dict[str, Any] = {"headers": headers, "follow_redirects": follow_redirects}
+        if base_url is not None:
+            kwargs["base_url"] = base_url
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if transport is not None:
+            kwargs["transport"] = transport
+        # The destination allowance (``configured_base``) is settled by the
+        # shared wrapper base; see ``_WrappedHttpxClient``.
+        super().__init__(httpx.AsyncClient(**kwargs), configured_base)
+
+    @property
     def timeout(self) -> httpx.Timeout:
         """The configured request timeout."""
         return self._client.timeout
@@ -395,11 +436,6 @@ class AccessControlledClient:
     def follow_redirects(self) -> bool:
         """Whether the wrapped client follows redirects (always False here)."""
         return self._client.follow_redirects
-
-    @property
-    def is_closed(self) -> bool:
-        """Whether the wrapped client has been closed."""
-        return self._client.is_closed
 
     def _check_write_access(self, profile_id: str, access: ProfileAccessControl) -> None:
         """Check write access against the request snapshot; raise AccessDeniedError if denied."""
@@ -431,6 +467,12 @@ class AccessControlledClient:
         Collection endpoints such as POST /profiles create resources that belong to a
         profile, so they must respect read-only mode and the writable-profile set even
         though the URL carries no profile_id.
+
+        The writable set is checked against the protected denylist here rather than at
+        the tool door: a write the ACL layer would refuse must stay refused on the one
+        path every request takes. Its refusal keeps the ``invalid_argument`` /
+        "no writable profile available" payload callers already branch on; only the
+        owner of the decision moved, not the contract.
         """
         if access.read_only:
             error_msg = "Write operation denied: server is in read-only mode"
@@ -441,6 +483,15 @@ class AccessControlledClient:
             error_msg = "Write access denied: no profiles are writable"
             logger.warning(error_msg)
             raise AccessDeniedError(error_msg, code=ErrorCode.WRITE_ACCESS_DENIED)
+
+        if access.writable and access.writable.issubset(access.protected):
+            error_msg = "no writable profile available"
+            logger.warning(error_msg)
+            raise AccessDeniedError(
+                error_msg,
+                code=ErrorCode.INVALID_ARGUMENT,
+                payload=error_payload(ErrorCode.INVALID_ARGUMENT, error_msg),
+            )
 
     def _check_collection_read_access(self, access: ProfileAccessControl) -> None:
         """Enforce global read denials for collection endpoints (no profile_id in URL).
@@ -518,7 +569,7 @@ class AccessControlledClient:
         """
         # Query strings can carry sensitive data (search terms, device IDs, cursor
         # tokens). Log only the path at INFO; log the full URL at DEBUG. (issue #139)
-        logged_path = _redacted(url)
+        logged_path = redacted(url)
         logger.info(f"HTTP Request: {method} {logged_path}")
         logger.debug(f"HTTP Request: {method} {url}")
 
@@ -570,7 +621,7 @@ class AccessControlledClient:
         """
         # Query strings can carry sensitive data (search terms, device IDs, cursor
         # tokens). Log only the path. (issue #249)
-        logged_path = _redacted(url)
+        logged_path = redacted(url)
         logger.info(f"HTTP Stream: {method} {logged_path}")
 
         # _authorize() applies the destination allow-list and the profile ACL
@@ -583,7 +634,14 @@ class AccessControlledClient:
             yield response
 
 
-def _authenticated_client_kwargs() -> dict[str, Any]:
+def _auth_settings(config: ServerConfig | None) -> tuple[str | None, str, float]:
+    """Read the key/base/timeout once from a server snapshot or the process."""
+    if config is None:
+        return get_api_key(), get_api_base(), get_http_timeout()
+    return config.api_key, config.api_base, config.http_timeout
+
+
+def _authenticated_client_kwargs(config: ServerConfig | None = None) -> dict[str, Any]:
     """Validate the configuration and return the shared client constructor kwargs.
 
     Both the ACL client and the raw probe client are built from these kwargs,
@@ -594,15 +652,16 @@ def _authenticated_client_kwargs() -> dict[str, Any]:
     resolving it separately for the destination allowance would be a second
     read of the same setting: a configuration change landing between the two
     would leave the client aimed at one host and its guard allowing another.
+    When a server passes its creation-time snapshot, all three values come
+    from it instead of from the process environment.
     """
-    key = get_api_key()
+    key, base_url, timeout = _auth_settings(config)
     if not key or not key.strip():
         raise ConfigurationError(
             "NEXTDNS_API_KEY is required. Set the NEXTDNS_API_KEY environment "
             "variable or NEXTDNS_API_KEY_FILE pointing to a Docker secret."
         )
 
-    base_url = get_api_base()
     return {
         "base_url": base_url,
         "configured_base": base_url,
@@ -611,13 +670,17 @@ def _authenticated_client_kwargs() -> dict[str, Any]:
             "Accept": "application/json",
             "Content-Type": "application/json",
         },
-        "timeout": get_http_timeout(),
+        "timeout": timeout,
         "follow_redirects": False,
     }
 
 
-def create_nextdns_client() -> AccessControlledClient:
+def create_nextdns_client(config: ServerConfig | None = None) -> AccessControlledClient:
     """Create an authenticated HTTP client for NextDNS API with access control.
+
+    Args:
+        config: A server's creation-time configuration snapshot. Standalone
+            callers without one keep reading the process environment here.
 
     Returns:
         AccessControlledClient: Configured async HTTP client with authentication
@@ -627,10 +690,10 @@ def create_nextdns_client() -> AccessControlledClient:
         ConfigurationError: If the API key is absent or empty, or
             NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
     """
-    return AccessControlledClient(**_authenticated_client_kwargs())
+    return AccessControlledClient(**_authenticated_client_kwargs(config))
 
 
-class RawProbeTransport:
+class RawProbeTransport(_WrappedHttpxClient):
     """ACL-free transport for server-level probes (the /health readiness check).
 
     Composition wrapper around a private ``httpx.AsyncClient``, kept separate
@@ -648,42 +711,7 @@ class RawProbeTransport:
 
     def __init__(self, **kwargs: Any) -> None:
         configured_base = kwargs.pop("configured_base", None)
-        self._client = httpx.AsyncClient(**kwargs)
-        # Same rule as AccessControlledClient: the allowance is the base this
-        # probe was created on, taken from the one configuration read that also
-        # set base_url when the factory built it.
-        self._configured_base = _configured_destination_base() if configured_base is None else configured_base
-
-    async def __aenter__(self) -> Self:
-        await self._client.__aenter__()
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        await self._client.__aexit__(exc_type, exc_value, traceback)
-
-    async def aclose(self) -> None:
-        """Close the wrapped httpx client."""
-        await self._client.aclose()
-
-    @property
-    def base_url(self) -> httpx.URL:
-        """The base URL the wrapped client resolves relative requests against."""
-        return self._client.base_url
-
-    @property
-    def headers(self) -> httpx.Headers:
-        """The client-level default headers, including the X-Api-Key credential."""
-        return self._client.headers
-
-    @property
-    def is_closed(self) -> bool:
-        """Whether the wrapped client has been closed."""
-        return self._client.is_closed
+        super().__init__(httpx.AsyncClient(**kwargs), configured_base)
 
     async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         """Send a request with NO profile ACL check; the destination allow-list still applies.
@@ -727,24 +755,30 @@ class ApiClientOwner:
     another owner's connections.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, config: ServerConfig | None = None) -> None:
+        self.config = config
         self._client: AccessControlledClient | None = None
 
     def get(self) -> AccessControlledClient:
         """Return this owner's client, creating it on first use.
 
         The client is built lazily so that importing this module has no side
-        effects and configuration changes (e.g. in tests) are picked up.
+        effects. A server-owned client is built from that server's config
+        snapshot; a standalone owner keeps reading the environment at creation.
         """
         if self._client is None:
-            self._client = create_nextdns_client()
+            # Standalone owners keep the no-argument creation path so tests and
+            # scripts that substitute a zero-argument factory keep working.
+            self._client = create_nextdns_client() if self.config is None else create_nextdns_client(self.config)
         return self._client
 
     async def aclose(self) -> None:
         """Close this owner's client if one exists and reset it.
 
-        The next :meth:`get` constructs a fresh client, picking up any updated
-        configuration (such as ``NEXTDNS_HTTP_TIMEOUT``).
+        The next :meth:`get` constructs a fresh client. A server-owned owner
+        rebuilds from its unchanged creation-time snapshot (including the key
+        file path it names, which is re-read at rebuild); a standalone owner
+        picks up any updated process configuration.
         """
         if self._client is not None:
             client = self._client
@@ -774,85 +808,62 @@ def current_api_client_owner() -> ApiClientOwner:
         StateOwnershipError: When no owner is active. Code reached outside a
             server lifespan must publish one with :func:`api_client_owned`.
     """
-    owner = api_client_owner.get()
-    if owner is None:
-        resources = request_resources()
-        if resources is not None:
-            owner = resources.api_client
-    if owner is None:
-        raise StateOwnershipError(
+    owner = resolve_owner(
+        api_client_owner,
+        lambda resources: resources.api_client,
+        lambda: StateOwnershipError(
             "No API client owner is active in this context. Server code runs inside a server "
             "lifespan, which publishes one; standalone callers must wrap the work in "
             "`with client_module.api_client_owned(client_module.ApiClientOwner()):`."
-        )
+        ),
+    )
     return owner
 
 
 @contextmanager
 def api_client_owned(owner: ApiClientOwner) -> Iterator[ApiClientOwner]:
     """Publish ``owner`` as the current context's API client owner for the block."""
-    token = api_client_owner.set(owner)
-    try:
-        yield owner
-    finally:
-        api_client_owner.reset(token)
+    with publish_owner(api_client_owner, owner) as published:
+        yield published
 
 
-_raw_probe_client: RawProbeTransport | None = None
+class ProbeClientOwner:
+    """Owns one ACL-free probe transport for one explicit lifetime.
 
-
-def get_raw_probe_client() -> RawProbeTransport:
-    """Return the shared ACL-free probe transport, creating it on first use.
-
-    The /health readiness check uses this instead of :func:`get_api_client` so
-    the class that enforces the profile ACL exposes no bypass at all, while the
-    probe still observes the true upstream state.
+    Explicit owner for the transport state that used to live in the
+    module-global ``_raw_probe_client`` singleton (mirrors
+    :class:`ApiClientOwner`): a server lifespan owns one owner per server on
+    its ``ServerResources`` and hands it to the ``/health`` route it
+    registers, so two servers embedded in one process never share a probe
+    transport and one server's shutdown cannot close a live sibling's. The
+    transport is created lazily on first use and reused until
+    :meth:`aclose`.
     """
-    global _raw_probe_client
-    if _raw_probe_client is None:
-        _raw_probe_client = create_raw_probe_client()
-    return _raw_probe_client
 
+    def __init__(self) -> None:
+        self._client: RawProbeTransport | None = None
 
-async def close_raw_probe_client() -> None:
-    """Close the shared probe transport if one exists and reset the singleton."""
-    global _raw_probe_client
-    if _raw_probe_client is not None:
-        transport = _raw_probe_client
-        _raw_probe_client = None
-        await transport.aclose()
+    def get(self) -> RawProbeTransport:
+        """Return this owner's ACL-free probe transport, creating it on first use.
 
+        The /health readiness check uses this instead of the API client owner
+        so the class that enforces the profile ACL exposes no bypass at all,
+        while the probe still observes the true upstream state.
+        """
+        if self._client is None:
+            self._client = create_raw_probe_client()
+        return self._client
 
-# Test-support seam for the one process-global state left after issue #642 moved
-# the API client, DoH client, readiness cache and server instance onto explicit
-# owners (issue #660). Tests read and reset this global to exercise lazy creation
-# and shutdown; doing it through these two functions instead of naming
-# ``_raw_probe_client`` keeps the suite off the private attribute name, so the
-# name can change without editing tests. Production code never calls them: it
-# goes through get_raw_probe_client / close_raw_probe_client above.
-def _get_raw_probe_client_singleton_for_tests() -> RawProbeTransport | None:
-    """Return the shared probe transport without creating one (test support only).
+    async def aclose(self) -> None:
+        """Close this owner's probe transport if one exists and reset it.
 
-    Unlike :func:`get_raw_probe_client` this reads the slot as it is: no
-    transport is built and no configuration is read, so a test can capture the
-    value it is about to replace, or assert a shutdown cleared it, without the
-    read itself creating the thing it is checking for.
-    """
-    return _raw_probe_client
-
-
-def _set_raw_probe_client_singleton_for_tests(transport: RawProbeTransport | None) -> None:
-    """Install ``transport`` in the shared probe slot, or clear it (test support only).
-
-    Passing ``None`` is how a test asks for lazy creation; passing a double is how
-    it injects one. What the setter replaces is discarded, not closed: a double
-    owns no real connection, and a test that wants the real transport closed calls
-    :func:`close_raw_probe_client`. A plain call has no teardown the way
-    ``monkeypatch.setattr`` does, so conftest's ``restore_lazy_singletons`` fixture
-    writes back the value each test started with.
-    """
-    global _raw_probe_client
-    _raw_probe_client = transport
+        The next :meth:`get` constructs a fresh transport, picking up any
+        updated configuration (such as ``NEXTDNS_HTTP_TIMEOUT``).
+        """
+        if self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
 
 
 def get_api_client() -> AccessControlledClient:

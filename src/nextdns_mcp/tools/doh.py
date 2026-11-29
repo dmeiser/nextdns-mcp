@@ -19,7 +19,8 @@ transport helper rather than depending on the ACL's ``AccessDeniedError``.
 Three names, one operation, in the order a call passes through them. One of
 the three is the published tool, the other two are internal: the server
 registers a composite tool under the wrapper function's own ``__name__``
-(``server._COMPOSITE_TOOLS``), so ``dohLookup`` is what callers see and it
+(``server._composite_tools()``, with the names published by
+``catalog.composite_tool_names()``), so ``dohLookup`` is what callers see and it
 keeps the camelCase of the generated operation tools, while the wrapper itself
 exists to hold the MCP-facing signature and docstring apart from the request
 logic (AGENT.md). ``_dohLookup_impl`` is the private half that wrapper
@@ -45,16 +46,22 @@ from ..client import _log_safe_error
 from ..coercion import OptionalProfileId
 from ..config import (
     ProfileAccessControl,
+    ServerConfig,
     get_http_timeout,
     load_profile_access_control,
 )
 from ..constants import DNS_STATUS_CODES, VALID_DNS_RECORD_TYPES, escape_control_chars
 from ..errors import ErrorCode, StateOwnershipError, error_payload, http_error_payload
-from ..state import request_resources
+from ..state import publish_owner, resolve_owner
 from ..transport import access_denied_payload
 from ..utils import resolve_default_profile
 
 logger = logging.getLogger(__name__)
+
+
+def _doh_timeout(config: ServerConfig | None) -> float:
+    """Use the server snapshot timeout when one exists, otherwise the process environment."""
+    return config.http_timeout if config is not None else get_http_timeout()
 
 
 # The DoH client persists for keep-alive connection reuse, owned explicitly
@@ -72,20 +79,29 @@ class DohClientOwner:
     owns it from then on, including closing it.
     """
 
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        config: ServerConfig | None = None,
+    ) -> None:
+        self.config = config
         self._client = client
 
     def get(self) -> httpx.AsyncClient:
-        """Return this owner's DoH client, creating it on first use."""
+        """Return this owner's DoH client, creating it on first use.
+
+        A server-owned owner uses its creation-time config snapshot; a
+        standalone owner keeps reading the process environment.
+        """
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=get_http_timeout())
+            self._client = httpx.AsyncClient(timeout=_doh_timeout(self.config))
         return self._client
 
     async def aclose(self) -> None:
         """Close this owner's DoH client if one exists and reset it.
 
-        The next :meth:`get` constructs a fresh client, picking up any updated
-        configuration (such as ``NEXTDNS_HTTP_TIMEOUT``).
+        The next :meth:`get` constructs a fresh client from this owner's
+        snapshot, or from the process environment for a standalone owner.
         """
         if self._client is not None:
             client = self._client
@@ -112,28 +128,23 @@ def current_doh_client_owner() -> DohClientOwner:
         StateOwnershipError: When no owner is active. Code reached outside a
             server lifespan must publish one with :func:`doh_client_owned`.
     """
-    owner = doh_client_owner.get()
-    if owner is None:
-        resources = request_resources()
-        if resources is not None:
-            owner = resources.doh_client
-    if owner is None:
-        raise StateOwnershipError(
+    owner = resolve_owner(
+        doh_client_owner,
+        lambda resources: resources.doh_client,
+        lambda: StateOwnershipError(
             "No DoH client owner is active in this context. Server code runs inside a server "
             "lifespan, which publishes one; standalone callers must wrap the work in "
             "`with doh_module.doh_client_owned(doh_module.DohClientOwner()):`."
-        )
+        ),
+    )
     return owner
 
 
 @contextmanager
 def doh_client_owned(owner: DohClientOwner) -> Iterator[DohClientOwner]:
     """Publish ``owner`` as the current context's DoH client owner for the block."""
-    token = doh_client_owner.set(owner)
-    try:
-        yield owner
-    finally:
-        doh_client_owner.reset(token)
+    with publish_owner(doh_client_owner, owner) as published:
+        yield published
 
 
 async def close_doh_client() -> None:

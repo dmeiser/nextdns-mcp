@@ -13,8 +13,10 @@ SPDX-License-Identifier: MIT
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+import math
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
+from functools import cache
 from typing import Any
 
 import prefab_ui.generative as prefab_generative
@@ -23,19 +25,22 @@ from fastmcp.resources.base import Resource
 from fastmcp.resources.types import TextResource
 from fastmcp.server.providers.base import Provider
 from fastmcp.tools import Tool
-from fastmcp.tools.base import ToolAnnotations
+from fastmcp.tools.base import ToolAnnotations, ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
 
-from .chart_placement import _validate_chart_placement
+from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
+from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
     EXECUTION_TIMEOUT,
     MAX_RESULT_BYTES,
     SANDBOX_START_TIMEOUT,
     DenoPyodideSandbox,
     WirePayload,
+    _ResultTooLarge,
 )
+from .typed_error_tool import TypedArgumentTool
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +92,34 @@ class DataTable(_BaseDataTable):
 
 MAX_CODE_BYTES = 32 * 1024
 MAX_DATA_BYTES = 128 * 1024
+MAX_JSON_DEPTH = 100
+# How many renders may hold a live sandbox worker at once. Every render owns
+# its own worker, so this bounds concurrent Deno subprocesses: a render paused
+# in its multi-second reap holds only its own permit, never the renders behind
+# it (issue #793).
+MAX_CONCURRENT_SANDBOXES = 2
 
+# The chart lists below come from the same constant the tab-placement validator
+# reads, so guidance and validation name one set of components (WORK-369 / DRY-4).
+_CHART_NAMES = ", ".join(CHART_COMPONENT_NAMES)
+_CHART_PLACEMENT_NOTE = f"\n\nNote: Place charts ({_CHART_NAMES}) outside Tabs so their container width is measurable."
+
+# Server-owned docs: upstream's execute() docstring names a ``components`` tool and
+# a caller-supplied ``sandbox`` that this published tool does not take. Callers see
+# this text, so it describes the two parameters the server actually exposes.
 GENERATE_DOC = (
     "Execute Prefab Python code in a sandbox and render the result.\n\n"
-    "CRITICAL CHART SIZING RULE: NEVER place charts (AreaChart, LineChart, BarChart, PieChart) "
+    "Arguments:\n"
+    "- `code`: Python code that builds a Prefab component tree. It runs in a Pyodide "
+    "WASM sandbox; import everything you use, and use `PrefabApp` as the outermost "
+    "container. The tool returns once the whole tree is built and validated: the "
+    "renderer displays the completed result, it does not stream partial output.\n"
+    "- `data`: optional dict, or a JSON object string, of values injected as global "
+    "variables in the sandbox namespace. `data` is not client-side state; see the "
+    "`PrefabApp(state=...)` note below.\n\n"
+    "Use the `search_prefab_components` tool to look up available components, their "
+    "import paths, argument names, and examples before writing code.\n\n"
+    f"CRITICAL CHART SIZING RULE: NEVER place charts ({_CHART_NAMES}) "
     "inside Tabs or Tab components. Tab panels initialize with 0px width, which causes Recharts "
     "to render completely blank/invisible. Always place charts in Column, Row, Grid, or Card "
     "containers outside of Tabs.\n\n"
@@ -103,15 +132,39 @@ GENERATE_DOC = (
     "GENERATED UIs ARE DISPLAY-ONLY: Embed components, external stylesheets, inline CSS, "
     "MCP bridge actions (CallTool, SendMessage, UpdateContext, Fetch), non-https:// links, "
     "and state keys starting with '$' are rejected server-side.\n\n"
+    "Charts live in `prefab_ui.components.charts`. Import and build them with their own "
+    "`data` and `series` arguments, e.g. `BarChart(data=[...], "
+    'series=[ChartSeries(data_key="rev", label="Revenue")], x_axis="month")`.\n\n'
+    "INTERACTIVE UIs: client-side state is set by `PrefabApp(state=...)`, not by "
+    "`data`, which only seeds Python globals in the sandbox. A value that comes from "
+    "`data` still has to be handed to `state`: "
+    '`with PrefabApp(state={"threshold": threshold}) as app:`. Then `.rx` on a '
+    'stateful component binds it: `Text(f"{slider.rx}")` renders a client-side '
+    "`{{ threshold }}` expression.\n\n"
+    "Layout: prefer `Grid(columns=N, gap=4)` for equal-width panels; `Row` and `Column` "
+    "accept `gap`, `align`, and `justify` props; Card sub-components (CardHeader, "
+    "CardContent, CardFooter) carry their own padding.\n\n"
 )
 
 
+def _reject_json_constant(name: str) -> float:
+    """Reject the ``NaN``/``Infinity`` spellings the default decoder accepts but ``JSON.parse`` does not."""
+    raise ValueError(f"Invalid JSON in data parameter: {name} is not a valid JSON number")
+
+
 def _decode_ui_json(data: str) -> Any:
-    """Decode a JSON string, raising a clear validation error on failure."""
+    """Decode a JSON string, raising a clear validation error on failure.
+
+    ``parse_constant`` closes the non-finite hole in the default decoder, and the
+    recursion catch reports a decoder stack blowout — the C scanner recurses once
+    per nesting level — as the same validation error the value walk reports.
+    """
     try:
-        return json.loads(data)
+        return json.loads(data, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in data parameter: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError(f"data exceeds maximum nesting depth of {MAX_JSON_DEPTH}") from exc
 
 
 def _require_ui_object(value: Any, source: str) -> dict[str, Any]:
@@ -133,19 +186,112 @@ def _parse_ui_string(data: str) -> dict[str, Any] | None:
     return _require_ui_object(value, "data parameter")
 
 
+def _json_children(node: Any) -> Iterable[Any]:
+    """The values a JSON container holds; an empty tuple for a scalar.
+
+    Tuples count as containers because ``json.dumps`` encodes them as arrays: a
+    tuple chain reaching the serializer is just as deep as a list chain.
+    """
+    if isinstance(node, dict):
+        return node.values()
+    if isinstance(node, (list, tuple)):
+        return node
+    return ()
+
+
+def _guard_json_number(node: Any) -> None:
+    """Refuse a non-finite float, which the worker's ``JSON.parse`` cannot read."""
+    if isinstance(node, float) and not math.isfinite(node):
+        raise ValueError("data contains a number JSON.parse cannot read: NaN or Infinity")
+
+
+def _guard_json_children(node: Any, level: int, active: set[int]) -> Iterable[Any]:
+    """Return a node's children, refusing a too-deep or cyclic container first.
+
+    ``active`` holds the ids of containers on the current descent path: a
+    repeated id is a cycle, while an object shared by two sibling branches is
+    fine because its id is released when that branch is left.
+    """
+    children = _json_children(node)
+    if not children:
+        return ()
+    if level >= MAX_JSON_DEPTH:
+        raise ValueError(f"data exceeds maximum nesting depth of {MAX_JSON_DEPTH}")
+    ident = id(node)
+    if ident in active:
+        raise ValueError("data contains a circular reference")
+    active.add(ident)
+    return children
+
+
+def _check_json_limits(value: Any) -> None:
+    """Bound nesting depth and reject non-finite numbers and cycles in UI data.
+
+    The walk is iterative and depth-first on purpose. Recursion would raise
+    ``RecursionError`` at exactly the depth it exists to report; breadth-first
+    traversal would queue an entire generation before checking it, which a
+    branching cycle can grow without bound. The stack holds only the current
+    path plus its siblings, and an active-path id set rejects a cycle as soon
+    as a branch reaches an ancestor while still allowing shared subobjects.
+    Depth is counted in container levels — the document root is level 1, and a
+    value may sit no deeper than level ``MAX_JSON_DEPTH``. Both limits protect
+    the worker: the runner parses this document with ``JSON.parse``, which
+    rejects ``NaN``/``Infinity`` outright and deepens its own parse stack with
+    every level. The string path rejects non-finite numbers at parse time; a
+    dict the host handed over never passed a parser, so the value itself is
+    walked here.
+    """
+    active: set[int] = set()
+    stack: list[tuple[Any, int, bool]] = [(value, 1, False)]
+    while stack:
+        node, level, leaving = stack.pop()
+        if leaving:
+            active.discard(id(node))
+            continue
+        _guard_json_number(node)
+        children = _guard_json_children(node, level, active)
+        if children:
+            stack.append((node, level, True))
+            stack.extend((child, level + 1, False) for child in reversed(tuple(children)))
+
+
 def _parse_ui_data(data: str | dict[str, Any] | None) -> dict[str, Any] | None:
     """Parse JSON string data or return dictionary."""
     if isinstance(data, str):
-        return _parse_ui_string(data)
-    if data is None or isinstance(data, dict):
-        return data
-    raise ValueError(f"data parameter must be a dict or JSON object string, got {type(data).__name__}")
+        parsed = _parse_ui_string(data)
+    elif data is None or isinstance(data, dict):
+        parsed = data
+    else:
+        raise ValueError(f"data parameter must be a dict or JSON object string, got {type(data).__name__}")
+    if parsed is not None:
+        _check_json_limits(parsed)
+    return parsed
+
+
+def _byte_limit_message(measured_bytes: int, limit: int, source: str) -> str | None:
+    """The refusal sentence for a byte count over its limit, ``None`` when it fits.
+
+    Every size guard on the generate path charges a byte count against a limit
+    and names the refusal the same way, so the comparison and the sentence live
+    once. The caller keeps its own failure class: the input guards raise the
+    sentence as ``ValueError`` (the tool answers it as ``invalid_argument``) and
+    the result guard answers it as ``response_too_large``.
+    """
+    if measured_bytes > limit:
+        return f"{source} exceeds maximum size of {limit} bytes"
+    return None
+
+
+def _require_byte_limit(text: str, limit: int, source: str) -> None:
+    """Refuse an input payload bigger than its byte limit, measured as UTF-8."""
+    message = _byte_limit_message(len(text.encode("utf-8")), limit, source)
+    if message is not None:
+        raise ValueError(message)
 
 
 def _guard_string_data(data: str) -> dict[str, Any] | None:
     """Measure the JSON string as sent, then parse it."""
-    if len(data.encode("utf-8")) > MAX_DATA_BYTES:
-        raise ValueError(f"data exceeds maximum size of {MAX_DATA_BYTES} bytes")
+    _require_byte_limit(data, MAX_DATA_BYTES, "data")
     return _parse_ui_data(data)
 
 
@@ -159,17 +305,15 @@ def _guard_object_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
     parsed_data = _parse_ui_data(data)
     if parsed_data is None:
         return None
-    data_json = json.dumps(parsed_data)
-    if len(data_json.encode("utf-8")) > MAX_DATA_BYTES:
-        raise ValueError(f"data exceeds maximum size of {MAX_DATA_BYTES} bytes")
+    data_json = json.dumps(parsed_data, allow_nan=False)
+    _require_byte_limit(data_json, MAX_DATA_BYTES, "data")
     return WirePayload(parsed_data, data_json)
 
 
 def _validated_payload(code: str, data: str | dict[str, Any] | None) -> dict[str, Any] | None:
     """Apply the code and data guards and return the parsed data payload."""
-    if len(code.encode("utf-8")) > MAX_CODE_BYTES:
-        raise ValueError(f"code exceeds maximum size of {MAX_CODE_BYTES} bytes")
-    _validate_chart_placement(code)
+    _require_byte_limit(code, MAX_CODE_BYTES, "code")
+    validate_chart_placement(code)
     if isinstance(data, str):
         return _guard_string_data(data)
     return _guard_object_data(data)
@@ -400,13 +544,23 @@ def _renderer_csp() -> ResourceCSP:
     )
 
 
+@cache
+def _renderer_html() -> str:
+    """Read the packaged renderer document once per process.
+
+    Every provider builds the same bundled resource; without memoization each
+    new ``PrefabGenerativeUI`` re-reads the multi-megabyte HTML file.
+    """
+    return get_generative_renderer_html(mode="bundled")
+
+
 def _build_renderer_resource(csp: Any) -> TextResource:
     """Build the Generative UI iframe renderer HTML resource."""
     resource_config = AppConfig(csp=csp)
     return TextResource(
         uri=prefab_generative.RESOURCE_URI,  # type: ignore[arg-type]
         name="Prefab Generative Renderer",
-        text=get_generative_renderer_html(mode="bundled"),
+        text=_renderer_html(),
         mime_type=UI_MIME_TYPE,
         meta={"ui": app_config_to_meta_dict(resource_config)},
     )
@@ -472,6 +626,7 @@ class PrefabGenerativeUI(Provider):
         # another render's worker mid-flight (issue #746). The set is instance
         # state, so one server's teardown still reaps only its own subprocesses.
         self._active_workers: set[DenoPyodideSandbox] = set()
+        self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_SANDBOXES)
 
     async def _list_tools(self) -> Sequence[Tool]:
         return list(self._tools)
@@ -524,17 +679,61 @@ class PrefabGenerativeUI(Provider):
         """Cold-start, execute, and discard a worker this call owns alone.
 
         Cleanup for one render can then never stop another render's worker: the
-        worker this call stops is the only one this call has.
+        worker this call stops is the only one this call has. The semaphore is
+        held through the reap, which bounds the live subprocess count while
+        rendering itself stays concurrent (issue #793).
         """
-        worker = self._new_worker()
-        try:
-            await _start_within_budget(worker)
-            return await _execute_within_budget(code, data, worker)
-        finally:
-            self._active_workers.discard(worker)
-            # Reaping blocks for up to ~5s: never do it on the loop. This is the
-            # safety net for a worker cold-started here but never executed.
-            await asyncio.to_thread(worker.stop)
+        async with self._semaphore:
+            worker = self._new_worker()
+            try:
+                await _start_within_budget(worker)
+                return await _execute_within_budget(code, data, worker)
+            finally:
+                self._active_workers.discard(worker)
+                # Reaping blocks for up to ~5s: never do it on the loop. This is
+                # the safety net for a worker cold-started but never executed.
+                await asyncio.to_thread(worker.stop)
+
+
+async def _run_guarded(
+    run: Callable[[str, dict[str, Any] | None], Awaitable[PrefabApp]], code: str, payload: dict[str, Any] | None
+) -> PrefabApp | ToolResult:
+    """Execute validated code in the sandbox, mapping every failure class to the typed contract.
+
+    The sandbox surfaces a cold start or execution timeout as ``TimeoutError``,
+    an answer past the wire cap as ``_ResultTooLarge``, and a dead worker, a
+    missing Deno, a failed spawn, a serializer failure, or the generated
+    code's own failure as ``RuntimeError``/``ValueError``/``OSError`` — each
+    becomes the flagged typed payload callers branch on instead of a bare
+    exception FastMCP renders as text. The runtime classes are logged:
+    returning a payload instead of raising means FastMCP's own error logging
+    no longer sees them.
+    """
+    try:
+        result = await run(f"{SANDBOX_PRELUDE}\n{code}", payload)
+        result_size = _result_size_bytes(result)
+    except TimeoutError as exc:
+        logger.warning("generate_prefab_ui timed out: %s", exc)
+        return _generation_error(ErrorCode.TIMEOUT, str(exc))
+    except _ResultTooLarge as exc:
+        return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, str(exc))
+    except (RuntimeError, ValueError, OSError) as exc:
+        logger.warning("generate_prefab_ui execution failed: %s", exc, exc_info=True)
+        return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
+    too_large = _byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
+    if too_large is not None:
+        return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, too_large)
+    return result
+
+
+def _generation_error(code: str, message: str) -> ToolResult:
+    """A generation failure as the typed, flagged error payload callers branch on.
+
+    A raised exception reaches the caller as bare text with no structured
+    content; the server's error contract is ``{"error": ..., "code": ...}``
+    with ``isError`` set, so every refusal and failure here answers that shape.
+    """
+    return ToolResult(structured_content=error_payload(code, message), is_error=True)
 
 
 def _build_generate_tool(
@@ -542,32 +741,47 @@ def _build_generate_tool(
 ) -> Tool:
     """The generate_prefab_ui tool: size and placement guards, the sandbox run, then tree validation."""
 
-    async def generate_ui(code: str, data: str | dict[str, Any] | None = None) -> PrefabApp:
-        payload = _validated_payload(code, data)
-        result = await run(f"{SANDBOX_PRELUDE}\n{code}", payload)
-        result_size = _result_size_bytes(result)
-        if result_size > MAX_RESULT_BYTES:
-            raise ValueError(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
+    async def generate_ui(code: str, data: str | dict[str, Any] | None = None) -> PrefabApp | ToolResult:
+        try:
+            payload = _validated_payload(code, data)
+        except ValueError as exc:
+            return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
+        result = await _run_guarded(run, code, payload)
+        if isinstance(result, ToolResult):
+            return result
         _validate_generated_tree(result)
         return result
 
-    return Tool.from_function(
+    # A plain Tool.from_function would let FastMCP reject a wrong-typed
+    # argument (e.g. data=["value"]) before generate_ui could answer it, so the
+    # caller would get a bare ValidationError with structured_content=None.
+    # The subclass converts the signature's refusals into the typed payload;
+    # the published input schema is still built from the same signature.
+    return TypedArgumentTool.from_function(
         generate_ui,
         name=name,
-        description=GENERATE_DOC + (prefab_generative.execute.__doc__ or ""),
+        description=GENERATE_DOC,
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False),
         meta={"ui": app_config_to_meta_dict(app_config)},
     )
 
 
 def _build_components_tool(name: str) -> Tool:
-    """The search_prefab_components tool."""
-    doc = (
-        (prefab_generative.search_components.__doc__ or "")
-        + "\n\nNote: Place charts (AreaChart, BarChart, LineChart, PieChart) outside Tabs so their container width is measurable."
-    )
+    """The search_prefab_components tool.
+
+    A server-owned wrapper publishes only the caller's three parameters:
+    upstream's ``components`` argument is test dependency injection, and a
+    client that supplied a registry would never reach the sandbox the search
+    actually runs in.
+    """
+
+    def search_prefab_components(query: str = "", detail: bool | None = None, limit: int | None = None) -> str:
+        """Search the Prefab component library (see the tool description)."""
+        return prefab_generative.search_components(query, detail=detail, limit=limit)
+
+    doc = (prefab_generative.search_components.__doc__ or "") + _CHART_PLACEMENT_NOTE
     return Tool.from_function(
-        prefab_generative.search_components,
+        search_prefab_components,
         name=name,
         description=doc,
         annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False),

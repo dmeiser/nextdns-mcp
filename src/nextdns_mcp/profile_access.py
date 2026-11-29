@@ -29,11 +29,19 @@ from .errors import ConfigurationError
 logger = logging.getLogger(__name__)
 
 # Constants for profile access control
-ALLOW_ALL_PROFILES: set[str] = set()  # Represents "ALL" profiles
+# The "ALL profiles" sentinel. An immutable empty set: it is compared and
+# copied by every access decision in this module, and nothing may ever add a
+# profile id to the value every reader shares.
+ALLOW_ALL_PROFILES: frozenset[str] = frozenset()  # Represents "ALL" profiles
 
-_BOOL_TRUE_TOKENS = frozenset(("true", "1", "yes", "on"))
-_BOOL_FALSE_TOKENS = frozenset(("false", "0", "no", "off", ""))
-_BOOL_TOKENS = _BOOL_TRUE_TOKENS | _BOOL_FALSE_TOKENS
+BOOL_TRUE_TOKENS = frozenset(("true", "1", "yes", "on"))
+BOOL_FALSE_TOKENS = frozenset(("false", "0", "no", "off", ""))
+_BOOL_TOKENS = BOOL_TRUE_TOKENS | BOOL_FALSE_TOKENS
+
+# Pre-rename private names, kept bound for config's compatibility re-export
+# block; cross-module consumers take the public names (issue #783).
+_BOOL_TRUE_TOKENS = BOOL_TRUE_TOKENS
+_BOOL_FALSE_TOKENS = BOOL_FALSE_TOKENS
 
 
 def _parse_bool_env(value: str) -> bool | None:
@@ -43,9 +51,9 @@ def _parse_bool_env(value: str) -> bool | None:
     unrecognized value, so callers can distinguish "off" from a typo.
     """
     normalized = value.strip().lower()
-    if normalized in _BOOL_TRUE_TOKENS:
+    if normalized in BOOL_TRUE_TOKENS:
         return True
-    if normalized in _BOOL_FALSE_TOKENS:
+    if normalized in BOOL_FALSE_TOKENS:
         return False
     return None
 
@@ -266,7 +274,7 @@ def _combine_set_readable(readable: set[str], writable: set[str]) -> frozenset[s
     (write implies read).
     """
     if not readable or not writable:
-        return frozenset(ALLOW_ALL_PROFILES)
+        return ALLOW_ALL_PROFILES
     return frozenset(readable | writable)
 
 

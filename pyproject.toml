@@ -22,7 +22,7 @@ dependencies = [
     "pyyaml>=6.0.3",
     "python-dotenv>=1.2.2",
     "jsonschema>=4.23",
-    "prefab-ui==0.21.1",
+    "prefab-ui>=0.21.1,<0.22",
 ]
 
 [build-system]
@@ -57,7 +57,8 @@ extend-select = ["I"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["src"]
+files = ["src", "scripts", "tests"]
+mypy_path = "src"
 
 [tool.uv]
 # Rolling 7-day dependency cooldown: ignore releases published within the

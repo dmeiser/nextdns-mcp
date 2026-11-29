@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,13 @@ SANDBOX_V8_HEAP_MB = 1024
 WIRE_LINE_SLACK = 4096
 MAX_WIRE_LINE_BYTES = MAX_RESULT_BYTES + WIRE_LINE_SLACK
 _READ_CHUNK_SIZE = 65536
+
+# Startup stderr is diagnostic only. Bound the bytes retained across every line
+# while the worker boots: a noisy Pyodide failure must not grow without limit.
+MAX_STARTUP_STDERR_BYTES = 4096
+_DISCARDED_STDERR_LINE = b"\n"
+_READY_SIGNAL_TEXT = "pyodide:ready"
+_READY_SIGNAL = _READY_SIGNAL_TEXT.encode()
 
 # Exact host environment variables approved for the Deno sandbox subprocess.
 # Generated code executes with Pyodide's full ``os`` module, so anything in the
@@ -236,7 +244,117 @@ def _startup_error(stderr_lines: list[str]) -> RuntimeError:
     return RuntimeError(f"Pyodide sandbox failed to start:\n{err}")
 
 
-async def _read_startup_line(proc_stderr: Any, stderr_lines: list[str]) -> str:
+def _diagnostic_lines(tail: bytes) -> list[str]:
+    return tail.decode(errors="replace").splitlines()
+
+
+class _BoundedStderr:
+    """File-like reader that retains a rolling ``limit``-byte stderr tail.
+
+    Unlike ``readline`` on the raw pipe, this reads in chunks and keeps only the
+    newest ``limit`` startup bytes, while still draining each line to its
+    newline. Readiness is detected independently of retention, and a noisy early
+    boot log cannot evict a later fatal diagnostic from the failure report.
+    """
+
+    def __init__(self, raw: Any, limit: int = MAX_STARTUP_STDERR_BYTES) -> None:
+        self._raw = raw
+        self._limit = limit
+        self._pending = b""
+        self._tail = b""
+        self._parts: deque[bytes] = deque()
+        self._retained_bytes = 0
+        self.ready = False
+
+    @property
+    def diagnostics(self) -> bytes:
+        return b"".join(self._parts)
+
+    def _next_chunk(self) -> bytes:
+        if self._pending:
+            chunk, self._pending = self._pending, b""
+            return chunk
+        read1 = getattr(self._raw, "read1", None)
+        if read1 is None:
+            return self._raw.read(_READ_CHUNK_SIZE)
+        return read1(_READ_CHUNK_SIZE)
+
+    def _observe(self, chunk: bytes) -> None:
+        """Record the readiness signal, including one split across chunks."""
+        if self.ready:
+            return
+        scanned = self._tail + chunk
+        if _READY_SIGNAL in scanned:
+            self.ready = True
+        self._tail = scanned[-(len(_READY_SIGNAL) - 1) :]
+
+    def _trim_retained(self) -> None:
+        """Drop the oldest bytes until the rolling retention is within budget."""
+        excess = self._retained_bytes - self._limit
+        while excess > 0:
+            first = self._parts[0]
+            drop = min(excess, len(first))
+            if drop == len(first):
+                self._parts.popleft()
+            else:
+                self._parts[0] = first[drop:]
+            self._retained_bytes -= drop
+            excess -= drop
+
+    def _retain(self, piece: bytes) -> bytes:
+        if not piece or self._limit <= 0:
+            return b""
+        kept = piece[-self._limit :]
+        self._parts.append(kept)
+        self._retained_bytes += len(kept)
+        self._trim_retained()
+        return kept
+
+    def _next_piece(self) -> tuple[bytes, bool, bool]:
+        chunk = self._next_chunk()
+        if not chunk:
+            return b"", True, True
+        newline = chunk.find(b"\n")
+        if newline == -1:
+            piece, complete, eof = chunk, False, False
+        else:
+            self._pending = chunk[newline + 1 :]
+            piece, complete, eof = chunk[: newline + 1], True, False
+        self._observe(piece)
+        return piece, complete, eof
+
+    def _diagnostic_line(self, line: bytes, eof: bool) -> bytes:
+        if line:
+            return line
+        # A zero-byte retention budget must still distinguish a completed
+        # diagnostic from the pipe reaching EOF.
+        if self.ready:
+            return _READY_SIGNAL
+        if not eof:
+            return _DISCARDED_STDERR_LINE
+        return b""
+
+    def _append_line_piece(self, line: bytearray, piece: bytes) -> None:
+        """Append bytes to the current line while retaining only its newest tail."""
+        if not piece or self._limit <= 0:
+            return
+        line += piece
+        if len(line) > self._limit:
+            del line[: len(line) - self._limit]
+
+    def readline(self) -> bytes:
+        line = bytearray()
+        eof = False
+        while True:
+            piece, complete, eof = self._next_piece()
+            self._retain(piece)
+            self._append_line_piece(line, piece)
+            if complete:
+                break
+        return self._diagnostic_line(bytes(line), eof)
+
+
+async def _read_startup_line(proc_stderr: Any) -> str:
     """Read one startup stderr line, raising if the worker stopped signalling before readiness.
 
     An empty read from a pipe is EOF, not a quiet moment: it means every write end of
@@ -248,10 +366,11 @@ async def _read_startup_line(proc_stderr: Any, stderr_lines: list[str]) -> str:
     loop = asyncio.get_event_loop()
     line = await loop.run_in_executor(None, proc_stderr.readline)
     if not line:
-        raise _startup_error(stderr_lines)
-    decoded = line.decode().rstrip()
-    stderr_lines.append(decoded)
-    return decoded
+        diagnostics = getattr(proc_stderr, "diagnostics", b"")
+        raise _startup_error(_diagnostic_lines(diagnostics))
+    # A byte cap can end in the middle of a multi-byte character; keep the
+    # diagnostics instead of failing startup on a decode error.
+    return line.decode(errors="replace").rstrip()
 
 
 async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
@@ -261,11 +380,20 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
     assert proc.stderr is not None
-    stderr_lines: list[str] = []
+    bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
-        decoded = await _read_startup_line(proc.stderr, stderr_lines)
-        if "pyodide:ready" in decoded:
+        decoded = await _read_startup_line(bounded_stderr)
+        if bounded_stderr.ready or _READY_SIGNAL_TEXT in decoded:
             break
+
+
+class _ResultTooLarge(ValueError):
+    """The worker's answer line exceeded the wire cap while it was being read.
+
+    A ``ValueError`` subclass so existing handlers keep catching it, but a
+    distinct type so the tool layer can answer ``response_too_large`` rather
+    than lumping the guard in with the generated code's own failures.
+    """
 
 
 class _BoundedStdout:
@@ -316,7 +444,7 @@ class _BoundedStdout:
             complete, total = self._feed(chunk, chunks, total)
         if total > self._limit:
             self._on_overflow()
-            raise ValueError(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
+            raise _ResultTooLarge(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
         return b"".join(chunks)
 
     def close(self) -> None:
@@ -376,7 +504,9 @@ def _request_frame(request_id: str, code: str, data: dict[str, Any] | None) -> b
     what ``json.dumps`` emits for the whole frame, so the worker is handed a
     byte-identical request; only the second pass over ``data`` is gone.
     """
-    data_json = data.json_text if isinstance(data, WirePayload) else json.dumps(data or {})
+    # allow_nan=False: a Python float('nan') would serialize as the literal NaN and
+    # the worker's JSON.parse would fail on a frame the server already accepted.
+    data_json = data.json_text if isinstance(data, WirePayload) else json.dumps(data or {}, allow_nan=False)
     frame = '{"id": ' + json.dumps(request_id) + ', "code": ' + json.dumps(code) + ', "data": ' + data_json + "}"
     return (frame + "\n").encode("utf-8")
 
