@@ -32,27 +32,43 @@ def _read_version(version_file: Path) -> str:
     return version
 
 
-def _lookup(release_file: Path, version: str, field: str) -> str:
+def _read_release_file(release_file: Path) -> dict[str, object]:
     try:
         documents = json.loads(release_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise SystemExit(f"cannot read Deno release metadata {release_file}: {error}") from error
+    if not isinstance(documents, dict):
+        raise SystemExit(f"invalid Deno release metadata in {release_file}: expected a JSON object")
+    return documents
 
-    release = (documents.get("releases") or {}).get(version)
+
+def _release_for_version(release_file: Path, version: str) -> dict[str, object]:
+    releases = _read_release_file(release_file).get("releases")
+    release = releases.get(version) if isinstance(releases, dict) else None
     if not isinstance(release, dict):
         raise SystemExit(f"missing Deno release metadata for version {version} in {release_file}")
+    return release
 
-    value = release.get("alpine_revision") if field == "alpine_revision" else (release.get("sha256") or {}).get(field)
-    if not isinstance(value, str) or not value:
-        raise SystemExit(f"missing Deno {field} metadata for version {version} in {release_file}")
 
+def _resolve_value(release: dict[str, object], field: str) -> object:
     if field == "alpine_revision":
-        if not _ALPINE_REVISION.fullmatch(value):
-            raise SystemExit(f"invalid Alpine revision for Deno {version}: {value!r}")
-    else:
-        if not _SHA256.fullmatch(value):
-            raise SystemExit(f"invalid Deno {field} checksum for version {version}: {value!r}")
+        return release.get(field)
+    hashes = release.get("sha256")
+    return hashes.get(field) if isinstance(hashes, dict) else None
+
+
+def _validate_value(value: object, field: str, version: str) -> str:
+    is_revision = field == "alpine_revision"
+    pattern = _ALPINE_REVISION if is_revision else _SHA256
+    label = "Alpine revision" if is_revision else f"Deno {field} checksum"
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise SystemExit(f"invalid {label} metadata for version {version}: {value!r}")
     return value
+
+
+def _lookup(release_file: Path, version: str, field: str) -> str:
+    release = _release_for_version(release_file, version)
+    return _validate_value(_resolve_value(release, field), field, version)
 
 
 def main() -> int:
