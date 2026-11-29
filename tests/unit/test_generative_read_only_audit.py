@@ -17,8 +17,8 @@ import pytest
 from fastmcp import Client
 
 from nextdns_mcp.call_log import CallLogMiddleware
-from nextdns_mcp.call_log.evidence import _result_evidence
-from nextdns_mcp.call_log.projection import ARGS_CHARS, _args_text, _code_sha256
+from nextdns_mcp.call_log.evidence import result_evidence
+from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text, code_sha256
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
 from nextdns_mcp.generative import (
     MAX_CODE_BYTES,
@@ -127,7 +127,7 @@ class TestExecutionAuditLogs:
             pytest.raises(ValueError, match="code exceeds"),
         ):
             _validated_payload("x" * (MAX_CODE_BYTES + 1), None)
-        assert "refused submitted code" in caplog.text
+        assert "refused the code argument" in caplog.text
 
     @pytest.mark.asyncio
     async def test_both_data_caps_are_logged(self, caplog):
@@ -289,15 +289,15 @@ class TestCallLogRecordsTheGenerator:
 
 class TestArgumentColumnStaysParseable:
     def test_the_digest_of_submitted_code(self):
-        assert _code_sha256({"code": CODE}) == CODE_SHA256
+        assert code_sha256({"code": CODE}) == CODE_SHA256
 
     def test_no_code_means_no_digest(self):
-        assert _code_sha256({"code": 7, "profile_id": "abc"}) == ""
+        assert code_sha256({"code": 7, "profile_id": "abc"}) == ""
 
     def test_a_long_code_argument_still_parses(self):
         arguments = {"code": "a" * 400, "note": "b" * 400, "filter": "c" * 400, "extra": "d" * 400}
-        digest = _code_sha256(arguments)
-        row_args = _args_text(arguments, digest)
+        digest = code_sha256(arguments)
+        row_args = args_text(arguments, digest)
         assert len(row_args) <= ARGS_CHARS
         parsed = json.loads(row_args)
         assert parsed["truncated"] is True
@@ -305,12 +305,12 @@ class TestArgumentColumnStaysParseable:
 
     def test_the_digest_leads_so_a_cut_keeps_it(self):
         long_code = "y = 'b'\n" * 400
-        digest = _code_sha256({"code": long_code})
-        parsed = json.loads(_args_text({"code": long_code}, digest))
+        digest = code_sha256({"code": long_code})
+        parsed = json.loads(args_text({"code": long_code}, digest))
         assert parsed["code_sha256"] == digest
 
     def test_arguments_under_the_cap_are_recorded_whole(self):
-        assert json.loads(_args_text({"profile_id": "abc"}, "")) == {"profile_id": "abc"}
+        assert json.loads(args_text({"profile_id": "abc"}, "")) == {"profile_id": "abc"}
 
 
 class TestUiActionEvidence:
@@ -331,21 +331,21 @@ class TestUiActionEvidence:
                 ],
             },
         }
-        evidence = _result_evidence(self._R(document), write=True)
+        evidence = result_evidence(self._R(document), write=True)
         assert evidence["components"] == ["Button", "Div", "Form"]
         assert evidence["actions"] == ["callTool", "showToast", "submit"]
 
     def test_a_view_with_no_actions_records_none(self):
         document = {"$prefab": {"version": "0.3"}, "view": {"type": "Div", "children": [{"type": "Label"}]}}
-        assert "actions" not in _result_evidence(self._R(document), write=False)
+        assert "actions" not in result_evidence(self._R(document), write=False)
 
     def test_data_rows_are_not_mistaken_for_ui_actions(self):
         document = {"$prefab": {"version": "0.3"}, "view": {"type": "Div", "data": [{"action": "blocklist"}]}}
-        assert "actions" not in _result_evidence(self._R(document), write=False)
+        assert "actions" not in result_evidence(self._R(document), write=False)
 
     def test_a_non_string_key_never_reads_as_a_handler(self):
         document = {"$prefab": {"version": "0.3"}, "view": {7: "onClick", 1: {"action": "nope"}}}
-        assert "actions" not in _result_evidence(self._R(document), write=False)
+        assert "actions" not in result_evidence(self._R(document), write=False)
 
 
 class TestReviewFindings:
@@ -354,11 +354,11 @@ class TestReviewFindings:
             "$prefab": {"version": "0.3"},
             "view": {"type": "Div", "once": {"action": "not-an-action"}, "onClick": {"action": "showToast"}},
         }
-        assert _result_evidence(TestUiActionEvidence._R(document), write=False)["actions"] == ["showToast"]
+        assert result_evidence(TestUiActionEvidence._R(document), write=False)["actions"] == ["showToast"]
 
     def test_a_caller_cannot_override_the_code_digest_in_args(self):
-        digest = _code_sha256({"code": CODE})
-        parsed = json.loads(_args_text({"code": CODE, "code_sha256": "forged"}, digest))
+        digest = code_sha256({"code": CODE})
+        parsed = json.loads(args_text({"code": CODE, "code_sha256": "forged"}, digest))
         assert parsed["code_sha256"] == digest
         assert "forged" not in json.dumps(parsed)
 

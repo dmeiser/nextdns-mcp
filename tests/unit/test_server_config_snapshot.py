@@ -183,7 +183,8 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
         registered.append(provider)
 
     class DummyProvider:
-        pass
+        def __init__(self, *, include_generate_tool: bool = True) -> None:
+            self.include_generate_tool = include_generate_tool
 
     monkeypatch.setattr(generative, "PrefabGenerativeUI", DummyProvider)
     off_server = FastMCP(name="off")
@@ -198,6 +199,8 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
     catalog.register_generative_ui_provider(on_server)
     assert len(registered) == 1
     assert isinstance(registered[0], DummyProvider)
+    # Not read-only here, so the code-execution tool is part of the provider.
+    assert registered[0].include_generate_tool is True
 
 
 def test_validate_configuration_rejects_unsupported_tool_search_mode(monkeypatch, mock_api_key: str) -> None:
