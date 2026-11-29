@@ -273,25 +273,6 @@ jobs:
             fi
           }
 
-          cleanup_bot_approval() {
-            local approved_review_ids
-            # A failed gate cannot vouch for any approval written by this bot.
-            # GitHub records commit_id when the review is submitted, so a review
-            # can match the current head while still belonging to an unverified
-            # race. Remove every bot approval; human approvals remain untouched.
-            approved_review_ids="$(
-              gh api --paginate "/repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
-                --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .node_id'
-            )"
-            while IFS= read -r approved_review_id; do
-              if [[ -n "$approved_review_id" ]]; then
-                gh api graphql \
-                  -f query='mutation($pullRequestReviewId: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) { pullRequestReview { id } } }' \
-                  -f pullRequestReviewId="$approved_review_id" >/dev/null
-              fi
-            done <<< "$approved_review_ids"
-          }
-
           if ! verify_head; then
             exit 1
           fi
@@ -307,13 +288,12 @@ jobs:
             --body "$APPROVAL_BODY"
 
           # A push can land after the gate's poll but before the write. Re-verify
-          # immediately before arming; if the approved head moved, delete every
-          # approval this bot placed on a head other than the new current head
-          # before exiting. Branch protection does not dismiss those approvals by
-          # default, so leaving them could satisfy required-review protection for
-          # commits this gate never reviewed.
+          # immediately before arming; if the approved head moved, the dedicated
+          # cleanup job removes every approval this bot placed. Branch protection
+          # does not dismiss those approvals by default, so leaving them could
+          # satisfy required-review protection for commits this gate never
+          # reviewed.
           if ! verify_head; then
-            cleanup_bot_approval
             exit 1
           fi
 
@@ -322,15 +302,10 @@ jobs:
 
           if ! verify_head; then
             if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto; then
-              echo "warning: auto-merge was already absent or could not be disarmed; removing the stale approval" >&2
+              echo "warning: auto-merge was already absent or could not be disarmed" >&2
             fi
-            cleanup_bot_approval
             exit 1
           fi
-
-      - name: Disarm a stale auto-merge
-        if: always() && (steps.check-workflows.outputs.result == '' || fromJSON(steps.check-workflows.outputs.result).success != true || failure())
-        uses: ./.github/actions/disarm-stale-auto-merge
 
       - name: Comment on failed workflows
         if: always() && steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == false
@@ -343,6 +318,19 @@ jobs:
           gh pr comment "$PR_NUMBER" --repo "$REPO" \
             --body "❌ Auto-merge cancelled: $REASON"
 
+  disarm-stale-auto-merge-after-gate:
+    name: Withdraw a stale gate approval
+    # The gate's own token can create an approval and arm auto-merge before a
+    # later head check fails. Run one shared cleanup implementation after the
+    # gate job itself, rather than duplicating mutation code in both places.
+    needs: auto-merge
+    if: always() && github.actor == 'dependabot[bot]' && needs.auto-merge.result != 'success'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    timeout-minutes: 10
+
   prune-stale-auto-merge:
     name: Remove stale auto-merge after a non-Dependabot push
     # Dependabot PRs remain writable by maintainers. If a human pushes to the
@@ -351,8 +339,6 @@ jobs:
     # Only a pushed head can invalidate this gate's approval. Reopening the
     # same PR has no new head and must not discard still-valid review state.
     if: github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     # The same GitHub write gate applies to disabling auto-merge as to enabling
     # it: a token with only pull-requests:write is refused by the merge-state
     # mutation. This job does not check out or execute PR code, so the broadest
@@ -360,6 +346,5 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    steps:
-      - name: Disarm a stale auto-merge
-        uses: ./.github/actions/disarm-stale-auto-merge
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    timeout-minutes: 10

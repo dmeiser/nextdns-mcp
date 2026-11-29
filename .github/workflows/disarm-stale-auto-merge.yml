@@ -1,0 +1,133 @@
+name: Disarm stale auto-merge
+
+# Called after the Dependabot gate becomes invalid, either because the gate job
+# itself did not succeed or because a human pushed a new head to a Dependabot
+# PR. It withdraws every approval made by the gate identity and disarms only an
+# auto-merge that the same identity enabled. Human approvals and human-enabled
+# auto-merges remain untouched.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  disarm:
+    name: Disarm a stale auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Withdraw gate approvals and disable its auto-merge
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr_number = context.issue.number;
+            const GATE_IDENTITY = 'github-actions[bot]';
+            const errors = [];
+
+            const errorText = (error) => error && error.message ? error.message : String(error);
+
+            let pr = null;
+            try {
+              pr = (await github.rest.pulls.get({ owner, repo, pull_number: pr_number })).data;
+            } catch (error) {
+              errors.push(`PR lookup failed: ${errorText(error)}`);
+            }
+
+            let gateApprovals = [];
+            try {
+              for (let page = 1; ; page++) {
+                const reviews = await github.rest.pulls.listReviews({
+                  owner,
+                  repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page,
+                });
+                if (!Array.isArray(reviews.data)) {
+                  throw new Error('unexpected response from pulls.listReviews');
+                }
+
+                for (const review of reviews.data) {
+                  if (review.user?.login === GATE_IDENTITY && review.state === 'APPROVED') {
+                    if (!review.node_id) {
+                      errors.push(`GitHub returned a ${GATE_IDENTITY} approval without a node_id`);
+                    } else {
+                      gateApprovals.push(review);
+                    }
+                  }
+                }
+
+                if (reviews.data.length < 100) {
+                  break;
+                }
+              }
+            } catch (error) {
+              errors.push(`approval lookup failed: ${errorText(error)}`);
+            }
+
+            // Once the gate is invalid, every approval it wrote is untrusted,
+            // including a current-head review created while its head moved.
+            for (const review of gateApprovals) {
+              try {
+                await github.graphql(
+                  `mutation($pullRequestReviewId: ID!, $message: String!) {
+                     dismissPullRequestReview(input: {
+                       pullRequestReviewId: $pullRequestReviewId,
+                       message: $message
+                     }) {
+                       pullRequestReview { id }
+                     }
+                   }`,
+                  {
+                    pullRequestReviewId: review.node_id,
+                    message: 'The Dependabot auto-merge gate withdrew this approval because its head or gate decision changed.',
+                  },
+                );
+              } catch (error) {
+                errors.push(`approval dismissal failed: ${errorText(error)}`);
+              }
+            }
+            if (gateApprovals.length > 0) {
+              core.info(`Withdrew ${gateApprovals.length} ${GATE_IDENTITY} approval(s) for PR #${pr_number}`);
+            }
+
+            // The arm and the review are separate pieces of stale state. An
+            // approval-mutation failure must not prevent this attempt.
+            if (pr) {
+              const autoMerge = pr.auto_merge;
+              if (!autoMerge) {
+                core.info(`No auto-merge was enabled for PR #${pr_number}`);
+              } else if (autoMerge.enabled_by?.login !== GATE_IDENTITY) {
+                core.info(
+                  `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
+                  `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`,
+                );
+              } else {
+                try {
+                  await github.graphql(
+                    `mutation($pullRequestId: ID!) {
+                       disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
+                         pullRequest { number }
+                       }
+                     }`,
+                    {
+                      headers: { accept: 'application/vnd.github.merge-info-preview+json' },
+                      pullRequestId: pr.node_id,
+                    },
+                  );
+                  core.info(`Disarmed auto-merge for PR #${pr_number}`);
+                } catch (error) {
+                  errors.push(`auto-merge disable failed: ${errorText(error)}`);
+                }
+              }
+            }
+
+            if (errors.length > 0) {
+              core.setFailed(
+                `Could not fully withdraw a stale gate approval or auto-merge for PR #${pr_number}: ${errors.join('; ')}`,
+              );
+            }

@@ -61,11 +61,12 @@ def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_h
     assert "github.event.pull_request.number" in group
     assert "github.ref" not in group
 
-    disarm = next(
-        step for step in workflow["jobs"]["auto-merge"]["steps"] if step["name"] == "Disarm a stale auto-merge"
-    )
-    assert "failure()" in disarm["if"]
-    assert "success != true" in disarm["if"]
+    disarm_job = workflow["jobs"]["disarm-stale-auto-merge-after-gate"]
+    needs = disarm_job["needs"]
+    assert needs == "auto-merge" or needs == ["auto-merge"]
+    assert "always()" in disarm_job["if"]
+    assert "needs.auto-merge.result != 'success'" in disarm_job["if"]
+    assert disarm_job["uses"] == "./.github/workflows/disarm-stale-auto-merge.yml"
 
 
 def test_dependabot_queues_are_bounded_and_grouped() -> None:
