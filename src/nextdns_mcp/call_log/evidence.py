@@ -102,8 +102,16 @@ def _push_action_callbacks(current: dict[Any, Any], depth: int, stack: list[tupl
 
 
 def _push_action_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
-    """Fan a list of handler values out, bounded per handler."""
-    for item in items[:ACTIONS_MAX_ITEMS]:
+    """Fan out one bounded batch; keep the remainder for a later iteration.
+
+    A slice that discarded the tail could hide a distinct action behind 20
+    repeats of an earlier one, even though the row still had room for it.
+    """
+    batch = items[:ACTIONS_MAX_ITEMS]
+    remainder = items[ACTIONS_MAX_ITEMS:]
+    if remainder:
+        stack.append((remainder, depth))
+    for item in reversed(batch):
         stack.append((item, depth + 1))
 
 
@@ -113,26 +121,31 @@ def _descriptor_names(descriptor: dict[Any, Any]) -> list[str]:
     return [name] if name else []
 
 
-def _action_names(value: Any) -> list[str]:
+def _visit_action_node(node: tuple[Any, int], names: set[str], stack: list[tuple[Any, int]]) -> None:
+    """Visit one handler value: lists fan out, descriptors name and follow callbacks."""
+    current, depth = node
+    if depth > COMPONENT_MAX_DEPTH:
+        return
+    if isinstance(current, list):
+        _push_action_items(current, depth, stack)
+    elif isinstance(current, dict):
+        names.update(_descriptor_names(current))
+        _push_action_callbacks(current, depth, stack)
+
+
+def _action_names(value: Any) -> set[str]:
     """Names one handler declares, including nested Prefab callbacks.
 
     Prefab serializes ``on_complete=ShowToast(...)`` as an ``onComplete`` field
     inside the ``setInterval`` descriptor; stopping at the outer descriptor
     would hide the completion action from the audit row. The walk visits only
-    action keys, is bounded by the component depth cap, and the caller caps how
-    many names one row keeps.
+    action keys, stops at the depth cap and at the *distinct-name* output cap,
+    so repeated handlers cannot hide a later different action.
     """
-    names: list[str] = []
+    names: set[str] = set()
     stack: list[tuple[Any, int]] = [(value, 0)]
-    while stack:
-        current, depth = stack.pop()
-        if depth > COMPONENT_MAX_DEPTH:
-            continue
-        if isinstance(current, list):
-            _push_action_items(current, depth, stack)
-        elif isinstance(current, dict):
-            names.extend(_descriptor_names(current))
-            _push_action_callbacks(current, depth, stack)
+    while stack and len(names) < ACTIONS_MAX_ITEMS:
+        _visit_action_node(stack.pop(), names, stack)
     return names
 
 
@@ -140,7 +153,7 @@ def _collect_actions(node: dict[Any, Any], actions: set[str]) -> None:
     """Add the action names declared on one component's handler keys."""
     for key, value in node.items():
         if _is_action_key(key):
-            actions.update(name for name in _action_names(value) if name)
+            actions.update(_action_names(value))
 
 
 def _walk_component_types(node: Any, types: set[str], actions: set[str]) -> None:

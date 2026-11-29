@@ -17,7 +17,7 @@ import pytest
 from fastmcp import Client
 
 from nextdns_mcp.call_log import CallLogMiddleware
-from nextdns_mcp.call_log.evidence import COMPONENT_MAX_DEPTH, result_evidence
+from nextdns_mcp.call_log.evidence import ACTIONS_MAX_ITEMS, COMPONENT_MAX_DEPTH, result_evidence
 from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text, code_sha256
 from nextdns_mcp.call_log.record import build_row
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
@@ -429,6 +429,28 @@ class TestReviewFindings:
         assert handler["action"] == "setInterval" and handler["onComplete"]["action"] == "showToast"
         evidence = result_evidence(SimpleNamespace(structured_content=document), write=True)
         assert set(evidence["actions"]) == {"setInterval", "showToast"}
+
+    def test_repeated_handlers_do_not_hide_a_later_distinct_action(self):
+        from prefab_ui.actions import SetInterval, ShowToast
+        from prefab_ui.app import PrefabApp
+        from prefab_ui.components import Button
+
+        handlers = [ShowToast(message=f"toast {i}") for i in range(ACTIONS_MAX_ITEMS)]
+        handlers.append(SetInterval(10))
+        document = PrefabApp(view=Button(label="go", onClick=handlers)).to_json()
+        actions = result_evidence(SimpleNamespace(structured_content=document), write=True)["actions"]
+        assert set(actions) == {"showToast", "setInterval"}
+
+    def test_repeated_callbacks_do_not_hide_a_later_distinct_action(self):
+        from prefab_ui.actions import SetInterval, ShowToast
+        from prefab_ui.app import PrefabApp
+        from prefab_ui.components import Button
+
+        callbacks = [ShowToast(message=f"toast {i}") for i in range(ACTIONS_MAX_ITEMS)]
+        callbacks.append(SetInterval(10))
+        document = PrefabApp(view=Button(label="go", onClick=SetInterval(10, count=1, on_complete=callbacks))).to_json()
+        actions = result_evidence(SimpleNamespace(structured_content=document), write=True)["actions"]
+        assert set(actions) == {"setInterval", "showToast"}
 
     def test_the_callback_walk_stops_at_the_depth_cap(self):
         descriptor = {"action": "showToast"}
