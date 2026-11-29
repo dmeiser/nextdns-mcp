@@ -4,8 +4,11 @@
 
 # Node.js dependencies, local npm config and tool caches
 node_modules/
+**/node_modules/
 .npmrc
+**/.npmrc
 npm-debug.log*
+**/npm-debug.log*
 
 # Python cache / virtual environments
 __pycache__/

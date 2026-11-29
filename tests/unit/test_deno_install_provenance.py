@@ -301,15 +301,25 @@ def test_premerge_ci_builds_both_images_for_the_pinned_arm64_assets() -> None:
     """The aarch64 Deno checksum must be exercised before the post-merge publish."""
     import yaml
 
-    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "e2e-container.yml").read_text(encoding="utf-8"))
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "premerge-container-build.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     job = workflow["jobs"]["arm64-build"]
 
+    assert "push" not in (workflow[True] or {}), (
+        "post-merge push must not couple this QEMU check to Auto Release and Revert Watchdog"
+    )
     assert job["strategy"]["matrix"]["variant"] == ["slim", "alpine"]
-    build_script = "\n".join(step.get("run", "") for step in job["steps"])
+    build_step = next(step for step in job["steps"] if step.get("run"))
+    build_script = str(build_step.get("run", ""))
+    build_env = build_step.get("env", {})
     assert "--platform linux/arm64" in build_script
     assert "Dockerfile" in build_script and "Dockerfile.alpine" in build_script
-    assert build_script.count(" deno --version") == 2
+    assert build_env["VARIANT"] == "${{ matrix.variant }}"
+    assert '"$VARIANT" = "alpine"' in build_script
+    assert 'docker run --rm --platform linux/arm64 "$IMAGE_TAG" deno --version' in build_script
     assert "/deno/deno" not in build_script
+    assert "--cache-from" in build_script and "--cache-to" in build_script
+    assert "type=gha" in build_script and "mode=max" in build_script
 
 
 def test_all_deno_runtimes_use_the_same_release() -> None:
@@ -326,6 +336,16 @@ def test_all_deno_runtimes_use_the_same_release() -> None:
     assert alpine_match, "Dockerfile.alpine must derive its exact APK version from the shared Deno version file"
     assert "COPY .dvmrc" in alpine_text
     sources["Dockerfile.alpine"] = f"{version}+APK revision"
+
+    for path in (DOCKERFILE, REPO_ROOT / "Dockerfile.alpine"):
+        text = path.read_text(encoding="utf-8")
+        assert re.search(r"COPY pyproject\.toml uv\.lock \./", text), (
+            f"{path.name} places the Deno release file in the dependency-install layer"
+        )
+        dependency_install = text.index("uv pip install")
+        deno_copy = text.index("COPY .dvmrc")
+        assert deno_copy > dependency_install, f"{path.name} copies .dvmrc before the dependency install"
+        assert r"grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'" in text, f"{path.name} does not validate the Deno release format"
 
     for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
         text = workflow.read_text(encoding="utf-8")

@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GITHUB_CONFIG_ROOT = REPO_ROOT / ".github"
 
@@ -45,3 +47,17 @@ def test_third_party_github_actions_use_pinned_commit_shas() -> None:
                 failures.append(f"{location}: pinned SHA {ref} has no human-readable release comment")
 
     assert failures == [], "Unpinned or unannotated third-party Actions:\n" + "\n".join(failures)
+
+
+def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
+    """A polling check must fail and release its runner instead of hanging indefinitely."""
+    workflow = yaml.safe_load(
+        (GITHUB_CONFIG_ROOT / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    )
+    assert workflow["jobs"]["auto-merge"]["timeout-minutes"] == 30
+    assert workflow["jobs"]["prune-stale-auto-merge"]["timeout-minutes"] == 10
+
+    premerge = yaml.safe_load(
+        (GITHUB_CONFIG_ROOT / "workflows" / "premerge-container-build.yml").read_text(encoding="utf-8")
+    )
+    assert premerge["jobs"]["arm64-build"]["timeout-minutes"] == 20

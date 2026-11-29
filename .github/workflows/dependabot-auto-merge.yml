@@ -26,6 +26,7 @@ concurrency:
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # Only run on dependabot PRs
     if: github.actor == 'dependabot[bot]'
 
@@ -78,7 +79,14 @@ jobs:
               // receive manual review. This is the intended supply-chain policy
               // for this repository: their CI status is evidence, not approval.
               const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
-              const manual_review_exact_paths = ['package.json', 'package-lock.json'];
+              const manual_review_exact_paths = [
+                'package.json',
+                'package-lock.json',
+                '.npmrc',
+                '.dockerignore',
+                'Dockerfile',
+                'Dockerfile.alpine'
+              ];
               const is_manual_review_path = (path) =>
                 manual_review_exact_paths.includes(path) ||
                 manual_review_path_prefixes.some((prefix) => path.startsWith(prefix));
@@ -231,7 +239,7 @@ jobs:
             }
 
       - name: Approve and enable auto-merge
-        if: fromJSON(steps.check-workflows.outputs.result).success == true
+        if: steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ fromJSON(steps.check-workflows.outputs.result).pr_number }}
@@ -239,9 +247,29 @@ jobs:
           APPROVAL_BODY: ${{ fromJSON(steps.check-workflows.outputs.result).approval_body }}
           REPO: ${{ github.repository }}
         run: |
-          current_head_sha="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')"
-          if [[ "$current_head_sha" != "$EXPECTED_HEAD_SHA" ]]; then
-            echo "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $current_head_sha" >&2
+          verify_head() {
+            local current_head_sha
+            current_head_sha="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')"
+            if [[ "$current_head_sha" != "$EXPECTED_HEAD_SHA" ]]; then
+              echo "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $current_head_sha" >&2
+              return 1
+            fi
+          }
+
+          cleanup_bot_approval() {
+            local approved_review_id
+            approved_review_id="$(
+              gh api --paginate "/repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+                --jq 'select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id == $ENV.EXPECTED_HEAD_SHA) | .node_id' | tail -n 1
+            )"
+            if [[ -n "$approved_review_id" ]]; then
+              gh api graphql \
+                -f query='mutation($pullRequestReviewId: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) { pullRequestReview { id } } }' \
+                -f pullRequestReviewId="$approved_review_id" >/dev/null
+            fi
+          }
+
+          if ! verify_head; then
             exit 1
           fi
 
@@ -255,11 +283,26 @@ jobs:
           gh pr review "$PR_NUMBER" --repo "$REPO" --approve \
             --body "$APPROVAL_BODY"
 
+          # A push can land after the gate's poll but before the write. Re-verify
+          # immediately before arming; if the approved head moved, remove this
+          # gate's own approval before exiting so a stale approval cannot satisfy
+          # required-review protection for a head this run never reviewed.
+          if ! verify_head; then
+            cleanup_bot_approval
+            exit 1
+          fi
+
           # Enable auto-merge.
           gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash
 
+          if ! verify_head; then
+            gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto
+            cleanup_bot_approval
+            exit 1
+          fi
+
       - name: Disarm a stale auto-merge
-        if: always() && (fromJSON(steps.check-workflows.outputs.result).success != true || failure())
+        if: always() && (steps.check-workflows.outputs.result == '' || fromJSON(steps.check-workflows.outputs.result).success != true || failure())
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
@@ -296,7 +339,7 @@ jobs:
             }
 
       - name: Comment on failed workflows
-        if: always() && fromJSON(steps.check-workflows.outputs.result).success == false
+        if: always() && steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == false
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -305,3 +348,51 @@ jobs:
         run: |
           gh pr comment "$PR_NUMBER" --repo "$REPO" \
             --body "❌ Auto-merge cancelled: $REASON"
+
+  prune-stale-auto-merge:
+    name: Remove stale auto-merge after a non-Dependabot push
+    # Dependabot PRs remain writable by maintainers. If a human pushes to the
+    # Dependabot branch, the main gate is actor-scoped and skips, but its prior
+    # auto-merge arm must not remain attached to the newly unreviewed head.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Disarm a stale auto-merge
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr_number = context.issue.number;
+            const GATE_IDENTITY = 'github-actions[bot]';
+            try {
+              const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
+              const autoMerge = pr.data.auto_merge;
+              if (!autoMerge) {
+                core.info(`No auto-merge was enabled for PR #${pr_number}`);
+              } else if (autoMerge.enabled_by?.login !== GATE_IDENTITY) {
+                core.info(
+                  `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
+                  `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`
+                );
+              } else {
+                await github.graphql(
+                  `mutation($pullRequestId: ID!) {
+                     disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
+                       pullRequest { number }
+                     }
+                   }`,
+                  {
+                    headers: { accept: 'application/vnd.github.merge-info-preview+json' },
+                    pullRequestId: pr.data.node_id
+                  }
+                );
+                core.info(`Disarmed auto-merge for PR #${pr_number}`);
+              }
+            } catch (error) {
+              const message = error && error.message ? error.message : String(error);
+              core.setFailed(`Could not disarm a potentially stale auto-merge for PR #${pr_number}: ${message}`);
+            }

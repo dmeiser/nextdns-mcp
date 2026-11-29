@@ -509,14 +509,31 @@ else:
         method = "GET"
         if "-X" in argv:
             method = argv[argv.index("-X") + 1].upper()
-        path = next((a for a in argv[1:] if a.startswith("/")), "/")
-        entry["path"], entry["method"] = path, method
-        if "/git/refs" in path or "/contents/" in path or "/git/commits" in path:
-            entry["operation"], entry["required_scope"], entry["required_level"] = f"gh api write {path}", "contents", "write"
-        elif "/issues/" in path:
-            entry["operation"], entry["required_scope"], entry["required_level"] = f"gh api comment {path}", "pull-requests", "write"
+        if len(argv) > 1 and argv[1] == "graphql":
+            entry["operation"], entry["method"], entry["path"] = "gh api graphql", "POST", "/graphql"
+            entry["required_scope"], entry["required_level"] = "pull-requests", "write"
         else:
-            entry["operation"], entry["required_scope"], entry["required_level"] = f"gh api read {path}", "pull-requests", "read"
+            path = next((a for a in argv[1:] if a.startswith("/")), "/")
+            entry["path"], entry["method"] = path, method
+            if "/pulls/" in path and path.endswith("/reviews"):
+                if method == "GET":
+                    entry["operation"], entry["required_scope"], entry["required_level"] = (
+                        "gh api list reviews",
+                        "pull-requests",
+                        "read",
+                    )
+                else:
+                    entry["operation"], entry["required_scope"], entry["required_level"] = (
+                        "gh api review",
+                        "pull-requests",
+                        "write",
+                    )
+            elif "/git/refs" in path or "/contents/" in path or "/git/commits" in path:
+                entry["operation"], entry["required_scope"], entry["required_level"] = f"gh api write {path}", "contents", "write"
+            elif "/issues/" in path:
+                entry["operation"], entry["required_scope"], entry["required_level"] = f"gh api comment {path}", "pull-requests", "write"
+            else:
+                entry["operation"], entry["required_scope"], entry["required_level"] = f"gh api read {path}", "pull-requests", "read"
     else:
         json.dump({"unmapped": argv}, open(log, "a"))
         sys.exit(1)
@@ -529,7 +546,16 @@ if not ok:
     print("HTTP 403: Resource not accessible by integration (https://api.github.com/403)", file=sys.stderr)
     sys.exit(1)
 if argv[:2] == ["pr", "view"] and "headRefOid" in argv:
-    print(os.environ.get("GH_HEAD_SHA", ""))
+    seq_file = os.environ.get("GH_HEAD_SEQUENCE_FILE")
+    if seq_file and os.path.exists(seq_file):
+        with open(seq_file) as fh:
+            lines = fh.read().splitlines()
+        head = lines[0] if lines else ""
+        with open(seq_file, "w") as fh:
+            fh.write("\\n".join(lines[1:]) + ("\\n" if lines[1:] else ""))
+    else:
+        head = os.environ.get("GH_HEAD_SHA", "")
+    print(head)
     sys.exit(0)
 if "--body" in argv:
     body = argv[argv.index("--body") + 1]
@@ -551,6 +577,9 @@ def _run_shell_step(
     stub = tmp / "gh"  # the steps invoke `gh` from PATH
     stub.write_text(_GH_STUB.replace("@PYTHON@", shutil.which("python3") or "python3"))
     stub.chmod(0o755)
+    head_sequence = str(context.get("head_sequence", ""))
+    if head_sequence.strip():
+        (tmp / "head-sequence").write_text("\n".join(head_sequence.split()) + "\n")
     env = {
         **os.environ,
         "PATH": f"{tmp}:{os.environ['PATH']}",
@@ -560,6 +589,7 @@ def _run_shell_step(
         "GH_SCOPE_MAP": json.dumps([[list(prefix), scope, level] for prefix, scope, level in SCOPES_GH_CLI]),
         "GH_TOKEN": "ghs_fake_token_for_simulation",
         "GH_HEAD_SHA": str(context.get("head_sha", "")),
+        "GH_HEAD_SEQUENCE_FILE": str(tmp / "head-sequence"),
         # GitHub resolves expressions in a step's env block before handing the
         # environment to bash, exactly as it does for the run body above.
         **{name: _substitute_expressions(str(value), context, outputs) for name, value in step.env.items()},
@@ -642,6 +672,24 @@ def _evaluate_simple_condition(expression: str, context: dict, outputs: dict) ->
         return True
     if expression == "failure()":
         return bool(context.get("failed"))
+    step_match = re.fullmatch(
+        r"steps\.([\w-]+)\.outputs\.([\w-]+)\s*(!=|==)\s*(true|false|'[^']*'|\"[^\"]*\"|[0-9]+)",
+        expression,
+    )
+    if step_match:
+        output_name = step_match.group(2)
+        value = ""
+        for name, payload in outputs.items():
+            if name == output_name:
+                value = payload
+                break
+            if isinstance(payload, dict) and output_name in payload:
+                value = payload[output_name]
+                break
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value)
+        right = _resolve(step_match.group(4), context, outputs)
+        return (value != right) if step_match.group(3) == "!=" else (value == right)
     match = re.search(r"\b(fromJSON\([^)]+\)(?:\.[\w-]+)+)\s*!=\s*(true|false|'[^']*'|\"[^\"]*\")", expression)
     if match:
         left = _resolve(match.group(1), context, outputs)
@@ -1011,6 +1059,64 @@ def test_head_moved_after_file_scan_is_not_auto_merged(workflow: Workflow) -> No
     assert gh_ops == ["gh pr comment"], f"moved head must not be approved or auto-merged: {gh_ops}"
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
     assert "PR head changed" in comment_step.stdout
+
+
+@requires_node
+def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow) -> None:
+    """A review written for a head that moves before arming cannot remain stale."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        head_sha="aaaa",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dependabot[bot]",
+            "head_sha": "aaaa",
+            "head_sequence": "aaaa bbbb",
+        },
+    )
+    approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
+    assert "PR head moved" in approve_step.stdout, approve_step.stdout
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert "gh pr review" in gh_ops, gh_ops
+    assert "gh api list reviews" in gh_ops, gh_ops
+    assert "gh api graphql" in gh_ops, gh_ops
+    assert "gh pr merge" not in gh_ops, gh_ops
+    assert approve_step.exit_code == 1
+
+
+@requires_node
+@pytest.mark.parametrize(
+    "filename",
+    [".npmrc", ".dockerignore", "Dockerfile", "Dockerfile.alpine"],
+)
+def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename: str) -> None:
+    """Dependencies must not auto-merge edits to credentials, context filters, or images."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        changed_files=[{"filename": filename}],
+    )
+    assert run.denied == [], _report(run)
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], f"{filename} must not be auto-armed: {gh_ops}"
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert filename in comment_step.stdout
+
+
+def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workflow) -> None:
+    """A maintainer push cannot retain auto-merge on an unreviewed head."""
+    job = workflow.job("prune-stale-auto-merge")
+    condition = job.condition
+    assert condition is not None
+    assert "github.event.pull_request.user.login == 'dependabot[bot]'" in condition
+    assert "github.actor != 'dependabot[bot]'" in condition
+    assert effective_permissions(workflow, job) == {"contents": "read", "pull-requests": "write"}
+    disarm_script = next(step for step in job.steps if step.name == "Disarm a stale auto-merge").script or ""
+    assert "disablePullRequestAutoMerge" in disarm_script
 
 
 def _approval_body(run: WorkflowRun) -> str:
