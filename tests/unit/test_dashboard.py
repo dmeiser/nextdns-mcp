@@ -157,19 +157,21 @@ class TestDashboardHelpers:
 
     def test_build_domains_card(self):
         data = [{"domain": "example.com", "queries": 50}, {}]
-        card = ui.build_domains_card("Title", "Desc", data)
+        items = [(data_mod.domain_label(item), data_mod.item_queries(item)) for item in data]
+        card = ui.build_domains_card("Title", "Desc", items)
         assert card is not None
-        assert ui.build_domains_card("Title", "Desc", data, view_type="bar") is not None
-        assert ui.build_domains_card("Title", "Desc", data, view_type="pie") is not None
+        assert ui.build_domains_card("Title", "Desc", items, view_type="bar") is not None
+        assert ui.build_domains_card("Title", "Desc", items, view_type="pie") is not None
 
     def test_reasons_card(self):
         data = [{"name": "List A", "queries": 50}, {"id": "list-b", "queries": 50}]
-        card = ui.build_reasons_card(data)
+        items = [(data_mod.reason_label(item), data_mod.item_queries(item)) for item in data]
+        card = ui.build_reasons_card(items)
         assert card is not None
-        assert ui.build_reasons_card(data, view_type="table") is not None
-        assert ui.build_reasons_card(data, view_type="pie") is not None
+        assert ui.build_reasons_card(items, view_type="table") is not None
+        assert ui.build_reasons_card(items, view_type="pie") is not None
 
-        empty_row = data_mod.reason_row({}, 0)
+        empty_row = data_mod.reason_row(data_mod.reason_label({}), 0, 0)
         assert empty_row["name"] == "Unknown"
         assert empty_row["share"] == 0.0
 
@@ -180,10 +182,21 @@ class TestDashboardHelpers:
             {"id": "dev2"},
             {},
         ]
-        card = ui.build_devices_card(data)
+        items = [(data_mod.device_label(item), data_mod.item_queries(item)) for item in data]
+        card = ui.build_devices_card(data, items)
         assert card is not None
-        assert ui.build_devices_card(data, view_type="bar") is not None
-        assert ui.build_devices_card(data, view_type="pie") is not None
+        assert ui.build_devices_card(data, items, view_type="bar") is not None
+        assert ui.build_devices_card(data, items, view_type="pie") is not None
+
+    def test_batch_row_helpers_shape_labels_once(self):
+        reasons = data_mod.reason_rows([{"name": "List A", "queries": 2}, {"id": "list-b", "queries": 8}])
+        assert [row["name"] for row in reasons] == ["List A", "list-b"]
+        assert [row["share"] for row in reasons] == [0.2, 0.8]
+
+        devices = data_mod.device_rows([{"name": "Phone", "model": "Pro", "queries": 3}])
+        assert devices[0]["device"] == "Phone (Pro)"
+        assert devices[0]["model"] == "Pro"
+        assert devices[0]["share"] == 1.0
 
     def test_location_string_and_ips_card(self):
         assert data_mod._location_string({"city": "City", "country": "Country"}) == "City, Country"
@@ -200,7 +213,7 @@ class TestDashboardHelpers:
             },
             {},
         ]
-        card = ui.build_ips_card(data)
+        card = ui.build_ips_card(data, fmt.ip_summary_items(data))
         assert card is not None
 
     def test_gafam_card(self):
@@ -235,9 +248,11 @@ class TestDashboardHelpers:
         # ratio and the column formats it, so the sort is the numeric one.
         counts = [("alpha", 2), ("bravo", 10), ("charlie", 88)]
         _, gafam_table_rows = data_mod.gafam_rows([{"company": n, "queries": q} for n, q in counts])
+        devices = [{"name": n, "queries": q} for n, q in counts]
+        device_items = [(data_mod.device_label(item), data_mod.item_queries(item)) for item in devices]
         tables = {
-            "reasons": ui._reasons_table([{"name": n, "queries": q} for n, q in counts]),
-            "devices": ui._devices_table([{"name": n, "queries": q} for n, q in counts]),
+            "reasons": ui._reasons_table(counts),
+            "devices": ui._devices_table(devices, device_items),
             "gafam": ui._gafam_table(gafam_table_rows),
         }
         for name, table in tables.items():
@@ -275,10 +290,11 @@ class TestDashboardHelpers:
             {"name": "United States", "code": "US", "queries": 100, "domains": ["google.com"]},
             {},
         ]
-        card = ui.build_destinations_card(data)
+        items = [(data_mod.destination_label(item), data_mod.item_queries(item)) for item in data]
+        card = ui.build_destinations_card(data, items)
         assert card is not None
-        assert ui.build_destinations_card(data, view_type="bar") is not None
-        assert ui.build_destinations_card(data, view_type="pie") is not None
+        assert ui.build_destinations_card(data, items, view_type="bar") is not None
+        assert ui.build_destinations_card(data, items, view_type="pie") is not None
 
     def test_accumulate_domains_budgeted(self):
         # In-budget: labels fit exactly
@@ -288,19 +304,22 @@ class TestDashboardHelpers:
         # Old implementation would return first 60 chars with partial second label
         # New implementation stops after first label because second would exceed budget
         assert (
-            data_mod.destination_row({"domains": long_list})["sample_domains"]
+            data_mod.destination_row({"domains": long_list}, "United States")["sample_domains"]
             == "verylongdomainnamethatisoverlimit.example.com"
         )
         # Exact boundary cases
-        assert data_mod.destination_row({"domains": ["a" * 30, "b" * 40]})["sample_domains"] == "a" * 30
         assert (
-            data_mod.destination_row({"domains": ["a" * 28, "b" * 30]})["sample_domains"] == "a" * 28 + ", " + "b" * 30
+            data_mod.destination_row({"domains": ["a" * 30, "b" * 40]}, "United States")["sample_domains"] == "a" * 30
+        )
+        assert (
+            data_mod.destination_row({"domains": ["a" * 28, "b" * 30]}, "United States")["sample_domains"]
+            == "a" * 28 + ", " + "b" * 30
         )
         # Empty list returns "-"
-        assert data_mod.destination_row({"domains": []})["sample_domains"] == "-"
+        assert data_mod.destination_row({"domains": []}, "United States")["sample_domains"] == "-"
         # Single overlong label gets truncated to budget
         over = "x" * 100
-        assert data_mod.destination_row({"domains": [over]})["sample_domains"] == over[:60]
+        assert data_mod.destination_row({"domains": [over]}, "United States")["sample_domains"] == over[:60]
 
 
 class TestDashboardRenderCaps:
@@ -351,7 +370,8 @@ class TestDashboardRenderCaps:
 
     def test_a_large_table_is_capped_and_paginated(self):
         data = [{"domain": f"d{i:03d}.example.com", "queries": 500 - i} for i in range(500)]
-        table = _find_component(ui.build_domains_card("Resolved Domains", "desc", data), "DataTable")
+        items = [(data_mod.domain_label(item), data_mod.item_queries(item)) for item in data]
+        table = _find_component(ui.build_domains_card("Resolved Domains", "desc", items), "DataTable")
         assert table is not None
         assert len(table.rows) == ui.MAX_TABLE_ROWS
         assert table.paginated is True
@@ -362,17 +382,19 @@ class TestDashboardRenderCaps:
 
     def test_a_table_inside_the_page_size_is_not_paginated(self):
         data = [{"domain": f"d{i}.example.com", "queries": 5} for i in range(3)]
-        table = _find_component(ui.build_domains_card("Resolved Domains", "desc", data), "DataTable")
+        items = [(data_mod.domain_label(item), data_mod.item_queries(item)) for item in data]
+        table = _find_component(ui.build_domains_card("Resolved Domains", "desc", items), "DataTable")
         assert table is not None
         assert table.paginated is False
         assert len(table.rows) == 3
 
     def test_bar_and_pie_charts_roll_up_their_categories(self):
         data = [{"domain": f"d{i:03d}.example.com", "queries": 500 - i} for i in range(500)]
+        items = [(data_mod.domain_label(item), data_mod.item_queries(item)) for item in data]
         total = sum(item["queries"] for item in data)
         for view_type, comp_type in (("bar", "BarChart"), ("pie", "PieChart")):
             chart = _find_component(
-                ui.build_domains_card("Resolved Domains", "desc", data, view_type=view_type), comp_type
+                ui.build_domains_card("Resolved Domains", "desc", items, view_type=view_type), comp_type
             )
             assert chart is not None
             assert len(chart.data) == charts_module.CHART_MAX_CATEGORIES
@@ -983,17 +1005,19 @@ class TestDashboardToolsExecution:
         assert ui.build_domains_card("Domains", "desc", [], view_type="bar") is not None
         assert ui.build_reasons_card([], view_type="table") is not None
         assert ui.build_reasons_card([], view_type="bar") is not None
-        assert ui.build_devices_card([], view_type="table") is not None
-        assert ui.build_devices_card([], view_type="bar") is not None
-        assert ui.build_devices_card([], view_type="pie") is not None
-        assert ui.build_devices_card([{"name": "iPhone", "queries": 10}], view_type="table") is not None
-        assert ui.build_ips_card([]) is not None
+        assert ui.build_devices_card([], [], view_type="table") is not None
+        assert ui.build_devices_card([], [], view_type="bar") is not None
+        assert ui.build_devices_card([], [], view_type="pie") is not None
+        assert (
+            ui.build_devices_card([{"name": "iPhone", "queries": 10}], [("iPhone", 10)], view_type="table") is not None
+        )
+        assert ui.build_ips_card([], []) is not None
         assert ui.build_gafam_card([], [], view_type="table") is not None
         assert ui.build_gafam_card([], [], view_type="bar") is not None
-        assert ui.build_destinations_card([], view_type="table") is not None
-        assert ui.build_destinations_card([], view_type="bar") is not None
-        assert ui.build_destinations_card([], view_type="pie") is not None
-        assert ui.build_destinations_card([{"name": "US", "queries": 10}], view_type="table") is not None
+        assert ui.build_destinations_card([], [], view_type="table") is not None
+        assert ui.build_destinations_card([], [], view_type="bar") is not None
+        assert ui.build_destinations_card([], [], view_type="pie") is not None
+        assert ui.build_destinations_card([{"name": "US", "queries": 10}], [("US", 10)], view_type="table") is not None
         # Interval unparseable fallback
         assert data_mod._overview_interval("invalid", "now") == 86400
 
@@ -1128,3 +1152,80 @@ class TestQuerySeriesNumericHardening:
         chart = _find_component(ui._build_queries_series_card(*prepared), "AreaChart")
         assert chart is not None
         assert len(chart.data) == 2
+
+
+class TestLabelShapingReuse:
+    """The card and its summary share one shaped row per label (PERF-8)."""
+
+    @staticmethod
+    def _domain_rows(prefix: str, counts: range) -> list[dict[str, object]]:
+        return [{"domain": f"{prefix}{i}.example", "queries": count} for i, count in enumerate(counts)]
+
+    @staticmethod
+    def _count_domain_labels(monkeypatch) -> list[str]:
+        seen: list[str] = []
+        original = tool_mod.domain_label
+
+        def counting(item, key_name: str = "domain") -> str:
+            seen.append(str(item.get(key_name) or "-"))
+            return original(item, key_name)
+
+        monkeypatch.setattr(tool_mod, "domain_label", counting)
+        return seen
+
+    @pytest.mark.asyncio
+    async def test_overview_sanitizes_each_domain_label_once(self, clean_env, monkeypatch):
+        resolved = self._domain_rows("r", range(10, 3, -1))
+        blocked = self._domain_rows("b", range(20, 13, -1))
+
+        async def fake_fetch(pid, endpoint, params=None):
+            if endpoint == "status":
+                return ({"data": [{"status": "default", "queries": 100}]}, None)
+            if endpoint == "status;series":
+                return ({"meta": {"series": {"times": []}}, "data": []}, None)
+            if endpoint == "domains":
+                rows = resolved if (params or {}).get("status") == "default" else blocked
+                return ({"data": rows}, None)
+            return ({"data": []}, None)
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        seen = self._count_domain_labels(monkeypatch)
+
+        res = await tool_mod.overviewDashboard(profile_id="abc123", section="overview")
+
+        assert isinstance(res, ToolResult)
+        # 14 rows, one shaped label each: the summary reuses what the cards shaped.
+        assert seen == [row["domain"] for row in resolved] + [row["domain"] for row in blocked]
+        summary = res.content[0].text
+        assert (
+            "Top resolved: r0.example (10), r1.example (9), r2.example (8), r3.example (7), r4.example (6)" in summary
+        )
+        assert (
+            "Top blocked: b0.example (20), b1.example (19), b2.example (18), b3.example (17), b4.example (16)"
+            in summary
+        )
+        rendered = json.dumps(res.structured_content, default=str)
+        for row in resolved + blocked:
+            assert str(row["domain"]) in rendered
+
+    @pytest.mark.asyncio
+    async def test_domain_card_sanitizes_each_label_once(self, clean_env, monkeypatch):
+        data = self._domain_rows("d", range(10, 3, -1))
+
+        async def fake_fetch(pid, endpoint, params=None):
+            return ({"data": data if endpoint == "domains" else []}, None)
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        seen = self._count_domain_labels(monkeypatch)
+
+        res = await tool_mod.overviewDashboard(profile_id="abc123", section="domains")
+
+        assert isinstance(res, ToolResult)
+        assert seen == [row["domain"] for row in data]
+        assert res.content[0].text == (
+            "[Rendered Resolved Domains (7 domains, 49 queries): d0.example (10), d1.example (9), "
+            "d2.example (8), d3.example (7), d4.example (6)]"
+        )
+        rendered = json.dumps(res.structured_content, default=str)
+        for row in data:
+            assert str(row["domain"]) in rendered

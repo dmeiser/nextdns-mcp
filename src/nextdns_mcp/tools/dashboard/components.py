@@ -16,7 +16,7 @@ SPDX-License-Identifier: MIT
 
 import re
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, NamedTuple
 
 from prefab_ui.app import PrefabApp
 from prefab_ui.components import (
@@ -47,12 +47,13 @@ from .data import (
     destination_label,
     destination_row,
     device_label,
-    device_rows,
+    device_row,
     domain_label,
+    ip_label,
     ip_row,
     item_queries,
     reason_label,
-    reason_rows,
+    reason_row,
 )
 
 DEFAULT_BAR_COLOR = "#3b82f6"
@@ -158,9 +159,9 @@ def _pie_chart(chart_data: list[dict[str, Any]]) -> PieChart:
     )
 
 
-def _domain_table(data: list[dict[str, Any]], key_name: str) -> DataTable:
-    """Build domain data table."""
-    rows: _TableRows = [{"domain": domain_label(item, key_name), "queries": item_queries(item)} for item in data]
+def _domain_table(items: list[tuple[str, int]]) -> DataTable:
+    """Build a domain table from the labels already shaped for the summary."""
+    rows: _TableRows = [{"domain": label, "queries": queries} for label, queries in items]
     return _data_table(
         [
             DataTableColumn(key="domain", header="Domain", sortable=True),
@@ -178,14 +179,14 @@ def _render_chart_view(chart_data: list[dict[str, Any]], title: str, color: str,
         _bar_chart(chart_data, title, color)
 
 
-def _render_domain_content(title: str, data: list[dict[str, Any]], key_name: str, view_type: str, color: str) -> None:
-    """Render domain card content based on chosen visualization type."""
-    if not data:
+def _render_domain_content(title: str, items: list[tuple[str, int]], view_type: str, color: str) -> None:
+    """Render domain card content from the labels already shaped for the summary."""
+    if not items:
         Text(f"No {title.lower()} available for this period.", css_class="text-sm text-muted-foreground py-4")
     elif view_type in ("table", "auto"):
-        _domain_table(data, key_name)
+        _domain_table(items)
     else:
-        chart_data = [{"label": domain_label(item, key_name), "queries": item_queries(item)} for item in data]
+        chart_data = [{"label": label, "queries": queries} for label, queries in items]
         _render_chart_view(chart_data, title, color, view_type)
 
 
@@ -203,23 +204,22 @@ def _build_analytics_card(title: str, description: str, render_content: Callable
 def build_domains_card(
     title: str,
     description: str,
-    data: list[dict[str, Any]],
-    key_name: str = "domain",
+    items: list[tuple[str, int]],
     view_type: str = "table",
     color: str = DEFAULT_BAR_COLOR,
 ) -> Card:
-    """Build a domain listing card with a sortable data table or bar chart."""
+    """Build a domain card from the labels already shaped for the summary."""
     return _build_analytics_card(
         title,
         description,
-        lambda: _render_domain_content(title, data, key_name, view_type, color),
+        lambda: _render_domain_content(title, items, view_type, color),
     )
 
 
-def _reasons_table(data: list[dict[str, Any]]) -> DataTable:
-    """Build reasons data table from the prepared rows."""
-    # ``reason_rows`` returns plain dicts; DataTable's row union is invariant.
-    rows: _TableRows = cast(_TableRows, reason_rows(data))
+def _reasons_table(items: list[tuple[str, int]]) -> DataTable:
+    """Build a reasons table from labels already shaped for the summary."""
+    total = sum(queries for _, queries in items)
+    rows: _TableRows = [reason_row(name, queries, total) for name, queries in items]
     return _data_table(
         [
             DataTableColumn(key="name", header="Reason / Filter", sortable=True),
@@ -230,16 +230,16 @@ def _reasons_table(data: list[dict[str, Any]]) -> DataTable:
     )
 
 
-def build_reasons_card(data: list[dict[str, Any]], view_type: str = "auto") -> Card:
-    """Build the reasons for blocking card."""
+def build_reasons_card(items: list[tuple[str, int]], view_type: str = "auto") -> Card:
+    """Build the reasons card from labels already shaped for the summary."""
 
     def _render() -> None:
-        if not data:
+        if not items:
             Text("No queries were blocked during this period.", css_class="text-sm text-muted-foreground py-4")
         elif view_type == "table":
-            _reasons_table(data)
+            _reasons_table(items)
         else:
-            chart_data = [{"label": reason_label(item), "queries": item_queries(item)} for item in data]
+            chart_data = [{"label": name, "queries": queries} for name, queries in items]
             _render_chart_view(chart_data, "Blocked Queries", "#ef4444", view_type)
 
     return _build_analytics_card(
@@ -249,10 +249,10 @@ def build_reasons_card(data: list[dict[str, Any]], view_type: str = "auto") -> C
     )
 
 
-def _devices_table(data: list[dict[str, Any]]) -> DataTable:
-    """Build devices data table from the prepared rows."""
-    # ``device_rows`` returns plain dicts; DataTable's row union is invariant.
-    rows: _TableRows = cast(_TableRows, device_rows(data))
+def _devices_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
+    """Build a devices table, reusing the labels already shaped for the summary."""
+    total = sum(queries for _, queries in items)
+    rows: _TableRows = [device_row(item, total, label) for item, (label, _) in zip(data, items)]
     return _data_table(
         [
             DataTableColumn(key="device", header="Device", sortable=True),
@@ -264,29 +264,29 @@ def _devices_table(data: list[dict[str, Any]]) -> DataTable:
     )
 
 
-def _render_device_content(data: list[dict[str, Any]], view_type: str) -> None:
-    """Render devices card content based on chosen visualization type."""
-    if not data:
+def _render_device_content(data: list[dict[str, Any]], items: list[tuple[str, int]], view_type: str) -> None:
+    """Render devices card content from the labels already shaped for the summary."""
+    if not items:
         Text("No device queries recorded for this period.", css_class="text-sm text-muted-foreground py-4")
     elif view_type in ("table", "auto"):
-        _devices_table(data)
+        _devices_table(data, items)
     else:
-        chart_data = [{"label": device_label(item), "queries": item_queries(item)} for item in data]
+        chart_data = [{"label": label, "queries": queries} for label, queries in items]
         _render_chart_view(chart_data, "Queries", "#3b82f6", view_type)
 
 
-def build_devices_card(data: list[dict[str, Any]], view_type: str = "auto") -> Card:
-    """Build the devices card."""
+def build_devices_card(data: list[dict[str, Any]], items: list[tuple[str, int]], view_type: str = "auto") -> Card:
+    """Build the devices card from fetched rows and their summary labels."""
     return _build_analytics_card(
         "Devices",
         "Devices making the queries.",
-        lambda: _render_device_content(data, view_type),
+        lambda: _render_device_content(data, items, view_type),
     )
 
 
-def _ips_table(data: list[dict[str, Any]]) -> DataTable:
-    """Build IP addresses data table."""
-    rows: _TableRows = [ip_row(item) for item in data]
+def _ips_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
+    """Build an IP table, reusing the labels already shaped for the summary."""
+    rows: _TableRows = [ip_row(item, label) for item, (label, _) in zip(data, items)]
     return _data_table(
         [
             DataTableColumn(key="ip", header="IP Address", sortable=True),
@@ -298,20 +298,20 @@ def _ips_table(data: list[dict[str, Any]]) -> DataTable:
     )
 
 
-def _render_ip_content(data: list[dict[str, Any]]) -> None:
-    """Render the IP addresses card content."""
-    if not data:
+def _render_ip_content(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> None:
+    """Render IP card content from the labels already shaped for the summary."""
+    if not items:
         Text("No IP queries recorded for this period.", css_class="text-sm text-muted-foreground py-4")
     else:
-        _ips_table(data)
+        _ips_table(data, items)
 
 
-def build_ips_card(data: list[dict[str, Any]]) -> Card:
-    """Build the IP addresses card; this fixed-format card is always a table."""
+def build_ips_card(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> Card:
+    """Build the IP card; this fixed-format card is always a table, with labels reused from the summary."""
     return _build_analytics_card(
         "IPs",
         "IP addresses making the queries.",
-        lambda: _render_ip_content(data),
+        lambda: _render_ip_content(data, items),
     )
 
 
@@ -393,9 +393,9 @@ def build_security_card(encryption_rate: tuple[int, int, float], dnssec_rate: tu
     )
 
 
-def _destinations_table(data: list[dict[str, Any]]) -> DataTable:
-    """Build destinations table."""
-    rows: _TableRows = [destination_row(item) for item in data]
+def _destinations_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
+    """Build a destinations table, reusing the labels already shaped for the summary."""
+    rows: _TableRows = [destination_row(item, label) for item, (label, _) in zip(data, items)]
     return _data_table(
         [
             DataTableColumn(key="country", header="Country", sortable=True),
@@ -407,34 +407,34 @@ def _destinations_table(data: list[dict[str, Any]]) -> DataTable:
     )
 
 
-def _render_destination_content(data: list[dict[str, Any]], view_type: str) -> None:
-    """Render destination countries card content based on chosen visualization type."""
-    if not data:
+def _render_destination_content(data: list[dict[str, Any]], items: list[tuple[str, int]], view_type: str) -> None:
+    """Render destination card content from the labels already shaped for the summary."""
+    if not items:
         Text("No country traffic recorded for this period.", css_class="text-sm text-muted-foreground py-4")
     elif view_type in ("table", "auto"):
-        _destinations_table(data)
+        _destinations_table(data, items)
     else:
-        chart_data = [{"label": destination_label(item), "queries": item_queries(item)} for item in data]
+        chart_data = [{"label": label, "queries": queries} for label, queries in items]
         _render_chart_view(chart_data, "Queries", "#3b82f6", view_type)
 
 
-def build_destinations_card(data: list[dict[str, Any]], view_type: str = "auto") -> Card:
-    """Build the destination countries card."""
+def build_destinations_card(data: list[dict[str, Any]], items: list[tuple[str, int]], view_type: str = "auto") -> Card:
+    """Build the destination card from fetched rows and their summary labels."""
     return _build_analytics_card(
         "Traffic Destination",
         "Top destination countries based on DNS queries.",
-        lambda: _render_destination_content(data, view_type),
+        lambda: _render_destination_content(data, items, view_type),
     )
 
 
 def assemble_overview_layout(
     kpis: dict[str, Any],
     series_chart: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None,
-    resolved_data: list[dict[str, Any]],
-    blocked_data: list[dict[str, Any]],
+    resolved_items: list[tuple[str, int]],
+    blocked_items: list[tuple[str, int]],
     domain_view: str = "table",
 ) -> Column:
-    """Build the main overview cards layout from prepared data.
+    """Build the main overview layout from labels already shaped for the summary.
 
     ``series_chart`` is the ``(chart_data, chart_series_data)`` pair
     ``data.prepare_queries_series`` produced, or ``None`` when the series
@@ -449,18 +449,42 @@ def assemble_overview_layout(
             build_domains_card(
                 "Resolved Domains",
                 "Domains that resolved without being blocked.",
-                resolved_data,
+                resolved_items,
                 view_type=domain_view,
                 color="#3b82f6",
             )
             build_domains_card(
                 "Blocked Domains",
                 "Domains blocked by security, privacy, or parental controls.",
-                blocked_data,
+                blocked_items,
                 view_type=domain_view,
                 color="#ef4444",
             )
     return view
+
+
+class _ExtraItems(NamedTuple):
+    reasons: list[tuple[str, int]]
+    devices: list[tuple[str, int]]
+    ips: list[tuple[str, int]]
+    root_domains: list[tuple[str, int]]
+    countries: list[tuple[str, int]]
+
+
+def _shape_items(rows: list[dict[str, Any]], label: Callable[[dict[str, Any]], str]) -> list[tuple[str, int]]:
+    """Shape one section's labels once, for both its card and any summary."""
+    return [(label(row), item_queries(row)) for row in rows]
+
+
+def _extra_items(sections: PreparedExtraSections) -> _ExtraItems:
+    """Shape every extra-section label once, for the cards that render them."""
+    return _ExtraItems(
+        reasons=_shape_items(sections.reasons, reason_label),
+        devices=_shape_items(sections.devices, device_label),
+        ips=_shape_items(sections.ips, ip_label),
+        root_domains=_shape_items(sections.root_domains, domain_label),
+        countries=_shape_items(sections.countries, destination_label),
+    )
 
 
 def append_extra_cards(
@@ -479,16 +503,17 @@ def append_extra_cards(
     ``domain_view``; the other cards take ``view_type``, which keeps ``"auto"``
     and renders each card's own default instead of being coerced to a table (#547).
     """
+    items = _extra_items(sections)
     with view:
         with Row(gap=4):
-            build_reasons_card(sections.reasons, view_type=view_type)
-            build_devices_card(sections.devices, view_type=view_type)
+            build_reasons_card(items.reasons, view_type=view_type)
+            build_devices_card(sections.devices, items.devices, view_type=view_type)
         with Row(gap=4):
-            build_domains_card("Root Domains", "Aggregate root domains.", sections.root_domains, view_type=domain_view)
-            build_ips_card(sections.ips)
+            build_domains_card("Root Domains", "Aggregate root domains.", items.root_domains, view_type=domain_view)
+            build_ips_card(sections.ips, items.ips)
         with Row(gap=4):
             build_gafam_card(sections.gafam_chart, sections.gafam_table, view_type=view_type)
-            build_destinations_card(sections.countries, view_type=view_type)
+            build_destinations_card(sections.countries, items.countries, view_type=view_type)
         with Row(gap=4):
             build_security_card(sections.encryption_rate, sections.dnssec_rate)
 
