@@ -117,9 +117,14 @@ def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
     return json.dumps({"content": kinds}, sort_keys=True)[:cap]
 
 
-def code_sha256(arguments: Mapping[str, Any]) -> str:
-    """Digest of submitted code, '' when the call carried none. No code in the row."""
-    code = arguments.get("code")
+def code_sha256(arguments: Mapping[str, Any] | str) -> str:
+    """Digest of submitted code, '' when the call carried none. No code in the row.
+
+    Takes the call's arguments or the code string itself: the call-log row and
+    the generator's execution log line carry the same handle, so they compute
+    it through this one helper and cannot drift apart.
+    """
+    code = arguments if isinstance(arguments, str) else arguments.get("code")
     if not isinstance(code, str):
         return ""
     return sha256(code.encode("utf-8")).hexdigest()

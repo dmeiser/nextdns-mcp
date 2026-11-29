@@ -11,7 +11,6 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
@@ -31,6 +30,7 @@ from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
 
+from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .config import is_read_only
 from .errors import ErrorCode, error_payload
@@ -527,11 +527,6 @@ async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker:
         raise TimeoutError(f"generate_prefab_ui execution exceeded {EXECUTION_TIMEOUT}s") from None
 
 
-def _code_digest(code: str) -> str:
-    """SHA-256 of the submitted code: an audit handle that carries no code."""
-    return hashlib.sha256(code.encode("utf-8")).hexdigest()
-
-
 class PrefabGenerativeUI(Provider):
     """Generative UI provider for this server: guarded Prefab tools plus the renderer resource.
 
@@ -705,7 +700,7 @@ def _build_generate_tool(
         # and must not be described as an execution.
         logger.info(
             "generate_prefab_ui executing submitted code (sha256=%s, %d bytes)",
-            _code_digest(code),
+            code_sha256(code),
             len(code.encode("utf-8")),
         )
         result = await _run_guarded(run, code, payload)

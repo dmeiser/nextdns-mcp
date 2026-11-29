@@ -33,7 +33,7 @@ PACKAGE_MODULES = {
     "store.py": 125,
     # Maintainer pass: strict-JSON normalization lives with the projection,
     # nested Prefab callbacks with the evidence walk - the same two owners.
-    "projection.py": 145,
+    "projection.py": 152,
     "evidence.py": 240,
     "record.py": 110,
     "middleware.py": 130,
@@ -118,7 +118,7 @@ def test_each_module_stays_inside_its_line_budget():
     # 595 -> 675 for SEC-11 (write flag, digest, parseable args, action
     # evidence), then -> 760 for the maintainer pass (nested callbacks and
     # strict-JSON normalization), with every addition in its owning module.
-    assert total <= 780, f"the package is {total} lines, over the 780-line total"
+    assert total <= 790, f"the package is {total} lines, over the 790-line total"
 
 
 def test_middleware_is_the_only_module_that_knows_fastmcp():
