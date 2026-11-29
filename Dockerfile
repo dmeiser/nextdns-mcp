@@ -39,14 +39,14 @@ RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirement
 # SHA256 before extraction; the resulting binary is copied out via
 # COPY --from=builder below.
 COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
-    && DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)" \
+RUN DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)" \
     && case "$(uname -m)" in \
          x86_64) DENO_ARCH=x86_64 ;; \
          aarch64) DENO_ARCH=aarch64 ;; \
          *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
        esac \
     && DENO_SHA256="$(python3 deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH")" \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" -o /tmp/deno.zip \
     && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
     && mkdir /deno && unzip -q /tmp/deno.zip -d /deno \

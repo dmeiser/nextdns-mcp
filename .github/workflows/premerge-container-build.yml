@@ -62,17 +62,17 @@ jobs:
           else
             DOCKERFILE=Dockerfile
           fi
+          EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"
           docker buildx build \
             --platform "$PLATFORM" \
             --load \
             --cache-from "type=gha" \
             --cache-from "type=gha,scope=${CACHE_SCOPE}" \
-            --cache-to "type=gha,mode=max,scope=${CACHE_SCOPE}" \
+            --cache-to "type=gha,mode=min,scope=${CACHE_SCOPE}" \
             -f "$DOCKERFILE" \
             -t "$IMAGE_TAG" \
             .
           docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version > /tmp/deno-version.txt
-          EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"
           IMAGE_DENO_VERSION="$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)"
           if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then
             echo "::error::${IMAGE_TAG} ships Deno ${IMAGE_DENO_VERSION} but .dvmrc selects ${EXPECTED_DENO_VERSION}" >&2

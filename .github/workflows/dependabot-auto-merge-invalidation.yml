@@ -17,6 +17,9 @@ jobs:
   prune-stale-auto-merge:
     name: Remove stale auto-merge after a non-Dependabot push
     if: github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
+    concurrency:
+      group: dependabot-cleanup-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: write

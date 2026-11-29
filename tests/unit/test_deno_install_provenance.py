@@ -432,7 +432,8 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert "/deno/deno" not in build_script
     assert '--cache-from "type=gha"' in build_script
     assert '--cache-from "type=gha,scope=${CACHE_SCOPE}"' in build_script
-    assert '--cache-to "type=gha,mode=max,scope=${CACHE_SCOPE}"' in build_script
+    assert '--cache-to "type=gha,mode=min,scope=${CACHE_SCOPE}"' in build_script
+    assert build_script.index("EXPECTED_DENO_VERSION=") < build_script.index("docker buildx build")
 
 
 def test_all_deno_runtimes_use_the_same_release() -> None:
@@ -443,6 +444,7 @@ def test_all_deno_runtimes_use_the_same_release() -> None:
     slim_text = DOCKERFILE.read_text(encoding="utf-8")
     assert copied_paths(DOCKERFILE) >= set(DENO_BUILD_INPUTS), f"{DOCKERFILE.name} omits release metadata inputs"
     assert 'DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)"' in slim_text
+    assert slim_text.index("DENO_VERSION=") < slim_text.index("apt-get update")
     assert 'DENO_SHA256="$(python3 deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH")"' in slim_text
     sources["Dockerfile"] = version
 

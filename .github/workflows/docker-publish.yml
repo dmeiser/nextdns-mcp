@@ -55,6 +55,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       is_release: ${{ steps.release.outputs.is_release }}
     steps:
@@ -89,6 +90,7 @@ jobs:
       contents: read
       packages: write  # Required to push to ghcr.io
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

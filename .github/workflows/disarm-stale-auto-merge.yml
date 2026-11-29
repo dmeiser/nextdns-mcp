@@ -26,9 +26,12 @@ jobs:
             const { owner, repo } = context.repo;
             const pr_number = context.issue.number;
             const GATE_IDENTITY = 'github-actions[bot]';
+            const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
             const errors = [];
 
             const errorText = (error) => error && error.message ? error.message : String(error);
+            const alreadyCleared = (message) =>
+              /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not found|404/i.test(message);
 
             let pr = null;
             try {
@@ -52,7 +55,12 @@ jobs:
                 }
 
                 for (const review of reviews.data) {
-                  if (review.user?.login === GATE_IDENTITY && review.state === 'APPROVED') {
+                  if (
+                    review.user?.login === GATE_IDENTITY &&
+                    review.state === 'APPROVED' &&
+                    typeof review.body === 'string' &&
+                    review.body.startsWith(GATE_APPROVAL_MARKER)
+                  ) {
                     if (!review.node_id) {
                       errors.push(`GitHub returned a ${GATE_IDENTITY} approval without a node_id`);
                     } else {
@@ -88,7 +96,12 @@ jobs:
                   },
                 );
               } catch (error) {
-                errors.push(`approval dismissal failed: ${errorText(error)}`);
+                const message = errorText(error);
+                if (alreadyCleared(message)) {
+                  core.info(`Approval was already withdrawn for PR #${pr_number}`);
+                } else {
+                  errors.push(`approval dismissal failed: ${message}`);
+                }
               }
             }
             if (gateApprovals.length > 0) {
@@ -101,7 +114,7 @@ jobs:
               const autoMerge = pr.auto_merge;
               if (!autoMerge) {
                 core.info(`No auto-merge was enabled for PR #${pr_number}`);
-              } else if (autoMerge.enabled_by?.login !== GATE_IDENTITY) {
+              } else if (autoMerge.enabled_by != null && autoMerge.enabled_by.login !== GATE_IDENTITY) {
                 core.info(
                   `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
                   `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`,
@@ -119,7 +132,12 @@ jobs:
                   );
                   core.info(`Disarmed auto-merge for PR #${pr_number}`);
                 } catch (error) {
-                  errors.push(`auto-merge disable failed: ${errorText(error)}`);
+                  const message = errorText(error);
+                  if (alreadyCleared(message)) {
+                    core.info(`Auto-merge was already disabled for PR #${pr_number}`);
+                  } else {
+                    errors.push(`auto-merge disable failed: ${message}`);
+                  }
                 }
               }
             }

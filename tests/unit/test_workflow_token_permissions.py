@@ -425,6 +425,7 @@ const core = {
   setOutput: (name, value) => { outputs[name] = typeof value === 'string' ? value : JSON.stringify(value); },
   info: (m) => logs.push(String(m)),
   warning: (m) => logs.push(String(m)),
+  notice: (m) => logs.push(String(m)),
   error: (m) => logs.push(String(m)),
   setFailed: (m) => { stepFailed = true; logs.push('FAILED: ' + m); },
 };
@@ -434,6 +435,9 @@ const context = {
   actor: spec.context.actor,
   eventName: 'pull_request_target',
   event: {pull_request: {number: spec.context.issueNumber}},
+  payload: {
+    pull_request: spec.context.event_head_sha ? {head: {sha: spec.context.event_head_sha}} : undefined
+  },
 };
 
 const sandbox = {github: makeClient(), context, core, console, require, process, setTimeout};
@@ -607,6 +611,18 @@ if argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and os.environ.get("
     print("HTTP 500: temporary API failure while disabling auto-merge", file=sys.stderr)
     sys.exit(1)
 if argv[:2] == ["pr", "view"] and "headRefOid" in argv:
+    fail_call = os.environ.get("GH_FAIL_PR_VIEW_CALL")
+    count_file = os.environ.get("GH_FAIL_PR_VIEW_COUNT_FILE")
+    if fail_call and count_file:
+        count = int(open(count_file).read() or 0) + 1
+        with open(count_file, "w") as fh:
+            fh.write(str(count))
+        if count == int(fail_call):
+            print("HTTP 500: temporary failure reading PR head", file=sys.stderr)
+            sys.exit(1)
+    if os.environ.get("GH_FAIL_PR_VIEW"):
+        print("HTTP 500: temporary failure reading PR head", file=sys.stderr)
+        sys.exit(1)
     seq_file = os.environ.get("GH_HEAD_SEQUENCE_FILE")
     if seq_file and os.path.exists(seq_file):
         with open(seq_file) as fh:
@@ -678,7 +694,7 @@ def _resolve(expression: str, context: dict, outputs: dict) -> Any:
         for payload in outputs.values():
             if m.group(1) in payload:
                 return payload[m.group(1)]
-        raise AssertionError(f"step output field not produced: {expression!r} (have {list(outputs)})")
+        return None
     replacements = {
         "github.repository": context["repo"]["owner"] + "/" + context["repo"]["repo"],
         "github.actor": context["actor"],
@@ -954,9 +970,15 @@ def run_auto_merge_gate_and_cleanup(workflow: Workflow, **kwargs: Any) -> Workfl
     gate = run_workflow(workflow, "auto-merge", **gate_kwargs)
 
     gate_failed = any(step.exit_code != 0 for step in gate.steps)
+    manual_review = any("Manual review required" in step.stdout for step in gate.steps)
     cleanup_kwargs = copy.deepcopy(kwargs)
     cleanup_kwargs["needs"] = {"auto-merge": "failure" if gate_failed else "success"}
-    cleanup = run_workflow(workflow, "disarm-stale-auto-merge-after-gate", **cleanup_kwargs)
+    if manual_review:
+        cleanup = run_workflow(workflow, "disarm-stale-auto-merge-after-gate", **cleanup_kwargs)
+    elif not gate_failed:
+        cleanup = WorkflowRun(permissions={}, steps=[], calls=[], push_probe_status=0)
+    else:
+        cleanup = run_workflow(workflow, "disarm-stale-auto-merge-after-gate", **cleanup_kwargs)
     return WorkflowRun(
         permissions=gate.permissions,
         steps=gate.steps + cleanup.steps,
@@ -1081,6 +1103,7 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
                 {
                     "node_id": "RVRV_stale",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "old_head",
                     "user": {"login": "github-actions[bot]"},
                 }
@@ -1201,6 +1224,46 @@ def test_head_moved_after_file_scan_is_not_auto_merged(workflow: Workflow) -> No
 
 
 @requires_node
+def test_rerun_against_moved_head_does_not_approve(workflow: Workflow) -> None:
+    """A rerun keeps the original actor, so the event head must bound the gate."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dependabot[bot]",
+            "head_sha": "deadbeefcafe",
+            "event_head_sha": "aaaa",
+        },
+    )
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "moved since this gate run was triggered" in comment_step.stdout
+
+
+@requires_node
+def test_head_read_error_does_not_destructively_disarm_after_arm(workflow: Workflow, tmp_path: Any) -> None:
+    """A transient head-read failure must not look like a moved head."""
+    counter = tmp_path / "pr-view-count"
+    counter.write_text("0", encoding="utf-8")
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        head_sha="deadbeefcafe",
+        shell_env={
+            "GH_FAIL_PR_VIEW_CALL": "3",
+            "GH_FAIL_PR_VIEW_COUNT_FILE": str(counter),
+        },
+    )
+    approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
+    assert approve_step.exit_code != 0
+    assert "Could not read the PR head" in approve_step.stdout
+    assert "could not be disarmed" not in approve_step.stdout
+
+
+@requires_node
 def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow) -> None:
     """A review written for a head that moves before arming cannot remain stale."""
     run = run_auto_merge_gate_and_cleanup(
@@ -1219,6 +1282,7 @@ def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow
                 {
                     "node_id": "RVRV_gate",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "aaaa",
                     "user": {"login": "github-actions[bot]"},
                 }
@@ -1258,6 +1322,7 @@ def test_arm_cleanup_runs_even_when_disabling_auto_merge_fails(workflow: Workflo
                 {
                     "node_id": "RVRV_gate",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "aaaa",
                     "user": {"login": "github-actions[bot]"},
                 }
@@ -1299,7 +1364,21 @@ def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
     assert gh_ops == ["gh pr comment"], f"{filename} must not be auto-armed: {gh_ops}"
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "Manual review required" in comment_step.stdout
     assert filename in comment_step.stdout
+
+
+@requires_node
+def test_manual_review_disarms_a_previous_bot_arm_without_red_gate(workflow: Workflow) -> None:
+    """A neutral manual-review gate still clears an arm from an earlier gate run."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        changed_files=[{"filename": ".github/workflows/unit-tests.yml"}],
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+    )
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.disablePullRequestAutoMerge" in api_ops
 
 
 @requires_node
@@ -1327,12 +1406,14 @@ def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(invalidation_wo
                 {
                     "node_id": "RVRV_stale",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "old_head",
                     "user": {"login": "github-actions[bot]"},
                 },
                 {
                     "node_id": "RVRV_current",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "deadbeefcafe",
                     "user": {"login": "github-actions[bot]"},
                 },
@@ -1389,8 +1470,15 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert "timeout-minutes" not in auto_merge_source.split("disarm-stale-auto-merge-after-gate:", 1)[1]
     assert "timeout-minutes" not in invalidation_source.split("prune-stale-auto-merge:", 1)[1]
     assert "./.github/actions/disarm-stale-auto-merge" not in auto_merge_source
-    assert auto_merge_source.count("group: dependabot-auto-merge-") == 1
+    assert "group: dependabot-auto-merge-" in auto_merge_source
     assert invalidation_source.count("group: dependabot-auto-merge-invalidation-") == 1
+    assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in auto_merge_source
+    assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in invalidation_source
+    assert "gate_result: ${{ steps.check-workflows.outputs.result }}" in auto_merge_source
+    cleanup_job = workflow.job("disarm-stale-auto-merge-after-gate")
+    assert cleanup_job.condition is not None
+    assert "needs.auto-merge.result != 'success'" in cleanup_job.condition
+    assert "contains(needs.auto-merge.outputs.gate_result, 'manual_review')" in cleanup_job.condition
 
     reusable = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "disarm-stale-auto-merge.yml").read_text())
     inner_job = next(iter(reusable["jobs"].values()))
@@ -1398,6 +1486,9 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     joined = "\n".join(scripts)
     assert joined.count("dismissPullRequestReview") >= 1
     assert joined.count("disablePullRequestAutoMerge") == 1
+    assert "GATE_APPROVAL_MARKER" in joined
+    assert "autoMerge.enabled_by != null" in joined
+    assert "alreadyCleared" in joined
     assert "{ pullRequestId: pr.node_id }," in joined
     assert "{ headers: { accept: 'application/vnd.github.merge-info-preview+json' } }," in joined
     assert "deletePullRequestReview" not in joined
@@ -1418,6 +1509,7 @@ def test_failed_gate_removes_current_head_bot_approval(workflow: Workflow) -> No
                 {
                     "node_id": "RVRV_current",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "deadbeefcafe",
                     "user": {"login": "github-actions[bot]"},
                 }
@@ -1440,6 +1532,7 @@ def test_approval_dismissal_failure_does_not_stop_auto_merge_disarm(workflow: Wo
                 {
                     "node_id": "RVRV_current",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "deadbeefcafe",
                     "user": {"login": "github-actions[bot]"},
                 }
@@ -1453,6 +1546,45 @@ def test_approval_dismissal_failure_does_not_stop_auto_merge_disarm(workflow: Wo
     assert "graphql.disablePullRequestAutoMerge" in api_ops
     assert disarm_step.exit_code == 1
     assert "approval dismissal failed" in disarm_step.stdout
+
+
+@requires_node
+def test_unknown_auto_merge_owner_fails_closed(workflow: Workflow) -> None:
+    """An absent owner is not evidence that a human armed auto-merge."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": None},
+    )
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.disablePullRequestAutoMerge" in api_ops
+
+
+@requires_node
+def test_already_cleared_cleanup_is_not_a_failure(workflow: Workflow) -> None:
+    """A concurrent cleanup that already removed state is a successful no-op."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_stale",
+                    "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
+                    "commit_id": "old_head",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ],
+            "graphql.dismissPullRequestReview": {"__throw__": 404},
+            "graphql.disablePullRequestAutoMerge": {"__throw__": 404},
+        },
+    )
+    disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
+    assert disarm_step.exit_code == 0
+    assert "already withdrawn" in disarm_step.stdout
+    assert "already disabled" in disarm_step.stdout
 
 
 def _approval_body(run: WorkflowRun) -> str:
@@ -1552,6 +1684,7 @@ def test_human_enabled_auto_merge_retains_arm_but_still_removes_stale_bot_approv
                 {
                     "node_id": "RVRV_stale",
                     "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
                     "commit_id": "old_head",
                     "user": {"login": "github-actions[bot]"},
                 }

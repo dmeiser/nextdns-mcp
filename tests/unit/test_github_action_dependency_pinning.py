@@ -57,6 +57,7 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
     source = (GITHUB_CONFIG_ROOT / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
     max_wait = re.search(r"const max_wait_minutes = (\d+);", source)
     assert max_wait is not None
+    assert int(max_wait.group(1)) <= 60
     assert workflow["jobs"]["auto-merge"]["timeout-minutes"] > int(max_wait.group(1))
     assert "timeout-minutes" not in workflow["jobs"]["disarm-stale-auto-merge-after-gate"]
 
@@ -68,6 +69,10 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
         (GITHUB_CONFIG_ROOT / "workflows" / "disarm-stale-auto-merge.yml").read_text(encoding="utf-8")
     )
     assert next(iter(reusable["jobs"].values()))["timeout-minutes"] == 10
+
+    publish = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "docker-publish.yml").read_text(encoding="utf-8"))
+    assert publish["jobs"]["gate"]["timeout-minutes"] == 10
+    assert publish["jobs"]["docker-publish"]["timeout-minutes"] == 60
 
     weekly = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "weekly-maintenance.yml").read_text(encoding="utf-8"))
     assert weekly["jobs"]["prepare"]["timeout-minutes"] == 30
