@@ -308,7 +308,8 @@ def test_premerge_ci_builds_both_images_for_the_pinned_arm64_assets() -> None:
     build_script = "\n".join(step.get("run", "") for step in job["steps"])
     assert "--platform linux/arm64" in build_script
     assert "Dockerfile" in build_script and "Dockerfile.alpine" in build_script
-    assert build_script.count("deno --version") == 2
+    assert build_script.count(" deno --version") == 2
+    assert "/deno/deno" not in build_script
 
 
 def test_all_deno_runtimes_use_the_same_release() -> None:

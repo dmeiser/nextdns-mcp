@@ -102,7 +102,7 @@ jobs:
               -f Dockerfile \
               -t nextdns-mcp:arm64-slim \
               .
-            docker run --rm --platform linux/arm64 nextdns-mcp:arm64-slim /deno/deno --version
+            docker run --rm --platform linux/arm64 nextdns-mcp:arm64-slim deno --version
           fi
 
   e2e:
