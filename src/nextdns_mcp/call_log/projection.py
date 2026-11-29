@@ -11,6 +11,10 @@ caps and the omission key a call-log row applies.
 """
 
 import json
+import math
+from collections.abc import Mapping
+from hashlib import sha256
+from types import SimpleNamespace
 from typing import Any
 
 from ..json_bounds import BoundSpec, bound_json
@@ -53,6 +57,29 @@ def _project_value(value: Any, depth: int = 0) -> Any:
     return bound_json(value, _PROJECTION_BOUNDS, depth)[0]
 
 
+def _safe_float(value: Any) -> Any:
+    """A non-finite float becomes its JSON-safe string form."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite numbers so every column stays strict JSON.
+
+    A rejected call can carry a number outside the float range; the MCP SDK
+    decodes it as infinity, which ``json.dumps`` would write as a bare
+    ``Infinity`` token. Keeping the row and its digest matters more than that
+    token: the value becomes its JSON string form instead.
+    """
+    value = _safe_float(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def project_result(structured: Any) -> Any:
     """The bounded, still-structured form of a result for the log row.
 
@@ -64,7 +91,7 @@ def project_result(structured: Any) -> Any:
     return _project_value(structured)
 
 
-def result_text(result: Any) -> str:
+def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
     """Bounded text form of a tool result, for matching read outcomes.
 
     Always valid JSON, even when bounded: a slice cut mid-document is what a
@@ -77,14 +104,44 @@ def result_text(result: Any) -> str:
         # No sort_keys here: the row serializer in ``_append_row`` sorts the
         # whole row once, so sorting this intermediate dump would serialize
         # twice for nothing (same reasoning as the ``args`` column).
-        raw = json.dumps(project_result(structured), default=str)
-        if len(raw) <= RESULT_CHARS:
+        raw = json.dumps(_json_safe(project_result(structured)), default=str, allow_nan=False)
+        if len(raw) <= cap:
             return raw
         # json.dumps of a string can double it (quote/backslash escaping), so
         # the head takes at most half the budget minus the envelope.
-        return json.dumps({"truncated": True, "head": raw[: (RESULT_CHARS - 64) // 2]}, sort_keys=True)
+        return json.dumps({"truncated": True, "head": raw[: (cap - 64) // 2]}, sort_keys=True)
     # No structured payload (e.g. a call that raised before answering is recorded
     # with no result at all): record the shape of what came back rather than the bytes.
     blocks = getattr(result, "content", None) or []
     kinds = [getattr(b, "type", type(b).__name__) for b in blocks]
-    return json.dumps({"content": kinds}, sort_keys=True)[:RESULT_CHARS]
+    return json.dumps({"content": kinds}, sort_keys=True)[:cap]
+
+
+def code_sha256(arguments: Mapping[str, Any] | str) -> str:
+    """Digest of submitted code, '' when the call carried none. No code in the row.
+
+    Takes the call's arguments or the code string itself: the call-log row and
+    the generator's execution log line carry the same handle, so they compute
+    it through this one helper and cannot drift apart.
+    """
+    code = arguments if isinstance(arguments, str) else arguments.get("code")
+    if not isinstance(code, str):
+        return ""
+    return sha256(code.encode("utf-8")).hexdigest()
+
+
+def args_text(arguments: Mapping[str, Any], digest: str) -> str:
+    """Bounded, always-parseable args JSON; the digest leads so a cut keeps it.
+
+    Slicing a finished dump used to cut inside a string and produce invalid
+    JSON; the shared truncation envelope keeps the row readable instead. The
+    submitted code itself is replaced by its digest: the row identifies what
+    ran without copying executable source into the log, and dropping the
+    caller's own ``code_sha256`` keeps a forged value from overriding ours.
+    """
+    if digest:
+        client_args = {key: value for key, value in arguments.items() if key not in {"code", "code_sha256"}}
+        projected = {"code_sha256": digest, **client_args}
+    else:
+        projected = dict(arguments)
+    return result_text(SimpleNamespace(structured_content=projected), ARGS_CHARS)

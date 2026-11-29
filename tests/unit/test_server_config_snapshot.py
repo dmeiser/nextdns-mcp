@@ -156,16 +156,29 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
         reads += 1
         return True
 
+    read_only_reads = 0
+
+    def counted_read_only() -> bool:
+        nonlocal read_only_reads
+        read_only_reads += 1
+        return False
+
     providers: list[Any] = []
     monkeypatch.setattr(server_module, "is_generative_ui_enabled", counted)
+    monkeypatch.setattr(server_module, "is_read_only", counted_read_only)
     monkeypatch.setattr(
-        server_module, "register_generative_ui_provider", lambda mcp, enabled: providers.append((mcp, enabled))
+        server_module,
+        "register_generative_ui_provider",
+        lambda mcp, enabled, read_only: providers.append((mcp, enabled, read_only)),
     )
 
     mcp = build_mcp_server()
 
     assert reads == 1
-    assert providers == [(mcp, True)]
+    # The access decision is resolved once and handed to both gates, so the
+    # published names and the registered provider cannot disagree.
+    assert read_only_reads == 1
+    assert providers == [(mcp, True, False)]
     assert catalog.enabled_generative_ui_tool_names(True) == catalog.generative_ui_tool_names()
 
 
@@ -183,7 +196,8 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
         registered.append(provider)
 
     class DummyProvider:
-        pass
+        def __init__(self, *, include_generate_tool: bool = True) -> None:
+            self.include_generate_tool = include_generate_tool
 
     monkeypatch.setattr(generative, "PrefabGenerativeUI", DummyProvider)
     off_server = FastMCP(name="off")
@@ -198,6 +212,8 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
     catalog.register_generative_ui_provider(on_server)
     assert len(registered) == 1
     assert isinstance(registered[0], DummyProvider)
+    # Not read-only here, so the code-execution tool is part of the provider.
+    assert registered[0].include_generate_tool is True
 
 
 def test_validate_configuration_rejects_unsupported_tool_search_mode(monkeypatch, mock_api_key: str) -> None:

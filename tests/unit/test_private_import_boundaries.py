@@ -68,7 +68,9 @@ REPORTED_PRIVATE_IMPORTS: dict[str, dict[str, frozenset[str]]] = {
     },
     "call_log/record.py": {
         "call_log.evidence": frozenset({"_result_evidence"}),
-        "call_log.projection": frozenset({"_project_result", "_result_text"}),
+        # `project_result` is no longer imported here at all: the args column now
+        # goes through projection.args_text, which bounds it before serialization.
+        "call_log.projection": frozenset({"_result_text"}),
     },
 }
 
@@ -106,7 +108,7 @@ PUBLIC_DEFINITIONS: dict[str, frozenset[str]] = {
     ),
     "tool_search_shape": frozenset({"is_write_tool"}),
     "call_log.evidence": frozenset({"result_evidence"}),
-    "call_log.projection": frozenset({"project_result", "result_text"}),
+    "call_log.projection": frozenset({"result_text"}),
 }
 
 

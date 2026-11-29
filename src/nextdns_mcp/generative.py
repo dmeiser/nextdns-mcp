@@ -30,7 +30,9 @@ from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
 
+from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
+from .config import is_read_only
 from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
     EXECUTION_TIMEOUT,
@@ -40,6 +42,7 @@ from .generative_sandbox import (
     WirePayload,
     _ResultTooLarge,
 )
+from .transport import access_denied_payload
 from .typed_error_tool import TypedArgumentTool
 
 logger = logging.getLogger(__name__)
@@ -283,9 +286,17 @@ def _byte_limit_message(measured_bytes: int, limit: int, source: str) -> str | N
 
 
 def _require_byte_limit(text: str, limit: int, source: str) -> None:
-    """Refuse an input payload bigger than its byte limit, measured as UTF-8."""
-    message = _byte_limit_message(len(text.encode("utf-8")), limit, source)
+    """Refuse an input payload bigger than its byte limit, measured as UTF-8.
+
+    The refusal is logged: a rejected payload is a rejected execution attempt,
+    and a payload answer means FastMCP's own error logging never sees it.
+    """
+    size = len(text.encode("utf-8"))
+    message = _byte_limit_message(size, limit, source)
     if message is not None:
+        logger.warning(
+            "generate_prefab_ui refused the %s argument: %d bytes exceeds the %d byte cap", source, size, limit
+        )
         raise ValueError(message)
 
 
@@ -571,6 +582,7 @@ async def _start_within_budget(worker: DenoPyodideSandbox) -> None:
     try:
         await asyncio.wait_for(worker.start(), timeout=SANDBOX_START_TIMEOUT)
     except TimeoutError:
+        logger.warning("Generative UI sandbox cold start exceeded %ss; the worker was discarded", SANDBOX_START_TIMEOUT)
         raise TimeoutError(f"Pyodide sandbox cold start exceeded {SANDBOX_START_TIMEOUT}s") from None
 
 
@@ -589,6 +601,7 @@ async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker:
     except TimeoutError:
         # asyncio.wait_for cancels the inner task; DenoPyodideSandbox.run
         # discards the worker on CancelledError, so the lock is released.
+        logger.warning("generate_prefab_ui execution exceeded %ss; the worker was discarded", EXECUTION_TIMEOUT)
         raise TimeoutError(f"generate_prefab_ui execution exceeded {EXECUTION_TIMEOUT}s") from None
     return _rendered_app(app)
 
@@ -614,10 +627,13 @@ class PrefabGenerativeUI(Provider):
         tool_name: str = "generate_prefab_ui",
         include_components_tool: bool = True,
         components_tool_name: str = "search_prefab_components",
+        include_generate_tool: bool = True,
     ) -> None:
         super().__init__()
         app_config = AppConfig(resource_uri=prefab_generative.RESOURCE_URI)
-        self._tools: list[Tool] = [_build_generate_tool(tool_name, app_config, self._run_in_sandbox)]
+        self._tools: list[Tool] = []
+        if include_generate_tool:
+            self._tools.append(_build_generate_tool(tool_name, app_config, self._run_in_sandbox))
         if include_components_tool:
             self._tools.append(_build_components_tool(components_tool_name))
         self._resources: list[TextResource] = [_build_renderer_resource(_renderer_csp())]
@@ -716,12 +732,18 @@ async def _run_guarded(
         logger.warning("generate_prefab_ui timed out: %s", exc)
         return _generation_error(ErrorCode.TIMEOUT, str(exc))
     except _ResultTooLarge as exc:
+        logger.warning("generate_prefab_ui refused its own result: %s", exc)
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, str(exc))
     except (RuntimeError, ValueError, OSError) as exc:
         logger.warning("generate_prefab_ui execution failed: %s", exc, exc_info=True)
         return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
     too_large = _byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
     if too_large is not None:
+        # A result inside the wire slack never raises _ResultTooLarge; log the
+        # cap refusal here too so neither branch is invisible to the audit log.
+        logger.warning(
+            "generate_prefab_ui refused its own result: %d bytes exceeds the %d byte cap", result_size, MAX_RESULT_BYTES
+        )
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, too_large)
     return result
 
@@ -742,10 +764,29 @@ def _build_generate_tool(
     """The generate_prefab_ui tool: size and placement guards, the sandbox run, then tree validation."""
 
     async def generate_ui(code: str, data: str | dict[str, Any] | None = None) -> PrefabApp | ToolResult:
+        if is_read_only():
+            # The catalog withholds this tool in read-only mode; this refusal covers a
+            # server that registers the provider directly, so the gate is not bypassable.
+            logger.warning("generate_prefab_ui refused: read-only mode denies every operation that changes state")
+            return ToolResult(
+                structured_content=access_denied_payload(
+                    ErrorCode.WRITE_ACCESS_DENIED,
+                    "generate_prefab_ui is unavailable while NEXTDNS_READ_ONLY is enabled",
+                    "",
+                ),
+                is_error=True,
+            )
         try:
             payload = _validated_payload(code, data)
         except ValueError as exc:
             return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
+        # Logged after validation: a refused submission never reaches the sandbox,
+        # and must not be described as an execution.
+        logger.info(
+            "generate_prefab_ui executing submitted code (sha256=%s, %d bytes)",
+            code_sha256(code),
+            len(code.encode("utf-8")),
+        )
         result = await _run_guarded(run, code, payload)
         if isinstance(result, ToolResult):
             return result
