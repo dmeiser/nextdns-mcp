@@ -748,7 +748,7 @@ class TestSanitizeLabel:
 
     def test_device_row_sanitizes_model(self):
         item = {"name": "Phone", "model": "A\r\nB\x00", "queries": 1}
-        row = data_mod.device_row(item, 1, data_mod.device_label(item))
+        row = data_mod.device_row(item, 1, data_mod.device_label(item), data_mod.item_queries(item))
         assert row["model"] == "AB"
         assert row["device"] == "Phone (AB)"
 
@@ -781,7 +781,7 @@ class TestSanitizeLabel:
 
     def test_oversized_labels_capped_in_rows(self):
         device = {"name": "n", "model": "m" * 300, "queries": 1}
-        row = data_mod.device_row(device, 1, data_mod.device_label(device))
+        row = data_mod.device_row(device, 1, data_mod.device_label(device), data_mod.item_queries(device))
         assert len(row["model"]) == 201
         assert row["model"].endswith("…")
         ip_item = {"ip": "1.1.1.1", "queries": 1, "network": {"isp": "i" * 300}, "geo": {}}

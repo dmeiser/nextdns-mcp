@@ -16,7 +16,7 @@ SPDX-License-Identifier: MIT
 
 import re
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from prefab_ui.app import PrefabApp
 from prefab_ui.components import (
@@ -47,13 +47,13 @@ from .data import (
     destination_label,
     destination_row,
     device_label,
-    device_row,
+    device_rows,
     domain_label,
     ip_label,
     ip_row,
     item_queries,
     reason_label,
-    reason_row,
+    reason_rows,
 )
 
 DEFAULT_BAR_COLOR = "#3b82f6"
@@ -218,8 +218,7 @@ def build_domains_card(
 
 def _reasons_table(items: list[tuple[str, int]]) -> DataTable:
     """Build a reasons table from labels already shaped for the summary."""
-    total = sum(queries for _, queries in items)
-    rows: _TableRows = [reason_row(name, queries, total) for name, queries in items]
+    rows: _TableRows = cast(_TableRows, reason_rows(items))
     return _data_table(
         [
             DataTableColumn(key="name", header="Reason / Filter", sortable=True),
@@ -251,8 +250,7 @@ def build_reasons_card(items: list[tuple[str, int]], view_type: str = "auto") ->
 
 def _devices_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
     """Build a devices table, reusing the labels already shaped for the summary."""
-    total = sum(queries for _, queries in items)
-    rows: _TableRows = [device_row(item, total, label) for item, (label, _) in zip(data, items)]
+    rows: _TableRows = cast(_TableRows, device_rows(data, items))
     return _data_table(
         [
             DataTableColumn(key="device", header="Device", sortable=True),
@@ -286,7 +284,7 @@ def build_devices_card(data: list[dict[str, Any]], items: list[tuple[str, int]],
 
 def _ips_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
     """Build an IP table, reusing the labels already shaped for the summary."""
-    rows: _TableRows = [ip_row(item, label) for item, (label, _) in zip(data, items)]
+    rows: _TableRows = [ip_row(item, label) for item, (label, _) in zip(data, items, strict=True)]
     return _data_table(
         [
             DataTableColumn(key="ip", header="IP Address", sortable=True),
@@ -395,7 +393,7 @@ def build_security_card(encryption_rate: tuple[int, int, float], dnssec_rate: tu
 
 def _destinations_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
     """Build a destinations table, reusing the labels already shaped for the summary."""
-    rows: _TableRows = [destination_row(item, label) for item, (label, _) in zip(data, items)]
+    rows: _TableRows = [destination_row(item, label) for item, (label, _) in zip(data, items, strict=True)]
     return _data_table(
         [
             DataTableColumn(key="country", header="Country", sortable=True),

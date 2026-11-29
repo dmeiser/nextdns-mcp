@@ -188,15 +188,21 @@ class TestDashboardHelpers:
         assert ui.build_devices_card(data, items, view_type="bar") is not None
         assert ui.build_devices_card(data, items, view_type="pie") is not None
 
-    def test_batch_row_helpers_shape_labels_once(self):
-        reasons = data_mod.reason_rows([{"name": "List A", "queries": 2}, {"id": "list-b", "queries": 8}])
+    def test_batch_row_helpers_reuse_shaped_labels(self):
+        reasons = data_mod.reason_rows([("List A", 2), ("list-b", 8)])
         assert [row["name"] for row in reasons] == ["List A", "list-b"]
         assert [row["share"] for row in reasons] == [0.2, 0.8]
 
-        devices = data_mod.device_rows([{"name": "Phone", "model": "Pro", "queries": 3}])
-        assert devices[0]["device"] == "Phone (Pro)"
-        assert devices[0]["model"] == "Pro"
-        assert devices[0]["share"] == 1.0
+        devices = [{"name": "Phone", "model": "Pro", "queries": 3}]
+        items = [(data_mod.device_label(devices[0]), data_mod.item_queries(devices[0]))]
+        rows = data_mod.device_rows(devices, items)
+        assert rows[0]["device"] == "Phone (Pro)"
+        assert rows[0]["model"] == "Pro"
+        assert rows[0]["queries"] == 3
+        assert rows[0]["share"] == 1.0
+
+        with pytest.raises(ValueError, match=r"zip\(\) argument 2 is shorter than argument 1"):
+            data_mod.device_rows(devices, [])
 
     def test_location_string_and_ips_card(self):
         assert data_mod._location_string({"city": "City", "country": "Country"}) == "City, Country"

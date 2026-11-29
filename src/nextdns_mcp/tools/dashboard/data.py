@@ -135,9 +135,8 @@ def reason_row(name: str, queries: int, total: int) -> dict[str, Any]:
     }
 
 
-def reason_rows(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Format the reasons table rows, with the share denominator computed once."""
-    items = [(reason_label(item), item_queries(item)) for item in data]
+def reason_rows(items: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    """Format the reasons table rows from already-shaped labels and counts."""
     total = sum(queries for _, queries in items)
     return [reason_row(name, queries, total) for name, queries in items]
 
@@ -157,21 +156,20 @@ def device_label(item: dict[str, Any]) -> str:
     return dev_name
 
 
-def device_row(item: dict[str, Any], total: int, device: str) -> dict[str, Any]:
-    """Format one device row with the label already shaped for the summary."""
+def device_row(item: dict[str, Any], total: int, device: str, queries: int) -> dict[str, Any]:
+    """Format one device row with the label and count already shaped for the summary."""
     return {
         "device": device,
         "model": sanitize_label(item.get("model") or "-"),
-        "queries": item_queries(item),
-        "share": _share_ratio(item_queries(item), total),
+        "queries": queries,
+        "share": _share_ratio(queries, total),
     }
 
 
-def device_rows(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Format the devices table rows, with each label shaped once."""
-    items = [(device_label(item), item_queries(item)) for item in data]
+def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    """Format the devices table rows, pairing fetched rows with shaped labels."""
     total = sum(queries for _, queries in items)
-    return [device_row(item, total, label) for item, (label, _) in zip(data, items)]
+    return [device_row(item, total, label, queries) for item, (label, queries) in zip(data, items, strict=True)]
 
 
 def _location_string(geo: dict[str, Any]) -> str:
