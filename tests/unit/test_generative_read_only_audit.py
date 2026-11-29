@@ -336,6 +336,14 @@ class TestArgumentColumnStaysParseable:
         parsed = json.loads(row_args)
         assert parsed["truncated"] is True
         assert digest in parsed["head"]  # the digest leads, so the cut keeps it
+        assert "aaaa" not in row_args  # the code is represented by the digest alone
+
+    def test_the_submitted_code_is_not_carried_in_the_args_column(self):
+        arguments = {"code": "secret-source-line", "filter": "public"}
+        digest = code_sha256(arguments)
+        row_args = args_text(arguments, digest)
+        assert json.loads(row_args) == {"code_sha256": digest, "filter": "public"}
+        assert "secret-source-line" not in row_args
 
     def test_the_digest_leads_so_a_cut_keeps_it(self):
         long_code = "y = 'b'\n" * 400
@@ -395,6 +403,25 @@ class TestReviewFindings:
         parsed = json.loads(args_text({"code": CODE, "code_sha256": "forged"}, digest))
         assert parsed["code_sha256"] == digest
         assert "forged" not in json.dumps(parsed)
+
+    @pytest.mark.asyncio
+    async def test_a_classification_that_raises_never_fails_the_call(self, tmp_path, caplog):
+        middleware, call_next, context, path = TestCallLogRecordsTheGenerator._middleware_row(
+            self, tmp_path, "generate_prefab_ui", {"code": CODE}, {"read_only_hint": False}
+        )
+
+        class Hostile:
+            @property
+            def annotations(self):
+                raise RuntimeError("annotations accessor failed")
+
+        async def hostile(name):
+            return Hostile()
+
+        context.fastmcp_context.fastmcp.get_tool = hostile
+        with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.call_log"):
+            await middleware.on_call_tool(context, call_next)
+        assert _rows(path)[0]["write"] is False
 
     @pytest.mark.asyncio
     async def test_a_known_write_tool_skips_a_second_catalog_lookup(self, tmp_path):

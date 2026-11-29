@@ -31,7 +31,7 @@ PACKAGE_MODULES = {
     # 110 -> 125 for SEC-8 (#766): every read and append now goes through the
     # O_NOFOLLOW + S_ISREG checked open (`_checked_fd`); the check is the growth.
     "store.py": 125,
-    "projection.py": 115,
+    "projection.py": 120,
     "evidence.py": 190,
     "record.py": 110,
     "middleware.py": 130,

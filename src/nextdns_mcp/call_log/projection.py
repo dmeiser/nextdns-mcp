@@ -105,10 +105,13 @@ def args_text(arguments: Mapping[str, Any], digest: str) -> str:
     """Bounded, always-parseable args JSON; the digest leads so a cut keeps it.
 
     Slicing a finished dump used to cut inside a string and produce invalid
-    JSON; the shared truncation envelope keeps the row readable instead.
+    JSON; the shared truncation envelope keeps the row readable instead. The
+    submitted code itself is replaced by its digest: the row identifies what
+    ran without copying executable source into the log, and dropping the
+    caller's own ``code_sha256`` keeps a forged value from overriding ours.
     """
     if digest:
-        client_args = {key: value for key, value in arguments.items() if key != "code_sha256"}
+        client_args = {key: value for key, value in arguments.items() if key not in {"code", "code_sha256"}}
         projected = {"code_sha256": digest, **client_args}
     else:
         projected = dict(arguments)

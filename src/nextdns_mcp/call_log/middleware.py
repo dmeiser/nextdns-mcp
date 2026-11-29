@@ -69,10 +69,11 @@ class CallLogMiddleware(Middleware):
             return
         try:
             tool = await fastmcp_context.fastmcp.get_tool(name)
+            self._writes[name] = is_write_tool(name, self._endpoints, tool)
         except Exception:
+            # Classifying is observation, not participation: a catalog read or
+            # an annotations accessor that fails must never abort the call.
             logger.debug("could not read the tool catalog for the call log", exc_info=True)
-            return
-        self._writes[name] = is_write_tool(name, self._endpoints, tool)
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: CallNext) -> Any:
         name = str(getattr(context.message, "name", ""))
