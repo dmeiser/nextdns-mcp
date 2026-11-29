@@ -126,20 +126,19 @@ def reason_label(item: dict[str, Any]) -> str:
     return sanitize_label(item.get("name") or item.get("id") or "Unknown")
 
 
-def reason_row(item: dict[str, Any], total: int) -> dict[str, Any]:
-    """Format one reasons-table row."""
-    q = item_queries(item)
+def reason_row(name: str, queries: int, total: int) -> dict[str, Any]:
+    """Format one reasons-table row from an already-shaped label and count."""
     return {
-        "name": reason_label(item),
-        "queries": q,
-        "share": _share_ratio(q, total),
+        "name": name,
+        "queries": queries,
+        "share": _share_ratio(queries, total),
     }
 
 
-def reason_rows(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Format the reasons table rows, with the share denominator computed once."""
-    total = sum(item_queries(item) for item in data)
-    return [reason_row(item, total) for item in data]
+def reason_rows(items: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    """Format the reasons table rows from already-shaped labels and counts."""
+    total = sum(queries for _, queries in items)
+    return [reason_row(name, queries, total) for name, queries in items]
 
 
 def _device_name(item: dict[str, Any]) -> str:
@@ -157,21 +156,20 @@ def device_label(item: dict[str, Any]) -> str:
     return dev_name
 
 
-def device_row(item: dict[str, Any], total: int) -> dict[str, Any]:
-    """Format one device row."""
-    q = item_queries(item)
+def device_row(item: dict[str, Any], total: int, device: str, queries: int) -> dict[str, Any]:
+    """Format one device row with the label and count already shaped for the summary."""
     return {
-        "device": device_label(item),
+        "device": device,
         "model": sanitize_label(item.get("model") or "-"),
-        "queries": q,
-        "share": _share_ratio(q, total),
+        "queries": queries,
+        "share": _share_ratio(queries, total),
     }
 
 
-def device_rows(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Format the devices table rows, with the share denominator computed once."""
-    total = sum(item_queries(item) for item in data)
-    return [device_row(item, total) for item in data]
+def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> list[dict[str, Any]]:
+    """Format the devices table rows, pairing fetched rows with shaped labels."""
+    total = sum(queries for _, queries in items)
+    return [device_row(item, total, label, queries) for item, (label, queries) in zip(data, items, strict=True)]
 
 
 def _location_string(geo: dict[str, Any]) -> str:
@@ -184,12 +182,17 @@ def _location_string(geo: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def ip_row(item: dict[str, Any]) -> dict[str, Any]:
-    """Format one IP address row."""
+def ip_label(item: dict[str, Any]) -> str:
+    """Extract a sanitized IP label."""
+    return sanitize_label(item.get("ip") or "-")
+
+
+def ip_row(item: dict[str, Any], ip: str) -> dict[str, Any]:
+    """Format one IP address row with the IP already shaped for the summary."""
     geo = item.get("geo") or {}
     network = item.get("network") or {}
     return {
-        "ip": sanitize_label(item.get("ip") or "-"),
+        "ip": ip,
         "isp": sanitize_label(network.get("isp") or "-"),
         "location": _location_string(geo),
         "queries": item_queries(item),
@@ -284,11 +287,11 @@ def _accumulate_domains(domains: list[str] | None, budget: int = 60) -> str:
     return ", ".join(labels)
 
 
-def destination_row(item: dict[str, Any]) -> dict[str, Any]:
-    """Format one country destination row."""
+def destination_row(item: dict[str, Any], country: str) -> dict[str, Any]:
+    """Format one country destination row with an already-shaped label."""
     sample = _accumulate_domains(item.get("domains"), budget=60)
     return {
-        "country": destination_label(item),
+        "country": country,
         "code": sanitize_label(item.get("code") or "-"),
         "queries": item_queries(item),
         "sample_domains": sample or "-",

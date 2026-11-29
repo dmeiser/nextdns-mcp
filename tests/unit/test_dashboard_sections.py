@@ -747,19 +747,19 @@ class TestSanitizeLabel:
         assert "\n" not in data_mod.destination_label({"name": "US\x1bINJECTED"})
 
     def test_device_row_sanitizes_model(self):
-        row = data_mod.device_row({"name": "Phone", "model": "A\r\nB\x00", "queries": 1}, 1)
+        item = {"name": "Phone", "model": "A\r\nB\x00", "queries": 1}
+        row = data_mod.device_row(item, 1, data_mod.device_label(item), data_mod.item_queries(item))
         assert row["model"] == "AB"
         assert row["device"] == "Phone (AB)"
 
     def test_ip_row_sanitizes_ip_isp_location(self):
-        row = data_mod.ip_row(
-            {
-                "ip": "1.2.3.4\nINJECTED",
-                "queries": 5,
-                "network": {"isp": "ISP\x1b[31m"},
-                "geo": {"city": "City\rX", "country": "Country\nY"},
-            }
-        )
+        item = {
+            "ip": "1.2.3.4\nINJECTED",
+            "queries": 5,
+            "network": {"isp": "ISP\x1b[31m"},
+            "geo": {"city": "City\rX", "country": "Country\nY"},
+        }
+        row = data_mod.ip_row(item, data_mod.ip_label(item))
         assert row["ip"] == "1.2.3.4INJECTED"
         assert row["isp"] == "ISP[31m"
         assert row["location"] == "CityX, CountryY"
@@ -770,9 +770,8 @@ class TestSanitizeLabel:
         assert chart_row["label"] == table_row["company"]
 
     def test_destination_row_sanitizes_code_and_sample_domains(self):
-        row = data_mod.destination_row(
-            {"name": "United States", "code": "US\x00", "queries": 1, "domains": ["a.example\r\nb"]}
-        )
+        item = {"name": "United States", "code": "US\x00", "queries": 1, "domains": ["a.example\r\nb"]}
+        row = data_mod.destination_row(item, data_mod.destination_label(item))
         assert row["code"] == "US"
         assert "\n" not in row["sample_domains"]
         assert row["sample_domains"] == "a.exampleb"
@@ -781,10 +780,12 @@ class TestSanitizeLabel:
         assert "\n" not in data_mod._accumulate_domains(["evil.example\nINJECTED"], budget=60)
 
     def test_oversized_labels_capped_in_rows(self):
-        row = data_mod.device_row({"name": "n", "model": "m" * 300, "queries": 1}, 1)
+        device = {"name": "n", "model": "m" * 300, "queries": 1}
+        row = data_mod.device_row(device, 1, data_mod.device_label(device), data_mod.item_queries(device))
         assert len(row["model"]) == 201
         assert row["model"].endswith("…")
-        ip_row = data_mod.ip_row({"ip": "1.1.1.1", "queries": 1, "network": {"isp": "i" * 300}, "geo": {}})
+        ip_item = {"ip": "1.1.1.1", "queries": 1, "network": {"isp": "i" * 300}, "geo": {}}
+        ip_row = data_mod.ip_row(ip_item, data_mod.ip_label(ip_item))
         assert len(ip_row["isp"]) == 201
 
     def test_ip_summary_items_sanitize(self):
@@ -821,7 +822,7 @@ class TestSanitizeLabel:
     def test_summaries_escape_bracket_delimiters(self):
         summary = fmt.format_items_summary("Devices", "devices", [("Office [Guest]", 5), ("Lab", 2)], 7)
         assert summary == r"[Rendered Devices (2 devices, 7 queries): Office \[Guest\] (5), Lab (2)]"
-        overview = fmt.overview_top_summary([{"domain": "Office [Guest]", "queries": 3}], [])
+        overview = fmt.overview_top_summary([("Office [Guest]", 3)], [])
         assert overview == r"Top resolved: Office \[Guest\] (3); Top blocked: none"
 
     def test_summaries_escape_existing_backslashes_before_brackets(self):
