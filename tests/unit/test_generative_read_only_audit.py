@@ -19,6 +19,7 @@ from fastmcp import Client
 from nextdns_mcp.call_log import CallLogMiddleware
 from nextdns_mcp.call_log.evidence import result_evidence
 from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text, code_sha256
+from nextdns_mcp.call_log.record import build_row
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.generative import (
@@ -354,6 +355,24 @@ class TestArgumentColumnStaysParseable:
     def test_arguments_under_the_cap_are_recorded_whole(self):
         assert json.loads(args_text({"profile_id": "abc"}, "")) == {"profile_id": "abc"}
 
+    def test_a_rejected_call_with_a_non_finite_number_stays_strict_json(self):
+        row = build_row(
+            "generate_prefab_ui",
+            {"code": CODE, "ratio": float("inf")},
+            ok=False,
+            error="invalid arguments",
+            result=None,
+            endpoints={},
+            annotation_write=True,
+        )
+
+        def reject_constant(token):
+            raise AssertionError(f"non-standard JSON constant in args: {token}")
+
+        args = json.loads(row["args"], parse_constant=reject_constant)
+        assert args["ratio"] == "inf"
+        assert row["code_sha256"] == CODE_SHA256
+
 
 class TestUiActionEvidence:
     class _R:
@@ -397,6 +416,19 @@ class TestReviewFindings:
             "view": {"type": "Div", "once": {"action": "not-an-action"}, "onClick": {"action": "showToast"}},
         }
         assert result_evidence(TestUiActionEvidence._R(document), write=False)["actions"] == ["showToast"]
+
+    def test_nested_prefab_callbacks_are_in_the_action_evidence(self):
+        from prefab_ui.actions import SetInterval, ShowToast
+        from prefab_ui.app import PrefabApp
+        from prefab_ui.components import Button
+
+        document = PrefabApp(
+            view=Button(label="go", onClick=SetInterval(10, count=1, on_complete=ShowToast(message="done")))
+        ).to_json()
+        handler = document["view"]["children"][0]["onClick"]
+        assert handler["action"] == "setInterval" and handler["onComplete"]["action"] == "showToast"
+        evidence = result_evidence(SimpleNamespace(structured_content=document), write=True)
+        assert set(evidence["actions"]) == {"setInterval", "showToast"}
 
     def test_a_caller_cannot_override_the_code_digest_in_args(self):
         digest = code_sha256({"code": CODE})

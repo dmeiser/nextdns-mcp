@@ -31,8 +31,10 @@ PACKAGE_MODULES = {
     # 110 -> 125 for SEC-8 (#766): every read and append now goes through the
     # O_NOFOLLOW + S_ISREG checked open (`_checked_fd`); the check is the growth.
     "store.py": 125,
-    "projection.py": 120,
-    "evidence.py": 190,
+    # Maintainer pass: strict-JSON normalization lives with the projection,
+    # nested Prefab callbacks with the evidence walk - the same two owners.
+    "projection.py": 145,
+    "evidence.py": 225,
     "record.py": 110,
     "middleware.py": 130,
 }
@@ -113,9 +115,10 @@ def test_each_module_stays_inside_its_line_budget():
         lines = len(_source(name).splitlines())
         total += lines
         assert lines <= budget, f"{name} is {lines} lines, over its {budget}-line budget"
-    # 595 -> 675 for SEC-11: the write annotation, code digest, parseable
-    # args and UI action evidence stayed in the modules that own them.
-    assert total <= 705, f"the package is {total} lines, over the 705-line total"
+    # 595 -> 675 for SEC-11 (write flag, digest, parseable args, action
+    # evidence), then -> 760 for the maintainer pass (nested callbacks and
+    # strict-JSON normalization), with every addition in its owning module.
+    assert total <= 760, f"the package is {total} lines, over the 760-line total"
 
 
 def test_middleware_is_the_only_module_that_knows_fastmcp():

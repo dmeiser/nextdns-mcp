@@ -94,10 +94,46 @@ def _action_name(descriptor: Any) -> str:
     return name[:ACTION_MAX_CHARS] if isinstance(name, str) else ""
 
 
+def _push_action_callbacks(current: dict[Any, Any], depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Follow only an action descriptor's callback fields, never its data fields."""
+    for key, child in current.items():
+        if _is_action_key(key):
+            stack.append((child, depth + 1))
+
+
+def _push_action_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Fan a list of handler values out, bounded per handler."""
+    for item in items[:ACTIONS_MAX_ITEMS]:
+        stack.append((item, depth + 1))
+
+
+def _descriptor_names(descriptor: dict[Any, Any]) -> list[str]:
+    """The one name a descriptor carries, as a list for the caller to extend."""
+    name = _action_name(descriptor)
+    return [name] if name else []
+
+
 def _action_names(value: Any) -> list[str]:
-    """The action names one handler value declares: one descriptor or a list."""
-    descriptors = value if isinstance(value, list) else [value]
-    return [_action_name(descriptor) for descriptor in descriptors]
+    """Names one handler declares, including nested Prefab callbacks.
+
+    Prefab serializes ``on_complete=ShowToast(...)`` as an ``onComplete`` field
+    inside the ``setInterval`` descriptor; stopping at the outer descriptor
+    would hide the completion action from the audit row. The walk visits only
+    action keys, is bounded by the component depth cap, and the caller caps how
+    many names one row keeps.
+    """
+    names: list[str] = []
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > COMPONENT_MAX_DEPTH:
+            continue
+        if isinstance(current, list):
+            _push_action_items(current, depth, stack)
+        elif isinstance(current, dict):
+            names.extend(_descriptor_names(current))
+            _push_action_callbacks(current, depth, stack)
+    return names
 
 
 def _collect_actions(node: dict[Any, Any], actions: set[str]) -> None:
