@@ -36,3 +36,8 @@ def test_ci_uv_matches_the_digest_pinned_in_both_images() -> None:
     assert setup_step["with"]["version"] == "${{ inputs.uv-version }}", (
         "the action does not forward the pinned uv release"
     )
+
+    python_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Set up Python")
+    assert 'echo "UV_PYTHON=$PYTHON_VERSION" >> "$GITHUB_ENV"' in python_step["run"], (
+        "later uv commands may select a different runner interpreter"
+    )

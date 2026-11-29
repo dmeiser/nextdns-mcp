@@ -9,7 +9,7 @@ inputs:
   uv-version:
     description: "uv release to install. Kept aligned with the digest-pinned uv image used by both published images."
     required: false
-    default: '0.11.24'
+    default: '0.13.9'
   enable-cache:
     description: "Forwarded to astral-sh/setup-uv (true, false, or auto)."
     required: false
@@ -34,4 +34,10 @@ runs:
       shell: bash
       env:
         PYTHON_VERSION: ${{ inputs.python-version }}
-      run: uv python install "$PYTHON_VERSION"
+      run: |
+        uv python install "$PYTHON_VERSION"
+        # Make every later ``uv`` command in the consuming job resolve the same
+        # managed interpreter. Without this, uv can discover a pre-release
+        # interpreter already on the runner image even after this step installs
+        # the requested stable release.
+        echo "UV_PYTHON=$PYTHON_VERSION" >> "$GITHUB_ENV"
