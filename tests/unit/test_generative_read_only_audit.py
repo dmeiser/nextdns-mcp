@@ -17,7 +17,7 @@ import pytest
 from fastmcp import Client
 
 from nextdns_mcp.call_log import CallLogMiddleware
-from nextdns_mcp.call_log.evidence import result_evidence
+from nextdns_mcp.call_log.evidence import COMPONENT_MAX_DEPTH, result_evidence
 from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text, code_sha256
 from nextdns_mcp.call_log.record import build_row
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
@@ -429,6 +429,15 @@ class TestReviewFindings:
         assert handler["action"] == "setInterval" and handler["onComplete"]["action"] == "showToast"
         evidence = result_evidence(SimpleNamespace(structured_content=document), write=True)
         assert set(evidence["actions"]) == {"setInterval", "showToast"}
+
+    def test_the_callback_walk_stops_at_the_depth_cap(self):
+        descriptor = {"action": "showToast"}
+        for _ in range(COMPONENT_MAX_DEPTH + 2):
+            descriptor = {"action": "setInterval", "onComplete": descriptor}
+        document = {"$prefab": {"version": "0.3"}, "view": {"type": "Div", "onClick": descriptor}}
+        actions = result_evidence(SimpleNamespace(structured_content=document), write=True)["actions"]
+        assert "setInterval" in actions
+        assert "showToast" not in actions
 
     def test_a_caller_cannot_override_the_code_digest_in_args(self):
         digest = code_sha256({"code": CODE})
