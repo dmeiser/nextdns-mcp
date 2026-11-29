@@ -257,6 +257,7 @@ ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.createReview": ("POST", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:write"),
     "pulls.update": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:write"),
     "pulls.merge": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}/merge", "pull-requests:write"),
+    "graphql.GetAutoMerge": ("POST", "/graphql", "pull-requests:read"),
     "graphql.deletePullRequestReview": ("POST", "/graphql", "pull-requests:write"),
     "graphql.dismissPullRequestReview": ("POST", "/graphql", "pull-requests:write"),
     "graphql.disablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
@@ -340,7 +341,7 @@ function makeClient() {
     get(_t, restKey) {
       if (restKey === 'graphql') {
         return async function (query, params) {
-          const match = /\b(deletePullRequestReview|dismissPullRequestReview|disablePullRequestAutoMerge|enablePullRequestAutoMerge)\b/.exec(query);
+          const match = /\b(GetAutoMerge|deletePullRequestReview|dismissPullRequestReview|disablePullRequestAutoMerge|enablePullRequestAutoMerge)\b/.exec(query);
           if (!match) throw new Error('unmapped GitHub GraphQL operation');
           const operation = 'graphql.' + match[1];
           const ep = ENDPOINTS[operation];
@@ -360,7 +361,7 @@ function makeClient() {
           }
           let data = spec.responses[operation] ?? {data: {}};
           if (data && data.__throw__) {
-            const err = new Error('GraphQLError: ' + match[1] + ' -> ' + data.__throw__);
+            const err = new Error('GraphQLError: ' + (data.__throw_message || (match[1] + ' -> ' + data.__throw__)));
             err.status = data.__throw__;
             throw err;
           }
@@ -434,9 +435,13 @@ const context = {
   issue: {number: spec.context.issueNumber},
   actor: spec.context.actor,
   eventName: 'pull_request_target',
-  event: {pull_request: {number: spec.context.issueNumber}},
+  event: {pull_request: {number: spec.context.issueNumber, node_id: spec.context.pull_request_node_id || 'PR_kwDO_test'}},
   payload: {
-    pull_request: spec.context.event_head_sha ? {head: {sha: spec.context.event_head_sha}} : undefined
+    pull_request: {
+      number: spec.context.issueNumber,
+      node_id: spec.context.pull_request_node_id || 'PR_kwDO_test',
+      head: spec.context.event_head_sha ? {sha: spec.context.event_head_sha} : undefined,
+    },
   },
 };
 
@@ -657,6 +662,8 @@ def _run_shell_step(
     body = _substitute_expressions(step.run or "", context, outputs)
     gh_log = tmp / f"gh-calls-{label}.jsonl"
     gh_log.write_text("")
+    step_output_file = tmp / f"step-output-{label}.txt"
+    step_output_file.write_text("")
     stub = tmp / "gh"  # the steps invoke `gh` from PATH
     stub.write_text(_GH_STUB.replace("@PYTHON@", shutil.which("python3") or "python3"))
     stub.chmod(0o755)
@@ -671,6 +678,7 @@ def _run_shell_step(
         "GH_ENDPOINTS": json.dumps({k: list(v) for k, v in ENDPOINTS.items()}),
         "GH_SCOPE_MAP": json.dumps([[list(prefix), scope, level] for prefix, scope, level in SCOPES_GH_CLI]),
         "GH_TOKEN": "ghs_fake_token_for_simulation",
+        "GITHUB_OUTPUT": str(step_output_file),
         "GH_HEAD_SHA": str(context.get("head_sha", "")),
         "GH_HEAD_SEQUENCE_FILE": str(tmp / "head-sequence"),
         # GitHub resolves expressions in a step's env block before handing the
@@ -682,17 +690,27 @@ def _run_shell_step(
         ["bash", "-e", "-c", body], capture_output=True, text=True, timeout=60, env=env, cwd=tmp, check=False
     )
     calls = [ApiCall(**json.loads(line)) for line in gh_log.read_text().splitlines() if line.strip()]
-    return Step(**{**step.__dict__, "stdout": proc.stdout + proc.stderr, "exit_code": proc.returncode}), calls
+    step_outputs = dict(outputs)
+    for line in step_output_file.read_text().splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            step_outputs[key] = value
+    return Step(
+        **{**step.__dict__, "stdout": proc.stdout + proc.stderr, "exit_code": proc.returncode, "outputs": step_outputs}
+    ), calls
 
 
 def _resolve(expression: str, context: dict, outputs: dict) -> Any:
     expression = expression.strip()
+    for job_name, values in (context.get("needs_outputs") or {}).items():
+        for output_name, value in values.items():
+            expression = expression.replace(f"needs.{job_name}.outputs.{output_name}", json.dumps(value))
     for name, payload in outputs.items():
         expression = expression.replace(f"fromJSON(steps.{name}.outputs.result)", json.dumps(payload))
     m = re.fullmatch(r"fromJSON\(steps\.[\w-]+\.outputs\.result\)\.([\w-]+)", expression)
     if m:
         for payload in outputs.values():
-            if m.group(1) in payload:
+            if isinstance(payload, dict) and m.group(1) in payload:
                 return payload[m.group(1)]
         return None
     replacements = {
@@ -846,6 +864,7 @@ def run_workflow(
     shell_env: dict[str, str] | None = None,
     event_action: str = "synchronize",
     needs: dict[str, str] | None = None,
+    needs_outputs: dict[str, dict[str, str]] | None = None,
 ) -> WorkflowRun:
     """Execute the job the way a runner would, against a permission-enforcing API.
 
@@ -869,6 +888,12 @@ def run_workflow(
     context.setdefault("event_action", event_action)
     if needs is not None:
         context["needs"] = needs
+    if needs_outputs is not None:
+        context["needs_outputs"] = needs_outputs
+    graphql_auto_merge = None
+    if auto_merge_request is not None:
+        enabled_by = auto_merge_request.get("enabled_by")
+        graphql_auto_merge = {"enabledBy": None if enabled_by is None else {"login": enabled_by["login"]}}
     responses = {
         "pulls.get": {
             "node_id": "PR_kwDO_test",
@@ -899,6 +924,9 @@ def run_workflow(
         },
         "pulls.createReview": {"id": 1, "state": "APPROVED"},
         "pulls.merge": {"merged": True, "merge_commit_sha": "c0ffee"},
+        "graphql.GetAutoMerge": {
+            "node": {"autoMergeRequest": copy.deepcopy(graphql_auto_merge) if graphql_auto_merge else None}
+        },
         "graphql.deletePullRequestReview": {
             "data": {"deletePullRequestReview": {"pullRequestReview": {"id": "RVRV_test"}}}
         },
@@ -956,6 +984,8 @@ def run_workflow(
                 )
                 calls.extend(step_calls)
                 executed.append(new_step)
+                for name, raw in new_step.outputs.items():
+                    outputs[name] = raw
                 if new_step.exit_code != 0:
                     context["failed"] = True
     finally:
@@ -964,21 +994,28 @@ def run_workflow(
     return WorkflowRun(permissions=permissions, steps=executed, calls=calls, push_probe_status=probe_status)
 
 
+def _cleanup_required(gate: WorkflowRun) -> bool:
+    """Resolve the real workflow job output: explicit false suppresses cleanup."""
+    values = [
+        str(step.outputs.get("cleanup_required"))
+        for step in gate.steps
+        if step.outputs.get("cleanup_required") not in (None, "")
+    ]
+    return any(value == "true" for value in values) if values else True
+
+
 def run_auto_merge_gate_and_cleanup(workflow: Workflow, **kwargs: Any) -> WorkflowRun:
     """Run the gate and the post-gate cleanup job the workflow dispatches from it."""
-    gate_kwargs = copy.deepcopy(kwargs)
-    gate = run_workflow(workflow, "auto-merge", **gate_kwargs)
-
+    gate = run_workflow(workflow, "auto-merge", **copy.deepcopy(kwargs))
     gate_failed = any(step.exit_code != 0 for step in gate.steps)
-    manual_review = any("Manual review required" in step.stdout for step in gate.steps)
+    cleanup_required = _cleanup_required(gate)
     cleanup_kwargs = copy.deepcopy(kwargs)
     cleanup_kwargs["needs"] = {"auto-merge": "failure" if gate_failed else "success"}
-    if manual_review:
+    cleanup_kwargs["needs_outputs"] = {"auto-merge": {"gate_cleanup": str(cleanup_required).lower()}}
+    if cleanup_required:
         cleanup = run_workflow(workflow, "disarm-stale-auto-merge-after-gate", **cleanup_kwargs)
-    elif not gate_failed:
-        cleanup = WorkflowRun(permissions={}, steps=[], calls=[], push_probe_status=0)
     else:
-        cleanup = run_workflow(workflow, "disarm-stale-auto-merge-after-gate", **cleanup_kwargs)
+        cleanup = WorkflowRun(permissions={}, steps=[], calls=[], push_probe_status=0)
     return WorkflowRun(
         permissions=gate.permissions,
         steps=gate.steps + cleanup.steps,
@@ -1132,8 +1169,8 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
 
 @requires_node
 @requires_node
-def test_gate_api_error_fails_the_check_but_still_comments(workflow: Workflow) -> None:
-    """A broken gate must be red, yet cannot leave a stale auto-merge unaddressed."""
+def test_gate_api_error_fails_the_check_but_preserves_prior_gate_state(workflow: Workflow) -> None:
+    """A broken gate is visible, but a transient failure is not stale evidence."""
     run = run_auto_merge_gate_and_cleanup(
         workflow,
         check_conclusion="success",
@@ -1143,9 +1180,10 @@ def test_gate_api_error_fails_the_check_but_still_comments(workflow: Workflow) -
     check_step = next(step for step in run.steps if step.name == "Wait for required workflows")
     assert check_step.exit_code == 1, _report(run)
     assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
-    assert "graphql.disablePullRequestAutoMerge" in [c.operation for c in run.calls if c.source == "github-script"]
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
     assert "Workflow gate error" in comment_step.stdout
+    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops
 
 
 @requires_node
@@ -1369,6 +1407,29 @@ def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename
 
 
 @requires_node
+def test_security_update_requires_manual_review(workflow: Workflow) -> None:
+    """Dependabot security updates bypass cooldown and need a human gate."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={
+            "pulls.get": {
+                "node_id": "PR_kwDO_test",
+                "head": {"sha": "deadbeefcafe"},
+                "title": "chore(deps): bump vulnerable dependency",
+                "body": "Bumps the vulnerable dependency. Fixes GHSA-xxxx-xxxx-xxxx.",
+                "labels": [{"name": "dependencies"}, {"name": "security"}],
+                "auto_merge": None,
+            }
+        },
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "security update" in comment_step.stdout
+
+
+@requires_node
 def test_manual_review_disarms_a_previous_bot_arm_without_red_gate(workflow: Workflow) -> None:
     """A neutral manual-review gate still clears an arm from an earlier gate run."""
     run = run_auto_merge_gate_and_cleanup(
@@ -1457,7 +1518,7 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     prune_job = invalidation_workflow.job("prune-stale-auto-merge")
     assert cleanup_job.condition is not None
     assert "always()" in cleanup_job.condition
-    assert "needs.auto-merge.result != 'success'" in cleanup_job.condition
+    assert "needs.auto-merge.outputs.gate_cleanup == 'true'" in cleanup_job.condition
     assert effective_permissions(workflow, cleanup_job) == {"contents": "write", "pull-requests": "write"}
     assert effective_permissions(invalidation_workflow, prune_job) == {"contents": "write", "pull-requests": "write"}
 
@@ -1475,10 +1536,14 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in auto_merge_source
     assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in invalidation_source
     assert "gate_result: ${{ steps.check-workflows.outputs.result }}" in auto_merge_source
+    assert (
+        "gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required || "
+        "steps.approve-and-arm.outputs.cleanup_required || 'true' }}" in auto_merge_source
+    )
+    assert 'elif [[ "$REASON" == PR\\ head\\ changed* || "$REASON" == PR\\ head\\ moved* ]]; then' in auto_merge_source
     cleanup_job = workflow.job("disarm-stale-auto-merge-after-gate")
     assert cleanup_job.condition is not None
-    assert "needs.auto-merge.result != 'success'" in cleanup_job.condition
-    assert "contains(needs.auto-merge.outputs.gate_result, 'manual_review')" in cleanup_job.condition
+    assert "needs.auto-merge.outputs.gate_cleanup == 'true'" in cleanup_job.condition
 
     reusable = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "disarm-stale-auto-merge.yml").read_text())
     inner_job = next(iter(reusable["jobs"].values()))
@@ -1487,9 +1552,10 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert joined.count("dismissPullRequestReview") >= 1
     assert joined.count("disablePullRequestAutoMerge") == 1
     assert "GATE_APPROVAL_MARKER" in joined
-    assert "autoMerge.enabled_by != null" in joined
+    assert "autoMerge.enabledBy != null" in joined
+    assert "query GetAutoMerge" in joined
     assert "alreadyCleared" in joined
-    assert "{ pullRequestId: pr.node_id }," in joined
+    assert "{ pullRequestId: prNode ?? pr?.node_id }," in joined
     assert "{ headers: { accept: 'application/vnd.github.merge-info-preview+json' } }," in joined
     assert "deletePullRequestReview" not in joined
     assert "Could not fully withdraw a stale gate approval" in joined
@@ -1577,8 +1643,8 @@ def test_already_cleared_cleanup_is_not_a_failure(workflow: Workflow) -> None:
                     "user": {"login": "github-actions[bot]"},
                 }
             ],
-            "graphql.dismissPullRequestReview": {"__throw__": 404},
-            "graphql.disablePullRequestAutoMerge": {"__throw__": 404},
+            "graphql.dismissPullRequestReview": {"__throw__": 422, "__throw_message": "Review is already dismissed"},
+            "graphql.disablePullRequestAutoMerge": {"__throw__": 422, "__throw_message": "Auto-merge is not enabled"},
         },
     )
     disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
@@ -1670,6 +1736,29 @@ def test_stale_review_lookup_failure_fails_closed(workflow: Workflow) -> None:
     assert "graphql.disablePullRequestAutoMerge" in api_ops
     assert disarm_step.exit_code == 1
     assert "approval lookup failed" in disarm_step.stdout
+
+
+@requires_node
+def test_cleanup_disarms_arm_when_rest_pr_lookup_fails(invalidation_workflow: Workflow) -> None:
+    """A failed REST PR read cannot make a bot-owned arm fail open."""
+    run = run_workflow(
+        invalidation_workflow,
+        "prune-stale-auto-merge",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dmeiser",
+            "pull_request_user_login": "dependabot[bot]",
+        },
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={"pulls.get": {"__throw__": 500}},
+    )
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.GetAutoMerge" in api_ops
+    assert "graphql.disablePullRequestAutoMerge" in api_ops
+    disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
+    assert disarm_step.exit_code == 1
+    assert "PR lookup failed" in disarm_step.stdout
 
 
 @requires_node

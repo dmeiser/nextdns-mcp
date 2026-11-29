@@ -23,16 +23,16 @@ concurrency:
 jobs:
   container-build:
     name: Container build (${{ matrix.arch }} ${{ matrix.variant }})
-    # A cache-cold emulated arm64 build must install the full dependency tree
-    # under QEMU, so the budget covers that first PR push. The amd64 legs are
-    # native and validate the primary published platform's Deno asset without
-    # waiting for the post-merge E2E workflow.
+    # Cache-cold arm64 builds install the dependency tree under QEMU, while
+    # warm runs reuse the builder-stage layers exported by mode=max. The budget
+    # leaves room inside the Dependabot gate's 90-minute wait for queueing and
+    # the other required workflows.
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
+        arch: [arm64]
         variant: [slim, alpine]
     steps:
       - name: Checkout
@@ -68,7 +68,7 @@ jobs:
             --load \
             --cache-from "type=gha" \
             --cache-from "type=gha,scope=${CACHE_SCOPE}" \
-            --cache-to "type=gha,mode=min,scope=${CACHE_SCOPE}" \
+            --cache-to "type=gha,mode=max,ignore-error=true,scope=${CACHE_SCOPE}" \
             -f "$DOCKERFILE" \
             -t "$IMAGE_TAG" \
             .

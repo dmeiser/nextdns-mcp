@@ -39,6 +39,10 @@ updates:
       - dependencies
       - no-release
   # --- npm (OpenAPI lint toolchain) ---
+  # Dependabot keeps the locked toolchain current, but the auto-merge gate
+  # deliberately treats package.json and CI configuration as manual-review
+  # inputs. This ecosystem is an inventory/refresh mechanism, not an
+  # auto-merge queue.
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
@@ -60,6 +64,9 @@ updates:
       - dependencies
       - no-release
   # --- GitHub Actions ---
+  # The pinned action SHAs are CI execution inputs. Dependabot proposes and
+  # validates refreshes, while the gate always routes workflow and composite
+  # action changes to a human maintainer.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

@@ -30,8 +30,12 @@ jobs:
             const errors = [];
 
             const errorText = (error) => error && error.message ? error.message : String(error);
+            // Only recognized idempotent responses are treated as success.
+            // A broad 404 could hide a wrong review ID or missing permission
+            // and leave exactly the stale approval/arm this workflow exists to
+            // remove.
             const alreadyCleared = (message) =>
-              /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not found|404/i.test(message);
+              /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not in a pending state|cannot be dismissed/i.test(message);
 
             let pr = null;
             try {
@@ -109,15 +113,46 @@ jobs:
             }
 
             // The arm and the review are separate pieces of stale state. An
-            // approval-mutation failure must not prevent this attempt.
+            // approval-mutation failure must not prevent this attempt. A failed
+            // REST PR lookup must not make the arm itself uninspectable: fall
+            // back to the GraphQL node carried by the triggering event.
+            let prNode = context.payload?.pull_request?.node_id ?? null;
+            let autoMerge;
             if (pr) {
-              const autoMerge = pr.auto_merge;
+              if (!prNode) {
+                prNode = pr.node_id;
+              }
+              autoMerge = pr.auto_merge
+                ? { enabledBy: pr.auto_merge.enabled_by ? { login: pr.auto_merge.enabled_by.login } : null }
+                : null;
+            } else {
+              if (!prNode) {
+                errors.push('auto-merge lookup failed: neither pulls.get nor an event node_id is available');
+              } else {
+                try {
+                  const nodeResult = await github.graphql(
+                    `query GetAutoMerge($pullRequestId: ID!) {
+                       node(id: $pullRequestId) {
+                         ... on PullRequest {
+                           autoMergeRequest { enabledBy { login } }
+                         }
+                       }
+                     }`,
+                    { pullRequestId: prNode },
+                  );
+                  autoMerge = nodeResult?.node?.autoMergeRequest ?? null;
+                } catch (error) {
+                  errors.push(`auto-merge lookup failed: ${errorText(error)}`);
+                }
+              }
+            }
+            if (autoMerge !== undefined) {
               if (!autoMerge) {
                 core.info(`No auto-merge was enabled for PR #${pr_number}`);
-              } else if (autoMerge.enabled_by != null && autoMerge.enabled_by.login !== GATE_IDENTITY) {
+              } else if (autoMerge.enabledBy != null && autoMerge.enabledBy.login !== GATE_IDENTITY) {
                 core.info(
                   `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
-                  `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`,
+                  `${autoMerge.enabledBy?.login || 'an unknown identity'}, not this gate`,
                 );
               } else {
                 try {
@@ -127,7 +162,7 @@ jobs:
                          pullRequest { number }
                        }
                      }`,
-                    { pullRequestId: pr.node_id },
+                    { pullRequestId: prNode ?? pr?.node_id },
                     { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
                   );
                   core.info(`Disarmed auto-merge for PR #${pr_number}`);

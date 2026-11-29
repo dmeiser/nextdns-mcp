@@ -400,7 +400,7 @@ def test_metadata_resolver_outputs_the_version_keyed_values(capsys) -> None:
 
 
 def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
-    """Both image builds must be smoke-checked for amd64 and aarch64 before merge."""
+    """Each architecture not already built by E2E must be smoke-checked before merge."""
     import yaml
 
     workflow_path = REPO_ROOT / ".github" / "workflows" / "premerge-container-build.yml"
@@ -410,7 +410,7 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert "push" not in (workflow[True] or {}), (
         "post-merge push must not couple this architecture check to Auto Release and Revert Watchdog"
     )
-    assert job["strategy"]["matrix"] == {"arch": ["amd64", "arm64"], "variant": ["slim", "alpine"]}
+    assert job["strategy"]["matrix"] == {"arch": ["arm64"], "variant": ["slim", "alpine"]}
     qemu_step = next(step for step in job["steps"] if step.get("uses", "").startswith("docker/setup-qemu-action@"))
     assert qemu_step["if"] == "matrix.arch == 'arm64'"
 
@@ -432,7 +432,7 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert "/deno/deno" not in build_script
     assert '--cache-from "type=gha"' in build_script
     assert '--cache-from "type=gha,scope=${CACHE_SCOPE}"' in build_script
-    assert '--cache-to "type=gha,mode=min,scope=${CACHE_SCOPE}"' in build_script
+    assert '--cache-to "type=gha,mode=max,ignore-error=true,scope=${CACHE_SCOPE}"' in build_script
     assert build_script.index("EXPECTED_DENO_VERSION=") < build_script.index("docker buildx build")
 
 

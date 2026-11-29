@@ -1,0 +1,68 @@
+"""The generated Docker uv build argument must track ``.uv-release.json``."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "uv_release_sync.py"
+
+
+def _write_repo(tmp_path: Path, digest: str) -> None:
+    release = {"version": "0.13.9", "digest": digest}
+    (tmp_path / ".uv-release.json").write_text(json.dumps(release), encoding="utf-8")
+    for name in ("Dockerfile", "Dockerfile.alpine"):
+        (tmp_path / name).write_text(
+            f"ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.1.0@sha256:{'0' * 64}\n",
+            encoding="utf-8",
+        )
+
+
+def test_check_accepts_the_committed_build_inputs() -> None:
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_sync_rewrites_every_generated_argument(tmp_path: Path) -> None:
+    digest = "sha256:" + "1" * 64
+    _write_repo(tmp_path, digest)
+    expected = f"ghcr.io/astral-sh/uv:0.13.9@{digest}"
+
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    for name in ("Dockerfile", "Dockerfile.alpine"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert f"ARG UV_IMAGE={expected}\n" in text
+
+    check = subprocess.run(
+        ["python3", str(SCRIPT), "--check", "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check.returncode == 0, check.stderr
+
+
+def test_check_reports_a_missing_argument(tmp_path: Path) -> None:
+    _write_repo(tmp_path, "sha256:" + "2" * 64)
+    (tmp_path / "Dockerfile").write_text("", encoding="utf-8")
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--check", "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "expected exactly one" in result.stderr

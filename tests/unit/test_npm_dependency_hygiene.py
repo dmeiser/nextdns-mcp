@@ -66,7 +66,7 @@ def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_h
     needs = disarm_job["needs"]
     assert needs == "auto-merge" or needs == ["auto-merge"]
     assert "always()" in disarm_job["if"]
-    assert "needs.auto-merge.result != 'success'" in disarm_job["if"]
+    assert "needs.auto-merge.outputs.gate_cleanup == 'true'" in disarm_job["if"]
     assert disarm_job["uses"] == "./.github/workflows/disarm-stale-auto-merge.yml"
 
     invalidation = yaml.safe_load((REPO_ROOT / ".github/workflows/dependabot-auto-merge-invalidation.yml").read_text())

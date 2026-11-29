@@ -56,8 +56,11 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
     )
     source = (GITHUB_CONFIG_ROOT / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
     max_wait = re.search(r"const max_wait_minutes = (\d+);", source)
+    interval = re.search(r"const check_interval_seconds = (\d+);", source)
     assert max_wait is not None
-    assert int(max_wait.group(1)) <= 60
+    assert interval is not None
+    assert int(max_wait.group(1)) <= 90
+    assert 60 <= int(interval.group(1)) <= 120
     assert workflow["jobs"]["auto-merge"]["timeout-minutes"] > int(max_wait.group(1))
     assert "timeout-minutes" not in workflow["jobs"]["disarm-stale-auto-merge-after-gate"]
 
@@ -72,15 +75,31 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
 
     publish = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "docker-publish.yml").read_text(encoding="utf-8"))
     assert publish["jobs"]["gate"]["timeout-minutes"] == 10
-    assert publish["jobs"]["docker-publish"]["timeout-minutes"] == 60
+    assert publish["jobs"]["docker-publish"]["timeout-minutes"] == 90
 
     weekly = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "weekly-maintenance.yml").read_text(encoding="utf-8"))
-    assert weekly["jobs"]["prepare"]["timeout-minutes"] == 30
+    assert {name: job["timeout-minutes"] for name, job in weekly["jobs"].items()} == {
+        "check": 20,
+        "prepare": 60,
+        "wait-checks": 100,
+        "review": 10,
+        "merge": 15,
+        "release": 15,
+    }
 
     premerge = yaml.safe_load(
         (GITHUB_CONFIG_ROOT / "workflows" / "premerge-container-build.yml").read_text(encoding="utf-8")
     )
-    assert premerge["jobs"]["container-build"]["timeout-minutes"] == 45
+    assert premerge["jobs"]["container-build"]["timeout-minutes"] == 60
 
     unit_workflow = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "unit-tests.yml").read_text(encoding="utf-8"))
     assert unit_workflow["jobs"]["unit-tests"]["timeout-minutes"] == 20
+    unit_source = (GITHUB_CONFIG_ROOT / "workflows" / "unit-tests.yml").read_text(encoding="utf-8")
+    assert unit_source.count("uv run pytest tests/unit --cov=src/nextdns_mcp") == 1, (
+        "the full suite must produce terminal, HTML, and JSON reports in one run"
+    )
+
+    codeql = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "codeql.yml").read_text(encoding="utf-8"))
+    assert codeql["jobs"]["analyze"]["timeout-minutes"] == 30
+    assert "github.workflow" in codeql["concurrency"]["group"]
+    assert codeql["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"

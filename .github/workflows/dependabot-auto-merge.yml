@@ -26,7 +26,7 @@ concurrency:
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 105
     # Only run on dependabot PRs
     if: github.actor == 'dependabot[bot]'
 
@@ -48,6 +48,7 @@ jobs:
       checks: read
     outputs:
       gate_result: ${{ steps.check-workflows.outputs.result }}
+      gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required || steps.approve-and-arm.outputs.cleanup_required || 'true' }}
 
     steps:
       - name: Wait for required workflows
@@ -63,14 +64,23 @@ jobs:
               'Pre-merge Container Build'
             ];
             const pr_number = context.issue.number;
-            const max_wait_minutes = 60;
-            const check_interval_seconds = 30;
+            // A 2-minute poll keeps one 90-minute gate below 100 API calls,
+            // leaving room for multiple Dependabot PRs under GITHUB_TOKEN's
+            // per-repository hourly limit. The wait must exceed the arm64
+            // premerge build budget plus runner queueing.
+            const max_wait_minutes = 90;
+            const check_interval_seconds = 120;
             const max_checks = (max_wait_minutes * 60) / check_interval_seconds;
 
             console.log(`Waiting for required workflows on PR #${pr_number}`);
             console.log(`Required: ${required_workflows.join(', ')}`);
 
             let reviewed_head_sha = null;
+            let cleanup_required = true;
+            const finish = (payload) => {
+              core.setOutput('cleanup_required', String(cleanup_required));
+              return payload;
+            };
             try {
               const initial_pr = await github.rest.pulls.get({
                 owner: context.repo.owner,
@@ -83,10 +93,10 @@ jobs:
                 const reason = `PR head moved since this gate run was triggered (${event_head_sha} -> ${reviewed_head_sha})`;
                 console.log(`⚠️ ${reason}`);
                 core.setFailed(reason);
-                return {
+                return finish({
                   success: false,
                   reason
-                };
+                });
               }
 
               // Workflow configuration, composite actions, human-maintained
@@ -111,6 +121,23 @@ jobs:
               // elapsed; any accompanying manifest or build-input change moves
               // the PR to the manual path.
               const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
+              const securityLabel = (initial_pr.data.labels ?? []).some((label) => {
+                const name = typeof label === 'string' ? label : label?.name;
+                return String(name ?? '').toLowerCase() === 'security';
+              });
+              const securityBody = /\b(?:GHSA-[0-9A-Za-z-]+|CVE-\d{4}-\d+)\b/i.test(initial_pr.data.body ?? '');
+              if (securityLabel || securityBody) {
+                const reason = 'Manual review required for a Dependabot security update';
+                console.log(reason);
+                core.notice(reason);
+                cleanup_required = true;
+                return finish({
+                  success: false,
+                  reason,
+                  manual_review: true
+                });
+              }
+
               const manual_review_exact_paths = [
                 'package.json',
                 'pyproject.toml',
@@ -150,11 +177,12 @@ jobs:
                   const reason = `Manual review required for executable CI configuration: ${paths}`;
                   console.log(reason);
                   core.notice(reason);
-                  return {
+                  cleanup_required = true;
+                  return finish({
                     success: false,
                     reason,
                     manual_review: true
-                  };
+                  });
                 }
                 if (changed_files.data.length < 100) {
                   break;
@@ -173,10 +201,11 @@ jobs:
                   const reason = `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`;
                   console.log(`⚠️ PR head changed from ${reviewed_head_sha} to ${head_sha}; refusing to approve an unreviewed head`);
                   core.setFailed(reason);
-                  return {
+                  cleanup_required = true;
+                  return finish({
                     success: false,
                     reason
-                  };
+                  });
                 }
 
                 const workflows = await github.rest.actions.listWorkflowRunsForRepo({
@@ -237,13 +266,14 @@ jobs:
                     ...required_workflows.map((name) => `- ${name}: ✅ Passed`),
                     e2e_note
                   ].join('\n');
-                  return {
+                  cleanup_required = false;
+                  return finish({
                     success: true,
                     pr_number,
                     reviewed_head_sha,
                     pr_title: pr.data.title,
                     approval_body
-                  };
+                  });
                 }
 
                 if (all_completed && !all_successful) {
@@ -253,10 +283,11 @@ jobs:
                   const reason = `Workflows failed: ${failed.join(', ')}`;
                   console.log(`❌ ${reason}`);
                   core.setFailed(reason);
-                  return {
+                  cleanup_required = true;
+                  return finish({
                     success: false,
                     reason
-                  };
+                  });
                 }
 
                 if (check < max_checks - 1) {
@@ -268,22 +299,30 @@ jobs:
               console.log('⏱️ Timeout waiting for workflows');
               const reason = 'Timeout waiting for workflows to complete';
               core.setFailed(reason);
-              return {
+              // No approval or arm was written by this run, and the head has
+              // not been shown to move. A prior gate/arm remains valid.
+              cleanup_required = false;
+              return finish({
                 success: false,
                 reason
-              };
+              });
             } catch (error) {
               const message = error && error.message ? error.message : String(error);
               const reason = `Workflow gate error: ${message}`;
               core.setFailed(reason);
-              return {
+              // A transient API failure is not evidence that prior gate state
+              // is stale. Preserve the arm instead of forcing every open PR
+              // through manual review when the repository token is rate-limited.
+              cleanup_required = false;
+              return finish({
                 success: false,
                 reason,
                 reviewed_head_sha
-              };
+              });
             }
 
       - name: Approve and enable auto-merge
+        id: approve-and-arm
         if: steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -293,6 +332,13 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           CURRENT_HEAD_SHA=""
+
+          mark_cleanup() {
+            printf 'cleanup_required=true\n' >> "$GITHUB_OUTPUT"
+          }
+          mark_no_cleanup() {
+            printf 'cleanup_required=false\n' >> "$GITHUB_OUTPUT"
+          }
 
           verify_head() {
             if ! CURRENT_HEAD_SHA="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')"; then
@@ -306,7 +352,16 @@ jobs:
             fi
           }
 
-          verify_head || exit $?
+          HEAD_STATUS=0
+          verify_head || HEAD_STATUS=$?
+          if [[ "$HEAD_STATUS" -eq 2 ]]; then
+            mark_no_cleanup
+            exit 2
+          fi
+          if [[ "$HEAD_STATUS" -ne 0 ]]; then
+            mark_cleanup
+            exit 1
+          fi
 
           echo "✅ All required checks passed for PR #$PR_NUMBER at $EXPECTED_HEAD_SHA"
           echo "Approving and enabling auto-merge..."
@@ -315,8 +370,10 @@ jobs:
           # required_workflows list that decided success, so the comment cannot
           # drift from the gate and cannot claim a check that did not run
           # (issue #271).
-          gh pr review "$PR_NUMBER" --repo "$REPO" --approve \
-            --body "$APPROVAL_BODY"
+          if ! gh pr review "$PR_NUMBER" --repo "$REPO" --approve --body "$APPROVAL_BODY"; then
+            mark_cleanup
+            exit 1
+          fi
 
           # A push can land after the gate's poll but before the write. Re-verify
           # immediately before arming; if the approved head moved, the dedicated
@@ -325,18 +382,32 @@ jobs:
           # satisfy required-review protection for commits this gate never
           # reviewed. A failed read is distinct from a moved head: it must not
           # trigger a destructive disarm of an arm this script never created.
-          verify_head || exit $?
+          HEAD_STATUS=0
+          verify_head || HEAD_STATUS=$?
+          if [[ "$HEAD_STATUS" -eq 2 ]]; then
+            mark_cleanup
+            exit 2
+          fi
+          if [[ "$HEAD_STATUS" -ne 0 ]]; then
+            mark_cleanup
+            exit 1
+          fi
 
           # Enable auto-merge.
-          gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash
+          if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash; then
+            mark_cleanup
+            exit 1
+          fi
 
           HEAD_STATUS=0
           verify_head || HEAD_STATUS=$?
           if [[ "$HEAD_STATUS" -eq 2 ]]; then
-            echo "Could not verify the head after arming; leaving cleanup to the dedicated job" >&2
+            echo "Could not verify the head after arming; leaving the verified arm intact" >&2
+            mark_no_cleanup
             exit 2
           fi
           if [[ "$HEAD_STATUS" -ne 0 ]]; then
+            mark_cleanup
             if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto; then
               echo "warning: auto-merge was already absent or could not be disarmed" >&2
             fi
@@ -354,7 +425,7 @@ jobs:
         run: |
           if [[ "$MANUAL_REVIEW" == "true" ]]; then
             BODY="⏸️ Manual review required: $REASON"
-          elif [[ "$REASON" == PR\ head\ changed* ]]; then
+          elif [[ "$REASON" == PR\ head\ changed* || "$REASON" == PR\ head\ moved* ]]; then
             BODY="⏸️ Superseded by a newer push: $REASON"
           else
             BODY="❌ Auto-merge cancelled: $REASON"
@@ -367,7 +438,7 @@ jobs:
     # later head check fails. Run one shared cleanup implementation after the
     # gate job itself, rather than duplicating mutation code in both places.
     needs: auto-merge
-    if: always() && github.actor == 'dependabot[bot]' && (needs.auto-merge.result != 'success' || contains(needs.auto-merge.outputs.gate_result, 'manual_review'))
+    if: always() && github.actor == 'dependabot[bot]' && needs.auto-merge.outputs.gate_cleanup == 'true'
     concurrency:
       group: dependabot-cleanup-${{ github.event.pull_request.number }}
       cancel-in-progress: false

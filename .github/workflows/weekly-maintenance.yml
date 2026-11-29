@@ -41,6 +41,7 @@ jobs:
   check:
     name: Check for Changes
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       has_changes:      ${{ steps.detect.outputs.has_changes }}
       deps_updated:     ${{ steps.detect.outputs.deps_updated }}
@@ -116,7 +117,7 @@ jobs:
     needs: check
     if: needs.check.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
       issues: write
@@ -236,6 +237,7 @@ jobs:
     needs: [check, prepare]
     if: needs.prepare.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 100
     permissions:
       pull-requests: read
       checks: read
@@ -313,6 +315,7 @@ jobs:
     needs: [prepare, wait-checks]
     if: needs.wait-checks.outputs.checks_passed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pull-requests: read
       issues: write
@@ -407,6 +410,7 @@ jobs:
     needs: [prepare, wait-checks, review]
     if: needs.review.outputs.safe_to_merge == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -447,6 +451,7 @@ jobs:
     needs: [prepare, merge]
     if: needs.merge.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
 
