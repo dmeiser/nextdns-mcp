@@ -29,6 +29,9 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # Apply the same seven-day supply-chain cooldown as every other ecosystem.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "deps(docker)"
       include: "scope"

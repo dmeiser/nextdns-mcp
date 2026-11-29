@@ -332,6 +332,42 @@ def test_metadata_resolver_reports_a_clear_invalid_version_failure(tmp_path: Pat
     assert repr("v2.7.4") in result.stderr
 
 
+def test_metadata_resolver_names_an_undecodable_version_file(tmp_path: Path) -> None:
+    """A non-UTF-8 ``.dvmrc`` must fail with its path instead of a traceback."""
+    version_file = tmp_path / ".dvmrc"
+    version_file.write_bytes("2.7.4\n".encode("utf-16"))
+
+    result = subprocess.run(
+        ["python3", str(DENO_METADATA_SCRIPT), str(DENO_RELEASE_FILE), str(version_file), "version"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "cannot read Deno version file" in result.stderr
+    assert str(version_file) in result.stderr
+
+
+def test_metadata_resolver_names_an_undecodable_release_file(tmp_path: Path) -> None:
+    """A non-UTF-8 release metadata file must fail with its path instead of a traceback."""
+    version_file = tmp_path / ".dvmrc"
+    version_file.write_text("2.7.4\n", encoding="utf-8")
+    release_file = tmp_path / ".deno-release.json"
+    release_file.write_bytes(json.dumps({"releases": {}}).encode("utf-16"))
+
+    result = subprocess.run(
+        ["python3", str(DENO_METADATA_SCRIPT), str(release_file), str(version_file), "x86_64"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "cannot read Deno release metadata" in result.stderr
+    assert str(release_file) in result.stderr
+
+
 def test_metadata_resolver_requires_metadata_for_each_version(tmp_path: Path) -> None:
     """Bumping ``.dvmrc`` cannot silently reuse the previous release's hashes."""
     version_file = tmp_path / ".dvmrc"
@@ -387,9 +423,13 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert "arm64) PLATFORM=linux/arm64" in build_script
     assert '--platform "$PLATFORM"' in build_script
     assert 'docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version' in build_script
+    assert "EXPECTED_DENO_VERSION=\"$(tr -d '[:space:]' < .dvmrc)\"" in build_script
+    assert "IMAGE_DENO_VERSION=\"$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)\"" in build_script
+    assert 'if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then' in build_script
     assert "/deno/deno" not in build_script
-    assert "--cache-from" in build_script and "--cache-to" in build_script
-    assert "type=gha" in build_script and "mode=max" in build_script
+    assert '--cache-from "type=gha"' in build_script
+    assert '--cache-from "type=gha,scope=${CACHE_SCOPE}"' in build_script
+    assert '--cache-to "type=gha,mode=max,scope=${CACHE_SCOPE}"' in build_script
 
 
 def test_all_deno_runtimes_use_the_same_release() -> None:

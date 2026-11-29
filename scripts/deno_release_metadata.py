@@ -24,7 +24,7 @@ _ALPINE_REVISION = re.compile(r"\Ar[0-9]+\Z")
 def _read_version(version_file: Path) -> str:
     try:
         version = version_file.read_text(encoding="utf-8").strip()
-    except OSError as error:
+    except (OSError, ValueError) as error:
         raise SystemExit(f"cannot read Deno version file {version_file}: {error}") from error
 
     if not _EXACT_VERSION.fullmatch(version):
@@ -35,7 +35,7 @@ def _read_version(version_file: Path) -> str:
 def _read_release_file(release_file: Path) -> dict[str, object]:
     try:
         documents = json.loads(release_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
         raise SystemExit(f"cannot read Deno release metadata {release_file}: {error}") from error
     if not isinstance(documents, dict):
         raise SystemExit(f"invalid Deno release metadata in {release_file}: expected a JSON object")

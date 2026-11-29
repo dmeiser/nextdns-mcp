@@ -75,6 +75,7 @@ def test_dependabot_queues_are_bounded_and_grouped() -> None:
 
     for name, entry in ecosystems.items():
         assert entry.get("open-pull-requests-limit") == 5, f"{name} relies on Dependabot's implicit queue limit"
+        assert entry.get("cooldown") == {"default-days": 7}, f"{name} adopts newly published inputs without a cooldown"
 
     groups = ecosystems["npm"].get("groups", {})
     npm_group = groups.get("npm-minor-patch", {})

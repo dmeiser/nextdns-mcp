@@ -97,7 +97,10 @@ jobs:
                 '.npmrc',
                 '.dockerignore',
                 'Dockerfile',
-                'Dockerfile.alpine'
+                'Dockerfile.alpine',
+                '.dvmrc',
+                '.deno-release.json',
+                'scripts/deno_release_metadata.py'
               ];
               const is_manual_review_path = (path) =>
                 manual_review_exact_paths.includes(path) ||
@@ -272,9 +275,13 @@ jobs:
 
           cleanup_bot_approval() {
             local approved_review_ids
+            # A failed gate cannot vouch for any approval written by this bot.
+            # GitHub records commit_id when the review is submitted, so a review
+            # can match the current head while still belonging to an unverified
+            # race. Remove every bot approval; human approvals remain untouched.
             approved_review_ids="$(
               gh api --paginate "/repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
-                --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id != $ENV.CURRENT_HEAD_SHA) | .node_id'
+                --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED") | .node_id'
             )"
             while IFS= read -r approved_review_id; do
               if [[ -n "$approved_review_id" ]]; then
@@ -314,89 +321,16 @@ jobs:
           gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash
 
           if ! verify_head; then
-            gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto
+            if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto; then
+              echo "warning: auto-merge was already absent or could not be disarmed; removing the stale approval" >&2
+            fi
             cleanup_bot_approval
             exit 1
           fi
 
       - name: Disarm a stale auto-merge
         if: always() && (steps.check-workflows.outputs.result == '' || fromJSON(steps.check-workflows.outputs.result).success != true || failure())
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const pr_number = context.issue.number;
-            const GATE_IDENTITY = 'github-actions[bot]';
-            try {
-              const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
-              const current_head_sha = pr.data.head.sha;
-
-              let staleReviews = [];
-              for (let page = 1; ; page++) {
-                const reviews = await github.rest.pulls.listReviews({
-                  owner,
-                  repo,
-                  pull_number: pr_number,
-                  per_page: 100,
-                  page
-                });
-                if (!Array.isArray(reviews.data)) {
-                  throw new Error('unexpected response from pulls.listReviews');
-                }
-                staleReviews = staleReviews.concat(reviews.data.filter((review) =>
-                  review.user?.login === GATE_IDENTITY &&
-                  review.state === 'APPROVED' &&
-                  review.commit_id &&
-                  review.commit_id !== current_head_sha
-                ));
-                if (reviews.data.length < 100) {
-                  break;
-                }
-              }
-
-              for (const review of staleReviews) {
-                if (!review.node_id) {
-                  throw new Error(`GitHub returned a stale ${GATE_IDENTITY} review without a node_id`);
-                }
-                await github.graphql(
-                  `mutation($pullRequestReviewId: ID!) {
-                     deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) {
-                       pullRequestReview { id }
-                     }
-                   }`,
-                  { pullRequestReviewId: review.node_id }
-                );
-              }
-              if (staleReviews.length > 0) {
-                core.info(`Removed ${staleReviews.length} stale ${GATE_IDENTITY} approval(s) for PR #${pr_number}`);
-              }
-
-              const autoMerge = pr.data.auto_merge;
-              if (!autoMerge) {
-                core.info(`No auto-merge was enabled for PR #${pr_number}`);
-              } else if (autoMerge.enabled_by?.login !== GATE_IDENTITY) {
-                core.info(
-                  `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
-                  `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`
-                );
-              } else {
-                await github.graphql(
-                  `mutation($pullRequestId: ID!) {
-                     disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
-                       pullRequest { number }
-                     }
-                   }`,
-                  {
-                    headers: { accept: 'application/vnd.github.merge-info-preview+json' },
-                    pullRequestId: pr.data.node_id
-                  }
-                );
-                core.info(`Disarmed auto-merge for PR #${pr_number}`);
-              }
-            } catch (error) {
-              const message = error && error.message ? error.message : String(error);
-              core.setFailed(`Could not remove a potentially stale gate approval or auto-merge for PR #${pr_number}: ${message}`);
-            }
+        uses: ./.github/actions/disarm-stale-auto-merge
 
       - name: Comment on failed workflows
         if: always() && steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == false
@@ -414,7 +348,9 @@ jobs:
     # Dependabot PRs remain writable by maintainers. If a human pushes to the
     # Dependabot branch, the main gate is actor-scoped and skips, but its prior
     # auto-merge arm must not remain attached to the newly unreviewed head.
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
+    # Only a pushed head can invalidate this gate's approval. Reopening the
+    # same PR has no new head and must not discard still-valid review state.
+    if: github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The same GitHub write gate applies to disabling auto-merge as to enabling
@@ -426,79 +362,4 @@ jobs:
       pull-requests: write
     steps:
       - name: Disarm a stale auto-merge
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const pr_number = context.issue.number;
-            const GATE_IDENTITY = 'github-actions[bot]';
-            try {
-              const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
-              const current_head_sha = pr.data.head.sha;
-
-              let staleReviews = [];
-              for (let page = 1; ; page++) {
-                const reviews = await github.rest.pulls.listReviews({
-                  owner,
-                  repo,
-                  pull_number: pr_number,
-                  per_page: 100,
-                  page
-                });
-                if (!Array.isArray(reviews.data)) {
-                  throw new Error('unexpected response from pulls.listReviews');
-                }
-                staleReviews = staleReviews.concat(reviews.data.filter((review) =>
-                  review.user?.login === GATE_IDENTITY &&
-                  review.state === 'APPROVED' &&
-                  review.commit_id &&
-                  review.commit_id !== current_head_sha
-                ));
-                if (reviews.data.length < 100) {
-                  break;
-                }
-              }
-
-              for (const review of staleReviews) {
-                if (!review.node_id) {
-                  throw new Error(`GitHub returned a stale ${GATE_IDENTITY} review without a node_id`);
-                }
-                await github.graphql(
-                  `mutation($pullRequestReviewId: ID!) {
-                     deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) {
-                       pullRequestReview { id }
-                     }
-                   }`,
-                  { pullRequestReviewId: review.node_id }
-                );
-              }
-              if (staleReviews.length > 0) {
-                core.info(`Removed ${staleReviews.length} stale ${GATE_IDENTITY} approval(s) for PR #${pr_number}`);
-              }
-
-              const autoMerge = pr.data.auto_merge;
-              if (!autoMerge) {
-                core.info(`No auto-merge was enabled for PR #${pr_number}`);
-              } else if (autoMerge.enabled_by?.login !== GATE_IDENTITY) {
-                core.info(
-                  `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
-                  `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`
-                );
-              } else {
-                await github.graphql(
-                  `mutation($pullRequestId: ID!) {
-                     disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
-                       pullRequest { number }
-                     }
-                   }`,
-                  {
-                    headers: { accept: 'application/vnd.github.merge-info-preview+json' },
-                    pullRequestId: pr.data.node_id
-                  }
-                );
-                core.info(`Disarmed auto-merge for PR #${pr_number}`);
-              }
-            } catch (error) {
-              const message = error && error.message ? error.message : String(error);
-              core.setFailed(`Could not remove a potentially stale gate approval or auto-merge for PR #${pr_number}: ${message}`);
-            }
+        uses: ./.github/actions/disarm-stale-auto-merge

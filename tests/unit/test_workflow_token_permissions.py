@@ -134,9 +134,47 @@ class Workflow:
     name: str
     declared_permissions: dict[str, str] | None
     jobs: dict[str, Job]
+    path: Path = Path(".")
 
     def job(self, job_id: str) -> Job:
         return self.jobs[job_id]
+
+
+def _parse_steps(raw_steps: list[dict[str, Any]]) -> list[Step]:
+    return [
+        Step(
+            name=step.get("name", step.get("uses", "<unnamed>")),
+            uses=step.get("uses"),
+            run=step.get("run"),
+            script=((step.get("with") or {}).get("script")),
+            condition=step.get("if"),
+            env=dict(step.get("env") or {}),
+        )
+        for step in raw_steps
+    ]
+
+
+def _local_action_steps(workflow_path: Path, uses: str, seen: tuple[Path, ...] = ()) -> list[Step]:
+    """Expand a repository-relative composite action the way the runner does."""
+    if not uses.startswith("./"):
+        return []
+    # GitHub resolves ``uses: ./path`` from the repository root, not the workflow file directory.
+    action_dir = (REPO_ROOT / uses.removeprefix("./")).resolve()
+    if action_dir in seen:
+        raise AssertionError(f"recursive composite action: {action_dir}")
+    action_path = action_dir / "action.yml"
+    raw = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    runs = raw.get("runs") or {}
+    if runs.get("using") != "composite":
+        raise AssertionError(f"unsupported local action runtime: {action_path}")
+    steps = _parse_steps(runs.get("steps") or [])
+    expanded: list[Step] = []
+    for step in steps:
+        if step.uses and step.uses.startswith("./"):
+            expanded.extend(_local_action_steps(action_path, step.uses, (*seen, action_dir)))
+        else:
+            expanded.append(step)
+    return expanded
 
 
 def load_workflow(path: Path) -> Workflow:
@@ -147,28 +185,18 @@ def load_workflow(path: Path) -> Workflow:
 
     jobs: dict[str, Job] = {}
     for job_id, job in (raw.get("jobs") or {}).items():
-        steps = [
-            Step(
-                name=step.get("name", step.get("uses", "<unnamed>")),
-                uses=step.get("uses"),
-                run=step.get("run"),
-                script=((step.get("with") or {}).get("script")),
-                condition=step.get("if"),
-                env=dict(step.get("env") or {}),
-            )
-            for step in job.get("steps", [])
-        ]
         jobs[job_id] = Job(
             job_id=job_id,
             runs_on=job.get("runs-on", ""),
             declared_permissions=job.get("permissions"),
             condition=job.get("if"),
-            steps=steps,
+            steps=_parse_steps(job.get("steps") or []),
         )
     return Workflow(
         name=raw.get("name", ""),
         declared_permissions=raw.get("permissions"),
         jobs=jobs,
+        path=path,
     )
 
 
@@ -547,6 +575,9 @@ with open(log, "a") as fh:
 if not ok:
     print("HTTP 403: Resource not accessible by integration (https://api.github.com/403)", file=sys.stderr)
     sys.exit(1)
+if argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and os.environ.get("GH_FAIL_DISABLE_AUTO"):
+    print("HTTP 500: temporary API failure while disabling auto-merge", file=sys.stderr)
+    sys.exit(1)
 if argv[:2] == ["pr", "view"] and "headRefOid" in argv:
     seq_file = os.environ.get("GH_HEAD_SEQUENCE_FILE")
     if seq_file and os.path.exists(seq_file):
@@ -571,7 +602,13 @@ else:
 
 
 def _run_shell_step(
-    step: Step, permissions: dict[str, str], tmp: Path, context: dict, outputs: dict, label: str
+    step: Step,
+    permissions: dict[str, str],
+    tmp: Path,
+    context: dict,
+    outputs: dict,
+    label: str,
+    shell_env: dict[str, str] | None = None,
 ) -> tuple[Step, list[ApiCall]]:
     body = _substitute_expressions(step.run or "", context, outputs)
     gh_log = tmp / f"gh-calls-{label}.jsonl"
@@ -595,6 +632,7 @@ def _run_shell_step(
         # GitHub resolves expressions in a step's env block before handing the
         # environment to bash, exactly as it does for the run body above.
         **{name: _substitute_expressions(str(value), context, outputs) for name, value in step.env.items()},
+        **(shell_env or {}),
     }
     proc = subprocess.run(
         ["bash", "-e", "-c", body], capture_output=True, text=True, timeout=60, env=env, cwd=tmp, check=False
@@ -617,6 +655,7 @@ def _resolve(expression: str, context: dict, outputs: dict) -> Any:
         "github.repository": context["repo"]["owner"] + "/" + context["repo"]["repo"],
         "github.actor": context["actor"],
         "github.event.pull_request.number": str(context["issueNumber"]),
+        "github.event.action": context.get("event_action", "synchronize"),
         "github.event.pull_request.user.login": context.get("pull_request_user_login", context["actor"]),
         "secrets.GITHUB_TOKEN": "ghs_fake_token_for_simulation",
     }
@@ -759,6 +798,7 @@ def run_workflow(
     auto_merge_request: dict[str, Any] | None = None,
     response_overrides: dict[str, Any] | None = None,
     head_sha: str = "deadbeefcafe",
+    shell_env: dict[str, str] | None = None,
 ) -> WorkflowRun:
     """Execute the job the way a runner would, against a permission-enforcing API.
 
@@ -824,14 +864,31 @@ def run_workflow(
     outputs: dict[str, Any] = {}
     tmp = Path(tempfile.mkdtemp(prefix="wf-"))
     try:
-        for index, step in enumerate(job.steps):
+        pending = list(job.steps)
+        index = 0
+        while pending:
+            step = pending.pop(0)
+            label_index = index
+            index += 1
             if not _evaluate_condition(job.condition, context, outputs):
                 break
             if not _evaluate_condition(step.condition, context, outputs):
                 continue
+            if step.uses and step.uses.startswith("./"):
+                children = _local_action_steps(workflow.path, step.uses)
+                pending[:0] = [
+                    Step(
+                        **{
+                            **child.__dict__,
+                            "name": step.name if len(children) == 1 else f"{step.name}: {child.name}",
+                        }
+                    )
+                    for child in children
+                ]
+                continue
             if step.uses and step.uses.startswith("actions/github-script"):
                 new_step, step_calls, extra = _run_github_script_step(
-                    step, permissions, context, tmp, responses, f"{job_id}-{index}"
+                    step, permissions, context, tmp, responses, f"{job_id}-{label_index}"
                 )
                 calls.extend(step_calls)
                 executed.append(new_step)
@@ -841,7 +898,9 @@ def run_workflow(
                     context["failed"] = True
                     continue
             else:
-                new_step, step_calls = _run_shell_step(step, permissions, tmp, context, outputs, f"{job_id}-{index}")
+                new_step, step_calls = _run_shell_step(
+                    step, permissions, tmp, context, outputs, f"{job_id}-{label_index}", shell_env
+                )
                 calls.extend(step_calls)
                 executed.append(new_step)
                 if new_step.exit_code != 0:
@@ -1116,6 +1175,32 @@ def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow
 
 
 @requires_node
+def test_arm_cleanup_runs_even_when_disabling_auto_merge_fails(workflow: Workflow) -> None:
+    """A failed head check cannot stop at its disarm attempt and leave the approval."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        head_sha="aaaa",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dependabot[bot]",
+            "head_sha": "aaaa",
+            "head_sequence": "aaaa aaaa bbbb",
+        },
+        shell_env={"GH_FAIL_DISABLE_AUTO": "1"},
+    )
+    approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
+    assert approve_step.exit_code == 1, approve_step.stdout
+    assert "could not be disarmed" in approve_step.stdout, approve_step.stdout
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops.count("gh pr merge") == 2
+    assert "gh api list reviews" in gh_ops
+    assert "gh api graphql" in gh_ops
+
+
+@requires_node
 @pytest.mark.parametrize(
     "filename",
     [
@@ -1125,6 +1210,9 @@ def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow
         "Dockerfile.alpine",
         "pyproject.toml",
         "uv.lock",
+        ".dvmrc",
+        ".deno-release.json",
+        "scripts/deno_release_metadata.py",
     ],
 )
 def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename: str) -> None:
@@ -1148,6 +1236,7 @@ def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workf
     job = workflow.job("prune-stale-auto-merge")
     condition = job.condition
     assert condition is not None
+    assert "github.event.action == 'synchronize'" in condition
     assert "github.event.pull_request.user.login == 'dependabot[bot]'" in condition
     assert "github.actor != 'dependabot[bot]'" in condition
 
@@ -1183,8 +1272,70 @@ def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workf
     assert run.denied == [], _report(run)
     api_ops = [call.operation for call in run.calls if call.source == "github-script"]
     assert "pulls.listReviews" in api_ops
-    assert api_ops.count("graphql.deletePullRequestReview") == 1
+    assert api_ops.count("graphql.deletePullRequestReview") == 2, (
+        "the gate must remove current-head bot approvals that raced its verification, not only older ones"
+    )
     assert "graphql.disablePullRequestAutoMerge" in api_ops
+
+
+@requires_node
+def test_reopening_dependabot_pr_does_not_discard_valid_gate_state(workflow: Workflow) -> None:
+    """A reopened PR has no new head, so its prior gate review remains valid."""
+    run = run_workflow(
+        workflow,
+        "prune-stale-auto-merge",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dmeiser",
+            "pull_request_user_login": "dependabot[bot]",
+            "event_action": "reopened",
+        },
+    )
+    assert run.steps == []
+    assert run.calls == []
+
+
+@requires_node
+def test_gate_disarm_logic_has_one_implementation(workflow: Workflow) -> None:
+    """Both invalidation paths must share one mutation implementation."""
+    action_call = "./.github/actions/disarm-stale-auto-merge"
+    disarm_steps = [
+        *[step for step in workflow.job("auto-merge").steps if step.name == "Disarm a stale auto-merge"],
+        *[step for step in workflow.job("prune-stale-auto-merge").steps if step.name == "Disarm a stale auto-merge"],
+    ]
+    assert [step.uses for step in disarm_steps] == [action_call, action_call]
+
+    action_path = REPO_ROOT / ".github" / "actions" / "disarm-stale-auto-merge" / "action.yml"
+    action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+    scripts = [str(step.get("with", {}).get("script", "")) for step in action["runs"]["steps"]]
+    joined = "\n".join(scripts)
+    assert joined.count("deletePullRequestReview") >= 1
+    assert "Could not remove a potentially stale gate approval" in joined
+    assert "core.setFailed" in joined
+
+
+@requires_node
+def test_failed_gate_removes_current_head_bot_approval(workflow: Workflow) -> None:
+    """A review can be bound to the current head after that head moved."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_current",
+                    "state": "APPROVED",
+                    "commit_id": "deadbeefcafe",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        },
+    )
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert api_ops.count("graphql.deletePullRequestReview") == 1, run.calls
 
 
 def _approval_body(run: WorkflowRun) -> str:
