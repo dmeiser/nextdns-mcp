@@ -30,24 +30,23 @@ RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirement
 
 # Deno runtime required by Prefab's sandbox when NEXTDNS_GENERATIVE_UI=on.
 # Installed in the builder stage only, so curl/unzip never reach the runtime image.
-# `.dvmrc` is the single Deno release selected by the image and CI. Copy it only
-# immediately before this RUN so changing the Deno release cannot invalidate the
-# unrelated dependency-install layer above. The versioned release archive is
-# downloaded and verified against a pinned SHA256 for the build architecture
-# before extraction; the resulting binary is copied out via COPY --from=builder
-# below.
-COPY .dvmrc ./
-ARG DENO_VERSION_FILE=.dvmrc
-ARG DENO_X86_64_SHA256=aef56590931e785af10bdab2077a2a01344b620c78b7086b88ebca73962ef25d
-ARG DENO_AARCH64_SHA256=d2b99d1c072cab6ec8ececda1a1bd5889a9ea5217fafd9a9a9f5b0e56ef5e9cd
+# `.dvmrc` is the single Deno release selected by the image and CI. Its exact
+# per-architecture checksums and the Alpine APK revision live under that version
+# in `.deno-release.json`; bumping `.dvmrc` therefore requires adding matching
+# metadata. Copy these inputs only immediately before this RUN so changing the
+# Deno release cannot invalidate the unrelated dependency-install layer above.
+# The versioned release archive is downloaded and verified against the resolved
+# SHA256 before extraction; the resulting binary is copied out via
+# COPY --from=builder below.
+COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
-    && DENO_VERSION="$(tr -d '[:space:]' <"$DENO_VERSION_FILE")" \
-    && printf '%s\n' "$DENO_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+    && DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)" \
     && case "$(uname -m)" in \
-         x86_64) DENO_ARCH=x86_64; DENO_SHA256="${DENO_X86_64_SHA256}" ;; \
-         aarch64) DENO_ARCH=aarch64; DENO_SHA256="${DENO_AARCH64_SHA256}" ;; \
+         x86_64) DENO_ARCH=x86_64 ;; \
+         aarch64) DENO_ARCH=aarch64 ;; \
          *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
        esac \
+    && DENO_SHA256="$(python3 deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH")" \
     && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" -o /tmp/deno.zip \
     && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
     && mkdir /deno && unzip -q /tmp/deno.zip -d /deno \

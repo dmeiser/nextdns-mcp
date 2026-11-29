@@ -63,6 +63,8 @@ REQUIRED_CONTEXT_PATHS = (
     "pyproject.toml",
     "uv.lock",
     ".dvmrc",
+    ".deno-release.json",
+    "scripts/deno_release_metadata.py",
 )
 
 

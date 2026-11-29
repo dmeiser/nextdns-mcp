@@ -26,7 +26,7 @@ concurrency:
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     # Only run on dependabot PRs
     if: github.actor == 'dependabot[bot]'
 
@@ -53,9 +53,15 @@ jobs:
         id: check-workflows
         with:
           script: |
-            const required_workflows = ['Unit Tests', 'CodeQL', 'Dependency Audit', 'OpenAPI Lint'];
+            const required_workflows = [
+              'Unit Tests',
+              'CodeQL',
+              'Dependency Audit',
+              'OpenAPI Lint',
+              'Pre-merge Container Build'
+            ];
             const pr_number = context.issue.number;
-            const max_wait_minutes = 20;
+            const max_wait_minutes = 70;
             const check_interval_seconds = 30;
             const max_checks = (max_wait_minutes * 60) / check_interval_seconds;
 
@@ -71,17 +77,23 @@ jobs:
               });
               reviewed_head_sha = initial_pr.data.head.sha;
 
-              // Workflow configuration, composite actions, and npm dependency
-              // manifests are executable or install-time code. package.json can
-              // carry lifecycle scripts; package-lock.json is exactly what
-              // `npm ci` installs; workflow/action files configure runners.
-              // Dependabot's npm and github-actions updates therefore always
-              // receive manual review. This is the intended supply-chain policy
-              // for this repository: their CI status is evidence, not approval.
+              // Workflow configuration, composite actions, dependency manifests,
+              // credential configuration, and container build inputs are
+              // executable or install-time code. package.json can carry lifecycle
+              // scripts; package-lock.json is what `npm ci` installs; uv.lock is
+              // exactly what the image syncs into the published Python runtime;
+              // pyproject.toml and .python-version select that build; workflow and
+              // action files configure runners. Dependabot's npm, Python, Docker,
+              // and Actions updates therefore receive manual review when they
+              // cross one of these trust boundaries. Their CI status is evidence,
+              // not approval.
               const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
               const manual_review_exact_paths = [
                 'package.json',
                 'package-lock.json',
+                'pyproject.toml',
+                'uv.lock',
+                '.python-version',
                 '.npmrc',
                 '.dockerignore',
                 'Dockerfile',
@@ -247,26 +259,30 @@ jobs:
           APPROVAL_BODY: ${{ fromJSON(steps.check-workflows.outputs.result).approval_body }}
           REPO: ${{ github.repository }}
         run: |
+          CURRENT_HEAD_SHA=""
+
           verify_head() {
-            local current_head_sha
-            current_head_sha="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')"
-            if [[ "$current_head_sha" != "$EXPECTED_HEAD_SHA" ]]; then
-              echo "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $current_head_sha" >&2
+            CURRENT_HEAD_SHA="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')"
+            export CURRENT_HEAD_SHA
+            if [[ "$CURRENT_HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]]; then
+              echo "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA" >&2
               return 1
             fi
           }
 
           cleanup_bot_approval() {
-            local approved_review_id
-            approved_review_id="$(
+            local approved_review_ids
+            approved_review_ids="$(
               gh api --paginate "/repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
-                --jq 'select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id == $ENV.EXPECTED_HEAD_SHA) | .node_id' | tail -n 1
+                --jq '.[] | select(.user.login == "github-actions[bot]" and .state == "APPROVED" and .commit_id != $ENV.CURRENT_HEAD_SHA) | .node_id'
             )"
-            if [[ -n "$approved_review_id" ]]; then
-              gh api graphql \
-                -f query='mutation($pullRequestReviewId: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) { pullRequestReview { id } } }' \
-                -f pullRequestReviewId="$approved_review_id" >/dev/null
-            fi
+            while IFS= read -r approved_review_id; do
+              if [[ -n "$approved_review_id" ]]; then
+                gh api graphql \
+                  -f query='mutation($pullRequestReviewId: ID!) { deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) { pullRequestReview { id } } }' \
+                  -f pullRequestReviewId="$approved_review_id" >/dev/null
+              fi
+            done <<< "$approved_review_ids"
           }
 
           if ! verify_head; then
@@ -284,9 +300,11 @@ jobs:
             --body "$APPROVAL_BODY"
 
           # A push can land after the gate's poll but before the write. Re-verify
-          # immediately before arming; if the approved head moved, remove this
-          # gate's own approval before exiting so a stale approval cannot satisfy
-          # required-review protection for a head this run never reviewed.
+          # immediately before arming; if the approved head moved, delete every
+          # approval this bot placed on a head other than the new current head
+          # before exiting. Branch protection does not dismiss those approvals by
+          # default, so leaving them could satisfy required-review protection for
+          # commits this gate never reviewed.
           if ! verify_head; then
             cleanup_bot_approval
             exit 1
@@ -311,6 +329,48 @@ jobs:
             const GATE_IDENTITY = 'github-actions[bot]';
             try {
               const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
+              const current_head_sha = pr.data.head.sha;
+
+              let staleReviews = [];
+              for (let page = 1; ; page++) {
+                const reviews = await github.rest.pulls.listReviews({
+                  owner,
+                  repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page
+                });
+                if (!Array.isArray(reviews.data)) {
+                  throw new Error('unexpected response from pulls.listReviews');
+                }
+                staleReviews = staleReviews.concat(reviews.data.filter((review) =>
+                  review.user?.login === GATE_IDENTITY &&
+                  review.state === 'APPROVED' &&
+                  review.commit_id &&
+                  review.commit_id !== current_head_sha
+                ));
+                if (reviews.data.length < 100) {
+                  break;
+                }
+              }
+
+              for (const review of staleReviews) {
+                if (!review.node_id) {
+                  throw new Error(`GitHub returned a stale ${GATE_IDENTITY} review without a node_id`);
+                }
+                await github.graphql(
+                  `mutation($pullRequestReviewId: ID!) {
+                     deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) {
+                       pullRequestReview { id }
+                     }
+                   }`,
+                  { pullRequestReviewId: review.node_id }
+                );
+              }
+              if (staleReviews.length > 0) {
+                core.info(`Removed ${staleReviews.length} stale ${GATE_IDENTITY} approval(s) for PR #${pr_number}`);
+              }
+
               const autoMerge = pr.data.auto_merge;
               if (!autoMerge) {
                 core.info(`No auto-merge was enabled for PR #${pr_number}`);
@@ -335,7 +395,7 @@ jobs:
               }
             } catch (error) {
               const message = error && error.message ? error.message : String(error);
-              core.setFailed(`Could not disarm a potentially stale auto-merge for PR #${pr_number}: ${message}`);
+              core.setFailed(`Could not remove a potentially stale gate approval or auto-merge for PR #${pr_number}: ${message}`);
             }
 
       - name: Comment on failed workflows
@@ -357,8 +417,12 @@ jobs:
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The same GitHub write gate applies to disabling auto-merge as to enabling
+    # it: a token with only pull-requests:write is refused by the merge-state
+    # mutation. This job does not check out or execute PR code, so the broadest
+    # effective scope is the documented API requirement rather than a code path.
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     steps:
       - name: Disarm a stale auto-merge
@@ -370,6 +434,48 @@ jobs:
             const GATE_IDENTITY = 'github-actions[bot]';
             try {
               const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
+              const current_head_sha = pr.data.head.sha;
+
+              let staleReviews = [];
+              for (let page = 1; ; page++) {
+                const reviews = await github.rest.pulls.listReviews({
+                  owner,
+                  repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page
+                });
+                if (!Array.isArray(reviews.data)) {
+                  throw new Error('unexpected response from pulls.listReviews');
+                }
+                staleReviews = staleReviews.concat(reviews.data.filter((review) =>
+                  review.user?.login === GATE_IDENTITY &&
+                  review.state === 'APPROVED' &&
+                  review.commit_id &&
+                  review.commit_id !== current_head_sha
+                ));
+                if (reviews.data.length < 100) {
+                  break;
+                }
+              }
+
+              for (const review of staleReviews) {
+                if (!review.node_id) {
+                  throw new Error(`GitHub returned a stale ${GATE_IDENTITY} review without a node_id`);
+                }
+                await github.graphql(
+                  `mutation($pullRequestReviewId: ID!) {
+                     deletePullRequestReview(input: {pullRequestReviewId: $pullRequestReviewId}) {
+                       pullRequestReview { id }
+                     }
+                   }`,
+                  { pullRequestReviewId: review.node_id }
+                );
+              }
+              if (staleReviews.length > 0) {
+                core.info(`Removed ${staleReviews.length} stale ${GATE_IDENTITY} approval(s) for PR #${pr_number}`);
+              }
+
               const autoMerge = pr.data.auto_merge;
               if (!autoMerge) {
                 core.info(`No auto-merge was enabled for PR #${pr_number}`);
@@ -394,5 +500,5 @@ jobs:
               }
             } catch (error) {
               const message = error && error.message ? error.message : String(error);
-              core.setFailed(`Could not disarm a potentially stale auto-merge for PR #${pr_number}: ${message}`);
+              core.setFailed(`Could not remove a potentially stale gate approval or auto-merge for PR #${pr_number}: ${message}`);
             }

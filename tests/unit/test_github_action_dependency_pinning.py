@@ -54,10 +54,16 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
     workflow = yaml.safe_load(
         (GITHUB_CONFIG_ROOT / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
     )
-    assert workflow["jobs"]["auto-merge"]["timeout-minutes"] == 30
+    source = (GITHUB_CONFIG_ROOT / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    max_wait = re.search(r"const max_wait_minutes = (\d+);", source)
+    assert max_wait is not None
+    assert workflow["jobs"]["auto-merge"]["timeout-minutes"] > int(max_wait.group(1))
     assert workflow["jobs"]["prune-stale-auto-merge"]["timeout-minutes"] == 10
 
     premerge = yaml.safe_load(
         (GITHUB_CONFIG_ROOT / "workflows" / "premerge-container-build.yml").read_text(encoding="utf-8")
     )
-    assert premerge["jobs"]["arm64-build"]["timeout-minutes"] == 20
+    assert premerge["jobs"]["container-build"]["timeout-minutes"] == 45
+
+    unit_workflow = yaml.safe_load((GITHUB_CONFIG_ROOT / "workflows" / "unit-tests.yml").read_text(encoding="utf-8"))
+    assert unit_workflow["jobs"]["unit-tests"]["timeout-minutes"] == 20

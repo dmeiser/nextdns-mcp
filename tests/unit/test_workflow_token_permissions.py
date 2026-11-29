@@ -196,11 +196,13 @@ def has_scope(permissions: dict[str, str], scope: str, level: str) -> bool:
 ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.get": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:read"),
     "pulls.listFiles": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}/files", "pull-requests:read"),
+    "pulls.listReviews": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:read"),
     "actions.listWorkflowRunsForRepo": ("GET", "/repos/{owner}/{repo}/actions/runs", "actions:read"),
     "checks.listForRef": ("GET", "/repos/{owner}/{repo}/commits/{ref}/check-runs", "checks:read"),
     "pulls.createReview": ("POST", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:write"),
     "pulls.update": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:write"),
     "pulls.merge": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}/merge", "pull-requests:write"),
+    "graphql.deletePullRequestReview": ("POST", "/graphql", "pull-requests:write"),
     "graphql.disablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
     "graphql.enablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
     "issues.createComment": ("POST", "/repos/{owner}/{repo}/issues/{issue_number}/comments", "pull-requests:write"),
@@ -282,7 +284,7 @@ function makeClient() {
     get(_t, restKey) {
       if (restKey === 'graphql') {
         return async function (query, params) {
-          const match = /\b(disablePullRequestAutoMerge|enablePullRequestAutoMerge)\b/.exec(query);
+          const match = /\b(deletePullRequestReview|disablePullRequestAutoMerge|enablePullRequestAutoMerge)\b/.exec(query);
           if (!match) throw new Error('unmapped GitHub GraphQL operation');
           const operation = 'graphql.' + match[1];
           const ep = ENDPOINTS[operation];
@@ -615,6 +617,7 @@ def _resolve(expression: str, context: dict, outputs: dict) -> Any:
         "github.repository": context["repo"]["owner"] + "/" + context["repo"]["repo"],
         "github.actor": context["actor"],
         "github.event.pull_request.number": str(context["issueNumber"]),
+        "github.event.pull_request.user.login": context.get("pull_request_user_login", context["actor"]),
         "secrets.GITHUB_TOKEN": "ghs_fake_token_for_simulation",
     }
     for key, value in replacements.items():
@@ -695,6 +698,9 @@ def _evaluate_simple_condition(expression: str, context: dict, outputs: dict) ->
         left = _resolve(match.group(1), context, outputs)
         right = _resolve(match.group(2), context, outputs)
         return left != right
+    if "!=" in expression:
+        left, _, right = expression.partition("!=")
+        return _resolve(left, context, outputs) != _resolve(right, context, outputs)
     if "==" not in expression:
         raise AssertionError(f"unsupported GitHub condition expression: {expression!r}")
     left, _, right = expression.partition("==")
@@ -769,6 +775,7 @@ def run_workflow(
         "repo": {"owner": "example", "repo": "nextdns-mcp"},
         "issueNumber": 42,
         "actor": "dependabot[bot]",
+        "pull_request_user_login": "dependabot[bot]",
     }
     context.setdefault("head_sha", head_sha)
     context.setdefault("failed", False)
@@ -779,7 +786,8 @@ def run_workflow(
             "title": "chore(deps): bump pyyaml to 6.0.3",
             "auto_merge": auto_merge_request,
         },
-        "pulls.listFiles": changed_files or [{"filename": "pyproject.toml"}],
+        "pulls.listFiles": changed_files or [{"filename": "README.md"}],
+        "pulls.listReviews": [],
         "actions.listWorkflowRunsForRepo": {
             "workflow_runs": [
                 {
@@ -789,11 +797,21 @@ def run_workflow(
                     "conclusion": check_conclusion,
                     "created_at": "2024-01-01T00:00:00Z",
                 }
-                for name in ("Unit Tests", "CodeQL", "Dependency Audit", "OpenAPI Lint", "E2E Container")
+                for name in (
+                    "Unit Tests",
+                    "CodeQL",
+                    "Dependency Audit",
+                    "OpenAPI Lint",
+                    "Pre-merge Container Build",
+                    "E2E Container",
+                )
             ]
         },
         "pulls.createReview": {"id": 1, "state": "APPROVED"},
         "pulls.merge": {"merged": True, "merge_commit_sha": "c0ffee"},
+        "graphql.deletePullRequestReview": {
+            "data": {"deletePullRequestReview": {"pullRequestReview": {"id": "RVRV_test"}}}
+        },
         "graphql.disablePullRequestAutoMerge": {
             "data": {"disablePullRequestAutoMerge": {"pullRequest": {"number": 42}}}
         },
@@ -943,11 +961,21 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
         "auto-merge",
         check_conclusion="failure",
         auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_stale",
+                    "state": "APPROVED",
+                    "commit_id": "old_head",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        },
     )
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
     assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
     graphql_ops = [c.operation for c in run.calls if c.source == "github-script" and c.operation.startswith("graphql.")]
-    assert graphql_ops == ["graphql.disablePullRequestAutoMerge"], _report(run)
+    assert graphql_ops == ["graphql.deletePullRequestReview", "graphql.disablePullRequestAutoMerge"], _report(run)
     assert "pulls.createReview" not in [c.operation for c in run.calls] and "pulls.merge" not in [
         c.operation for c in run.calls
     ]
@@ -1090,10 +1118,17 @@ def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow
 @requires_node
 @pytest.mark.parametrize(
     "filename",
-    [".npmrc", ".dockerignore", "Dockerfile", "Dockerfile.alpine"],
+    [
+        ".npmrc",
+        ".dockerignore",
+        "Dockerfile",
+        "Dockerfile.alpine",
+        "pyproject.toml",
+        "uv.lock",
+    ],
 )
 def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename: str) -> None:
-    """Dependencies must not auto-merge edits to credentials, context filters, or images."""
+    """Dependencies must not auto-merge edits to build credentials, contexts, images, or installs."""
     run = run_workflow(
         workflow,
         "auto-merge",
@@ -1107,16 +1142,49 @@ def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename
     assert filename in comment_step.stdout
 
 
+@requires_node
 def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workflow) -> None:
-    """A maintainer push cannot retain auto-merge on an unreviewed head."""
+    """A maintainer push cannot retain either the bot's arm or its stale approval."""
     job = workflow.job("prune-stale-auto-merge")
     condition = job.condition
     assert condition is not None
     assert "github.event.pull_request.user.login == 'dependabot[bot]'" in condition
     assert "github.actor != 'dependabot[bot]'" in condition
-    assert effective_permissions(workflow, job) == {"contents": "read", "pull-requests": "write"}
-    disarm_script = next(step for step in job.steps if step.name == "Disarm a stale auto-merge").script or ""
-    assert "disablePullRequestAutoMerge" in disarm_script
+
+    run = run_workflow(
+        workflow,
+        "prune-stale-auto-merge",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dmeiser",
+            "pull_request_user_login": "dependabot[bot]",
+        },
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_stale",
+                    "state": "APPROVED",
+                    "commit_id": "old_head",
+                    "user": {"login": "github-actions[bot]"},
+                },
+                {
+                    "node_id": "RVRV_current",
+                    "state": "APPROVED",
+                    "commit_id": "deadbeefcafe",
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ]
+        },
+    )
+
+    assert effective_permissions(workflow, job) == {"contents": "write", "pull-requests": "write"}
+    assert run.denied == [], _report(run)
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "pulls.listReviews" in api_ops
+    assert api_ops.count("graphql.deletePullRequestReview") == 1
+    assert "graphql.disablePullRequestAutoMerge" in api_ops
 
 
 def _approval_body(run: WorkflowRun) -> str:
@@ -1187,7 +1255,45 @@ def test_auto_merge_disarm_failure_fails_the_check(workflow: Workflow) -> None:
     )
     disarm_step = next(step for step in run.steps if step.name == "Disarm a stale auto-merge")
     assert disarm_step.exit_code == 1
-    assert "Could not disarm" in disarm_step.stdout
+    assert "Could not remove a potentially stale gate approval" in disarm_step.stdout
+
+
+@requires_node
+def test_stale_review_lookup_failure_fails_closed(workflow: Workflow) -> None:
+    """The gate cannot claim safety when it cannot inspect approvals."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="failure",
+        response_overrides={"pulls.listReviews": {"__throw__": 500}},
+    )
+    disarm_step = next(step for step in run.steps if step.name == "Disarm a stale auto-merge")
+    assert disarm_step.exit_code == 1
+    assert "Could not remove a potentially stale gate approval" in disarm_step.stdout
+
+
+@requires_node
+def test_human_enabled_auto_merge_retains_arm_but_still_removes_stale_bot_approval(workflow: Workflow) -> None:
+    """Ownership of the arm and ownership of the approval are separate facts."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "dmeiser"}},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_stale",
+                    "state": "APPROVED",
+                    "commit_id": "old_head",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        },
+    )
+    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
+    assert "graphql.deletePullRequestReview" in api_ops
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops
 
 
 @requires_node
@@ -1242,6 +1348,9 @@ def test_e2e_is_not_a_required_workflow() -> None:
     approval body discloses the omission.
     """
     required = _required_workflows()
+    assert "Pre-merge Container Build" in required, (
+        f"architecture-pinned images must be gated before auto-merge: {required}"
+    )
     assert "E2E Container" not in required, (
         f"the gate requires a workflow that cannot run for fork/Dependabot PRs: {required}"
     )

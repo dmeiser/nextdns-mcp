@@ -1,11 +1,12 @@
 name: Pre-merge Container Build
 
 # Architecture validation is intentionally separate from E2E Container. The
-# live E2E workflow gates Auto Release and feeds Revert Watchdog; mixing an
-# uncached QEMU build into it would let an infrastructure-only failure be
-# misread as a regression in the merged change. These images are rebuilt and
-# published by docker-publish.yml after merge, so this check's job is to catch
-# the cross-architecture pin before merge.
+# live E2E workflow gates Auto Release and feeds Revert Watchdog; mixing QEMU
+# builds into it would let an infrastructure-only failure be misread as a
+# regression in the merged change. These images are rebuilt and published by
+# docker-publish.yml after merge, so this check catches each architecture- and
+# release-pinned Deno asset before merge. Dependabot's auto-merge gate includes
+# this workflow by name, making it an enforced pre-merge check for its PRs.
 on:
   pull_request:
     branches: [main, "fm/*"]
@@ -20,44 +21,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  arm64-build:
-    name: Container build (arm64 ${{ matrix.variant }})
-    # Credential-free QEMU build and smoke check for each architecture-pinned
-    # Deno asset. GHA layer cache keeps repeated pushes to one PR from paying
-    # the full emulated dependency-install cost every time.
+  container-build:
+    name: Container build (${{ matrix.arch }} ${{ matrix.variant }})
+    # A cache-cold emulated arm64 build must install the full dependency tree
+    # under QEMU, so the budget covers that first PR push. The amd64 legs are
+    # native and validate the primary published platform's Deno asset without
+    # waiting for the post-merge E2E workflow.
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
         variant: [slim, alpine]
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up QEMU
+        if: matrix.arch == 'arm64'
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Build image for linux/arm64 (${{ matrix.variant }})
+      - name: Build and smoke-test the image
         env:
-          CACHE_SCOPE: arm64-${{ matrix.variant }}
-          IMAGE_TAG: nextdns-mcp:arm64-${{ matrix.variant }}
+          ARCH: ${{ matrix.arch }}
           VARIANT: ${{ matrix.variant }}
+          CACHE_SCOPE: ${{ matrix.arch }}-${{ matrix.variant }}
+          IMAGE_TAG: nextdns-mcp:${{ matrix.arch }}-${{ matrix.variant }}
         run: |
+          case "$ARCH" in
+            amd64) PLATFORM=linux/amd64 ;;
+            arm64) PLATFORM=linux/arm64 ;;
+            *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;;
+          esac
           if [ "$VARIANT" = "alpine" ]; then
             DOCKERFILE=Dockerfile.alpine
           else
             DOCKERFILE=Dockerfile
           fi
           docker buildx build \
-            --platform linux/arm64 \
+            --platform "$PLATFORM" \
             --load \
             --cache-from "type=gha,scope=${CACHE_SCOPE}" \
             --cache-to "type=gha,mode=max,scope=${CACHE_SCOPE}" \
             -f "$DOCKERFILE" \
             -t "$IMAGE_TAG" \
             .
-          docker run --rm --platform linux/arm64 "$IMAGE_TAG" deno --version
+          docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version

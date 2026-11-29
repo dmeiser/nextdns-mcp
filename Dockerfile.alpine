@@ -43,13 +43,13 @@ COPY src/ /app/src/
 
 # Deno runtime required by Prefab's sandbox when NEXTDNS_GENERATIVE_UI=on.
 # Use the musl build shipped by Alpine to stay compatible with its libc. `.dvmrc`
-# is the single Deno release selected by both images and CI; the APK revision is
-# pinned separately (available for amd64 and arm64) so an unchanged build cannot
-# silently pick up a newer Deno from the community repository.
-ARG DENO_APK_REVISION=r2
-COPY .dvmrc ./.dvmrc
-RUN DENO_VERSION="$(tr -d '[:space:]' </app/.dvmrc)" \
-    && printf '%s\n' "$DENO_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+# is the single Deno release selected by both images and CI. Its exact APK
+# revision is stored in `.deno-release.json` under that release, so an unchanged
+# build cannot silently pick up a newer Deno and a version bump cannot pair the
+# new version with an old or missing package revision.
+COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
+RUN DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)" \
+    && DENO_APK_REVISION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc alpine_revision)" \
     && apk add --no-cache "deno=${DENO_VERSION}-${DENO_APK_REVISION}"
 
 # OCI labels for container metadata
