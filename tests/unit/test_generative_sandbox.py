@@ -790,7 +790,7 @@ class _SpyFuture(asyncio.Future):
 
     def __init__(self) -> None:
         super().__init__()
-        self.recorded_callbacks = []
+        self.recorded_callbacks: list[Callable[..., object]] = []
 
     def add_done_callback(self, fn, *, context=None):
         self.recorded_callbacks.append(fn)
@@ -999,6 +999,10 @@ class _FakeStderr:
         assert self.reads <= self._max_reads, f"stderr read {self.reads} times; expected at most {self._max_reads}"
         return self._lines.pop(0) if self._lines else b""
 
+    def read1(self, _n: int) -> bytes:
+        """The bounded startup reader reads in chunks, one canned line at a time."""
+        return self.readline()
+
 
 class _FakeProc:
     """Minimal stand-in for the Deno subprocess during startup."""
@@ -1187,6 +1191,130 @@ def test_sandbox_startup_env_relocates_deno_cache(isolated_sandbox_deno_dir, mon
     assert "NEXTDNS_API_KEY" not in env
 
 
+def test_bounded_stderr_rolls_bytes_across_lines_to_the_latest_tail():
+    raw = _ChunkedRaw(b"first line\n" + b"x" * 100 + b"\npyodide:ready\n", chunk_size=16)
+    bounded = sandbox_module._BoundedStderr(raw, limit=24)
+
+    assert bounded.readline() == b"first line\n"
+    assert bounded.readline() == b"x" * 23 + b"\n"
+    assert bounded.diagnostics == b"x" * 23 + b"\n"
+    assert bounded.ready is False
+
+    # Draining continues even though older bytes fell out of the retention tail.
+    assert bounded.readline() == b"pyodide:ready\n"
+    assert bounded.ready is True
+    assert bounded.diagnostics.endswith(b"pyodide:ready\n")
+
+
+def test_bounded_stderr_bounds_the_line_buffer_as_it_is_read(monkeypatch):
+    raw = _ChunkedRaw(b"x" * 1_000, chunk_size=1)
+    bounded = sandbox_module._BoundedStderr(raw, limit=20)
+    largest_line = 0
+    original_append = bounded._append_line_piece
+
+    def observe_append(line: bytearray, piece: bytes) -> None:
+        nonlocal largest_line
+        original_append(line, piece)
+        largest_line = max(largest_line, len(line))
+
+    monkeypatch.setattr(bounded, "_append_line_piece", observe_append)
+
+    assert len(bounded.readline()) == 20
+    assert largest_line <= 20
+    assert len(bounded.diagnostics) == 20
+
+
+def test_bounded_stderr_rolls_partial_retention_across_chunks():
+    raw = _ChunkedRaw(b"abcd" + b"efgh", chunk_size=4)
+    bounded = sandbox_module._BoundedStderr(raw, limit=6)
+
+    assert bounded.readline() == b"cdefgh"
+    assert bounded.diagnostics == b"cdefgh"
+
+
+def test_bounded_stderr_treats_zero_byte_lines_as_lines_not_eof():
+    raw = _ChunkedRaw(b"x" * 30 + b"\ndiagnostic\npyodide:ready\n", chunk_size=16)
+    bounded = sandbox_module._BoundedStderr(raw, limit=0)
+
+    assert bounded.readline() == sandbox_module._DISCARDED_STDERR_LINE
+    assert bounded.readline() == sandbox_module._DISCARDED_STDERR_LINE
+    assert bounded.readline() == sandbox_module._READY_SIGNAL
+    assert bounded.ready is True
+
+
+def test_bounded_stderr_detects_ready_split_across_chunks():
+    raw = _ChunkedRaw(b"pyodide:rea" + b"dy\n", chunk_size=7)
+    bounded = sandbox_module._BoundedStderr(raw)
+
+    assert bounded.readline() == b"pyodide:ready\n"
+    assert bounded.ready is True
+    bounded._observe(b"pyodide:ready")  # once ready, further bytes are ignored
+
+
+def test_bounded_stderr_keeps_lines_past_a_chunk_newline():
+    raw = _ChunkedRaw(b"boot log\npyodide:ready\n", chunk_size=64)
+    bounded = sandbox_module._BoundedStderr(raw)
+
+    assert bounded.readline() == b"boot log\n"
+    assert bounded.ready is False
+    assert bounded.readline() == b"pyodide:ready\n"
+    assert bounded.ready is True
+
+
+def test_bounded_stderr_works_with_read_only_streams():
+    class ReadOnly:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._pos = 0
+
+        def read(self, n: int) -> bytes:
+            chunk = self._data[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+    bounded = sandbox_module._BoundedStderr(ReadOnly(b"boot log\npyodide:ready\n"))
+    assert bounded.readline() == b"boot log\n"
+    assert bounded.readline() == b"pyodide:ready\n"
+    assert bounded.ready is True
+
+
+@pytest.mark.asyncio
+async def test_read_startup_line_replaces_bytes_cut_mid_character():
+    bounded = sandbox_module._BoundedStderr(_ChunkedRaw("αβ".encode(), chunk_size=2), limit=1)
+
+    assert await sandbox_module._read_startup_line(bounded) == "\ufffd"
+
+
+@pytest.mark.asyncio
+async def test_read_startup_line_skips_a_fully_discarded_diagnostic():
+    bounded = sandbox_module._BoundedStderr(_ChunkedRaw(b"diagnostic\n", chunk_size=16), limit=0)
+
+    assert await sandbox_module._read_startup_line(bounded) == ""
+
+
+@pytest.mark.asyncio
+async def test_await_ready_reaches_signal_past_oversized_stderr():
+    """A noisy boot log cannot exhaust memory or hide the readiness handshake."""
+    proc = _FakeProc([b"boot log\n", b"x" * 100_000 + b"\n", b"pyodide:ready\n"])
+    await sandbox_module._await_ready(proc)
+    assert proc.stderr.reads == 3
+
+
+@pytest.mark.asyncio
+async def test_await_ready_consumes_diagnostic_after_stderr_cap():
+    """A discarded line after the cap is startup noise, not the pipe reaching EOF."""
+    proc = _FakeProc(
+        [
+            b"x" * (sandbox_module.MAX_STARTUP_STDERR_BYTES + 1) + b"\n",
+            b"ordinary diagnostic\n",
+            b"pyodide:ready\n",
+        ]
+    )
+
+    await sandbox_module._await_ready(proc)
+    assert proc.stderr.reads == 3
+
+
 @pytest.mark.asyncio
 async def test_await_ready_consumes_lines_until_ready():
     proc = _FakeProc([b"boot log\n", b"pyodide:ready\n"])
@@ -1199,6 +1327,22 @@ async def test_await_ready_raises_when_worker_dies():
     with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start"):
         await sandbox_module._await_ready(proc)
     assert proc.stderr.reads == 2  # the log line, then the EOF that ends the wait
+
+
+@pytest.mark.asyncio
+async def test_await_ready_startup_error_keeps_the_latest_stderr_tail():
+    """A fatal diagnostic after noisy startup output must reach the failure report."""
+    proc = _FakeProc(
+        [
+            b"x" * (sandbox_module.MAX_STARTUP_STDERR_BYTES + 1_000) + b"\n",
+            b"Traceback: fatal\n",
+            b"",
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start") as exc:
+        await sandbox_module._await_ready(proc)
+    assert str(exc.value).endswith("Traceback: fatal")
 
 
 @pytest.mark.asyncio
@@ -1219,11 +1363,9 @@ async def test_await_ready_raises_on_stderr_eof_while_worker_alive():
 async def test_read_startup_line_raises_on_eof_while_worker_alive():
     """EOF on a live worker's stderr is a failed startup, the same as a dead one."""
     stderr = _FakeStderr([b""])
-    lines: list[str] = []
     with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start"):
-        await sandbox_module._read_startup_line(stderr, lines)
+        await sandbox_module._read_startup_line(stderr)
     assert stderr.reads == 1
-    assert lines == []
 
 
 @pytest.mark.asyncio

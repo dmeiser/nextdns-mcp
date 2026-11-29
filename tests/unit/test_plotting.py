@@ -445,6 +445,29 @@ class TestChartSeriesRenderCap:
         # One kept-budget series, the short one and the null one are the omitted set.
         assert rollup["queries"] == [11, 2]
 
+    def test_rollup_zeroes_the_whole_interval_after_overflow(self):
+        max_float = 1.7976931348623157e308
+        series_data = [
+            {"name": "kept", "queries": [max_float, 0]},
+            {"name": "a", "queries": [1e308, 0]},
+            {"name": "b", "queries": [1e308, 0]},
+            {"name": "late", "queries": [5, 0]},
+        ]
+        capped = charts_module.cap_chart_series(series_data, max_series=2)
+        assert [series["name"] for series in capped] == ["kept", charts_module.CHART_ROLLUP_LABEL]
+        # All omitted values for interval 0 are summed at once: a late small
+        # series cannot resurrect a bucket that already overflowed.
+        assert capped[-1]["queries"] == [0, 0]
+
+    def test_non_numeric_counts_do_not_break_ranking_or_rollup(self):
+        series_data = [
+            {"name": "kept", "queries": [10, 1]},
+            {"name": "bad", "queries": ["oops", None, float("inf")]},
+        ]
+        capped = charts_module.cap_chart_series(series_data, max_series=1)
+        assert [series["name"] for series in capped] == [charts_module.CHART_ROLLUP_LABEL]
+        assert capped[-1]["queries"] == [10, 1, 0]
+
     def test_build_series_chart_caps_series_before_building_rows(self):
         """The dense rows are built from the capped series, so 100 series cost 26 columns."""
         times = [f"2024-01-{(i // 24) + 1:02d}T{i % 24:02d}:00:00Z" for i in range(250)]

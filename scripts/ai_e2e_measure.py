@@ -16,19 +16,52 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
-import ai_e2e_common as common
-from ai_e2e_checklist import _endpoint
-from ai_e2e_common import (
-    ABSENT,
-    INDETERMINATE,
-    PRESENT,
-    _content_texts,
-    _unwrap_id,
-)
-from ai_e2e_config import _MAX_PROFILE_PAGES, HarnessAbortError, HarnessConfig, _expand_env_refs, _profile_list_cursor
-from ai_e2e_task import TaskTargets
+if TYPE_CHECKING:
+    from scripts import ai_e2e_common as common
+else:
+    import ai_e2e_common as common
+if TYPE_CHECKING:
+    from scripts.ai_e2e_checklist import _endpoint
+else:
+    from ai_e2e_checklist import _endpoint
+if TYPE_CHECKING:
+    from scripts.ai_e2e_common import (
+        ABSENT,
+        INDETERMINATE,
+        PRESENT,
+        _content_texts,
+        _unwrap_id,
+    )
+else:
+    from ai_e2e_common import (
+        ABSENT,
+        INDETERMINATE,
+        PRESENT,
+        _content_texts,
+        _unwrap_id,
+    )
+if TYPE_CHECKING:
+    from scripts.ai_e2e_config import (
+        _MAX_PROFILE_PAGES,
+        HarnessAbortError,
+        HarnessConfig,
+        _expand_env_refs,
+        _profile_list_cursor,
+    )
+else:
+    from ai_e2e_config import (
+        _MAX_PROFILE_PAGES,
+        HarnessAbortError,
+        HarnessConfig,
+        _expand_env_refs,
+        _profile_list_cursor,
+    )
+if TYPE_CHECKING:
+    from scripts.ai_e2e_task import TaskTargets
+else:
+    from ai_e2e_task import TaskTargets
 
 
 class MeasureClient:
@@ -178,7 +211,7 @@ def _profile_named(rows: list[Any], name: str) -> dict[str, Any] | None:
 def _listing_cursor(page: Any) -> str | None:
     """The cursor this listing page asks to follow; raises when it is malformed."""
     body = page.get("body") if isinstance(page, dict) else None
-    return _profile_list_cursor(body)
+    return _profile_list_cursor(cast("dict[str, Any]", body))
 
 
 async def _profile_page(m: MeasureClient, cursor: str | None) -> tuple[list[Any], str | None] | None:

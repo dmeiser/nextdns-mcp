@@ -10,18 +10,26 @@ SPDX-License-Identifier: MIT
 
 from typing import Any
 
-from ...utils import sanitize_label
-from .data import domain_label, item_queries
+from .data import ip_label, item_queries
+
+
+def _escape_summary_delimiters(name: str) -> str:
+    """Make a label unambiguous inside the summary's bracket-delimited text."""
+    # Escape the escape character first: otherwise an upstream backslash before
+    # a bracket would combine with our own backslash into an ambiguous run.
+    return name.replace("\\", r"\\").replace("[", r"\[").replace("]", r"\]")
 
 
 def _format_top_items(items: list[tuple[str, int]], limit: int = 5) -> str:
     """Format top items as 'name (count)' list.
 
     Names are sanitized at extraction/shaping time by the row and label
-    helpers, so this only formats: a second ``sanitize_label`` pass would
-    re-cap the ellipsis the first pass appended.
+    helpers, so this does not sanitize them again: a second ``sanitize_label``
+    pass would re-cap the ellipsis the first pass appended. Escaping the
+    summary's own bracket delimiter here keeps label punctuation readable to
+    a model without changing the UI label (issue #763).
     """
-    formatted = [f"{name} ({q:,})" for name, q in items[:limit]]
+    formatted = [f"{_escape_summary_delimiters(name)} ({q:,})" for name, q in items[:limit]]
     return ", ".join(formatted)
 
 
@@ -44,11 +52,11 @@ def gafam_summary_items(chart_data: list[dict[str, Any]]) -> list[tuple[str, int
 
 def ip_summary_items(data: list[dict[str, Any]]) -> list[tuple[str, int]]:
     """Format (ip, queries) pairs for IP analytics summary."""
-    return [(sanitize_label(item.get("ip") or "-"), item_queries(item)) for item in data]
+    return [(ip_label(item), item_queries(item)) for item in data]
 
 
-def overview_top_summary(resolved_data: list[dict[str, Any]], blocked_data: list[dict[str, Any]]) -> str:
-    """Summarize leading resolved and blocked domains."""
-    top_res = _format_top_items([(domain_label(item, "domain"), item_queries(item)) for item in resolved_data])
-    top_blk = _format_top_items([(domain_label(item, "domain"), item_queries(item)) for item in blocked_data])
+def overview_top_summary(resolved_items: list[tuple[str, int]], blocked_items: list[tuple[str, int]]) -> str:
+    """Summarize leading resolved and blocked domains from the rows the cards already shaped."""
+    top_res = _format_top_items(resolved_items)
+    top_blk = _format_top_items(blocked_items)
     return f"Top resolved: {top_res or 'none'}; Top blocked: {top_blk or 'none'}"

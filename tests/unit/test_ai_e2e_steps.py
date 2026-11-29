@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:  # the `h` fixture is supplied by tests/unit/conftest.py
-    import ai_e2e_harness as h
+    from scripts import ai_e2e_harness as h
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO_ROOT / "scripts" / "ai_e2e_harness.py"

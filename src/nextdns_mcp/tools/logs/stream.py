@@ -20,6 +20,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import codecs
+import logging
 import os
 from collections.abc import Callable
 from typing import Any
@@ -31,6 +32,8 @@ from ...errors import BODY_SLICE_BYTES
 from ...state import current_server_config
 from ...transport import buffered_response, read_body_capped
 from . import preview as _preview
+
+logger = logging.getLogger(__name__)
 
 
 def _current_download_cap() -> int:
@@ -133,6 +136,92 @@ async def _stream_pieces(response: httpx.Response, decoder: codecs.IncrementalDe
             yield b"", tail
 
 
+def _record_absorbed_cancellation(absorbed_sink: list[bool] | None) -> None:
+    """Keep the flag even when the awaited worker's own failure is re-raised."""
+    if absorbed_sink is not None:
+        absorbed_sink.append(True)
+
+
+async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | None = None) -> tuple[Any, bool]:
+    """Wait out cancellation and return ``(result, absorbed_cancellation)``.
+
+    A thread started by ``asyncio.to_thread`` cannot be cancelled: when the
+    awaiting task is cancelled, the worker keeps running and its result still
+    exists. A cleanup path that abandons that await drops the temp file or
+    handle the worker just created. Each absorbed cancellation is cleared
+    before waiting again; the boolean lets the caller re-raise only after its
+    own cleanup is complete, which is how a level-based cancellation source
+    cannot skip a close or an unlink. A caller that must still see the flag
+    when this call raises the worker's own exception passes ``absorbed_sink``;
+    the flag is recorded at the moment it is absorbed, before any result or
+    failure is observed.
+    """
+    absorbed = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            absorbed = True
+            _record_absorbed_cancellation(absorbed_sink)
+            current = asyncio.current_task()
+            assert current is not None  # this coroutine always runs inside a task
+            current.uncancel()
+    return (None if task.cancelled() else task.result(), absorbed)
+
+
+def _open_private(path: str) -> Any:
+    """Open ``path`` for writing with 0o600, on the calling thread.
+
+    ``os.open``, not ``open()``: 0o600 is the requested mode only at ``open()``
+    time, and builtin ``open()`` takes the system default, so a customer CSV
+    would land group- and world-readable. It is a separate function only so the
+    caller can hand it to a worker thread: opening the file is a filesystem
+    call, and the loop must not wait for it.
+    """
+    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+
+
+async def _close_abandoned_handle(opening: "asyncio.Future[Any]") -> None:
+    """Close a handle whose opening await was interrupted by cancellation.
+
+    The worker thread cannot be cancelled, so the handle exists when the
+    opening task finishes even if a *second* cancellation lands while this
+    cleanup waits: settling through it is what keeps the handle from escaping.
+    Dropping it to the garbage collector is not cleanup - on a platform where
+    an open handle holds its path, the CSV then cannot be unlinked at all. A
+    failing close is best effort too: it must not replace the caller's
+    cancellation with an unrelated error.
+    """
+    try:
+        handle, _ = await settle_task(opening)
+    except Exception:
+        logger.debug("Abandoned log CSV open failed", exc_info=True)
+        return
+    if handle is None:
+        return  # the opening was cancelled: no handle was ever made
+    try:
+        await settle_task(asyncio.ensure_future(asyncio.to_thread(handle.close)))
+    except Exception:
+        logger.debug("Closing an abandoned log CSV handle failed", exc_info=True)
+
+
+async def _open_private_on_pool(path: str) -> Any:
+    """Open the CSV on the worker pool, never discarding the handle it returns.
+
+    On a busy or cold temp directory the open syscall holds whatever thread
+    calls it for as long as it takes, so it runs on the pool with the writes
+    that follow it. The await is shielded because a handle the caller never
+    bound is a handle no exit path can close: the shield lets the open land,
+    closes what it made, and re-raises the cancellation.
+    """
+    opening = asyncio.ensure_future(asyncio.to_thread(_open_private, path))
+    try:
+        return await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        await _close_abandoned_handle(opening)
+        raise
+
+
 async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict[str, Any]:
     """Write a streaming response body to ``path`` without double-buffering.
 
@@ -172,10 +261,8 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
     def preview_needs_text() -> bool:
         return not _preview._preview_full(preview_lines, preview_bytes)
 
-    # os.open, not open(): 0o600 is the requested mode only at open() time, and
-    # builtin open() takes the system default, so a customer CSV would land
-    # group- and world-readable.
-    out = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+    # Private mode, off the loop, shielded: see ``_open_private_on_pool``.
+    out = await _open_private_on_pool(path)
     body_chunks = bytearray()
     try:
         async for raw, text in _stream_pieces(response, decoder, preview_needs_text):
@@ -214,7 +301,10 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
         preview_lines, preview_bytes, preview_carry, open_line, dropping_record
     )
     row_count += extra_rows
-    size = os.path.getsize(path)
+    # The bytes this loop wrote, not a second filesystem round trip: the size
+    # cap is already measured on the same counter, so ``stat`` would only add a
+    # blocking call on the loop to re-derive a number we own.
+    size = written_bytes
     text_preview = "".join(preview_lines)
     return {
         "content_type": response.headers.get("content-type"),
