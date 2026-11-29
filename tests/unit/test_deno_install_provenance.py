@@ -31,6 +31,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import TypedDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = REPO_ROOT / "Dockerfile"
@@ -118,6 +119,11 @@ def _first_index(steps: list[str], predicate) -> int:
     return -1
 
 
+class _ReleaseMetadata(TypedDict):
+    alpine_revision: str
+    sha256: dict[str, str]
+
+
 def _deno_version_file_contents() -> str:
     """The one Deno release selected by Docker and CI."""
     version = DENO_VERSION_FILE.read_text(encoding="utf-8").strip()
@@ -125,9 +131,13 @@ def _deno_version_file_contents() -> str:
     return version
 
 
-def release_metadata() -> dict[str, object]:
+def release_metadata() -> dict[str, dict[str, _ReleaseMetadata]]:
     """The version-keyed release inputs consumed by both image builds."""
-    return json.loads(DENO_RELEASE_FILE.read_text(encoding="utf-8"))
+    value = json.loads(DENO_RELEASE_FILE.read_text(encoding="utf-8"))
+    assert isinstance(value, dict), ".deno-release.json must be an object"
+    releases = value.get("releases")
+    assert isinstance(releases, dict), ".deno-release.json must contain a releases object"
+    return {"releases": releases}
 
 
 def pinning_violations(stages: list[list[str]]) -> list[str]:
@@ -289,7 +299,7 @@ def test_a_piped_shell_under_another_name_is_still_rejected() -> None:
 def test_release_metadata_is_keyed_to_the_selected_deno_version() -> None:
     """A new ``.dvmrc`` version cannot inherit an unrelated checksum or APK revision."""
     version = _deno_version_file_contents()
-    release = (release_metadata().get("releases") or {}).get(version)
+    release = release_metadata()["releases"].get(version)
     assert isinstance(release, dict), f".deno-release.json has no metadata for .dvmrc version {version!r}"
 
     alpine_revision = release.get("alpine_revision")
