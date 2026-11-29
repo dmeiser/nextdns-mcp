@@ -30,11 +30,8 @@ runs:
         if [ -n "$UV_VERSION_INPUT" ]; then
           echo "UV_VERSION=$UV_VERSION_INPUT" >> "$GITHUB_ENV"
         else
-          python3 <<'PY' >> "$GITHUB_ENV"
-          import json
-
-          print(f"UV_VERSION={json.load(open('.uv-release.json'))['version']}")
-          PY
+          UV_VERSION_VALUE="$(python3 -c "import json; print(json.load(open('.uv-release.json'))['version'])")"
+          echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"
         fi
 
     - name: Install uv
