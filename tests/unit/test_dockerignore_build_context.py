@@ -27,7 +27,11 @@ DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 DOCKERFILES = (REPO_ROOT / "Dockerfile", REPO_ROOT / "Dockerfile.alpine")
 
 # Local dependency and cache directories that must stay out of the build context.
-TOOL_CACHE_DIRS = (".mypy_cache", ".ruff_cache", "node_modules")
+TOOL_CACHE_DIRS = (".mypy_cache", ".ruff_cache", "node_modules", ".npmrc", "npm-debug.log*")
+
+# Local npm configuration and logs can contain registry credentials; like the
+# tool caches, they are never inputs to an image build.
+LOCAL_NPM_PATHS = (".npmrc", "npm-debug.log*")
 
 # Representative files a local tool run leaves behind (see the issue).
 TOOL_CACHE_FILES = (
@@ -35,6 +39,8 @@ TOOL_CACHE_FILES = (
     ".ruff_cache/0.14.0/CACHEDIR.TAG",
     ".mypy_cache/CACHEDIR.TAG",
     "node_modules/@stoplight/spectral-cli/package.json",
+    ".npmrc",
+    "npm-debug.log",
 )
 
 # Files the image build genuinely needs; excluding a cache dir must not
@@ -44,6 +50,7 @@ REQUIRED_CONTEXT_PATHS = (
     "src/nextdns_mcp/nextdns-openapi.yaml",
     "pyproject.toml",
     "uv.lock",
+    ".dvmrc",
 )
 
 
@@ -126,7 +133,9 @@ def test_tool_cache_omission_is_what_the_test_detects() -> None:
     run means the patterns are present rather than a vacuous assertion.
     """
     text = DOCKERIGNORE_PATH.read_text()
-    pre_fix = "\n".join(line for line in text.splitlines() if line.strip().rstrip("/") not in TOOL_CACHE_DIRS)
+    pre_fix = "\n".join(
+        line for line in text.splitlines() if line.strip().rstrip("/") not in (*TOOL_CACHE_DIRS, *LOCAL_NPM_PATHS)
+    )
     patterns = parse_patterns(pre_fix)
 
     leaked = [path for path in TOOL_CACHE_FILES if not is_excluded(patterns, path)]

@@ -2,8 +2,10 @@
 .git/
 .github/
 
-# Node.js dependencies and local tool caches
+# Node.js dependencies, local npm config and tool caches
 node_modules/
+.npmrc
+npm-debug.log*
 
 # Python cache / virtual environments
 __pycache__/

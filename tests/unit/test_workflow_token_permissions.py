@@ -632,8 +632,21 @@ def _split_condition(condition: str, separator: str) -> list[str]:
 
 def _evaluate_simple_condition(expression: str, context: dict, outputs: dict) -> bool:
     expression = expression.strip()
+    while expression.startswith("(") and expression.endswith(")"):
+        expression = expression[1:-1].strip()
+    if " || " in expression:
+        return any(_evaluate_condition(part, context, outputs) for part in _split_condition(expression, " || "))
+    if " && " in expression:
+        return all(_evaluate_condition(part, context, outputs) for part in _split_condition(expression, " && "))
     if expression in {"always()", "!cancelled()"}:
         return True
+    if expression == "failure()":
+        return bool(context.get("failed"))
+    match = re.search(r"\b(fromJSON\([^)]+\)(?:\.[\w-]+)+)\s*!=\s*(true|false|'[^']*'|\"[^\"]*\")", expression)
+    if match:
+        left = _resolve(match.group(1), context, outputs)
+        right = _resolve(match.group(2), context, outputs)
+        return left != right
     if "==" not in expression:
         raise AssertionError(f"unsupported GitHub condition expression: {expression!r}")
     left, _, right = expression.partition("==")
@@ -643,7 +656,13 @@ def _evaluate_simple_condition(expression: str, context: dict, outputs: dict) ->
 def _evaluate_condition(condition: str | None, context: dict, outputs: dict) -> bool:
     if not condition:
         return True
-    return all(_evaluate_simple_condition(part, context, outputs) for part in _split_condition(condition, " && "))
+    or_parts = _split_condition(condition, " || ")
+    if len(or_parts) > 1:
+        return any(_evaluate_condition(part, context, outputs) for part in or_parts)
+    and_parts = _split_condition(condition, " && ")
+    if len(and_parts) > 1:
+        return all(_evaluate_condition(part, context, outputs) for part in and_parts)
+    return _evaluate_simple_condition(condition, context, outputs)
 
 
 def _substitute_expressions(body: str, context: dict, outputs: dict) -> str:
@@ -704,12 +723,13 @@ def run_workflow(
         "actor": "dependabot[bot]",
     }
     context.setdefault("head_sha", head_sha)
+    context.setdefault("failed", False)
     responses = {
         "pulls.get": {
             "node_id": "PR_kwDO_test",
             "head": {"sha": context["head_sha"]},
             "title": "chore(deps): bump pyyaml to 6.0.3",
-            "autoMergeRequest": auto_merge_request,
+            "auto_merge": auto_merge_request,
         },
         "pulls.listFiles": changed_files or [{"filename": "pyproject.toml"}],
         "actions.listWorkflowRunsForRepo": {
@@ -752,13 +772,14 @@ def run_workflow(
                 for name, raw in new_step.outputs.items():
                     outputs[name] = json.loads(raw) if isinstance(raw, str) else raw
                 if extra["error"] is not None:
-                    break
+                    context["failed"] = True
+                    continue
             else:
                 new_step, step_calls = _run_shell_step(step, permissions, tmp, context, outputs, f"{job_id}-{index}")
                 calls.extend(step_calls)
                 executed.append(new_step)
                 if new_step.exit_code != 0:
-                    break
+                    context["failed"] = True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     probe_status = next((c.status for c in calls if c.source == "probe"), 0)
@@ -836,7 +857,7 @@ def test_ci_configuration_changes_are_not_auto_merged(workflow: Workflow) -> Non
         "auto-merge",
         check_conclusion="success",
         changed_files=[{"filename": ".github/actions/setup-python-uv/action.yml"}],
-        auto_merge_request={"merge_method": "squash"},
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
     )
     assert run.denied == [], "least-privilege token blocked the manual-review check:\n" + _report(run)
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
@@ -870,7 +891,10 @@ def test_ci_configuration_rename_is_not_auto_merged(workflow: Workflow) -> None:
 def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
     """A failed check disarms a stale arm and then posts its comment."""
     run = run_workflow(
-        workflow, "auto-merge", check_conclusion="failure", auto_merge_request={"merge_method": "squash"}
+        workflow,
+        "auto-merge",
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
     )
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
     assert [c.operation for c in run.calls if c.source == "gh"] == ["gh pr comment"], _report(run)
@@ -900,7 +924,7 @@ def test_gate_api_error_fails_the_check_but_still_comments(workflow: Workflow) -
         workflow,
         "auto-merge",
         check_conclusion="success",
-        auto_merge_request={"merge_method": "squash"},
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
         response_overrides={"pulls.listFiles": {"__throw__": 500}},
     )
     check_step = next(step for step in run.steps if step.name == "Wait for required workflows")
@@ -930,7 +954,11 @@ def test_package_json_dependency_change_is_not_auto_merged(workflow: Workflow) -
 @requires_node
 def test_head_moved_between_success_and_approval_is_not_auto_merged(workflow: Workflow) -> None:
     """The approve step must fail closed if the PR head moves after the final poll."""
-    base = {"node_id": "PR_kwDO_test", "title": "chore(deps): bump pyyaml", "autoMergeRequest": None}
+    base = {
+        "node_id": "PR_kwDO_test",
+        "title": "chore(deps): bump pyyaml",
+        "auto_merge": {"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+    }
     run = run_workflow(
         workflow,
         "auto-merge",
@@ -947,20 +975,23 @@ def test_head_moved_between_success_and_approval_is_not_auto_merged(workflow: Wo
                 "__sequence__": [
                     {**base, "head": {"sha": "aaaa"}},
                     {**base, "head": {"sha": "aaaa"}},
+                    {**base, "head": {"sha": "aaaa"}},
                 ]
             }
         },
     )
     assert run.denied == [], _report(run)
-    assert "PR head moved" in run.steps[-1].stdout, run.steps[-1].stdout
+    approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
+    assert "PR head moved" in approve_step.stdout, approve_step.stdout
     assert "gh pr review" not in [c.operation for c in run.calls]
     assert "gh pr merge" not in [c.operation for c in run.calls]
+    assert "graphql.disablePullRequestAutoMerge" in [c.operation for c in run.calls]
 
 
 @requires_node
 def test_head_moved_after_file_scan_is_not_auto_merged(workflow: Workflow) -> None:
     """The head approved by the gate must be the head whose files were scanned."""
-    base = {"title": "chore(deps): bump pyyaml", "autoMergeRequest": None}
+    base = {"title": "chore(deps): bump pyyaml", "auto_merge": None}
     run = run_workflow(
         workflow,
         "auto-merge",
@@ -1005,6 +1036,52 @@ def _required_workflows(workflow_path: Path = WORKFLOW_PATH) -> list[str]:
 def _claimed_checks(body: str) -> list[str]:
     """The workflow names the body claims passed (``- <name>: ✅ Passed``)."""
     return re.findall(r"^- (.+?): ✅ Passed$", body, re.MULTILINE)
+
+
+@requires_node
+def test_package_lock_only_change_is_not_auto_merged(workflow: Workflow) -> None:
+    """Lockfile-only npm updates are exactly what ``npm ci`` installs."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="success",
+        changed_files=[{"filename": "package-lock.json"}],
+    )
+    assert run.denied == [], _report(run)
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], f"lockfile-only changes must not be auto-armed: {gh_ops}"
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "package-lock.json" in comment_step.stdout
+
+
+@requires_node
+def test_human_enabled_auto_merge_is_not_disarmed_by_the_gate(workflow: Workflow) -> None:
+    """A rejected Dependabot gate must not silently revoke a human's explicit arm."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "dmeiser"}},
+    )
+    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops
+    disarm_step = next(step for step in run.steps if step.name == "Disarm a stale auto-merge")
+    assert disarm_step.exit_code == 0
+
+
+@requires_node
+def test_auto_merge_disarm_failure_fails_the_check(workflow: Workflow) -> None:
+    """A stale arm that cannot be removed must be visible, not merely logged."""
+    run = run_workflow(
+        workflow,
+        "auto-merge",
+        check_conclusion="failure",
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={"graphql.disablePullRequestAutoMerge": {"__throw__": 500}},
+    )
+    disarm_step = next(step for step in run.steps if step.name == "Disarm a stale auto-merge")
+    assert disarm_step.exit_code == 1
+    assert "Could not disarm" in disarm_step.stdout
 
 
 @requires_node

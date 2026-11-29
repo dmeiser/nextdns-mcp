@@ -47,9 +47,25 @@ def test_npm_toolchain_versions_are_explicit() -> None:
 def test_npm_audit_reads_the_lockfile_without_installing_toolchain() -> None:
     """Lockfile auditing should not add a full dependency install failure mode."""
     job = yaml.safe_load((REPO_ROOT / ".github/workflows/dependency-audit.yml").read_text())["jobs"]["npm-audit"]
+    setup_steps = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/setup-node@")]
+    assert all(step["with"].get("cache") is None for step in setup_steps), "npm-audit caches a nonexistent install"
     runs = [str(step.get("run", "")) for step in job["steps"]]
     assert not any("npm ci" in run for run in runs)
     assert any(run.strip() == "npm audit --audit-level=high" for run in runs)
+
+
+def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_head() -> None:
+    """One PR's gate cannot queue or cancel another PR's gate."""
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/dependabot-auto-merge.yml").read_text())
+    group = workflow["concurrency"]["group"]
+    assert "github.event.pull_request.number" in group
+    assert "github.ref" not in group
+
+    disarm = next(
+        step for step in workflow["jobs"]["auto-merge"]["steps"] if step["name"] == "Disarm a stale auto-merge"
+    )
+    assert "failure()" in disarm["if"]
+    assert "success != true" in disarm["if"]
 
 
 def test_dependabot_queues_are_bounded_and_grouped() -> None:

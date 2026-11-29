@@ -23,7 +23,8 @@ on:
 
 permissions:
   contents: read
-  packages: write  # Required to push to ghcr.io
+  # docker-publish is the only job that pushes to ghcr.io; it declares
+  # packages:write itself so the gate and quality-check tokens stay read-only.
 
 # Prevent duplicate runs for the same commit
 concurrency:
@@ -33,6 +34,8 @@ concurrency:
 jobs:
   quality:
     name: Run Quality Checks
+    permissions:
+      contents: read
     if: github.event_name != 'workflow_run'
     uses: ./.github/workflows/unit-tests.yml
 
@@ -41,6 +44,8 @@ jobs:
   # the docker-publish job below is skipped entirely.
   gate:
     name: Determine release status
+    permissions:
+      contents: read
     # Only a push from this repository can produce a release merge. Unit Tests
     # also runs on pull_request, so a fork PR (even from a branch named main)
     # completes a workflow_run; without these guards the gate would run
@@ -80,6 +85,9 @@ jobs:
 
   docker-publish:
     name: Build and Push Docker Image (${{ matrix.variant }})
+    permissions:
+      contents: read
+      packages: write  # Required to push to ghcr.io
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -106,7 +114,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # For workflow_run events, checkout the commit that triggered the workflow
           # For schedule events, checkout main (stable release code)

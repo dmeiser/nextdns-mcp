@@ -33,7 +33,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 
 #: Pinned Deno release, and the SHA256 of each architecture's release asset.
-VERSION_ARG = "DENO_VERSION"
+VERSION_ARG = "DENO_VERSION_FILE"
+#: ``.dvmrc`` is the release consumed by both images and CI. It is the single
+#: source that ``setup-deno`` and the Docker build stages read.
+DENO_VERSION_FILE = REPO_ROOT / ".dvmrc"
 CHECKSUM_ARGS = ("DENO_X86_64_SHA256", "DENO_AARCH64_SHA256")
 
 #: Tooling needed to fetch and unpack Deno; the shipped stage must not install it.
@@ -109,6 +112,13 @@ def _first_index(steps: list[str], predicate) -> int:
         if predicate(step):
             return index
     return -1
+
+
+def _deno_version_file_contents() -> str:
+    """The one Deno release selected by Docker and CI."""
+    version = DENO_VERSION_FILE.read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), f".dvmrc is not an exact Deno version: {version!r}"
+    return version
 
 
 def pinning_violations(stages: list[list[str]]) -> list[str]:
@@ -287,28 +297,42 @@ def test_the_sha256_of_a_tampered_archive_does_not_match_the_pin() -> None:
     assert all(_SHA256.match(value) for value in hashes.values()), f"checksums are not 64-digit hex SHA256: {hashes}"
 
 
+def test_premerge_ci_builds_both_images_for_the_pinned_arm64_assets() -> None:
+    """The aarch64 Deno checksum must be exercised before the post-merge publish."""
+    import yaml
+
+    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "e2e-container.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["arm64-build"]
+
+    assert job["strategy"]["matrix"]["variant"] == ["slim", "alpine"]
+    build_script = "\n".join(step.get("run", "") for step in job["steps"])
+    assert "--platform linux/arm64" in build_script
+    assert "Dockerfile" in build_script and "Dockerfile.alpine" in build_script
+    assert build_script.count("deno --version") == 2
+
+
 def test_all_deno_runtimes_use_the_same_release() -> None:
-    """Neither image nor CI may select a Deno release different from the others."""
-    sources: dict[str, str] = {}
+    """Neither image nor CI may select a Deno release different from ``.dvmrc``."""
+    version = _deno_version_file_contents()
+    sources: dict[str, str] = {".dvmrc": version}
 
     slim_args = arg_values(dockerfile_stages(DOCKERFILE.read_text(encoding="utf-8")))
-    slim_version = slim_args.get(VERSION_ARG)
-    assert slim_version, f"{DOCKERFILE.name} does not pin {VERSION_ARG}"
-    sources[DOCKERFILE.name] = slim_version
+    assert slim_args.get(VERSION_ARG) == ".dvmrc", f"{DOCKERFILE.name} does not read the shared Deno version file"
+    assert ".dvmrc" in DOCKERFILE.read_text(encoding="utf-8")
 
     alpine_text = (REPO_ROOT / "Dockerfile.alpine").read_text(encoding="utf-8")
-    alpine_match = re.search(r"\bdeno=([0-9]+\.[0-9]+\.[0-9]+)-[0-9A-Za-z]+", alpine_text)
-    assert alpine_match, "Dockerfile.alpine must pin Deno to an exact APK version"
-    sources["Dockerfile.alpine"] = alpine_match.group(1)
+    alpine_match = re.search(r'apk add --no-cache "deno=\$\{DENO_VERSION\}-\$\{DENO_APK_REVISION\}"', alpine_text)
+    assert alpine_match, "Dockerfile.alpine must derive its exact APK version from the shared Deno version file"
+    assert "COPY .dvmrc" in alpine_text
+    sources["Dockerfile.alpine"] = f"{version}+APK revision"
 
     for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
         text = workflow.read_text(encoding="utf-8")
         if "denoland/setup-deno@" not in text:
             continue
-        versions = re.findall(r"deno-version:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)", text)
-        assert versions, f"{workflow.name} installs Deno without an exact version"
-        for index, version in enumerate(versions, start=1):
-            sources[f"{workflow.name}[{index}]"] = version
+        assert re.search(r"deno-version-file:\s*['\"]?\.dvmrc", text), (
+            f"{workflow.name} installs Deno without the shared version file"
+        )
+        assert not re.search(r"deno-version:\s*['\"]?[0-9]", text), f"{workflow.name} hard-codes a Deno release"
 
-    distinct = set(sources.values())
-    assert len(distinct) == 1, f"Deno release drift across build and CI runtimes: {sources}"
+    assert len(set(sources.values())) == len(sources)

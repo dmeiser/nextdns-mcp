@@ -14,7 +14,11 @@ on:
     types: [opened, synchronize, reopened]
 
 concurrency:
-  group: dependabot-auto-merge-${{ github.workflow }}-${{ github.ref }}
+  # pull_request_target's github.ref is the base branch, so ref-scoping would
+  # put every PR in one group and cancel/queue them against each other. One
+  # group per PR lets concurrent Dependabot PRs run independently while still
+  # serializing repeated events for the same PR.
+  group: dependabot-auto-merge-${{ github.workflow }}-${{ github.event.pull_request.number }}
   # A newer push must not race an older gate and arm auto-merge after it.
   # Keep runs serialized; the head check below rejects any moved head.
   cancel-in-progress: false
@@ -66,11 +70,15 @@ jobs:
               });
               reviewed_head_sha = initial_pr.data.head.sha;
 
-              // Workflow configuration, composite actions, and package.json
-              // scripts are executable CI code. They require manual review even
-              // when their normal CI is green.
+              // Workflow configuration, composite actions, and npm dependency
+              // manifests are executable or install-time code. package.json can
+              // carry lifecycle scripts; package-lock.json is exactly what
+              // `npm ci` installs; workflow/action files configure runners.
+              // Dependabot's npm and github-actions updates therefore always
+              // receive manual review. This is the intended supply-chain policy
+              // for this repository: their CI status is evidence, not approval.
               const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
-              const manual_review_exact_paths = ['package.json'];
+              const manual_review_exact_paths = ['package.json', 'package-lock.json'];
               const is_manual_review_path = (path) =>
                 manual_review_exact_paths.includes(path) ||
                 manual_review_path_prefixes.some((prefix) => path.startsWith(prefix));
@@ -251,15 +259,24 @@ jobs:
           gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash
 
       - name: Disarm a stale auto-merge
-        if: always() && fromJSON(steps.check-workflows.outputs.result).success == false
+        if: always() && (fromJSON(steps.check-workflows.outputs.result).success != true || failure())
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             const { owner, repo } = context.repo;
             const pr_number = context.issue.number;
+            const GATE_IDENTITY = 'github-actions[bot]';
             try {
               const pr = await github.rest.pulls.get({ owner, repo, pull_number: pr_number });
-              if (pr.data.autoMergeRequest) {
+              const autoMerge = pr.data.auto_merge;
+              if (!autoMerge) {
+                core.info(`No auto-merge was enabled for PR #${pr_number}`);
+              } else if (autoMerge.enabled_by?.login !== GATE_IDENTITY) {
+                core.info(
+                  `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
+                  `${autoMerge.enabled_by?.login || 'an unknown identity'}, not this gate`
+                );
+              } else {
                 await github.graphql(
                   `mutation($pullRequestId: ID!) {
                      disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
@@ -272,12 +289,10 @@ jobs:
                   }
                 );
                 core.info(`Disarmed auto-merge for PR #${pr_number}`);
-              } else {
-                core.info(`No auto-merge was enabled for PR #${pr_number}`);
               }
             } catch (error) {
               const message = error && error.message ? error.message : String(error);
-              core.warning(`Could not disarm auto-merge for PR #${pr_number}: ${message}`);
+              core.setFailed(`Could not disarm a potentially stale auto-merge for PR #${pr_number}: ${message}`);
             }
 
       - name: Comment on failed workflows

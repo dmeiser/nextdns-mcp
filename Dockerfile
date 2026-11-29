@@ -16,7 +16,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.11.24@sha256:99ea34acedc870ba4ad11a1f540a1c04
 
 # Copy only the dependency files: the export and install below read nothing else,
 # so src/ stays out of the builder and its dependency layer cache
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock .dvmrc ./
 
 # Install dependencies into a version-independent directory
 # --frozen: use exact versions from uv.lock without updating
@@ -30,13 +30,16 @@ RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirement
 
 # Deno runtime required by Prefab's sandbox when NEXTDNS_GENERATIVE_UI=on.
 # Installed in the builder stage only, so curl/unzip never reach the runtime image.
-# The versioned release archive is downloaded and verified against a pinned SHA256
-# for the build architecture before extraction; the resulting binary is copied
-# out via COPY --from=builder below.
-ARG DENO_VERSION=2.7.4
+# `.dvmrc` is the single Deno release selected by the image and CI. The versioned
+# release archive is downloaded and verified against a pinned SHA256 for the
+# build architecture before extraction; the resulting binary is copied out via
+# COPY --from=builder below.
+ARG DENO_VERSION_FILE=.dvmrc
 ARG DENO_X86_64_SHA256=aef56590931e785af10bdab2077a2a01344b620c78b7086b88ebca73962ef25d
 ARG DENO_AARCH64_SHA256=d2b99d1c072cab6ec8ececda1a1bd5889a9ea5217fafd9a9a9f5b0e56ef5e9cd
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && DENO_VERSION="$(tr -d '[:space:]' <"$DENO_VERSION_FILE")" \
+    && [ -n "$DENO_VERSION" ] \
     && case "$(uname -m)" in \
          x86_64) DENO_ARCH=x86_64; DENO_SHA256="${DENO_X86_64_SHA256}" ;; \
          aarch64) DENO_ARCH=aarch64; DENO_SHA256="${DENO_AARCH64_SHA256}" ;; \
