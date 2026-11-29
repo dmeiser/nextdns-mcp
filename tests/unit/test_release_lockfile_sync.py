@@ -92,7 +92,7 @@ class ReleaseJob:
         ``scripts/version_sync.py bump`` CLI (issue #770), so that delegation
         is what identifies the step.
         """
-        return self.first(lambda s: bool(s.run) and "version_sync.py" in s.run and "bump" in s.run)
+        return self.first(lambda s: s.run is not None and "version_sync.py" in s.run and "bump" in s.run)
 
     def lock_refresh(self) -> Step | None:
         """The first step that runs ``uv lock`` in a mode that *writes* it.

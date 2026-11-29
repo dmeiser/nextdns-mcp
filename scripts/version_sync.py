@@ -63,23 +63,35 @@ VERSION_FILES: tuple[VersionFile, ...] = (
 )
 
 
+def _load_pyproject(path: Path) -> dict[str, object]:
+    """Parse ``path`` as TOML, raising ``VersionError`` on failure."""
+    try:
+        with path.open("rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise VersionError(f"invalid TOML in {path}: {exc}") from exc
+
+
+def _extract_project_version(data: object, path: Path) -> str:
+    """Pull ``project.version`` out of a parsed pyproject dict."""
+    if not isinstance(data, dict):
+        raise VersionError("'project.version' not found in pyproject.toml")
+    project = data.get("project")
+    if not isinstance(project, dict):
+        raise VersionError("'project.version' not found in pyproject.toml")
+    version = project.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise VersionError("'project.version' is empty or not a string")
+    return version.strip()
+
+
 def read_pyproject_version(root: Path) -> str:
     """The project version declared in ``root/pyproject.toml``."""
     path = root / "pyproject.toml"
     if not path.is_file():
         raise VersionError(f"pyproject.toml not found at {path}")
-    with path.open("rb") as handle:
-        try:
-            data = tomllib.load(handle)
-        except tomllib.TOMLDecodeError as exc:
-            raise VersionError(f"invalid TOML in {path}: {exc}") from exc
-    try:
-        version = data["project"]["version"]
-    except KeyError:
-        raise VersionError("'project.version' not found in pyproject.toml") from None
-    if not isinstance(version, str) or not version.strip():
-        raise VersionError("'project.version' is empty or not a string")
-    return version.strip()
+    data = _load_pyproject(path)
+    return _extract_project_version(data, path)
 
 
 def read_file_version(root: Path, version_file: VersionFile) -> str | None:
@@ -88,21 +100,27 @@ def read_file_version(root: Path, version_file: VersionFile) -> str | None:
     return match.group(1) if match else None
 
 
-def bump_version(current: str, label: str) -> str:
-    """The next version for a ``bump-*`` label, applied to ``current``."""
+def _parse_semver(current: str) -> tuple[int, int, int]:
+    """Parse ``current`` into (major, minor, patch), raising on failure."""
+    parts = current.split(".")
+    if len(parts) != 3:
+        raise VersionError(f"cannot bump non-semver version {current!r}")
     try:
-        major, minor, patch = (int(part) for part in current.split("."))
+        return (int(parts[0]), int(parts[1]), int(parts[2]))
     except ValueError:
         raise VersionError(f"cannot bump non-semver version {current!r}") from None
+
+
+def bump_version(current: str, label: str) -> str:
+    """The next version for a ``bump-*`` label, applied to ``current``."""
+    major, minor, patch = _parse_semver(current)
     if label == "bump-major":
-        major, minor, patch = major + 1, 0, 0
-    elif label == "bump-minor":
-        minor, patch = minor + 1, 0
-    elif label == "bump-patch":
-        patch += 1
-    else:
-        raise VersionError(f"unknown bump label {label!r}")
-    return f"{major}.{minor}.{patch}"
+        return f"{major + 1}.0.0"
+    if label == "bump-minor":
+        return f"{major}.{minor + 1}.0"
+    if label == "bump-patch":
+        return f"{major}.{minor}.{patch + 1}"
+    raise VersionError(f"unknown bump label {label!r}")
 
 
 def apply_version(root: Path, version: str) -> None:
@@ -155,19 +173,36 @@ def cmd_bump(args: argparse.Namespace) -> int:
     return 0
 
 
+def _collect_version_errors(project_version: str, baseline_version: str, versions: dict[str, str | None]) -> list[str]:
+    """The list of guard failures for the given versions (empty when clean)."""
+    errors: list[str] = []
+    if not is_greater(project_version, baseline_version):
+        errors.append(f"Version in pyproject.toml ({project_version}) must be greater than main ({baseline_version}).")
+    for path, version in versions.items():
+        if version != project_version:
+            errors.append(f"Mismatch: pyproject.toml ({project_version}) != {path} ({version})")
+    return errors
+
+
+def _extract_check_versions(root: Path, baseline: Path) -> tuple[str, str, dict[str, str | None]]:
+    """Read baseline/PR versions, raising ``VersionError`` on failure."""
+    baseline_version = read_pyproject_version(baseline)
+    # tomllib, not the regex, so `check` reads the same [project] version `get` does.
+    project_version = read_pyproject_version(root)
+    versions = {
+        version_file.path: read_file_version(root, version_file)
+        for version_file in VERSION_FILES
+        if version_file.path != "pyproject.toml"
+    }
+    return baseline_version, project_version, versions
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     """Verify the tracked files agree with each other and exceed the baseline."""
     root = Path(args.root)
     baseline = Path(args.baseline)
     try:
-        baseline_version = read_pyproject_version(baseline)
-        # tomllib, not the regex, so `check` reads the same [project] version `get` does.
-        project_version = read_pyproject_version(root)
-        versions = {
-            version_file.path: read_file_version(root, version_file)
-            for version_file in VERSION_FILES
-            if version_file.path != "pyproject.toml"
-        }
+        baseline_version, project_version, versions = _extract_check_versions(root, baseline)
     except (OSError, VersionError) as exc:
         print(f"❌ Error extracting versions: {exc}")
         return 1
@@ -177,12 +212,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     for path, version in versions.items():
         print(f"PR {path}: {version}")
 
-    errors: list[str] = []
-    if not is_greater(project_version, baseline_version):
-        errors.append(f"Version in pyproject.toml ({project_version}) must be greater than main ({baseline_version}).")
-    for path, version in versions.items():
-        if version != project_version:
-            errors.append(f"Mismatch: pyproject.toml ({project_version}) != {path} ({version})")
+    errors = _collect_version_errors(project_version, baseline_version, versions)
 
     if errors:
         print("\n🚨 Version Guard Failed:")
