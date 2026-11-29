@@ -15,8 +15,8 @@ from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
-from ..constants import SYNTHETIC_TOOL_NAMES
-from ..tool_search_shape import _annotation_says_write
+from ..constants import SYNTHETIC_TOOL_NAMES, is_write_operation
+from ..tool_search_shape import is_write_tool
 from .record import build_row, result_error
 from .store import _append_row, call_log_path
 
@@ -40,19 +40,29 @@ class CallLogMiddleware(Middleware):
         self._endpoints: dict[str, tuple[str, str]] = {
             name: (method.upper(), template) for name, (method, template) in (endpoints or {}).items()
         }
-        self._write_tools: set[str] = set()
+        # One resolved `write` answer per tool, reads included: the catalog is
+        # consulted once, not once per call, and rows reuse the same decision.
+        self._writes: dict[str, bool] = {}
 
-    def _needs_annotation_write(self, name: str) -> bool:
-        """Whether this row will consult the tool's own annotations for `write`."""
-        return bool(self._path) and name not in self._endpoints and name not in self._write_tools
+    def _needs_write_lookup(self, name: str) -> bool:
+        """Whether this row still needs the tool's own classification."""
+        return bool(self._path) and name not in self._writes
+
+    def _cache_endpoint_write(self, name: str) -> None:
+        """An endpoint-backed tool is answered by its route map outright."""
+        endpoint = self._endpoints.get(name)
+        if endpoint is not None:
+            self._writes[name] = is_write_operation(endpoint[0])
 
     async def _note_annotation_write(self, context: MiddlewareContext, name: str) -> None:
-        """Remember tools whose own readOnlyHint says they are writes.
+        """Resolve and cache the write flag for a tool with no endpoint.
 
-        The route map cannot speak for local tools; the live catalog can. No
-        context, no catalog, or no match leaves the tool a read.
+        The route map cannot speak for local tools; the live catalog can, via
+        the same public classifier the tool-search gate uses. A missing catalog
+        leaves the tool uncached so a later call can try again.
         """
-        if not self._needs_annotation_write(name):
+        self._cache_endpoint_write(name)
+        if not self._needs_write_lookup(name):
             return
         fastmcp_context = getattr(context, "fastmcp_context", None)
         if fastmcp_context is None:
@@ -62,8 +72,7 @@ class CallLogMiddleware(Middleware):
         except Exception:
             logger.debug("could not read the tool catalog for the call log", exc_info=True)
             return
-        if _annotation_says_write(tool):
-            self._write_tools.add(name)
+        self._writes[name] = is_write_tool(name, self._endpoints, tool)
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: CallNext) -> Any:
         name = str(getattr(context.message, "name", ""))
@@ -96,7 +105,7 @@ class CallLogMiddleware(Middleware):
 
     def _record_row(self, tool: str, args: Any, ok: bool, error: str, result: Any) -> dict[str, Any]:
         """Bind this middleware's endpoint map to ``record.build_row`` (row construction lives there)."""
-        return build_row(tool, args, ok, error, result, self._endpoints, annotation_write=tool in self._write_tools)
+        return build_row(tool, args, ok, error, result, self._endpoints, annotation_write=self._writes.get(tool, False))
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
         """Build the row and append it; both off the event loop (``_record`` offloads here)."""

@@ -20,11 +20,14 @@ from nextdns_mcp.call_log import CallLogMiddleware
 from nextdns_mcp.call_log.evidence import result_evidence
 from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text, code_sha256
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
+from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.generative import (
     MAX_CODE_BYTES,
     MAX_DATA_BYTES,
+    MAX_RESULT_BYTES,
     PrefabGenerativeUI,
     _execute_within_budget,
+    _run_guarded,
     _validated_payload,
 )
 from nextdns_mcp.generative_sandbox import DenoPyodideSandbox, _BoundedStdout, _reap_process
@@ -93,14 +96,34 @@ class TestReadOnlyWithholdsTheGenerator:
         monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
         generate = PrefabGenerativeUI()._tools[0]
 
-        with (
-            caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
-            pytest.raises(ValueError, match="NEXTDNS_READ_ONLY"),
-        ):
-            await generate.fn(code=CODE)
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"):
+            refusal = await generate.fn(code=CODE)
 
+        # The whole tool answers in the typed contract, including an ACL denial.
+        assert refusal.is_error
+        assert refusal.structured_content["code"] == ErrorCode.WRITE_ACCESS_DENIED
+        assert "NEXTDNS_READ_ONLY" in refusal.structured_content["error"]
         assert "read-only" in caplog.text
         assert CODE not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_refused_submission_is_not_logged_as_executing(self, caplog):
+        generate = PrefabGenerativeUI()._tools[0]
+        with caplog.at_level(logging.INFO, logger="nextdns_mcp.generative"):
+            refusal = await generate.fn(code="x" * (MAX_CODE_BYTES + 1))
+        assert refusal.is_error
+        assert "executing submitted code" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_result_over_the_size_cap_is_logged(self, caplog):
+        async def oversized(code, data=None):
+            return SimpleNamespace(to_json=lambda: "x" * (MAX_RESULT_BYTES + 1))
+
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"):
+            refusal = await _run_guarded(oversized, CODE, None)
+        assert refusal.is_error
+        assert refusal.structured_content["code"] == ErrorCode.RESPONSE_TOO_LARGE
+        assert "refused its own result" in caplog.text
 
 
 class TestExecutionAuditLogs:
@@ -259,8 +282,19 @@ class TestCallLogRecordsTheGenerator:
         middleware, call_next, context, path = self._middleware_row(
             tmp_path, "plotAnalytics", {"metric": "status"}, {"read_only_hint": True}
         )
+        calls = []
+        registered = context.fastmcp_context.fastmcp.get_tool
+
+        async def counted(name):
+            calls.append(name)
+            return await registered(name)
+
+        context.fastmcp_context.fastmcp.get_tool = counted
         await middleware.on_call_tool(context, call_next)
-        assert _rows(path)[0]["write"] is False
+        await middleware.on_call_tool(context, call_next)
+        # A read is resolved once, like a write, instead of on every call.
+        assert calls == ["plotAnalytics"]
+        assert [row["write"] for row in _rows(path)] == [False, False]
 
     @pytest.mark.asyncio
     async def test_no_context_leaves_the_old_reading(self, tmp_path):

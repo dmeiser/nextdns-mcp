@@ -292,7 +292,9 @@ def _require_byte_limit(text: str, limit: int, source: str) -> None:
     size = len(text.encode("utf-8"))
     message = _byte_limit_message(size, limit, source)
     if message is not None:
-        logger.warning("generate_prefab_ui refused the %s argument: %d bytes over the %d byte cap", source, size, limit)
+        logger.warning(
+            "generate_prefab_ui refused the %s argument: %d bytes exceeds the %d byte cap", source, size, limit
+        )
         raise ValueError(message)
 
 
@@ -663,6 +665,11 @@ async def _run_guarded(
         return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
     too_large = _byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
     if too_large is not None:
+        # A result inside the wire slack never raises _ResultTooLarge; log the
+        # cap refusal here too so neither branch is invisible to the audit log.
+        logger.warning(
+            "generate_prefab_ui refused its own result: %d bytes exceeds the %d byte cap", result_size, MAX_RESULT_BYTES
+        )
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, too_large)
     return result
 
@@ -687,16 +694,20 @@ def _build_generate_tool(
             # The catalog withholds this tool in read-only mode; this refusal covers a
             # server that registers the provider directly, so the gate is not bypassable.
             logger.warning("generate_prefab_ui refused: read-only mode denies every operation that changes state")
-            raise ValueError("generate_prefab_ui is unavailable while NEXTDNS_READ_ONLY is enabled")
+            return _generation_error(
+                ErrorCode.WRITE_ACCESS_DENIED, "generate_prefab_ui is unavailable while NEXTDNS_READ_ONLY is enabled"
+            )
+        try:
+            payload = _validated_payload(code, data)
+        except ValueError as exc:
+            return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
+        # Logged after validation: a refused submission never reaches the sandbox,
+        # and must not be described as an execution.
         logger.info(
             "generate_prefab_ui executing submitted code (sha256=%s, %d bytes)",
             _code_digest(code),
             len(code.encode("utf-8")),
         )
-        try:
-            payload = _validated_payload(code, data)
-        except ValueError as exc:
-            return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
         result = await _run_guarded(run, code, payload)
         if isinstance(result, ToolResult):
             return result
