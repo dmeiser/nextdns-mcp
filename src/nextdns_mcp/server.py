@@ -34,6 +34,7 @@ from .config import (
     get_api_base,
     get_http_timeout,
     is_generative_ui_enabled,
+    is_read_only,
     validate_configuration,
 )
 from .errors import StateOwnershipError
@@ -293,18 +294,19 @@ def mcp_server_owned(owner: McpServerOwner) -> Iterator[McpServerOwner]:
         mcp_server_owner.reset(token)
 
 
-def published_tool_names(generative_ui_enabled: bool | None = None) -> list[str]:
+def published_tool_names(generative_ui_enabled: bool | None = None, read_only: bool | None = None) -> list[str]:
     """Every tool name this server publishes, before any of them is registered.
 
     The ``initialize`` instructions describe the catalog, and they are written when
     the server is constructed — before the tools exist — so the names have to be
     derivable without registering anything. A server passes the generative-UI
-    decision it already made so the setting is not read again here.
+    decision it already made so the setting is not read again here, and the
+    read-only decision for the same reason.
     """
     names = [
         *spec_tool_names(),
         *composite_tool_names(),
-        *enabled_generative_ui_tool_names(generative_ui_enabled),
+        *enabled_generative_ui_tool_names(generative_ui_enabled, read_only),
     ]
     return names
 
@@ -330,6 +332,9 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     snapshot = config
     if snapshot is None:
         snapshot = ServerConfig.from_env(generative_ui_enabled=is_generative_ui_enabled())
+    # Resolved once: the published-name list and the registered provider must
+    # not disagree about whether the code-execution tool exists.
+    read_only = is_read_only()
     logger.info(f"Creating HTTP client for {snapshot.api_base}")
     # One parse of the shipped document feeds all three views of it: the tool
     # surface, the call-log endpoint map, and the published-name list in the
@@ -337,14 +342,14 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     # cache). Each used to parse the YAML independently.
     routes = spec_routes()
     server = create_mcp_server(
-        tool_names=published_tool_names(snapshot.generative_ui_enabled),
+        tool_names=published_tool_names(snapshot.generative_ui_enabled, read_only),
         endpoints=endpoints_for_routes(routes),
         config=snapshot,
     )
     register_spec_tools(server, routes, _DELEGATED_HANDLERS)
     _register_composite_renderer(server)
     _register_composite_tools(server)
-    register_generative_ui_provider(server, snapshot.generative_ui_enabled)
+    register_generative_ui_provider(server, snapshot.generative_ui_enabled, read_only)
     return server
 
 

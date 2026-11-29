@@ -41,6 +41,7 @@ from .generative_sandbox import (
     DenoPyodideSandbox,
     _ResultTooLarge,
 )
+from .transport import access_denied_payload
 from .typed_error_tool import TypedArgumentTool
 
 logger = logging.getLogger(__name__)
@@ -689,8 +690,13 @@ def _build_generate_tool(
             # The catalog withholds this tool in read-only mode; this refusal covers a
             # server that registers the provider directly, so the gate is not bypassable.
             logger.warning("generate_prefab_ui refused: read-only mode denies every operation that changes state")
-            return _generation_error(
-                ErrorCode.WRITE_ACCESS_DENIED, "generate_prefab_ui is unavailable while NEXTDNS_READ_ONLY is enabled"
+            return ToolResult(
+                structured_content=access_denied_payload(
+                    ErrorCode.WRITE_ACCESS_DENIED,
+                    "generate_prefab_ui is unavailable while NEXTDNS_READ_ONLY is enabled",
+                    "",
+                ),
+                is_error=True,
             )
         try:
             payload = _validated_payload(code, data)

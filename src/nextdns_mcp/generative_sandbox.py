@@ -548,10 +548,12 @@ class DenoPyodideSandbox:
 
     async def _execute(self, code: str, data: dict[str, Any] | None) -> dict[str, Any]:
         request_id = uuid4().hex
+        worker = await self._ensure_worker()
+        # Only a live worker means a dispatched execution: a sandbox that was
+        # already shut down must not leave an execution record behind.
         logger.info(
             "Generative UI sandbox running request %s (%d bytes of code)", request_id, len(code.encode("utf-8"))
         )
-        worker = await self._ensure_worker()
         return _decode_response(await self._exchange(worker, request_id, code, data), request_id)
 
     async def _ensure_worker(self) -> subprocess.Popen[bytes]:

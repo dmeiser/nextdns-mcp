@@ -102,7 +102,11 @@ class TestReadOnlyWithholdsTheGenerator:
 
         # The whole tool answers in the typed contract, including an ACL denial.
         assert refusal.is_error
+        # The shared denial contract, not a bespoke shape: typed code, reason,
+        # nominal 403, and the (empty) profile field every other denial carries.
         assert refusal.structured_content["code"] == ErrorCode.WRITE_ACCESS_DENIED
+        assert refusal.structured_content["status_code"] == 403
+        assert refusal.structured_content["profile_id"] == ""
         assert "NEXTDNS_READ_ONLY" in refusal.structured_content["error"]
         assert "read-only" in caplog.text
         assert CODE not in caplog.text
@@ -178,6 +182,14 @@ class TestExecutionAuditLogs:
         ):
             await _execute_within_budget(CODE, None, DenoPyodideSandbox())
         assert "execution exceeded" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_shut_down_sandbox_logs_no_execution(self, caplog):
+        sandbox = DenoPyodideSandbox()
+        sandbox.stop()
+        with caplog.at_level(logging.INFO, logger="nextdns_mcp.generative_sandbox"), pytest.raises(RuntimeError):
+            await sandbox.run(CODE)
+        assert "running request" not in caplog.text
 
     def test_a_wire_cap_rejection_is_logged(self, caplog):
         overflowed = b"z" * 400
