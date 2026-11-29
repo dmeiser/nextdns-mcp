@@ -7,7 +7,9 @@ hundreds of ``.db`` files under ``.mypy_cache/`` (32 in a single worktree)
 and ``ruff`` leaves its own cache under ``.ruff_cache/``; neither directory
 is referenced by any ``COPY`` line, so those bytes are transferred on every
 build, never used, and an unrelated type-check run invalidates the layer
-cache and forces a full dependency re-install.
+cache and forces a full dependency re-install. ``workflow-ref/`` matters for
+the same reason: the publish jobs stage a second checkout there, and its
+``.git/config`` carries a credential that must never enter the context.
 
 These tests do not grep the raw file for one literal string. They resolve
 ``.dockerignore`` into a typed pattern list, apply Docker's documented
@@ -34,6 +36,14 @@ TOOL_CACHE_FILES = (
     ".mypy_cache/3.12/nextdns_mcp/server.data.db",
     ".ruff_cache/0.14.0/CACHEDIR.TAG",
     ".mypy_cache/CACHEDIR.TAG",
+)
+
+# Files in the second checkout staged by docker-publish.yml; that checkout
+# must stay out of the build context entirely, including its git credential.
+WORKFLOW_REF_PATHS = (
+    "workflow-ref/scripts/version_sync.py",
+    "workflow-ref/.git/config",
+    "workflow-ref/.git/objects/ab/cdef",
 )
 
 # Files the image build genuinely needs; excluding a cache dir must not
@@ -140,6 +150,26 @@ def test_required_context_files_are_not_excluded() -> None:
     missing = [path for path in REQUIRED_CONTEXT_PATHS if is_excluded(patterns, path)]
 
     assert not missing, f".dockerignore excludes build inputs: {missing}"
+
+
+def test_workflow_ref_checkout_is_excluded_from_the_build_context() -> None:
+    """The helper checkout carries a second .git/config; exclude the whole tree."""
+    patterns = parse_patterns(DOCKERIGNORE_PATH.read_text())
+
+    leaked = [path for path in WORKFLOW_REF_PATHS if not is_excluded(patterns, path)]
+
+    assert not leaked, f".dockerignore does not exclude {leaked}; the build uploads a second repo and its credentials"
+
+
+def test_workflow_ref_omission_is_what_the_test_detects() -> None:
+    """Guard the guard: dropping the workflow-ref line must leak the checkout."""
+    text = DOCKERIGNORE_PATH.read_text()
+    pre_fix = "\n".join(line for line in text.splitlines() if line.strip().rstrip("/") != "workflow-ref")
+    patterns = parse_patterns(pre_fix)
+
+    leaked = [path for path in WORKFLOW_REF_PATHS if not is_excluded(patterns, path)]
+
+    assert len(leaked) == len(WORKFLOW_REF_PATHS), f"expected the pre-fix .dockerignore to leak {WORKFLOW_REF_PATHS}"
 
 
 def test_no_dockerfile_copies_a_tool_cache_directory() -> None:
