@@ -60,6 +60,7 @@ def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_h
     group = workflow["concurrency"]["group"]
     assert "github.event.pull_request.number" in group
     assert "github.ref" not in group
+    assert "prune-stale-auto-merge" not in workflow["jobs"]
 
     disarm_job = workflow["jobs"]["disarm-stale-auto-merge-after-gate"]
     needs = disarm_job["needs"]
@@ -67,6 +68,11 @@ def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_h
     assert "always()" in disarm_job["if"]
     assert "needs.auto-merge.result != 'success'" in disarm_job["if"]
     assert disarm_job["uses"] == "./.github/workflows/disarm-stale-auto-merge.yml"
+
+    invalidation = yaml.safe_load((REPO_ROOT / ".github/workflows/dependabot-auto-merge-invalidation.yml").read_text())
+    assert "number" in invalidation["concurrency"]["group"]
+    assert "github.ref" not in invalidation["concurrency"]["group"]
+    assert invalidation["jobs"]["prune-stale-auto-merge"]["uses"] == "./.github/workflows/disarm-stale-auto-merge.yml"
 
 
 def test_dependabot_queues_are_bounded_and_grouped() -> None:

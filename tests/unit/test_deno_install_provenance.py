@@ -423,7 +423,10 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert "arm64) PLATFORM=linux/arm64" in build_script
     assert '--platform "$PLATFORM"' in build_script
     assert 'docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version' in build_script
-    assert "EXPECTED_DENO_VERSION=\"$(tr -d '[:space:]' < .dvmrc)\"" in build_script
+    assert (
+        'EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"'
+        in build_script
+    )
     assert "IMAGE_DENO_VERSION=\"$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)\"" in build_script
     assert 'if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then' in build_script
     assert "/deno/deno" not in build_script

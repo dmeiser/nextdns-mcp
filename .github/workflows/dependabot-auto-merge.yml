@@ -77,22 +77,31 @@ jobs:
               });
               reviewed_head_sha = initial_pr.data.head.sha;
 
-              // Workflow configuration, composite actions, dependency manifests,
-              // credential configuration, and container build inputs are
-              // executable or install-time code. package.json can carry lifecycle
-              // scripts; package-lock.json is what `npm ci` installs; uv.lock is
-              // exactly what the image syncs into the published Python runtime;
-              // pyproject.toml and .python-version select that build; workflow and
-              // action files configure runners. Dependabot's npm, Python, Docker,
-              // and Actions updates therefore receive manual review when they
-              // cross one of these trust boundaries. Their CI status is evidence,
-              // not approval.
+              // Workflow configuration, composite actions, human-maintained
+              // dependency manifests, credential configuration, and container
+              // build inputs are executable or install-time code. package.json
+              // can carry lifecycle scripts; pyproject.toml and .python-version
+              // select the Python build; Dockerfiles, .npmrc, .dockerignore,
+              // and the Deno release metadata configure installs and published
+              // images; workflow/action files configure runners. Dependabot
+              // updates crossing one of those boundaries receive manual review.
+              // Generated lockfiles are not themselves instructions: Dependabot
+              // derives them from the manifest, and CI runs against the exact
+              // locked graph. Their CI status is evidence, not approval; the
+              // seven-day ecosystem cooldown is what admits them to this gate.
+              // Human-maintained configuration is always reviewed manually:
+              // it configures runners, install-time commands, image builds, and
+              // the Deno binary consumed by CI and the published images.
+              // Generated dependency locks are different. Dependabot produces
+              // them from the human-authored manifest, and the PR's full CI
+              // suite resolves and runs against the exact locked graph. They
+              // remain eligible for the gate once a seven-day cooldown has
+              // elapsed; any accompanying manifest or build-input change moves
+              // the PR to the manual path.
               const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
               const manual_review_exact_paths = [
                 'package.json',
-                'package-lock.json',
                 'pyproject.toml',
-                'uv.lock',
                 '.python-version',
                 '.npmrc',
                 '.dockerignore',
@@ -126,10 +135,12 @@ jobs:
                 )];
                 if (manual_review_paths.length > 0) {
                   const paths = manual_review_paths.join(', ');
+                  const reason = `Dependabot PR changes executable CI configuration and requires manual review: ${paths}`;
                   console.log(`Manual review required for executable CI configuration: ${paths}`);
+                  core.setFailed(reason);
                   return {
                     success: false,
-                    reason: `Dependabot PR changes executable CI configuration and requires manual review: ${paths}`
+                    reason
                   };
                 }
                 if (changed_files.data.length < 100) {
@@ -146,10 +157,12 @@ jobs:
                 const head_sha = pr.data.head.sha;
 
                 if (head_sha !== reviewed_head_sha) {
+                  const reason = `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`;
                   console.log(`⚠️ PR head changed from ${reviewed_head_sha} to ${head_sha}; refusing to approve an unreviewed head`);
+                  core.setFailed(reason);
                   return {
                     success: false,
-                    reason: `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`
+                    reason
                   };
                 }
 
@@ -221,13 +234,15 @@ jobs:
                 }
 
                 if (all_completed && !all_successful) {
-                  console.log('❌ Some workflows failed');
                   const failed = required_workflows.filter(
                     (workflow) => workflow_status[workflow]?.conclusion !== 'success'
                   );
+                  const reason = `Workflows failed: ${failed.join(', ')}`;
+                  console.log(`❌ ${reason}`);
+                  core.setFailed(reason);
                   return {
                     success: false,
-                    reason: `Workflows failed: ${failed.join(', ')}`
+                    reason
                   };
                 }
 
@@ -238,9 +253,11 @@ jobs:
               }
 
               console.log('⏱️ Timeout waiting for workflows');
+              const reason = 'Timeout waiting for workflows to complete';
+              core.setFailed(reason);
               return {
                 success: false,
-                reason: 'Timeout waiting for workflows to complete'
+                reason
               };
             } catch (error) {
               const message = error && error.message ? error.message : String(error);
@@ -329,22 +346,3 @@ jobs:
       contents: write
       pull-requests: write
     uses: ./.github/workflows/disarm-stale-auto-merge.yml
-    timeout-minutes: 10
-
-  prune-stale-auto-merge:
-    name: Remove stale auto-merge after a non-Dependabot push
-    # Dependabot PRs remain writable by maintainers. If a human pushes to the
-    # Dependabot branch, the main gate is actor-scoped and skips, but its prior
-    # auto-merge arm must not remain attached to the newly unreviewed head.
-    # Only a pushed head can invalidate this gate's approval. Reopening the
-    # same PR has no new head and must not discard still-valid review state.
-    if: github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
-    # The same GitHub write gate applies to disabling auto-merge as to enabling
-    # it: a token with only pull-requests:write is refused by the merge-state
-    # mutation. This job does not check out or execute PR code, so the broadest
-    # effective scope is the documented API requirement rather than a code path.
-    permissions:
-      contents: write
-      pull-requests: write
-    uses: ./.github/workflows/disarm-stale-auto-merge.yml
-    timeout-minutes: 10

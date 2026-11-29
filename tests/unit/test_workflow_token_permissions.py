@@ -65,6 +65,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml"
+INVALIDATION_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge-invalidation.yml"
 
 # Documented exception to the "no contents:write" rule, keyed by workflow
 # path so it cannot silently widen. GitHub's enablePullRequestAutoMerge
@@ -972,6 +973,11 @@ def workflow() -> Workflow:
     return load_workflow(WORKFLOW_PATH)
 
 
+@pytest.fixture(scope="module")
+def invalidation_workflow() -> Workflow:
+    return load_workflow(INVALIDATION_WORKFLOW_PATH)
+
+
 def _report(run: WorkflowRun) -> str:
     lines = [f"effective token permissions: {run.permissions}"]
     for call in run.calls:
@@ -1277,7 +1283,6 @@ def test_arm_cleanup_runs_even_when_disabling_auto_merge_fails(workflow: Workflo
         "Dockerfile",
         "Dockerfile.alpine",
         "pyproject.toml",
-        "uv.lock",
         ".dvmrc",
         ".deno-release.json",
         "scripts/deno_release_metadata.py",
@@ -1298,9 +1303,9 @@ def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename
 
 
 @requires_node
-def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workflow) -> None:
+def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(invalidation_workflow: Workflow) -> None:
     """A maintainer push cannot retain either the bot's arm or its stale approval."""
-    job = workflow.job("prune-stale-auto-merge")
+    job = invalidation_workflow.job("prune-stale-auto-merge")
     condition = job.condition
     assert condition is not None
     assert "github.event.action == 'synchronize'" in condition
@@ -1308,7 +1313,7 @@ def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workf
     assert "github.actor != 'dependabot[bot]'" in condition
 
     run = run_workflow(
-        workflow,
+        invalidation_workflow,
         "prune-stale-auto-merge",
         context={
             "repo": {"owner": "example", "repo": "nextdns-mcp"},
@@ -1335,7 +1340,7 @@ def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workf
         },
     )
 
-    assert effective_permissions(workflow, job) == {"contents": "write", "pull-requests": "write"}
+    assert effective_permissions(invalidation_workflow, job) == {"contents": "write", "pull-requests": "write"}
     assert run.denied == [], _report(run)
     api_ops = [call.operation for call in run.calls if call.source == "github-script"]
     assert "pulls.listReviews" in api_ops
@@ -1346,10 +1351,10 @@ def test_human_push_to_dependabot_pr_disarms_stale_gate_approval(workflow: Workf
 
 
 @requires_node
-def test_reopening_dependabot_pr_does_not_discard_valid_gate_state(workflow: Workflow) -> None:
+def test_reopening_dependabot_pr_does_not_discard_valid_gate_state(invalidation_workflow: Workflow) -> None:
     """A reopened PR has no new head, so its prior gate review remains valid."""
     run = run_workflow(
-        workflow,
+        invalidation_workflow,
         "prune-stale-auto-merge",
         context={
             "repo": {"owner": "example", "repo": "nextdns-mcp"},
@@ -1364,26 +1369,37 @@ def test_reopening_dependabot_pr_does_not_discard_valid_gate_state(workflow: Wor
 
 
 @requires_node
-def test_gate_disarm_logic_has_one_implementation(workflow: Workflow) -> None:
+def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidation_workflow: Workflow) -> None:
     """Both invalidation paths must share one checkout-free reusable workflow."""
     reusable_call = "./.github/workflows/disarm-stale-auto-merge.yml"
     cleanup_job = workflow.job("disarm-stale-auto-merge-after-gate")
-    prune_job = workflow.job("prune-stale-auto-merge")
+    prune_job = invalidation_workflow.job("prune-stale-auto-merge")
     assert cleanup_job.condition is not None
     assert "always()" in cleanup_job.condition
     assert "needs.auto-merge.result != 'success'" in cleanup_job.condition
     assert effective_permissions(workflow, cleanup_job) == {"contents": "write", "pull-requests": "write"}
-    assert effective_permissions(workflow, prune_job) == {"contents": "write", "pull-requests": "write"}
+    assert effective_permissions(invalidation_workflow, prune_job) == {"contents": "write", "pull-requests": "write"}
 
-    source = (REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
-    assert source.count(f"uses: {reusable_call}") == 2
-    assert "./.github/actions/disarm-stale-auto-merge" not in source
+    auto_merge_source = (REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    invalidation_source = (REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge-invalidation.yml").read_text(
+        encoding="utf-8"
+    )
+    assert auto_merge_source.count(f"uses: {reusable_call}") == 1
+    assert invalidation_source.count(f"uses: {reusable_call}") == 1
+    assert "timeout-minutes" not in auto_merge_source.split("disarm-stale-auto-merge-after-gate:", 1)[1]
+    assert "timeout-minutes" not in invalidation_source.split("prune-stale-auto-merge:", 1)[1]
+    assert "./.github/actions/disarm-stale-auto-merge" not in auto_merge_source
+    assert auto_merge_source.count("group: dependabot-auto-merge-") == 1
+    assert invalidation_source.count("group: dependabot-auto-merge-invalidation-") == 1
 
     reusable = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "disarm-stale-auto-merge.yml").read_text())
     inner_job = next(iter(reusable["jobs"].values()))
     scripts = [str(step.get("with", {}).get("script", "")) for step in inner_job["steps"]]
     joined = "\n".join(scripts)
     assert joined.count("dismissPullRequestReview") >= 1
+    assert joined.count("disablePullRequestAutoMerge") == 1
+    assert "{ pullRequestId: pr.node_id }," in joined
+    assert "{ headers: { accept: 'application/vnd.github.merge-info-preview+json' } }," in joined
     assert "deletePullRequestReview" not in joined
     assert "Could not fully withdraw a stale gate approval" in joined
     assert "auto-merge disable failed" in joined
@@ -1465,18 +1481,19 @@ def _claimed_checks(body: str) -> list[str]:
 
 
 @requires_node
-def test_package_lock_only_change_is_not_auto_merged(workflow: Workflow) -> None:
-    """Lockfile-only npm updates are exactly what ``npm ci`` installs."""
+@requires_node
+@pytest.mark.parametrize("lockfile", ["package-lock.json", "uv.lock"])
+def test_generated_lockfile_only_change_is_auto_merged(workflow: Workflow, lockfile: str) -> None:
+    """A Dependabot-generated lockfile is the resolved graph validated by CI."""
     run = run_auto_merge_gate_and_cleanup(
         workflow,
         check_conclusion="success",
-        changed_files=[{"filename": "package-lock.json"}],
+        changed_files=[{"filename": lockfile}],
     )
     assert run.denied == [], _report(run)
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
-    assert gh_ops == ["gh pr comment"], f"lockfile-only changes must not be auto-armed: {gh_ops}"
-    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
-    assert "package-lock.json" in comment_step.stdout
+    assert "gh pr review" in gh_ops, f"{lockfile} should remain eligible for the gate: {gh_ops}"
+    assert "gh pr merge" in gh_ops, f"{lockfile} should be auto-armed after CI: {gh_ops}"
 
 
 @requires_node

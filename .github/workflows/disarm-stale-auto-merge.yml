@@ -114,10 +114,8 @@ jobs:
                          pullRequest { number }
                        }
                      }`,
-                    {
-                      headers: { accept: 'application/vnd.github.merge-info-preview+json' },
-                      pullRequestId: pr.node_id,
-                    },
+                    { pullRequestId: pr.node_id },
+                    { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
                   );
                   core.info(`Disarmed auto-merge for PR #${pr_number}`);
                 } catch (error) {

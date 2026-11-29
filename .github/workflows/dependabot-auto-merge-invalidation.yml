@@ -1,0 +1,23 @@
+name: Dependabot Auto-Merge Invalidation
+
+# A maintainer push to a Dependabot branch can make an earlier gate approval and
+# bot-owned auto-merge arm stale. The auto-merge workflow must serialize its
+# long CI poll per PR, but cleanup must not wait behind that poll. Keep this
+# narrow invalidation trigger in its own workflow so it has its own queue.
+
+on:
+  pull_request_target:
+    types: [synchronize]
+
+concurrency:
+  group: dependabot-auto-merge-invalidation-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  prune-stale-auto-merge:
+    name: Remove stale auto-merge after a non-Dependabot push
+    if: github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor != 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml

@@ -72,7 +72,7 @@ jobs:
             -t "$IMAGE_TAG" \
             .
           docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version > /tmp/deno-version.txt
-          EXPECTED_DENO_VERSION="$(tr -d '[:space:]' < .dvmrc)"
+          EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"
           IMAGE_DENO_VERSION="$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)"
           if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then
             echo "::error::${IMAGE_TAG} ships Deno ${IMAGE_DENO_VERSION} but .dvmrc selects ${EXPECTED_DENO_VERSION}" >&2
