@@ -24,6 +24,7 @@ the check enforces the whole schema (``required``, ``enum``, ``pattern``,
 import json
 import sys
 from collections.abc import Iterable, Iterator
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import Any
 
@@ -285,7 +286,9 @@ def titled_non_object_bodies(spec: dict[str, Any]) -> list[str]:
     return sorted(set(offenders))
 
 
-def _check_published_names(operations: dict[str, str], published: set[str], local_tools: set[str]) -> None:
+def _check_published_names(
+    operations: dict[str, str], published: AbstractSet[str], local_tools: AbstractSet[str]
+) -> None:
     unknown = sorted(published - set(operations) - local_tools)
     if unknown:
         raise ValueError(f"published tools that name no operation in the spec: {unknown}")
@@ -297,7 +300,7 @@ def _check_published_operations(operations: dict[str, str], published: set[str])
         raise ValueError(f"spec operations published as no tool: {unpublished}")
 
 
-def _check_pinned_local_tools(published: set[str], local_tools: set[str]) -> None:
+def _check_pinned_local_tools(published: AbstractSet[str], local_tools: AbstractSet[str]) -> None:
     unpinned = sorted(
         tool for tool in published & local_tools if tool not in TOOL_RESPONSE_SCHEMAS and tool not in CONTENT_TOOLS
     )
@@ -402,7 +405,7 @@ def _registry_for_spec(spec: dict[str, Any]) -> Registry[Any]:
     global _spec_registry_memo
     if _spec_registry_memo is not None and _spec_registry_memo[0] is spec:
         return _spec_registry_memo[1]
-    resource: Resource[Any] = Resource(contents=spec, specification=DRAFT202012)
+    resource: Resource[Any] = DRAFT202012.create_resource(contents=spec)
     registry: Registry[Any] = Registry().with_resource(_DOC_URI, resource)
     _spec_registry_memo = (spec, registry)
     return registry
