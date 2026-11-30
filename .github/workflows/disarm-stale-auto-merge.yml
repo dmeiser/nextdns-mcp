@@ -27,18 +27,44 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
           CLEANUP_PR_NUMBER: ${{ inputs.pull_request_number || github.event.pull_request.number || github.event.issue.number }}
+          CLEANUP_HEAD_REF: ${{ github.head_ref }}
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pr_number = Number(process.env.CLEANUP_PR_NUMBER || context.payload?.pull_request?.number || context.issue.number);
+            const errors = [];
+            let pr_number = Number(process.env.CLEANUP_PR_NUMBER || context.payload?.pull_request?.number || context.issue.number);
+            const headRef = process.env.CLEANUP_HEAD_REF || '';
+
+            if (!Number.isSafeInteger(pr_number) || pr_number <= 0) {
+              if (headRef) {
+                try {
+                  const { data: pulls } = await github.rest.pulls.list({
+                    owner,
+                    repo,
+                    state: 'open',
+                    head: `${owner}:${headRef}`,
+                    per_page: 100,
+                  });
+                  if (pulls.length === 1) {
+                    pr_number = pulls[0].number;
+                    core.info(`Resolved pull request #${pr_number} from head branch ${headRef}`);
+                  } else {
+                    errors.push(`Could not resolve exactly one open PR for head branch ${headRef}`);
+                  }
+                } catch (error) {
+                  errors.push(`PR lookup by head branch failed: ${error.message || String(error)}`);
+                }
+              }
+            }
+
             if (!Number.isSafeInteger(pr_number) || pr_number <= 0) {
               core.setFailed(`Invalid pull request number: ${process.env.CLEANUP_PR_NUMBER}`);
             } else {
             const GATE_IDENTITY = 'github-actions[bot]';
             const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
-            const errors = [];
 
             const errorText = (error) => error && error.message ? error.message : String(error);
+
             // Only recognized idempotent responses are treated as success.
             // A broad 404 could hide a wrong review ID or missing permission
             // and leave exactly the stale approval/arm this workflow exists to
