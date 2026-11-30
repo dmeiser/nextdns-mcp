@@ -3,8 +3,11 @@ description: Creates a review and auto-merge arm that the cleanup workflow must 
 
 inputs:
   pull_request_number:
-    description: Throwaway fixture pull request opened by the cleanup evidence workflow
-    required: true
+    description: Throwaway fixture pull request number; falls back to the caller head branch
+    required: false
+  head_ref:
+    description: Head branch carrying the fixture pull request
+    required: false
 
 runs:
   using: composite
@@ -13,14 +16,32 @@ runs:
       uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
       env:
         FIXTURE_PR_NUMBER: ${{ inputs.pull_request_number }}
+        FIXTURE_HEAD_REF: ${{ inputs.head_ref || github.ref_name }}
       with:
         script: |
           const { owner, repo } = context.repo;
-          const prNumber = Number(process.env.FIXTURE_PR_NUMBER);
+          let prNumber = Number(process.env.FIXTURE_PR_NUMBER);
+          const headRef = process.env.FIXTURE_HEAD_REF || '';
           const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
           if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
-            core.setFailed(`Invalid fixture pull request number: ${process.env.FIXTURE_PR_NUMBER}`);
-          } else {
+            if (!headRef) {
+              core.setFailed(`Invalid fixture pull request number: ${process.env.FIXTURE_PR_NUMBER}`);
+            } else {
+              const { data: pulls } = await github.rest.pulls.list({
+                owner,
+                repo,
+                state: 'open',
+                head: `${owner}:${headRef}`,
+                per_page: 100,
+              });
+              if (pulls.length !== 1) {
+                core.setFailed(`Expected exactly one open fixture PR for ${headRef}; found ${pulls.length}`);
+              } else {
+                prNumber = pulls[0].number;
+              }
+            }
+          }
+          if (Number.isSafeInteger(prNumber) && prNumber > 0) {
             const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
             if (
               !pullRequest.head.ref.startsWith('auto-merge-cleanup-fixture/') ||
