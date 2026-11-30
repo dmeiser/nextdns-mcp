@@ -37,7 +37,6 @@ runs:
             core.setFailed('The fixture preparer requires an exact validated head SHA and author');
             return;
           }
-          if (Number.isSafeInteger(prNumber) || headRef) {
           if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
             if (!headRef) {
               core.setFailed(`Invalid fixture pull request number: ${process.env.FIXTURE_PR_NUMBER}`);
