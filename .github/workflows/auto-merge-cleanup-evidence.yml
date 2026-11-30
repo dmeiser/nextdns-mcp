@@ -13,6 +13,7 @@ on:
     paths:
       - tests/unit/test_auto_merge_cleanup_fixture.py
       - .github/workflows/auto-merge-cleanup-evidence.yml
+      - .github/workflows/disarm-stale-auto-merge.yml
       - .github/actions/prepare-auto-merge-cleanup-fixture/action.yml
 
 permissions:
