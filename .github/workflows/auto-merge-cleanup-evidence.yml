@@ -144,16 +144,29 @@ jobs:
       pull-requests: write
     steps:
       - name: Close and delete the fixture
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FIXTURE_PR_NUMBER: ${{ needs['validate-fixture'].outputs.pull_request_number }}
           FIXTURE_BRANCH: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-        run: |
-          if [[ "$FIXTURE_PR_NUMBER" =~ ^[1-9][0-9]*$ && "$FIXTURE_BRANCH" == auto-merge-cleanup-fixture/* ]]; then
-            gh pr close "$FIXTURE_PR_NUMBER" --repo "$REPO" --comment "Auto-merge cleanup evidence completed."
-            git push --delete origin "$FIXTURE_BRANCH"
-          else
-            echo "Invalid fixture target; leaving it under human review" >&2
-            exit 1
-          fi
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = Number(process.env.FIXTURE_PR_NUMBER);
+            const branch = process.env.FIXTURE_BRANCH || '';
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || !branch.startsWith('auto-merge-cleanup-fixture/')) {
+              core.setFailed('Invalid fixture target; leaving it under human review');
+            } else {
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: prNumber,
+                state: 'closed',
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body: 'Auto-merge cleanup evidence completed.',
+              });
+              await github.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` });
+            }
