@@ -7,6 +7,8 @@ node_modules/
 **/node_modules/
 .npmrc
 **/.npmrc
+.npmrc.local
+**/.npmrc.local
 npm-debug.log*
 **/npm-debug.log*
 

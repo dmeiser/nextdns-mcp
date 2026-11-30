@@ -41,9 +41,10 @@ venv.bak/
 node_modules/
 npm-debug.log*
 .npmrc.local
-# The repository's npm client settings are intentionally tracked and must stay
-# visible to git even if a future local-override pattern is added above.
-!.npmrc
+# The repository's root npm client settings are intentionally tracked and must
+# stay visible to git. Anchor the exception so a future local-override pattern
+# cannot make nested credential-bearing .npmrc files committable.
+!/.npmrc
 
 # Testing
 .pytest_cache/

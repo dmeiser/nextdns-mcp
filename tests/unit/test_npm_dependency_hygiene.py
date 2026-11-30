@@ -40,6 +40,19 @@ def test_tracked_npm_config_does_not_carry_registry_credentials() -> None:
     )
     assert ignored.returncode != 0, ".npmrc is the source of record and cannot be gitignored"
 
+    gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "!/.npmrc" in gitignore
+    assert "\n!.npmrc\n" not in gitignore, "the tracked npm config exception must remain root-anchored"
+
+    for local_override in (".npmrc.local", "web/.npmrc.local"):
+        local_ignored = subprocess.run(
+            ["git", "check-ignore", "-q", local_override],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        assert local_ignored.returncode == 0, f"{local_override} may contain credentials and must be ignored"
+
 
 def test_openapi_lint_uses_the_exact_packed_toolchain_contract() -> None:
     """SEC-10 requires Spectral to come from a tracked lockfile, not a floating install."""

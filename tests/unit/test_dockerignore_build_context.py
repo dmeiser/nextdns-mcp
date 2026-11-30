@@ -36,13 +36,22 @@ TOOL_CACHE_DIRS = (
     "**/node_modules/",
     ".npmrc",
     "**/.npmrc",
+    ".npmrc.local",
+    "**/.npmrc.local",
     "npm-debug.log*",
     "**/npm-debug.log*",
 )
 
 # Local npm configuration and logs can contain registry credentials; like the
 # tool caches, they are never inputs to an image build.
-LOCAL_NPM_PATHS = (".npmrc", "**/.npmrc", "npm-debug.log*", "**/npm-debug.log*")
+LOCAL_NPM_PATHS = (
+    ".npmrc",
+    "**/.npmrc",
+    ".npmrc.local",
+    "**/.npmrc.local",
+    "npm-debug.log*",
+    "**/npm-debug.log*",
+)
 
 # Representative files a local tool run leaves behind (see the issue).
 TOOL_CACHE_FILES = (
@@ -53,6 +62,8 @@ TOOL_CACHE_FILES = (
     "web/node_modules/@stoplight/spectral-cli/package.json",
     ".npmrc",
     "web/.npmrc",
+    ".npmrc.local",
+    "web/.npmrc.local",
     "npm-debug.log",
     "web/npm-debug.log",
 )

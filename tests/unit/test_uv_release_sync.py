@@ -95,6 +95,9 @@ def test_check_reports_every_invalid_build_input(tmp_path: Path) -> None:
     [
         ("{not-json", "cannot read uv release metadata"),
         (json.dumps({"version": "0.13.9"}), "version and digest are required"),
+        (json.dumps({"version": None, "digest": "sha256:" + "0" * 64}), "version and digest are required"),
+        (json.dumps({"version": ["0.13.9"], "digest": "sha256:" + "0" * 64}), "must be strings"),
+        (json.dumps({"version": "0.13.9", "digest": ["sha256:" + "0" * 64]}), "must be strings"),
         (json.dumps({"version": "bad version", "digest": "sha256:" + "1" * 64}), "invalid uv version"),
     ],
 )

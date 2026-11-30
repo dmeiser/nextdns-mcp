@@ -45,13 +45,12 @@ def _validate_release_metadata(version: str, digest: str, release_file: Path) ->
 def read_release(release_file: Path) -> tuple[str, str]:
     """Return the ``(version, digest)`` pair selected by the uv release manifest."""
     metadata = _load_release_metadata(release_file)
-    try:
-        version = str(metadata["version"])
-        digest = str(metadata["digest"])
-    except KeyError as error:
-        raise SystemExit(
-            f"invalid uv release metadata in {release_file}: version and digest are required ({error})"
-        ) from error
+    version = metadata.get("version")
+    digest = metadata.get("digest")
+    if version is None or digest is None:
+        raise SystemExit(f"invalid uv release metadata in {release_file}: version and digest are required")
+    if not isinstance(version, str) or not isinstance(digest, str):
+        raise SystemExit(f"invalid uv release metadata in {release_file}: version and digest must be strings")
     _validate_release_metadata(version, digest, release_file)
     return version, digest
 

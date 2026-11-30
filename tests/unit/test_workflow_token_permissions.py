@@ -337,6 +337,18 @@ function requiredLevel(scope, level) {
   return (LEVELS[permissions[scope] || 'none'] || 0) >= LEVELS[level];
 }
 
+function paginateResponse(data, params) {
+  if (!data || !params || !params.page) return data;
+  const size = params.per_page || (Array.isArray(data) ? data.length : 100);
+  const start = (params.page - 1) * size;
+  if (Array.isArray(data)) return data.slice(start, start + size);
+  const result = Object.assign({}, data);
+  for (const key of Object.keys(result)) {
+    if (Array.isArray(result[key])) result[key] = result[key].slice(start, start + size);
+  }
+  return result;
+}
+
 // Build a recording octokit whose every call goes through permission enforcement.
 function makeClient() {
   return new Proxy({}, {
@@ -412,7 +424,7 @@ function makeClient() {
                   const queue = data.__sequence__;
                   data = queue.length ? queue.shift() : undefined;
                 }
-                return {status: ok ? 200 : 403, data};
+                return {status: ok ? 200 : 403, data: paginateResponse(data, params)};
               };
             }
           });
@@ -909,6 +921,8 @@ def run_workflow(
     responses = {
         "pulls.get": {
             "node_id": "PR_kwDO_test",
+            "state": "open",
+            "merged": False,
             "head": {"sha": context["head_sha"]},
             "title": "chore(deps): bump pyyaml to 6.0.3",
             "auto_merge": auto_merge_request,
@@ -932,6 +946,18 @@ def run_workflow(
                     "Pre-merge Container Build",
                     "E2E Container",
                 )
+            ]
+        },
+        "checks.listForRef": {
+            "check_runs": [
+                {
+                    "name": name,
+                    "head_sha": head_sha,
+                    "status": "completed",
+                    "conclusion": check_conclusion,
+                    "created_at": "2024-01-01T00:00:00Z",
+                }
+                for name in ("pip-audit (uv.lock)", "npm-audit (package-lock.json)")
             ]
         },
         "pulls.createReview": {"id": 1, "state": "APPROVED"},
@@ -1623,14 +1649,13 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert invalidation_source.count("group: dependabot-auto-merge-invalidation-") == 1
     assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in auto_merge_source
     assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in invalidation_source
-    assert "gate_result: ${{ steps.check-workflows.outputs.result }}" in auto_merge_source
+    assert "gate_result:" not in auto_merge_source
     expected_gate_cleanup = (
         "gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || "
-        "steps.approve-and-arm.outputs.cleanup_required == 'true' || "
-        "(steps.check-workflows.outputs.cleanup_required == '' && "
-        "steps.approve-and-arm.outputs.cleanup_required == '') }}"
+        "steps.approve-and-arm.outputs.cleanup_required == 'true' }}"
     )
     assert expected_gate_cleanup in auto_merge_source
+    assert "cleanup_required == ''" not in auto_merge_source
     assert "gate_failure_reason" in auto_merge_source
     assert "steps.approve-and-arm.outputs.gate_failure_reason != ''" in auto_merge_source
     assert 'elif [[ "$REASON" == PR\\ head\\ changed* || "$REASON" == PR\\ head\\ moved* ]]; then' in auto_merge_source
@@ -1645,7 +1670,7 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert joined.count("dismissPullRequestReview") >= 1
     assert joined.count("disablePullRequestAutoMerge") == 1
     assert "GATE_APPROVAL_MARKER" in joined
-    assert "autoMerge.enabledBy != null" in joined
+    assert "autoMerge.enabledBy?.login !== GATE_IDENTITY" in joined
     assert "query GetAutoMerge" in joined
     assert "alreadyCleared" in joined
     assert "{ pullRequestId: prNode ?? pr?.node_id }," in joined
@@ -1653,7 +1678,8 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert "deletePullRequestReview" not in joined
     assert "Could not fully withdraw a stale gate approval" in joined
     assert "auto-merge disable failed" in joined
-    assert "auto-merge lookup failed: PullRequest node did not resolve" in joined
+    assert "auto-merge lookup failed" in joined
+    assert "PR lookup failed" in joined
     assert "core.setFailed" in joined
 
 
@@ -1709,15 +1735,17 @@ def test_approval_dismissal_failure_does_not_stop_auto_merge_disarm(workflow: Wo
 
 
 @requires_node
-def test_unknown_auto_merge_owner_fails_closed(workflow: Workflow) -> None:
-    """An absent owner is not evidence that a human armed auto-merge."""
+def test_unknown_auto_merge_owner_is_not_disarmed(workflow: Workflow) -> None:
+    """An absent owner is not proof that the gate owns the auto-merge."""
     run = run_auto_merge_gate_and_cleanup(
         workflow,
         check_conclusion="failure",
         auto_merge_request={"merge_method": "squash", "enabled_by": None},
     )
     api_ops = [call.operation for call in run.calls if call.source == "github-script"]
-    assert "graphql.disablePullRequestAutoMerge" in api_ops
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops
+    disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
+    assert disarm_step.exit_code == 0
 
 
 @requires_node
@@ -1815,6 +1843,22 @@ def _required_workflows(workflow_path: Path = WORKFLOW_PATH) -> list[str]:
     return re.findall(r"'([^']+)'", match.group(1))
 
 
+def _required_gate_checks(
+    changed_paths: list[str],
+    workflow_path: Path = WORKFLOW_PATH,
+) -> list[str]:
+    """The gate's workflow and audit-check names for one changed-file set."""
+    gate_checks = _required_workflows(workflow_path)
+    audit_by_lockfile = {
+        "uv.lock": "pip-audit (uv.lock)",
+        "package-lock.json": "npm-audit (package-lock.json)",
+    }
+    audit_checks = [name for lockfile, name in audit_by_lockfile.items() if lockfile in changed_paths]
+    if not audit_checks:
+        gate_checks.append("Dependency Audit")
+    return gate_checks + audit_checks
+
+
 def _claimed_checks(body: str) -> list[str]:
     """The workflow names the body claims passed (``- <name>: ✅ Passed``)."""
     return re.findall(r"^- (.+?): ✅ Passed$", body, re.MULTILINE)
@@ -1834,6 +1878,125 @@ def test_generated_lockfile_only_change_is_auto_merged(workflow: Workflow, lockf
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
     assert "gh pr review" in gh_ops, f"{lockfile} should remain eligible for the gate: {gh_ops}"
     assert "gh pr merge" in gh_ops, f"{lockfile} should be auto-armed after CI: {gh_ops}"
+    body = _approval_body(run)
+    assert _claimed_checks(body) == _required_gate_checks([lockfile]), body
+    assert "Dependency Audit: ✅ Passed" not in body, body
+
+
+def _audit_check_run(name: str, conclusion: str, head_sha: str = "deadbeefcafe") -> dict[str, object]:
+    return {
+        "name": name,
+        "head_sha": head_sha,
+        "status": "completed",
+        "conclusion": conclusion,
+        "created_at": "2024-01-01T00:00:00Z",
+    }
+
+
+@requires_node
+@pytest.mark.parametrize(
+    ("changed_lockfile", "relevant_audit", "unrelated_audit"),
+    [
+        ("uv.lock", "pip-audit (uv.lock)", "npm-audit (package-lock.json)"),
+        ("package-lock.json", "npm-audit (package-lock.json)", "pip-audit (uv.lock)"),
+    ],
+)
+def test_audit_gate_only_requires_the_changed_lockfile(
+    workflow: Workflow,
+    changed_lockfile: str,
+    relevant_audit: str,
+    unrelated_audit: str,
+) -> None:
+    """An advisory in an ecosystem the PR did not touch cannot halt this bump."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        changed_files=[{"filename": changed_lockfile}],
+        response_overrides={
+            "checks.listForRef": {
+                "check_runs": [
+                    _audit_check_run(relevant_audit, "success"),
+                    _audit_check_run(unrelated_audit, "failure"),
+                ]
+            }
+        },
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert "gh pr review" in gh_ops, _report(run)
+    assert "gh pr merge" in gh_ops, _report(run)
+
+
+@requires_node
+def test_ci_gate_paginates_workflow_runs_beyond_first_page(workflow: Workflow) -> None:
+    """Re-runs cannot hide a required workflow past the 100-item API page."""
+    required = _required_gate_checks(["README.md"])
+    filler = [_audit_check_run(f"filler-{index}", "success") for index in range(100)]
+    matching = [_audit_check_run(name, "success") for name in required]
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={"actions.listWorkflowRunsForRepo": {"workflow_runs": filler + matching}},
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert "gh pr review" in gh_ops, _report(run)
+    assert "gh pr merge" in gh_ops, _report(run)
+
+
+@requires_node
+def test_ci_gate_paginates_audit_check_runs_beyond_first_page(workflow: Workflow) -> None:
+    """The scoped audit check must be found when prior check runs crowd page 1."""
+    filler = [_audit_check_run(f"filler-{index}", "success") for index in range(100)]
+    matching = _audit_check_run("pip-audit (uv.lock)", "success")
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        changed_files=[{"filename": "uv.lock"}],
+        response_overrides={"checks.listForRef": {"check_runs": filler + [matching]}},
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert "gh pr review" in gh_ops, _report(run)
+    assert "gh pr merge" in gh_ops, _report(run)
+
+
+@requires_node
+@pytest.mark.parametrize(
+    "closed_pr",
+    [
+        {"state": "closed", "merged": False},
+        {"state": "open", "merged": True},
+    ],
+)
+def test_gate_stops_polling_and_does_not_comment_when_pr_is_not_open(
+    workflow: Workflow,
+    closed_pr: dict[str, object],
+) -> None:
+    """A closed or merged PR cannot approve, arm, or receive a cancellation comment."""
+    base_pr = {
+        "node_id": "PR_kwDO_test",
+        "state": "open",
+        "merged": False,
+        "head": {"sha": "deadbeefcafe"},
+        "title": "chore(deps): bump pyyaml to 6.0.3",
+        "auto_merge": None,
+    }
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={
+            "pulls.get": {"__sequence__": [base_pr, dict(base_pr, **closed_pr)]},
+        },
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops == [], gh_ops
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.dismissPullRequestReview" not in api_ops
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops
+
+
+def test_gate_does_not_guard_an_untracked_python_version_file() -> None:
+    """The manual-path denylist must name a real build input, not a phantom path."""
+    source = (REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    assert "'.python-version'" not in source
 
 
 @requires_node
@@ -1882,7 +2045,7 @@ def test_stale_review_lookup_failure_fails_closed(workflow: Workflow) -> None:
 
 @requires_node
 def test_cleanup_disarms_arm_when_rest_pr_lookup_fails(invalidation_workflow: Workflow) -> None:
-    """A failed REST PR read cannot make a bot-owned arm fail open."""
+    """A transient REST read is recoverable when the event carries its PR node."""
     run = run_workflow(
         invalidation_workflow,
         "prune-stale-auto-merge",
@@ -1899,8 +2062,9 @@ def test_cleanup_disarms_arm_when_rest_pr_lookup_fails(invalidation_workflow: Wo
     assert "graphql.GetAutoMerge" in api_ops
     assert "graphql.disablePullRequestAutoMerge" in api_ops
     disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
-    assert disarm_step.exit_code == 1
+    assert disarm_step.exit_code == 0
     assert "PR lookup failed" in disarm_step.stdout
+    assert "Could not fully withdraw" not in disarm_step.stdout
 
 
 @requires_node
@@ -1940,7 +2104,7 @@ def test_approval_body_claims_exactly_the_required_workflows(workflow: Workflow)
     run = run_auto_merge_gate_and_cleanup(workflow, check_conclusion="success")
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
     body = _approval_body(run)
-    required = _required_workflows()
+    required = _required_gate_checks(["README.md"])
     claimed = _claimed_checks(body)
     assert claimed == required, f"approval body claims {claimed} but the gate required {required}:\n{body}"
     for unbacked in ("100% of tools tested", "coverage", "E2E Tests"):

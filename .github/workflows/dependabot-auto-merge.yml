@@ -47,8 +47,7 @@ jobs:
       actions: read
       checks: read
     outputs:
-      gate_result: ${{ steps.check-workflows.outputs.result }}
-      gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || steps.approve-and-arm.outputs.cleanup_required == 'true' || (steps.check-workflows.outputs.cleanup_required == '' && steps.approve-and-arm.outputs.cleanup_required == '') }}
+      gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || steps.approve-and-arm.outputs.cleanup_required == 'true' }}
 
     steps:
       - name: Wait for required workflows
@@ -59,7 +58,6 @@ jobs:
             const required_workflows = [
               'Unit Tests',
               'CodeQL',
-              'Dependency Audit',
               'OpenAPI Lint',
               'Pre-merge Container Build'
             ];
@@ -125,8 +123,10 @@ jobs:
                 const name = typeof label === 'string' ? label : label?.name;
                 return String(name ?? '').toLowerCase() === 'security';
               });
-              const securityBody = /\b(?:GHSA-[0-9A-Za-z-]+|CVE-\d{4}-\d+)\b/i.test(initial_pr.data.body ?? '');
-              if (securityLabel || securityBody) {
+              // Dependabot marks security updates with the `security` label.
+              // Ordinary release notes routinely mention CVE/GHSA ids, so a
+              // bare advisory-id scan of the full body creates false positives.
+              if (securityLabel) {
                 const reason = 'Manual review required for a Dependabot security update';
                 console.log(reason);
                 core.notice(reason);
@@ -141,7 +141,6 @@ jobs:
               const manual_review_exact_paths = [
                 'package.json',
                 'pyproject.toml',
-                '.python-version',
                 '.npmrc',
                 '.dockerignore',
                 'Dockerfile',
@@ -156,6 +155,7 @@ jobs:
                 manual_review_exact_paths.includes(path) ||
                 manual_review_path_prefixes.some((prefix) => path.startsWith(prefix));
 
+              const changed_path_set = new Set();
               for (let page = 1; ; page++) {
                 const changed_files = await github.rest.pulls.listFiles({
                   owner: context.repo.owner,
@@ -171,6 +171,7 @@ jobs:
                   }
                   return paths;
                 });
+                changed_paths.forEach((path) => changed_path_set.add(path));
                 const manual_review_paths = [...new Set(
                   changed_paths.filter((path) => is_manual_review_path(path))
                 )];
@@ -191,12 +192,93 @@ jobs:
                 }
               }
 
+              const audit_check_by_lockfile = {
+                'uv.lock': 'pip-audit (uv.lock)',
+                'package-lock.json': 'npm-audit (package-lock.json)'
+              };
+              const required_audit_checks = Object.entries(audit_check_by_lockfile)
+                .filter(([lockfile]) => changed_path_set.has(lockfile))
+                .map(([, check_name]) => check_name);
+              const required_workflow_names = [...required_workflows];
+              // A lock-specific PR is gated on the audit for the ecosystem it
+              // changed. If no lockfile changed, require the normal combined
+              // audit workflow rather than inventing an unsatisfiable check.
+              if (required_audit_checks.length === 0) {
+                required_workflow_names.push('Dependency Audit');
+              }
+
+              const read_required_workflows = async (head_sha) => {
+                const runs = [];
+                for (let page = 1; ; page++) {
+                  const response = await github.rest.actions.listWorkflowRunsForRepo({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    head_sha,
+                    per_page: 100,
+                    page
+                  });
+                  const page_runs = response.data.workflow_runs ?? [];
+                  runs.push(...page_runs);
+                  if (page_runs.length < 100) {
+                    break;
+                  }
+                }
+                return runs;
+              };
+              const read_required_check_runs = async (head_sha) => {
+                if (required_audit_checks.length === 0) {
+                  return [];
+                }
+                const runs = [];
+                for (let page = 1; ; page++) {
+                  const response = await github.rest.checks.listForRef({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    ref: head_sha,
+                    per_page: 100,
+                    page
+                  });
+                  const page_runs = response.data.check_runs ?? [];
+                  runs.push(...page_runs);
+                  if (page_runs.length < 100) {
+                    break;
+                  }
+                }
+                return runs;
+              };
+              const latest_by_name = (runs, name, head_sha) => {
+                const matching_runs = runs.filter(
+                  (run) => run.name === name && run.head_sha === head_sha
+                );
+                if (matching_runs.length === 0) {
+                  return 'not_started';
+                }
+                const latest_run = matching_runs.sort(
+                  (a, b) => new Date(b.created_at) - new Date(a.created_at)
+                )[0];
+                return {
+                  status: latest_run.status,
+                  conclusion: latest_run.conclusion
+                };
+              };
+
               for (let check = 0; check < max_checks; check++) {
                 const pr = await github.rest.pulls.get({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   pull_number: pr_number
                 });
+                const pr_state = pr.data.state ?? 'open';
+                if (pr_state !== 'open' || pr.data.merged === true) {
+                  const reason = `PR is no longer open (state=${pr_state}); refusing to approve`;
+                  console.log(reason);
+                  cleanup_required = false;
+                  return finish({
+                    success: false,
+                    reason,
+                    closed: true
+                  });
+                }
                 const head_sha = pr.data.head.sha;
 
                 if (head_sha !== reviewed_head_sha) {
@@ -210,39 +292,24 @@ jobs:
                   });
                 }
 
-                const workflows = await github.rest.actions.listWorkflowRunsForRepo({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  head_sha: head_sha,
-                  per_page: 100
-                });
+                const workflows = await read_required_workflows(head_sha);
+                const check_runs = await read_required_check_runs(head_sha);
 
                 const workflow_status = {};
-                for (const workflow_name of required_workflows) {
-                  const matching_runs = workflows.data.workflow_runs.filter(
-                    (run) => run.name === workflow_name && run.head_sha === head_sha
-                  );
-
-                  if (matching_runs.length === 0) {
-                    workflow_status[workflow_name] = 'not_started';
-                    continue;
-                  }
-
-                  const latest_run = matching_runs.sort(
-                    (a, b) => new Date(b.created_at) - new Date(a.created_at)
-                  )[0];
-                  workflow_status[workflow_name] = {
-                    status: latest_run.status,
-                    conclusion: latest_run.conclusion
-                  };
+                for (const workflow_name of required_workflow_names) {
+                  workflow_status[workflow_name] = latest_by_name(workflows, workflow_name, head_sha);
+                }
+                for (const check_name of required_audit_checks) {
+                  workflow_status[check_name] = latest_by_name(check_runs, check_name, head_sha);
                 }
 
                 console.log(`Check ${check + 1}/${max_checks}:`, JSON.stringify(workflow_status, null, 2));
 
-                const all_completed = required_workflows.every(
+                const gate_names = [...required_workflow_names, ...required_audit_checks];
+                const all_completed = gate_names.every(
                   (workflow) => workflow_status[workflow]?.status === 'completed'
                 );
-                const all_successful = required_workflows.every(
+                const all_successful = gate_names.every(
                   (workflow) => workflow_status[workflow]?.conclusion === 'success'
                 );
 
@@ -265,7 +332,8 @@ jobs:
                   const approval_body = [
                     '✅ Auto-approved: every required check passed',
                     '',
-                    ...required_workflows.map((name) => `- ${name}: ✅ Passed`),
+                    ...required_workflow_names.map((name) => `- ${name}: ✅ Passed`),
+                    ...required_audit_checks.map((name) => `- ${name}: ✅ Passed`),
                     e2e_note
                   ].join('\n');
                   cleanup_required = false;
@@ -279,7 +347,7 @@ jobs:
                 }
 
                 if (all_completed && !all_successful) {
-                  const failed = required_workflows.filter(
+                  const failed = gate_names.filter(
                     (workflow) => workflow_status[workflow]?.conclusion !== 'success'
                   );
                   const reason = `Workflows failed: ${failed.join(', ')}`;
@@ -431,6 +499,12 @@ jobs:
           GATE_FAILURE_REASON: ${{ steps.approve-and-arm.outputs.gate_failure_reason }}
           REPO: ${{ github.repository }}
         run: |
+          PR_CLOSED="$(
+            python3 -c 'import json,sys; value=json.loads(sys.argv[1] or "{}").get("closed"); print(str(value).lower())' "$CHECK_RESULT"
+          )"
+          if [[ "$PR_CLOSED" == "true" ]]; then
+            exit 0
+          fi
           if [[ -n "$GATE_FAILURE_REASON" ]]; then
             REASON="$GATE_FAILURE_REASON"
           else

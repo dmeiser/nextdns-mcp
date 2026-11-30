@@ -38,10 +38,14 @@ jobs:
               /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not in a pending state/i.test(message);
 
             let pr = null;
+            let prLookupError = '';
             try {
               pr = (await github.rest.pulls.get({ owner, repo, pull_number: pr_number })).data;
             } catch (error) {
-              errors.push(`PR lookup failed: ${errorText(error)}`);
+              // A transient REST failure is not itself a cleanup failure: the
+              // event node_id can still authorize the GraphQL lookup below.
+              prLookupError = errorText(error);
+              core.warning(`PR lookup failed: ${prLookupError}`);
             }
 
             let gateApprovals = [];
@@ -127,7 +131,7 @@ jobs:
                 : null;
             } else {
               if (!prNode) {
-                errors.push('auto-merge lookup failed: neither pulls.get nor an event node_id is available');
+                errors.push(`auto-merge lookup failed: ${prLookupError || 'PR lookup failed'} and no event node_id is available`);
               } else {
                 try {
                   const nodeResult = await github.graphql(
@@ -153,10 +157,10 @@ jobs:
             if (autoMerge !== undefined) {
               if (!autoMerge) {
                 core.info(`No auto-merge was enabled for PR #${pr_number}`);
-              } else if (autoMerge.enabledBy != null && autoMerge.enabledBy.login !== GATE_IDENTITY) {
+              } else if (autoMerge.enabledBy?.login !== GATE_IDENTITY) {
                 core.info(
-                  `Leaving auto-merge enabled for PR #${pr_number}; it was enabled by ` +
-                  `${autoMerge.enabledBy?.login || 'an unknown identity'}, not this gate`,
+                  `Leaving auto-merge enabled for PR #${pr_number}; it was not proven to be enabled by ` +
+                  `${autoMerge.enabledBy?.login || 'an unknown identity'}`,
                 );
               } else {
                 try {
