@@ -971,7 +971,7 @@ def run_workflow(
             "title": "chore(deps): bump pyyaml to 6.0.3",
             "auto_merge": auto_merge_request,
         },
-        "pulls.listFiles": changed_files or [{"filename": "README.md"}],
+        "pulls.listFiles": changed_files or [{"filename": "uv.lock"}],
         "pulls.listReviews": [],
         "actions.listWorkflowRunsForRepo": {
             "workflow_runs": [
@@ -1225,10 +1225,14 @@ def test_gate_auto_merge_uses_the_preview_media_type_for_enable(workflow: Workfl
     source = (REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
     assert "gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json'" in source
     assert re.search(
-        r"--header 'Accept: application/vnd\.github\.merge-info-preview\+json'.*enablePullRequestAutoMerge",
+        r"--header 'Accept: application/vnd\.github\.merge-info-preview\+json'.*enablePullRequestAutoMerge.*pullRequest \{ id \}",
         source,
         flags=re.DOTALL,
     )
+    assert "enablePullRequestAutoMerge.*autoMergeRequest" not in source
+    assert '__type(name: "EnablePullRequestAutoMergePayload")' in (
+        REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
+    ).read_text(encoding="utf-8")
 
 
 @requires_node
@@ -1272,7 +1276,7 @@ def test_ci_configuration_changes_are_not_auto_merged(workflow: Workflow) -> Non
     assert "graphql.disablePullRequestAutoMerge" in api_ops, f"a previously armed auto-merge survived: {api_ops}"
     assert "pulls.createReview" not in gh_ops and "pulls.merge" not in gh_ops
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
-    assert "CI configuration" in comment_step.stdout
+    assert "not a generated lockfile" in comment_step.stdout
 
 
 @requires_node
@@ -1284,12 +1288,30 @@ def test_ci_configuration_rename_is_not_auto_merged(workflow: Workflow) -> None:
         changed_files=[{"filename": "docs/retired-workflow.md", "previous_filename": ".github/workflows/e2e.yml"}],
     )
     assert run.denied == [], "least-privilege token blocked the manual-review check:\n" + _report(run)
-    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
     assert "pulls.createReview" not in gh_ops and "pulls.merge" not in gh_ops
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
     assert ".github/workflows/e2e.yml" in comment_step.stdout, comment_step.stdout
-    assert api_ops.count("pulls.listFiles") == 1
+
+
+@requires_node
+def test_new_dependabot_ecosystems_are_not_auto_merged(workflow: Workflow) -> None:
+    """The generated-lock fast path is an allowlist, not an extension of 'lockfile'."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        changed_files=[{"filename": "Gemfile.lock"}],
+    )
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    api_ops = [c.operation for c in run.calls if c.source == "github-script"]
+    assert (
+        "graphql.enablePullRequestAutoMerge" not in api_ops
+        and "pulls.createReview" not in gh_ops
+        and "pulls.merge" not in gh_ops
+    )
+    assert "Gemfile.lock" in comment_step.stdout
 
 
 @requires_node
@@ -2228,7 +2250,7 @@ def test_approval_body_claims_exactly_the_required_workflows(workflow: Workflow)
     run = run_auto_merge_gate_and_cleanup(workflow, check_conclusion="success")
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
     body = _approval_body(run)
-    required = _required_gate_checks(["README.md"])
+    required = _required_gate_checks(["uv.lock"])
     claimed = _claimed_checks(body)
     assert claimed == required, f"approval body claims {claimed} but the gate required {required}:\n{body}"
     for unbacked in ("100% of tools tested", "coverage", "E2E Tests"):

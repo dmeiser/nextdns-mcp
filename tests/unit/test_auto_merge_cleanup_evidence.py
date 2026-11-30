@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import yaml
+
 _ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -47,6 +49,33 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
     )
     assert workflow.count("./.github/workflows/disarm-stale-auto-merge.yml") == 2
     assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 2
+    assert workflow.count("${{ needs['validate-fixture'].outputs.validated_head_sha }}") == 2
+    assert workflow.count("${{ needs['validate-fixture'].outputs.validated_pr_author }}") == 2
+
+
+def test_cleanup_fixture_validate_binds_operator_identity_and_head() -> None:
+    workflow = yaml.safe_load(_read_workflow("auto-merge-cleanup-evidence.yml"))
+    validate = workflow["jobs"]["validate-fixture"]
+    assert validate["permissions"] == {"contents": "read", "pull-requests": "read", "actions": "read"}
+    script = next(
+        step for step in validate["steps"] if step.get("name") == "Require a labeled, red, throwaway pull request"
+    )["with"]["script"]
+    assert "pullRequest.user?.login !== context.actor" in script
+    assert "pullRequest.head.sha !== headSha" in script
+    assert validate["outputs"]["validated_head_sha"] == "${{ steps.validate.outputs.validated_head_sha }}"
+    assert validate["outputs"]["validated_pr_author"] == "${{ steps.validate.outputs.validated_pr_author }}"
+
+
+def test_cleanup_fixture_preparer_uses_validated_identity_and_exact_sha() -> None:
+    action = yaml.safe_load(
+        (_ROOT / ".github/actions/prepare-auto-merge-cleanup-fixture/action.yml").read_text(encoding="utf-8")
+    )
+    script = action["runs"]["steps"][0]["with"]["script"]
+    assert "expectedHeadSha" in script
+    assert "pullRequest.head.sha !== expectedHeadSha" in script
+    assert "pullRequest.user?.login !== expectedPrAuthor" in script
+    assert "commitOID: expectedHeadSha" in script
+    assert "expectedHeadOid: expectedHeadSha" in script
 
 
 def test_cleanup_reusable_resolves_only_a_pr_head_ref_without_an_explicit_number() -> None:

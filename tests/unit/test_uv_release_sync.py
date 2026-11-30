@@ -108,6 +108,25 @@ def test_check_reports_every_invalid_build_input(tmp_path: Path) -> None:
     assert "Dockerfile.alpine:" in result.stderr
 
 
+def test_sync_reports_an_unwritable_build_input(tmp_path: Path) -> None:
+    """Regenerating build inputs must report filesystem failures like checks do."""
+    digest = "sha256:" + "4" * 64
+    _write_repo(tmp_path, digest)
+    (tmp_path / "Dockerfile").write_text(f"ARG UV_IMAGE=ghcr.io/astral-sh/uv:old@sha256:{'0' * 64}\n")
+    (tmp_path / "Dockerfile").chmod(0o444)
+
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Dockerfile: cannot write build input" in result.stderr
+    assert "Dockerfile.alpine: updated" in result.stdout
+    assert "Traceback" not in result.stderr
+
+
 @pytest.mark.parametrize(
     ("manifest", "expected"),
     [
@@ -116,7 +135,8 @@ def test_check_reports_every_invalid_build_input(tmp_path: Path) -> None:
         (json.dumps({"version": None, "digest": "sha256:" + "0" * 64}), "version and digest are required"),
         (json.dumps({"version": ["0.13.9"], "digest": "sha256:" + "0" * 64}), "must be strings"),
         (json.dumps({"version": "0.13.9", "digest": ["sha256:" + "0" * 64]}), "must be strings"),
-        (json.dumps({"version": "bad version", "digest": "sha256:" + "1" * 64}), "invalid uv version"),
+        (json.dumps({"version": "latest", "digest": "sha256:" + "1" * 64}), "invalid uv version"),
+        (json.dumps({"version": "-h", "digest": "sha256:" + "1" * 64}), "invalid uv version"),
     ],
 )
 def test_malformed_manifest_fails_actionably(tmp_path: Path, manifest: str, expected: str) -> None:

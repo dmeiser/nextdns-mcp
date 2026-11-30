@@ -121,7 +121,7 @@ jobs:
               // remain eligible for the gate once a seven-day cooldown has
               // elapsed; any accompanying manifest or build-input change moves
               // the PR to the manual path.
-              const manual_review_path_prefixes = ['.github/workflows/', '.github/actions/'];
+              const generated_auto_merge_allowlist = new Set(['uv.lock', 'package-lock.json']);
               const securityLabel = (initial_pr.data.labels ?? []).some((label) => {
                 const name = typeof label === 'string' ? label : label?.name;
                 return String(name ?? '').toLowerCase() === 'security';
@@ -141,23 +141,6 @@ jobs:
                 });
               }
 
-              const manual_review_exact_paths = [
-                'package.json',
-                'pyproject.toml',
-                '.npmrc',
-                '.dockerignore',
-                'Dockerfile',
-                'Dockerfile.alpine',
-                '.dvmrc',
-                '.deno-release.json',
-                'scripts/deno_release_metadata.py',
-                '.uv-release.json',
-                'scripts/uv_release_sync.py'
-              ];
-              const is_manual_review_path = (path) =>
-                manual_review_exact_paths.includes(path) ||
-                manual_review_path_prefixes.some((prefix) => path.startsWith(prefix));
-
               const changed_path_set = new Set();
               for (let page = 1; ; page++) {
                 const changed_files = await github.rest.pulls.listFiles({
@@ -175,24 +158,28 @@ jobs:
                   return paths;
                 });
                 changed_paths.forEach((path) => changed_path_set.add(path));
-                const manual_review_paths = [...new Set(
-                  changed_paths.filter((path) => is_manual_review_path(path))
-                )];
-                if (manual_review_paths.length > 0) {
-                  const paths = manual_review_paths.join(', ');
-                  const reason = `Manual review required for executable CI configuration: ${paths}`;
-                  console.log(reason);
-                  core.notice(reason);
-                  cleanup_required = true;
-                  return finish({
-                    success: false,
-                    reason,
-                    manual_review: true
-                  });
-                }
                 if (changed_files.data.length < 100) {
                   break;
                 }
+              }
+
+              // Allowlisting, not denylisting: future Dependabot ecosystems,
+              // renamed manifests, or unexpected files must be reviewed rather
+              // than silently inheriting the generated-lock fast path.
+              const non_allowlisted_paths = [...changed_path_set].filter(
+                (path) => !generated_auto_merge_allowlist.has(path)
+              );
+              if (non_allowlisted_paths.length > 0) {
+                const paths = non_allowlisted_paths.join(', ');
+                const reason = `Manual review required: ${paths} is not a generated lockfile on the auto-merge allowlist`;
+                console.log(reason);
+                core.notice(reason);
+                cleanup_required = true;
+                return finish({
+                  success: false,
+                  reason,
+                  manual_review: true
+                });
               }
 
               const audit_check_by_lockfile = {
@@ -481,7 +468,7 @@ jobs:
 
           # Enable auto-merge. expectedHeadOid is evaluated by GitHub against the
           # exact reviewed head, so this call cannot arm after an unnoticed push.
-          if ! gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' -f query='mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { autoMergeRequest { enabledBy { login } } } }' -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
+          if ! gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' -f query='mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { pullRequest { id } } }' -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
             mark_cleanup "Could not enable auto-merge for the reviewed PR head"
             exit 1
           fi

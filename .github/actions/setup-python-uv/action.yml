@@ -28,7 +28,7 @@ runs:
         UV_VERSION_INPUT: ${{ inputs.uv-version }}
       run: |
         if [ -n "$UV_VERSION_INPUT" ]; then
-          if [[ ! "$UV_VERSION_INPUT" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+          if [[ ! "$UV_VERSION_INPUT" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
             echo "Invalid uv version supplied to setup-python-uv" >&2
             exit 1
           fi
@@ -39,23 +39,20 @@ runs:
           # checkout precisely so the trusted uv pin comes from main rather than
           # the PR head.
           MANIFEST="$GITHUB_ACTION_PATH/../../../.uv-release.json"
-          UV_VERSION_VALUE="$(
-            python3 -c '
-              import json, re, sys
-              try:
-                  raw = json.load(open(sys.argv[1]))["version"]
-                  value = raw if isinstance(raw, str) else ""
-              except Exception as error:
-                  print(f"cannot read uv release metadata {sys.argv[1]}: {error}", file=sys.stderr)
-                  value = ""
-              print(value if re.fullmatch(r"[0-9A-Za-z.+-]+", value) else "")
-            ' "$MANIFEST"
-          )"
+          UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/resolve_uv_version.py" "$MANIFEST")"
           if [ -z "$UV_VERSION_VALUE" ]; then
             echo "Could not resolve a valid uv version from $MANIFEST" >&2
             exit 1
           fi
           echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"
+        fi
+
+    - name: Refuse an unpinned uv install
+      shell: bash
+      run: |
+        if [[ ! "${UV_VERSION:-}" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+          echo "UV_VERSION was not resolved; refusing to install an unpinned uv" >&2
+          exit 1
         fi
 
     - name: Install uv

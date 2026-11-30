@@ -18,7 +18,7 @@ UV_IMAGE = re.compile(
 
 def validate_release(version: str, digest: str) -> None:
     """Reject malformed values before they can become a Docker build argument."""
-    if not re.fullmatch(r"[0-9A-Za-z.+-]+", version):
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.+-]*", version):
         raise ValueError(f"invalid uv version: {version!r}")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError(f"invalid uv digest: {digest!r}")
@@ -59,6 +59,32 @@ def expected_reference(version: str, digest: str) -> str:
     return f"ghcr.io/astral-sh/uv:{version}@{digest}"
 
 
+def _read_dockerfile_matches(path: Path, source: str) -> re.Match[str] | None:
+    matches = list(UV_IMAGE.finditer(source))
+    if len(matches) != 1:
+        print(f"{path.name}: expected exactly one generated UV_IMAGE argument", file=sys.stderr)
+        return None
+    return matches[0]
+
+
+def _compare_dockerfile(path: Path, source: str, match: re.Match[str], expected: str, check: bool) -> bool:
+    current = f"ghcr.io/astral-sh/uv:{match.group('version')}@{match.group('digest')}"
+    if current == expected:
+        return True
+    if check:
+        print(f"{path.name}: {current} != {expected}", file=sys.stderr)
+        return False
+
+    new_source = UV_IMAGE.sub(f"ARG UV_IMAGE={expected}", source, count=1)
+    try:
+        path.write_text(new_source, encoding="utf-8")
+    except OSError as error:
+        print(f"{path.name}: cannot write build input: {error}", file=sys.stderr)
+        return False
+    print(f"{path.name}: updated to {expected}")
+    return True
+
+
 def sync_one(path: Path, expected: str, check: bool) -> bool:
     """Synchronize one Dockerfile. False means the generated argument was invalid."""
     try:
@@ -66,21 +92,8 @@ def sync_one(path: Path, expected: str, check: bool) -> bool:
     except OSError as error:
         print(f"{path.name}: cannot read build input: {error}", file=sys.stderr)
         return False
-    matches = list(UV_IMAGE.finditer(source))
-    if len(matches) != 1:
-        print(f"{path.name}: expected exactly one generated UV_IMAGE argument", file=sys.stderr)
-        return False
-
-    current = f"ghcr.io/astral-sh/uv:{matches[0].group('version')}@{matches[0].group('digest')}"
-    if current == expected:
-        return True
-    if check:
-        print(f"{path.name}: {current} != {expected}", file=sys.stderr)
-        return False
-
-    path.write_text(UV_IMAGE.sub(f"ARG UV_IMAGE={expected}", source, count=1), encoding="utf-8")
-    print(f"{path.name}: updated to {expected}")
-    return True
+    match = _read_dockerfile_matches(path, source)
+    return False if match is None else _compare_dockerfile(path, source, match, expected, check)
 
 
 def sync(check: bool, repo_root: Path | None = None) -> int:

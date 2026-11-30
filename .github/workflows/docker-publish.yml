@@ -122,6 +122,7 @@ jobs:
           # For workflow_run events, checkout the commit that triggered the workflow
           # For schedule events, checkout main (stable release code)
           ref: ${{ github.event.workflow_run.head_sha || (github.event_name == 'schedule' && 'main') || github.sha }}
+          persist-credentials: false
 
       # A workflow_run runs the default branch's workflow against the triggering
       # commit, which can predate scripts/version_sync.py; a workflow_dispatch of

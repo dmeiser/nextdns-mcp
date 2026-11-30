@@ -1,4 +1,6 @@
 name: Unit Tests
+# ``auto-merge-cleanup-evidence.yml`` polls the completed run for this exact
+# display name when proving cleanup against a red fixture. Rename only with it.
 
 on:
   workflow_call:
@@ -138,6 +140,16 @@ jobs:
 
       - name: Check generated uv build inputs
         run: uv run python scripts/uv_release_sync.py --check
+
+      - name: Verify the auto-merge GraphQL payload contract
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The auto-merge gate and cleanup fixture both call this mutation.
+          # GitHub's preview response payload has changed; a field that is not
+          # present on the payload is rejected before the write is applied.
+          gh api graphql -f query='{ __type(name: "EnablePullRequestAutoMergePayload") { fields { name } } }' \
+            | uv run python -c 'import json,sys; fields={field["name"] for field in json.load(sys.stdin)["data"]["__type"]["fields"]}; print("auto-merge GraphQL payload contract:", sorted(fields)); sys.exit(not {"pullRequest", "actor", "clientMutationId"}.issubset(fields))'
 
       - name: Run unit tests with coverage
         id: tests

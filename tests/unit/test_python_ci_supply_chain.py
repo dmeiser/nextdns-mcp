@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -48,7 +49,13 @@ def test_ci_uv_matches_the_digest_pinned_in_both_images() -> None:
         "a side baseline checkout resolves its action-relative manifest, not the PR workspace"
     )
     assert 'echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"' in resolve_step["run"]
+    assert "resolve_uv_version.py" in resolve_step["run"], (
+        "the action resolver must be a real Python file, not inline shell-quoted Python"
+    )
     assert "$UV_VERSION_INPUT" in resolve_step["run"]
+
+    guard_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Refuse an unpinned uv install")
+    assert "refusing to install an unpinned uv" in str(guard_step["run"])
 
     setup_step = next(
         step for step in action["runs"]["steps"] if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
@@ -74,11 +81,19 @@ def _resolve_action_body() -> str:
     return body
 
 
+def _prepare_action_dir(action_path: Path) -> None:
+    action_path.mkdir(parents=True)
+    shutil.copy(
+        REPO_ROOT / ".github" / "actions" / "setup-python-uv" / "resolve_uv_version.py",
+        action_path / "resolve_uv_version.py",
+    )
+
+
 def test_action_resolves_uv_from_a_side_baseline_checkout(tmp_path: Path) -> None:
     """A stale PR checkout cannot remove the baseline manifest used by version-bumper."""
     baseline = tmp_path / "main-ref"
     action_path = baseline / ".github" / "actions" / "setup-python-uv"
-    action_path.mkdir(parents=True)
+    _prepare_action_dir(action_path)
     (baseline / ".uv-release.json").write_text(json.dumps({"version": "0.13.9", "digest": "sha256:" + "1" * 64}))
     (tmp_path / ".uv-release.json").write_text(json.dumps({"version": "malicious", "digest": "sha256:" + "2" * 64}))
     env_file = tmp_path / "github-env"
@@ -103,7 +118,7 @@ def test_action_resolves_uv_from_a_side_baseline_checkout(tmp_path: Path) -> Non
 
 def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) -> None:
     action_path = tmp_path / "action"
-    action_path.mkdir()
+    _prepare_action_dir(action_path)
     (tmp_path / ".uv-release.json").write_text('{"version": "bad version"}')
 
     proc = subprocess.run(
@@ -131,7 +146,7 @@ def test_action_rejects_non_string_uv_manifest_without_forwarding_a_stringified_
     tmp_path: Path, manifest: str
 ) -> None:
     action_path = tmp_path / "action"
-    action_path.mkdir()
+    _prepare_action_dir(action_path)
     (tmp_path / ".uv-release.json").write_text(manifest)
     env_file = tmp_path / "github-env"
 

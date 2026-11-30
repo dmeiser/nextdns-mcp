@@ -40,6 +40,8 @@ jobs:
       actions: read
     outputs:
       pull_request_number: ${{ steps.validate.outputs.pull_request_number }}
+      validated_head_sha: ${{ steps.validate.outputs.validated_head_sha }}
+      validated_pr_author: ${{ steps.validate.outputs.validated_pr_author }}
     steps:
       - name: Require a labeled, red, throwaway pull request
         id: validate
@@ -70,9 +72,11 @@ jobs:
                 if (
                   pullRequest.head.sha !== headSha ||
                   !labels.has('auto-merge-cleanup-fixture') ||
-                  !labels.has('no-release')
+                  !labels.has('no-release') ||
+                  pullRequest.user?.login !== context.actor ||
+                  !pullRequest.node_id
                 ) {
-                  core.setFailed('The pull request is not the current, labeled cleanup fixture');
+                  core.setFailed('The pull request is not the current, operator-authored, labeled cleanup fixture');
                 } else {
                   const deadline = Date.now() + 25 * 60 * 1000;
                   let gateFailed = false;
@@ -96,6 +100,8 @@ jobs:
                     core.setFailed('Refusing to arm a fixture whose unit-test gate did not fail');
                   } else {
                     core.setOutput('pull_request_number', String(pullRequest.number));
+                  core.setOutput('validated_head_sha', pullRequest.head.sha);
+                  core.setOutput('validated_pr_author', pullRequest.user.login);
                   }
                 }
               }
@@ -118,6 +124,8 @@ jobs:
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          expected_head_sha: ${{ needs['validate-fixture'].outputs.validated_head_sha }}
+          expected_pr_author: ${{ needs['validate-fixture'].outputs.validated_pr_author }}
           head_ref: ${{ github.event.inputs.fixture_branch }}
 
   dependabot-gate-cleanup:
@@ -147,6 +155,8 @@ jobs:
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          expected_head_sha: ${{ needs['validate-fixture'].outputs.validated_head_sha }}
+          expected_pr_author: ${{ needs['validate-fixture'].outputs.validated_pr_author }}
           head_ref: ${{ github.event.inputs.fixture_branch }}
 
   dependabot-invalidation-cleanup:

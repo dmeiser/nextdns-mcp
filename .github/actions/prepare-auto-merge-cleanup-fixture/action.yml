@@ -5,6 +5,12 @@ inputs:
   pull_request_number:
     description: Throwaway fixture pull request number; falls back to the caller head branch
     required: false
+  expected_head_sha:
+    description: Exact commit validated by the fixture evidence workflow
+    required: true
+  expected_pr_author:
+    description: Operator account that authored the fixture pull request
+    required: true
   head_ref:
     description: Head branch carrying the fixture pull request
     required: false
@@ -17,12 +23,21 @@ runs:
       env:
         FIXTURE_PR_NUMBER: ${{ inputs.pull_request_number }}
         FIXTURE_HEAD_REF: ${{ inputs.head_ref || github.ref_name }}
+        FIXTURE_EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        FIXTURE_EXPECTED_PR_AUTHOR: ${{ inputs.expected_pr_author }}
       with:
         script: |
           const { owner, repo } = context.repo;
           let prNumber = Number(process.env.FIXTURE_PR_NUMBER);
           const headRef = process.env.FIXTURE_HEAD_REF || '';
+          const expectedHeadSha = process.env.FIXTURE_EXPECTED_HEAD_SHA || '';
+          const expectedPrAuthor = process.env.FIXTURE_EXPECTED_PR_AUTHOR || '';
           const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
+          if (!/^[0-9a-f]{40}$/.test(expectedHeadSha) || !expectedPrAuthor) {
+            core.setFailed('The fixture preparer requires an exact validated head SHA and author');
+            return;
+          }
+          if (Number.isSafeInteger(prNumber) || headRef) {
           if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
             if (!headRef) {
               core.setFailed(`Invalid fixture pull request number: ${process.env.FIXTURE_PR_NUMBER}`);
@@ -45,10 +60,12 @@ runs:
             const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
             if (
               !pullRequest.head.ref.startsWith('auto-merge-cleanup-fixture/') ||
+              pullRequest.head.sha !== expectedHeadSha ||
+              pullRequest.user?.login !== expectedPrAuthor ||
               !Array.isArray(pullRequest.labels) ||
               !pullRequest.labels.some((label) => label.name === 'auto-merge-cleanup-fixture')
             ) {
-              core.setFailed('Cleanup fixture target is not labeled and branch-scoped to the fixture');
+              core.setFailed('Cleanup fixture target does not match the validated branch, author, head, and label');
             } else {
               await github.graphql(
                 `mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) {
@@ -63,7 +80,7 @@ runs:
                  }`,
                 {
                   pullRequestId: pullRequest.node_id,
-                  commitOID: pullRequest.head.sha,
+                  commitOID: expectedHeadSha,
                   event: 'APPROVE',
                   body: `${GATE_APPROVAL_MARKER}\n\nFixture: auto-merge cleanup evidence. This approval must be withdrawn.`,
                 },
@@ -80,7 +97,7 @@ runs:
                  }`,
                 {
                   pullRequestId: pullRequest.node_id,
-                  expectedHeadOid: pullRequest.head.sha,
+                  expectedHeadOid: expectedHeadSha,
                 },
                 { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
               );
