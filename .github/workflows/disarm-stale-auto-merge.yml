@@ -35,7 +35,7 @@ jobs:
             // and leave exactly the stale approval/arm this workflow exists to
             // remove.
             const alreadyCleared = (message) =>
-              /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not in a pending state|cannot be dismissed/i.test(message);
+              /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not in a pending state/i.test(message);
 
             let pr = null;
             try {
@@ -140,7 +140,11 @@ jobs:
                      }`,
                     { pullRequestId: prNode },
                   );
-                  autoMerge = nodeResult?.node?.autoMergeRequest ?? null;
+                  if (!nodeResult?.node) {
+                    errors.push('auto-merge lookup failed: PullRequest node did not resolve');
+                  } else {
+                    autoMerge = nodeResult.node.autoMergeRequest ?? null;
+                  }
                 } catch (error) {
                   errors.push(`auto-merge lookup failed: ${errorText(error)}`);
                 }

@@ -417,12 +417,18 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     build_step = next(step for step in job["steps"] if step.get("run"))
     build_script = str(build_step.get("run", ""))
     build_env = build_step.get("env", {})
+    checkout_step = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout_step["with"]["persist-credentials"] is False, (
+        "a PR-supplied Docker build must not leave the workflow token in the checkout"
+    )
     assert build_env["ARCH"] == "${{ matrix.arch }}"
     assert build_env["VARIANT"] == "${{ matrix.variant }}"
     assert "amd64) PLATFORM=linux/amd64" in build_script
     assert "arm64) PLATFORM=linux/arm64" in build_script
     assert '--platform "$PLATFORM"' in build_script
-    assert 'docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version' in build_script
+    assert 'timeout 120 docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version' in build_script
+    assert "docker image inspect --format '{{.Os}}/{{.Architecture}}' \"$IMAGE_TAG\"" in build_script
+    assert 'if [ "$IMAGE_PLATFORM" != "$PLATFORM" ]; then' in build_script
     assert (
         'EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"'
         in build_script

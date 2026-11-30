@@ -28,9 +28,31 @@ runs:
         UV_VERSION_INPUT: ${{ inputs.uv-version }}
       run: |
         if [ -n "$UV_VERSION_INPUT" ]; then
+          if [[ ! "$UV_VERSION_INPUT" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid uv version supplied to setup-python-uv" >&2
+            exit 1
+          fi
           echo "UV_VERSION=$UV_VERSION_INPUT" >> "$GITHUB_ENV"
         else
-          UV_VERSION_VALUE="$(python3 -c "import json; print(json.load(open('.uv-release.json'))['version'])")"
+          # The manifest lives beside the action, not necessarily in the job's
+          # workspace. version-bumper.yml loads this action from a side baseline
+          # checkout precisely so the trusted uv pin comes from main rather than
+          # the PR head.
+          MANIFEST="$GITHUB_ACTION_PATH/../../../.uv-release.json"
+          UV_VERSION_VALUE="$(
+            python3 -c '
+              import json, re, sys
+              try:
+                  value = str(json.load(open(sys.argv[1]))["version"])
+              except Exception:
+                  value = ""
+              print(value if re.fullmatch(r"[0-9A-Za-z.+-]+", value) else "")
+            ' "$MANIFEST"
+          )"
+          if [ -z "$UV_VERSION_VALUE" ]; then
+            echo "Could not resolve a valid uv version from $MANIFEST" >&2
+            exit 1
+          fi
           echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"
         fi
 

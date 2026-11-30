@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "uv_release_sync.py"
 
@@ -66,3 +68,44 @@ def test_check_reports_a_missing_argument(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     assert "expected exactly one" in result.stderr
+
+
+def test_check_reports_every_invalid_build_input(tmp_path: Path) -> None:
+    """A short-circuited check would hide a second unsafe Dockerfile."""
+    _write_repo(tmp_path, "sha256:" + "2" * 64)
+    (tmp_path / "Dockerfile").write_text("", encoding="utf-8")
+    (tmp_path / "Dockerfile.alpine").write_text(
+        f"ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.9@{'x' * 71}\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--check", "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Dockerfile: expected exactly one" in result.stderr
+    assert "Dockerfile.alpine:" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("manifest", "expected"),
+    [
+        ("{not-json", "cannot read uv release metadata"),
+        (json.dumps({"version": "0.13.9"}), "version and digest are required"),
+        (json.dumps({"version": "bad version", "digest": "sha256:" + "1" * 64}), "invalid uv version"),
+    ],
+)
+def test_malformed_manifest_fails_actionably(tmp_path: Path, manifest: str, expected: str) -> None:
+    (tmp_path / ".uv-release.json").write_text(manifest, encoding="utf-8")
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--check", "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert expected in result.stderr
+    assert "Traceback" not in result.stderr

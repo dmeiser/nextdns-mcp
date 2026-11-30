@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -41,6 +43,11 @@ def test_ci_uv_matches_the_digest_pinned_in_both_images() -> None:
 
     resolve_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Resolve uv version")
     assert ".uv-release.json" in resolve_step["run"], "the action does not consume the shared uv release manifest"
+    assert 'MANIFEST="$GITHUB_ACTION_PATH/../../../.uv-release.json"' in resolve_step["run"], (
+        "a side baseline checkout resolves its action-relative manifest, not the PR workspace"
+    )
+    assert 'echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"' in resolve_step["run"]
+    assert "$UV_VERSION_INPUT" in resolve_step["run"]
 
     setup_step = next(
         step for step in action["runs"]["steps"] if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
@@ -56,3 +63,62 @@ def test_ci_uv_matches_the_digest_pinned_in_both_images() -> None:
     assert 'echo "UV_PYTHON=$PYTHON_VERSION" >> "$GITHUB_ENV"' in python_step["run"], (
         "later uv commands may select a different runner interpreter"
     )
+
+
+def _resolve_action_body() -> str:
+    action = yaml.safe_load(ACTION.read_text(encoding="utf-8"))
+    resolve_step = next(step for step in action["runs"]["steps"] if step.get("name") == "Resolve uv version")
+    body = resolve_step["run"]
+    assert isinstance(body, str)
+    return body
+
+
+def test_action_resolves_uv_from_a_side_baseline_checkout(tmp_path: Path) -> None:
+    """A stale PR checkout cannot remove the baseline manifest used by version-bumper."""
+    baseline = tmp_path / "main-ref"
+    action_path = baseline / ".github" / "actions" / "setup-python-uv"
+    action_path.mkdir(parents=True)
+    (baseline / ".uv-release.json").write_text(json.dumps({"version": "0.13.9", "digest": "sha256:" + "1" * 64}))
+    (tmp_path / ".uv-release.json").write_text(json.dumps({"version": "malicious", "digest": "sha256:" + "2" * 64}))
+    env_file = tmp_path / "github-env"
+
+    proc = subprocess.run(
+        ["bash", "-e", "-c", _resolve_action_body()],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_ACTION_PATH": str(action_path),
+            "GITHUB_ENV": str(env_file),
+            "UV_VERSION_INPUT": "",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert env_file.read_text() == "UV_VERSION=0.13.9\n"
+
+
+def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) -> None:
+    action_path = tmp_path / "action"
+    action_path.mkdir()
+    (tmp_path / ".uv-release.json").write_text('{"version": "bad version"}')
+
+    proc = subprocess.run(
+        ["bash", "-e", "-c", _resolve_action_body()],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_ACTION_PATH": str(action_path),
+            "GITHUB_ENV": str(tmp_path / "github-env"),
+            "UV_VERSION_INPUT": "",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Could not resolve a valid uv version" in proc.stderr
+    assert "Traceback" not in proc.stderr

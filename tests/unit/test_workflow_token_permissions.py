@@ -120,6 +120,7 @@ class Step:
     outputs: dict[str, Any] = field(default_factory=dict)
     exit_code: int = 0
     stdout: str = ""
+    step_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,7 @@ def _parse_steps(raw_steps: list[dict[str, Any]]) -> list[Step]:
             script=((step.get("with") or {}).get("script")),
             condition=step.get("if"),
             env=dict(step.get("env") or {}),
+            step_id=str(step.get("id") or ""),
         )
         for step in raw_steps
     ]
@@ -702,6 +704,16 @@ def _run_shell_step(
 
 def _resolve(expression: str, context: dict, outputs: dict) -> Any:
     expression = expression.strip()
+    direct_step_output = re.fullmatch(r"steps\.([\w-]+)\.outputs\.([\w-]+)", expression)
+    if direct_step_output:
+        output_name = direct_step_output.group(2)
+        for name, value in outputs.items():
+            if name == output_name:
+                return json.dumps(value) if isinstance(value, (dict, list)) else value
+            if isinstance(value, dict) and output_name in value:
+                value = value[output_name]
+                return json.dumps(value) if isinstance(value, (dict, list)) else value
+        return ""
     for job_name, values in (context.get("needs_outputs") or {}).items():
         for output_name, value in values.items():
             expression = expression.replace(f"needs.{job_name}.outputs.{output_name}", json.dumps(value))
@@ -994,21 +1006,89 @@ def run_workflow(
     return WorkflowRun(permissions=permissions, steps=executed, calls=calls, push_probe_status=probe_status)
 
 
-def _cleanup_required(gate: WorkflowRun) -> bool:
-    """Resolve the real workflow job output: explicit false suppresses cleanup."""
-    values = [
-        str(step.outputs.get("cleanup_required"))
-        for step in gate.steps
-        if step.outputs.get("cleanup_required") not in (None, "")
-    ]
-    return any(value == "true" for value in values) if values else True
+def _gh_truthy(value: Any) -> bool:
+    """GitHub's truthiness for ``||``/``&&`` operands: non-empty strings are truthy."""
+    if isinstance(value, bool):
+        return value
+    return value is not None and str(value) != ""
+
+
+def _gh_resolve_atom(expression: str, outputs: dict[str, str]) -> str:
+    expression = expression.strip()
+    direct = re.fullmatch(r"steps\.[\w-]+\.outputs\.([\w-]+)", expression)
+    if direct:
+        return outputs.get(direct.group(1), "")
+    if len(expression) >= 2 and expression[0] == expression[-1] and expression[0] == "'":
+        return expression[1:-1]
+    if expression in {"true", "false"}:
+        return expression
+    raise AssertionError(f"unsupported GitHub output expression: {expression!r}")
+
+
+def _gh_eval(expression: str, outputs: dict[str, str]) -> Any:
+    """Evaluate the narrow output-expression grammar used by the gate."""
+    expression = expression.strip()
+    while expression.startswith("(") and expression.endswith(")") and expression.count("(") == expression.count(")"):
+        inner = expression[1:-1].strip()
+        if inner.count("(") != inner.count(")"):
+            break
+        expression = inner
+
+    or_parts = _split_condition(expression, " || ")
+    if len(or_parts) > 1:
+        for part in or_parts:
+            value = _gh_eval(part, outputs)
+            if _gh_truthy(value):
+                return value
+        return False
+
+    and_parts = _split_condition(expression, " && ")
+    if len(and_parts) > 1:
+        values = [_gh_eval(part, outputs) for part in and_parts]
+        return values[-1] if all(_gh_truthy(value) for value in values) else False
+
+    if "==" in expression:
+        left, _, right = expression.partition("==")
+        return _gh_resolve_atom(left, outputs) == _gh_resolve_atom(right, outputs)
+    return _gh_resolve_atom(expression, outputs)
+
+
+def _gate_cleanup_expression() -> str:
+    raw = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    raw = {("on" if key is True else key): value for key, value in raw.items()}
+    expression = str(raw["jobs"]["auto-merge"]["outputs"]["gate_cleanup"])
+    return expression.strip().removeprefix("${{").removesuffix("}}").strip()
+
+
+def _cleanup_required(gate: WorkflowRun, expression: str | None = None) -> bool:
+    """Resolve the workflow's actual job output, preserving GitHub string truthiness."""
+    if expression is None:
+        expression = _gate_cleanup_expression()
+    references = re.findall(r"steps\.([\w-]+)\.outputs\.([\w-]+)", expression)
+    values: dict[str, str] = {}
+    for step_id, output_name in references:
+        step_outputs: dict[str, Any] = {}
+        for step in gate.steps:
+            if step.step_id == step_id:
+                step_outputs = step.outputs
+        value = step_outputs.get(output_name, "")
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        values[f"{step_id}.{output_name}"] = "" if isinstance(value, (dict, list)) else str(value)
+
+    def resolve_direct(match: re.Match[str]) -> str:
+        value = values[f"{match.group(1)}.{match.group(2)}"]
+        return "'" + value.replace("'", "''") + "'"
+
+    evaluated = re.sub(r"steps\.([\w-]+)\.outputs\.([\w-]+)", resolve_direct, expression)
+    return _gh_eval(evaluated, values) is True
 
 
 def run_auto_merge_gate_and_cleanup(workflow: Workflow, **kwargs: Any) -> WorkflowRun:
     """Run the gate and the post-gate cleanup job the workflow dispatches from it."""
     gate = run_workflow(workflow, "auto-merge", **copy.deepcopy(kwargs))
     gate_failed = any(step.exit_code != 0 for step in gate.steps)
-    cleanup_required = _cleanup_required(gate)
+    cleanup_required = _cleanup_required(gate, _gate_cleanup_expression())
     cleanup_kwargs = copy.deepcopy(kwargs)
     cleanup_kwargs["needs"] = {"auto-merge": "failure" if gate_failed else "success"}
     cleanup_kwargs["needs_outputs"] = {"auto-merge": {"gate_cleanup": str(cleanup_required).lower()}}
@@ -1299,6 +1379,9 @@ def test_head_read_error_does_not_destructively_disarm_after_arm(workflow: Workf
     assert approve_step.exit_code != 0
     assert "Could not read the PR head" in approve_step.stdout
     assert "could not be disarmed" not in approve_step.stdout
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.dismissPullRequestReview" not in api_ops, api_ops
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops, api_ops
 
 
 @requires_node
@@ -1337,6 +1420,9 @@ def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow
     cleanup_ops = [call.operation for call in run.calls if call.source == "github-script"]
     assert cleanup_ops.count("pulls.listReviews") == 1
     assert cleanup_ops.count("graphql.dismissPullRequestReview") == 1
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "Superseded by a newer push" in comment_step.stdout
+    assert "PR head moved after the reviewed head was checked" in comment_step.stdout
 
 
 @requires_node
@@ -1389,6 +1475,8 @@ def test_arm_cleanup_runs_even_when_disabling_auto_merge_fails(workflow: Workflo
         ".dvmrc",
         ".deno-release.json",
         "scripts/deno_release_metadata.py",
+        ".uv-release.json",
+        "scripts/uv_release_sync.py",
     ],
 )
 def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename: str) -> None:
@@ -1536,10 +1624,15 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in auto_merge_source
     assert "group: dependabot-cleanup-${{ github.event.pull_request.number }}" in invalidation_source
     assert "gate_result: ${{ steps.check-workflows.outputs.result }}" in auto_merge_source
-    assert (
-        "gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required || "
-        "steps.approve-and-arm.outputs.cleanup_required || 'true' }}" in auto_merge_source
+    expected_gate_cleanup = (
+        "gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || "
+        "steps.approve-and-arm.outputs.cleanup_required == 'true' || "
+        "(steps.check-workflows.outputs.cleanup_required == '' && "
+        "steps.approve-and-arm.outputs.cleanup_required == '') }}"
     )
+    assert expected_gate_cleanup in auto_merge_source
+    assert "gate_failure_reason" in auto_merge_source
+    assert "steps.approve-and-arm.outputs.gate_failure_reason != ''" in auto_merge_source
     assert 'elif [[ "$REASON" == PR\\ head\\ changed* || "$REASON" == PR\\ head\\ moved* ]]; then' in auto_merge_source
     cleanup_job = workflow.job("disarm-stale-auto-merge-after-gate")
     assert cleanup_job.condition is not None
@@ -1560,6 +1653,7 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert "deletePullRequestReview" not in joined
     assert "Could not fully withdraw a stale gate approval" in joined
     assert "auto-merge disable failed" in joined
+    assert "auto-merge lookup failed: PullRequest node did not resolve" in joined
     assert "core.setFailed" in joined
 
 
@@ -1651,6 +1745,54 @@ def test_already_cleared_cleanup_is_not_a_failure(workflow: Workflow) -> None:
     assert disarm_step.exit_code == 0
     assert "already withdrawn" in disarm_step.stdout
     assert "already disabled" in disarm_step.stdout
+
+
+@requires_node
+def test_cleanup_rejects_a_review_github_cannot_dismiss(workflow: Workflow) -> None:
+    """GitHub refusing the dismissal means the stale approval remains."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="failure",
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_protected",
+                    "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
+                    "commit_id": "old_head",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ],
+            "graphql.dismissPullRequestReview": {"__throw__": 422, "__throw_message": "Review cannot be dismissed"},
+        },
+    )
+    disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
+    assert disarm_step.exit_code == 1
+    assert "approval dismissal failed" in disarm_step.stdout
+    assert "already withdrawn" not in disarm_step.stdout
+
+
+@requires_node
+def test_cleanup_fails_when_fallback_node_does_not_resolve(invalidation_workflow: Workflow) -> None:
+    """A null GraphQL node is a lookup failure, not proof that no arm exists."""
+    run = run_workflow(
+        invalidation_workflow,
+        "prune-stale-auto-merge",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dmeiser",
+            "pull_request_user_login": "dependabot[bot]",
+        },
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={"pulls.get": {"__throw__": 500}, "graphql.GetAutoMerge": {"node": None}},
+    )
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.GetAutoMerge" in api_ops
+    assert "graphql.disablePullRequestAutoMerge" not in api_ops
+    disarm_step = next(step for step in run.steps if step.name == "Withdraw gate approvals and disable its auto-merge")
+    assert disarm_step.exit_code == 1
+    assert "PullRequest node did not resolve" in disarm_step.stdout
 
 
 def _approval_body(run: WorkflowRun) -> str:

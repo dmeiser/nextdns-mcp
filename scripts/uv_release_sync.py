@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RELEASE_FILE = REPO_ROOT / ".uv-release.json"
+RELEASE_FILENAME = ".uv-release.json"
 UV_IMAGE = re.compile(
     r"(?m)^ARG UV_IMAGE=ghcr\.io/astral-sh/uv:"
     r"(?P<version>[^@\s]+)@(?P<digest>sha256:[0-9a-f]{64})$",
@@ -24,12 +24,35 @@ def validate_release(version: str, digest: str) -> None:
         raise ValueError(f"invalid uv digest: {digest!r}")
 
 
+def _load_release_metadata(release_file: Path) -> dict[str, object]:
+    """Load the manifest without surfacing a raw parser exception from CI."""
+    try:
+        metadata = json.loads(release_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read uv release metadata {release_file}: {error}") from error
+    if not isinstance(metadata, dict):
+        raise SystemExit(f"invalid uv release metadata in {release_file}: expected a JSON object")
+    return metadata
+
+
+def _validate_release_metadata(version: str, digest: str, release_file: Path) -> None:
+    try:
+        validate_release(version, digest)
+    except ValueError as error:
+        raise SystemExit(f"invalid uv release metadata in {release_file}: {error}") from error
+
+
 def read_release(release_file: Path) -> tuple[str, str]:
     """Return the ``(version, digest)`` pair selected by the uv release manifest."""
-    metadata = json.loads(release_file.read_text(encoding="utf-8"))
-    version = str(metadata["version"])
-    digest = str(metadata["digest"])
-    validate_release(version, digest)
+    metadata = _load_release_metadata(release_file)
+    try:
+        version = str(metadata["version"])
+        digest = str(metadata["digest"])
+    except KeyError as error:
+        raise SystemExit(
+            f"invalid uv release metadata in {release_file}: version and digest are required ({error})"
+        ) from error
+    _validate_release_metadata(version, digest, release_file)
     return version, digest
 
 
@@ -57,12 +80,14 @@ def sync_one(path: Path, expected: str, check: bool) -> bool:
     return True
 
 
-def sync(check: bool, repo_root: Path = REPO_ROOT) -> int:
+def sync(check: bool, repo_root: Path | None = None) -> int:
     """Rewrite (or check) each Dockerfile's generated uv image argument."""
-    version, digest = read_release(repo_root / ".uv-release.json")
+    root = repo_root or REPO_ROOT
+    version, digest = read_release(root / RELEASE_FILENAME)
     expected = expected_reference(version, digest)
-    paths = (repo_root / "Dockerfile", repo_root / "Dockerfile.alpine")
-    return 0 if all(sync_one(path, expected, check) for path in paths) else 1
+    paths = (root / "Dockerfile", root / "Dockerfile.alpine")
+    results = [sync_one(path, expected, check) for path in paths]
+    return 0 if all(results) else 1
 
 
 def main(argv: list[str] | None = None) -> int:

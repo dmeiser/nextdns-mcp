@@ -48,7 +48,7 @@ jobs:
       checks: read
     outputs:
       gate_result: ${{ steps.check-workflows.outputs.result }}
-      gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required || steps.approve-and-arm.outputs.cleanup_required || 'true' }}
+      gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || steps.approve-and-arm.outputs.cleanup_required == 'true' || (steps.check-workflows.outputs.cleanup_required == '' && steps.approve-and-arm.outputs.cleanup_required == '') }}
 
     steps:
       - name: Wait for required workflows
@@ -148,7 +148,9 @@ jobs:
                 'Dockerfile.alpine',
                 '.dvmrc',
                 '.deno-release.json',
-                'scripts/deno_release_metadata.py'
+                'scripts/deno_release_metadata.py',
+                '.uv-release.json',
+                'scripts/uv_release_sync.py'
               ];
               const is_manual_review_path = (path) =>
                 manual_review_exact_paths.includes(path) ||
@@ -335,9 +337,15 @@ jobs:
 
           mark_cleanup() {
             printf 'cleanup_required=true\n' >> "$GITHUB_OUTPUT"
+            if [[ -n "${1:-}" ]]; then
+              printf 'gate_failure_reason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            fi
           }
           mark_no_cleanup() {
             printf 'cleanup_required=false\n' >> "$GITHUB_OUTPUT"
+            if [[ -n "${1:-}" ]]; then
+              printf 'gate_failure_reason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            fi
           }
 
           verify_head() {
@@ -355,11 +363,11 @@ jobs:
           HEAD_STATUS=0
           verify_head || HEAD_STATUS=$?
           if [[ "$HEAD_STATUS" -eq 2 ]]; then
-            mark_no_cleanup
+            mark_no_cleanup "Could not read the PR head before completing the gate"
             exit 2
           fi
           if [[ "$HEAD_STATUS" -ne 0 ]]; then
-            mark_cleanup
+            mark_cleanup "PR head moved before the gate approved it: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA"
             exit 1
           fi
 
@@ -371,7 +379,7 @@ jobs:
           # drift from the gate and cannot claim a check that did not run
           # (issue #271).
           if ! gh pr review "$PR_NUMBER" --repo "$REPO" --approve --body "$APPROVAL_BODY"; then
-            mark_cleanup
+            mark_cleanup "Could not approve the reviewed PR head"
             exit 1
           fi
 
@@ -385,17 +393,17 @@ jobs:
           HEAD_STATUS=0
           verify_head || HEAD_STATUS=$?
           if [[ "$HEAD_STATUS" -eq 2 ]]; then
-            mark_cleanup
+            mark_no_cleanup "Could not verify the PR head after the gate approved it; leaving prior gate state intact"
             exit 2
           fi
           if [[ "$HEAD_STATUS" -ne 0 ]]; then
-            mark_cleanup
+            mark_cleanup "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA"
             exit 1
           fi
 
           # Enable auto-merge.
           if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --auto --squash; then
-            mark_cleanup
+            mark_cleanup "Could not enable auto-merge for the reviewed PR head"
             exit 1
           fi
 
@@ -403,11 +411,11 @@ jobs:
           verify_head || HEAD_STATUS=$?
           if [[ "$HEAD_STATUS" -eq 2 ]]; then
             echo "Could not verify the head after arming; leaving the verified arm intact" >&2
-            mark_no_cleanup
+            mark_no_cleanup "Could not verify the PR head after auto-merge was enabled; leaving the verified arm intact"
             exit 2
           fi
           if [[ "$HEAD_STATUS" -ne 0 ]]; then
-            mark_cleanup
+            mark_cleanup "PR head moved after auto-merge was enabled: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA"
             if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto; then
               echo "warning: auto-merge was already absent or could not be disarmed" >&2
             fi
@@ -415,14 +423,24 @@ jobs:
           fi
 
       - name: Comment on failed workflows
-        if: always() && steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == false
+        if: always() && (steps.approve-and-arm.outputs.gate_failure_reason != '' || (steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == false))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          REASON: ${{ fromJSON(steps.check-workflows.outputs.result).reason }}
-          MANUAL_REVIEW: ${{ fromJSON(steps.check-workflows.outputs.result).manual_review }}
+          CHECK_RESULT: ${{ steps.check-workflows.outputs.result }}
+          GATE_FAILURE_REASON: ${{ steps.approve-and-arm.outputs.gate_failure_reason }}
           REPO: ${{ github.repository }}
         run: |
+          if [[ -n "$GATE_FAILURE_REASON" ]]; then
+            REASON="$GATE_FAILURE_REASON"
+          else
+            REASON="$(
+              python3 -c 'import json,sys; value=json.loads(sys.argv[1] or "{}").get("reason", ""); print(value if isinstance(value, str) else "")' "$CHECK_RESULT"
+            )"
+          fi
+          MANUAL_REVIEW="$(
+            python3 -c 'import json,sys; value=json.loads(sys.argv[1] or "{}").get("manual_review"); print(str(value).lower())' "$CHECK_RESULT"
+          )"
           if [[ "$MANUAL_REVIEW" == "true" ]]; then
             BODY="⏸️ Manual review required: $REASON"
           elif [[ "$REASON" == PR\ head\ changed* || "$REASON" == PR\ head\ moved* ]]; then

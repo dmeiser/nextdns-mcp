@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -13,6 +15,56 @@ def test_npm_installs_ignore_third_party_install_scripts() -> None:
     """The repo-root npm config must make local installs match CI."""
     lines = {line.strip() for line in (REPO_ROOT / ".npmrc").read_text().splitlines() if line.strip()}
     assert "ignore-scripts=true" in lines
+    assert "engine-strict=true" in lines
+
+
+def test_tracked_npm_config_does_not_carry_registry_credentials() -> None:
+    """The committed ``.npmrc`` is build configuration, not a secret store."""
+    text = (REPO_ROOT / ".npmrc").read_text(encoding="utf-8")
+    assert ":_auth" not in text and "//" not in text and "_password" not in text
+
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", ".npmrc"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tracked.returncode == 0, "the audited npm client settings must remain tracked"
+
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", ".npmrc"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    assert ignored.returncode != 0, ".npmrc is the source of record and cannot be gitignored"
+
+
+def test_openapi_lint_uses_the_exact_packed_toolchain_contract() -> None:
+    """SEC-10 requires Spectral to come from a tracked lockfile, not a floating install."""
+    package = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+    spectral = package["devDependencies"]["@stoplight/spectral-cli"]
+    assert json.dumps(spectral) == json.dumps("6.17.1"), "Spectral must remain exactly pinned"
+
+    lockfile = REPO_ROOT / "package-lock.json"
+    assert lockfile.is_file(), "the exact Spectral graph has no committed lockfile"
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", "package-lock.json"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tracked.returncode == 0, "package-lock.json must be tracked for npm ci"
+    lock = json.loads(lockfile.read_text(encoding="utf-8"))
+    assert lock["lockfileVersion"] >= 3
+
+    workflow_text = (REPO_ROOT / ".github/workflows/openapi-lint.yml").read_text(encoding="utf-8")
+    assert "npm ci --ignore-scripts --no-audit --no-fund" in workflow_text
+    assert "npm run lint:openapi" in workflow_text
+    for forbidden in ("npm install", "npx "):
+        assert forbidden not in workflow_text, f"the lockfile contract reintroduced {forbidden!r}"
 
 
 def test_node_jobs_are_timeboxed_and_superseded_runs_cancel() -> None:

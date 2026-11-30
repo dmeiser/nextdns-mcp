@@ -37,6 +37,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         if: matrix.arch == 'arm64'
@@ -72,7 +74,12 @@ jobs:
             -f "$DOCKERFILE" \
             -t "$IMAGE_TAG" \
             .
-          docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version > /tmp/deno-version.txt
+          IMAGE_PLATFORM="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE_TAG")"
+          if [ "$IMAGE_PLATFORM" != "$PLATFORM" ]; then
+            echo "::error::${IMAGE_TAG} was built as ${IMAGE_PLATFORM}, not ${PLATFORM}" >&2
+            exit 1
+          fi
+          timeout 120 docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version > /tmp/deno-version.txt
           IMAGE_DENO_VERSION="$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)"
           if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then
             echo "::error::${IMAGE_TAG} ships Deno ${IMAGE_DENO_VERSION} but .dvmrc selects ${EXPECTED_DENO_VERSION}" >&2
