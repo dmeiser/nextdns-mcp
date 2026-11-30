@@ -262,14 +262,14 @@ jobs:
             exit 1
           fi
           uv run python -c 'import json,sys
-          payload=(json.load(sys.stdin).get("data") or {}).get("__type")
+          payload=(json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {}).get("__type")
           if not payload:
               print("EnablePullRequestAutoMergePayload is absent", file=sys.stderr)
               raise SystemExit(1)
           fields={field["name"] for field in payload.get("fields", [])}
           print("auto-merge GraphQL payload contract:", sorted(fields))
           if "pullRequest" not in fields:
-              raise SystemExit(1)'
+              raise SystemExit(1)' "$payload_file"
 
       - name: Upload coverage report
         if: always()
