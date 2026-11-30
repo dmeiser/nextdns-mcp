@@ -21,7 +21,7 @@ on:
 
 concurrency:
   group: dependency-audit-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -80,4 +80,5 @@ jobs:
       - name: Run npm audit
         # npm audit reads the committed lockfile directly; installing the
         # toolchain here would only add a network and post-install failure mode.
-        run: npm audit --audit-level=high
+        # No threshold is supplied: any advisory fails, matching pip-audit above.
+        run: npm audit

@@ -30,6 +30,10 @@ jobs:
     name: Validate cleanup fixture
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     outputs:
       pull_request_number: ${{ steps.validate.outputs.pull_request_number }}
     steps:
@@ -75,12 +79,10 @@ jobs:
                       head_sha: headSha,
                       per_page: 100,
                     });
-                    gateFailed = runs.data.workflow_runs.some(
-                      (run) =>
-                        run.head_sha === headSha &&
-                        run.status === 'completed' &&
-                        run.conclusion === 'failure',
-                    );
+                    const latestGateRun = runs.data.workflow_runs
+                      .filter((run) => run.head_sha === headSha && run.status === 'completed')
+                      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+                    gateFailed = latestGateRun?.conclusion === 'failure';
                     if (!gateFailed) {
                       await new Promise((resolve) => setTimeout(resolve, 15_000));
                     }
@@ -109,14 +111,14 @@ jobs:
 
   dependabot-gate-cleanup:
     name: Dependabot gate cleanup caller
-    needs: prepare-gate-fixture
+    needs: [validate-fixture, prepare-gate-fixture]
     uses: ./.github/workflows/disarm-stale-auto-merge.yml
     with:
       pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
 
   prepare-invalidation-fixture:
     name: Prepare invalidation cleanup fixture
-    needs: dependabot-gate-cleanup
+    needs: [validate-fixture, dependabot-gate-cleanup]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -129,7 +131,7 @@ jobs:
 
   dependabot-invalidation-cleanup:
     name: Dependabot invalidation cleanup caller
-    needs: prepare-invalidation-fixture
+    needs: [validate-fixture, prepare-invalidation-fixture]
     uses: ./.github/workflows/disarm-stale-auto-merge.yml
     with:
       pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
@@ -137,6 +139,7 @@ jobs:
   close-fixture:
     name: Close fixture after cleanup
     needs: [validate-fixture, dependabot-invalidation-cleanup]
+    if: always() && needs['validate-fixture'].result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

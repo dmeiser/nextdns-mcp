@@ -41,17 +41,18 @@ def test_tracked_npm_config_does_not_carry_registry_credentials() -> None:
     assert ignored.returncode != 0, ".npmrc is the source of record and cannot be gitignored"
 
     gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert ".npmrc" in gitignore
     assert "!/.npmrc" in gitignore
     assert "\n!.npmrc\n" not in gitignore, "the tracked npm config exception must remain root-anchored"
 
-    for local_override in (".npmrc.local", "web/.npmrc.local"):
+    for credential_candidate in (".npmrc.local", "web/.npmrc.local", "web/.npmrc", "services/api/.npmrc"):
         local_ignored = subprocess.run(
-            ["git", "check-ignore", "-q", local_override],
+            ["git", "check-ignore", "-q", credential_candidate],
             cwd=REPO_ROOT,
             capture_output=True,
             check=False,
         )
-        assert local_ignored.returncode == 0, f"{local_override} may contain credentials and must be ignored"
+        assert local_ignored.returncode == 0, f"{credential_candidate} may contain credentials and must be ignored"
 
 
 def test_openapi_lint_uses_the_exact_packed_toolchain_contract() -> None:
@@ -76,6 +77,9 @@ def test_openapi_lint_uses_the_exact_packed_toolchain_contract() -> None:
     workflow_text = (REPO_ROOT / ".github/workflows/openapi-lint.yml").read_text(encoding="utf-8")
     assert "npm ci --ignore-scripts --no-audit --no-fund" in workflow_text
     assert "npm run lint:openapi" in workflow_text
+    assert json.dumps(package["engines"]["node"]) == json.dumps("^22.0 || ^24.0"), (
+        "engine-strict must admit only Node majors exercised by CI"
+    )
     for forbidden in ("npm install", "npx "):
         assert forbidden not in workflow_text, f"the lockfile contract reintroduced {forbidden!r}"
 
@@ -89,7 +93,11 @@ def test_node_jobs_are_timeboxed_and_superseded_runs_cancel() -> None:
         workflow = yaml.safe_load(path.read_text())
         concurrency = workflow.get("concurrency")
         assert isinstance(concurrency, dict), f"{path.name} has no concurrency group"
-        assert concurrency.get("cancel-in-progress") is True, f"{path.name} does not cancel superseded runs"
+        expected_cancel = {
+            "openapi-lint.yml": "${{ github.event_name != 'merge_group' }}",
+            "dependency-audit.yml": "${{ github.event_name == 'pull_request' }}",
+        }[path.name]
+        assert concurrency.get("cancel-in-progress") == expected_cancel, f"{path.name} can cancel a non-PR run"
         assert "github.ref" in concurrency["group"], f"{path.name} concurrency is not scoped to the ref"
 
         for job_id, job in workflow["jobs"].items():
@@ -116,7 +124,7 @@ def test_npm_audit_reads_the_lockfile_without_installing_toolchain() -> None:
     assert all(step["with"].get("cache") is None for step in setup_steps), "npm-audit caches a nonexistent install"
     runs = [str(step.get("run", "")) for step in job["steps"]]
     assert not any("npm ci" in run for run in runs)
-    assert any(run.strip() == "npm audit --audit-level=high" for run in runs)
+    assert any(run.strip() == "npm audit" for run in runs), "npm audit must fail on every advisory level"
 
 
 def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_head() -> None:

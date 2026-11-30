@@ -121,4 +121,13 @@ def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) 
     )
     assert proc.returncode != 0
     assert "Could not resolve a valid uv version" in proc.stderr
+    assert "cannot read uv release metadata" in proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+def test_unit_tests_cancels_only_pull_request_superseded_runs() -> None:
+    """A release or main push must not queue-cancel the required test gate."""
+    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "unit-tests.yml").read_text(encoding="utf-8"))
+    concurrency = workflow["concurrency"]
+    assert concurrency["group"] == "unit-tests-${{ github.workflow }}-${{ github.ref }}"
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"

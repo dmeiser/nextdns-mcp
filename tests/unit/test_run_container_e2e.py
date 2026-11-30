@@ -691,8 +691,17 @@ class TestE2EWorkflowLiveSerialization:
                 group = concurrency.get("group", "")
                 assert "github.ref" in group, f"{name} concurrency must be scoped to the branch or PR ref"
                 cancel = concurrency.get("cancel-in-progress")
-                cancel_pr_runs_only = name == "codeql.yml" and cancel == "${{ github.event_name == 'pull_request' }}"
-                assert cancel is True or cancel_pr_runs_only, f"{name} concurrency must cancel superseded PR runs"
+                pull_request_only = "${{ github.event_name == 'pull_request' }}"
+                merge_group_exempt = "${{ github.event_name != 'merge_group' }}"
+                allowed_cancel = {
+                    "codeql.yml": pull_request_only,
+                    "dependency-audit.yml": pull_request_only,
+                    "unit-tests.yml": pull_request_only,
+                    "openapi-lint.yml": merge_group_exempt,
+                }
+                assert cancel is True or cancel == allowed_cancel.get(name), (
+                    f"{name} concurrency must cancel superseded PR runs without cancelling non-PR evidence"
+                )
             for job_name, job in (doc.get("jobs") or {}).items():
                 assert "concurrency" not in job, f"{name} job {job_name} should run concurrently"
 

@@ -16,8 +16,15 @@ def test_cleanup_evidence_is_fixture_scoped_and_red_before_it_arms() -> None:
     assert "tests/unit/test_auto_merge_cleanup_fixture.py" in workflow
     assert "auto-merge-cleanup-fixture" in workflow
     assert "no-release" in workflow
-    assert "run.conclusion === 'failure'" in workflow
+    assert "latestGateRun" in workflow
+    assert "latestGateRun?.conclusion === 'failure'" in workflow
     assert "Refusing to arm a fixture whose unit-test gate did not fail" in workflow
+    assert "needs: [validate-fixture, prepare-gate-fixture]" in workflow
+    assert "needs: [validate-fixture, dependabot-gate-cleanup]" in workflow
+    assert "needs: [validate-fixture, prepare-invalidation-fixture]" in workflow
+    assert "needs: [validate-fixture, dependabot-invalidation-cleanup]" in workflow
+    assert "if: always() && needs['validate-fixture'].result == 'success'" in workflow
+    assert "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read" in workflow
     assert workflow.count("./.github/workflows/disarm-stale-auto-merge.yml") == 2
     assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 2
 

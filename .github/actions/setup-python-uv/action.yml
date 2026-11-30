@@ -44,7 +44,8 @@ runs:
               import json, re, sys
               try:
                   value = str(json.load(open(sys.argv[1]))["version"])
-              except Exception:
+              except Exception as error:
+                  print(f"cannot read uv release metadata {sys.argv[1]}: {error}", file=sys.stderr)
                   value = ""
               print(value if re.fullmatch(r"[0-9A-Za-z.+-]+", value) else "")
             ' "$MANIFEST"
