@@ -19,7 +19,7 @@ def test_cleanup_evidence_is_fixture_scoped_and_red_before_it_arms() -> None:
     assert "run.conclusion === 'failure'" in workflow
     assert "Refusing to arm a fixture whose unit-test gate did not fail" in workflow
     assert workflow.count("./.github/workflows/disarm-stale-auto-merge.yml") == 2
-    assert workflow.count("${{ needs.validate-fixture.outputs.pull_request_number }}") >= 2
+    assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 2
 
 
 def test_cleanup_reusable_accepts_an_explicit_pr_number() -> None:
