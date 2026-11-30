@@ -17,7 +17,7 @@ on:
       - .github/actions/prepare-auto-merge-cleanup-fixture/action.yml
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
   actions: read
 
