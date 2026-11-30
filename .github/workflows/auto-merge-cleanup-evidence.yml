@@ -105,6 +105,7 @@ jobs:
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          head_ref: ${{ github.ref_name }}
 
   dependabot-gate-cleanup:
     name: Dependabot gate cleanup caller
@@ -124,6 +125,7 @@ jobs:
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          head_ref: ${{ github.ref_name }}
 
   dependabot-invalidation-cleanup:
     name: Dependabot invalidation cleanup caller
