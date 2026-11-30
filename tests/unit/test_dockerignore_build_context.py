@@ -35,7 +35,6 @@ TOOL_CACHE_DIRS = (
     "node_modules",
     "**/node_modules/",
     "**/.npmrc",
-    "!/.npmrc",
     ".npmrc.local",
     "**/.npmrc.local",
     "npm-debug.log*",
@@ -46,6 +45,7 @@ TOOL_CACHE_DIRS = (
 # tool caches, they are never inputs to an image build.
 LOCAL_NPM_PATHS = (
     "**/.npmrc",
+    ".npmrc",
     ".npmrc.local",
     "**/.npmrc.local",
     "npm-debug.log*",
@@ -59,6 +59,7 @@ TOOL_CACHE_FILES = (
     ".mypy_cache/CACHEDIR.TAG",
     "node_modules/@stoplight/spectral-cli/package.json",
     "web/node_modules/@stoplight/spectral-cli/package.json",
+    ".npmrc",
     "web/.npmrc",
     ".npmrc.local",
     "web/.npmrc.local",
@@ -84,7 +85,6 @@ REQUIRED_CONTEXT_PATHS = (
     ".dvmrc",
     ".deno-release.json",
     "scripts/deno_release_metadata.py",
-    ".npmrc",
 )
 
 

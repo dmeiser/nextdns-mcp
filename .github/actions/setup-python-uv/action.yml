@@ -39,7 +39,7 @@ runs:
           # checkout precisely so the trusted uv pin comes from main rather than
           # the PR head.
           MANIFEST="$GITHUB_ACTION_PATH/../../../.uv-release.json"
-          UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/resolve_uv_version.py" "$MANIFEST")"
+          UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/resolve_uv_version.py" "$MANIFEST" || true)"
           if [ -z "$UV_VERSION_VALUE" ]; then
             echo "Could not resolve a valid uv version from $MANIFEST" >&2
             exit 1

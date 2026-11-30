@@ -48,128 +48,19 @@ jobs:
       validated_base_sha: ${{ steps.validate.outputs.validated_base_sha }}
       required_check_name: ${{ steps.validate.outputs.required_check_name }}
     steps:
-      - name: Require a labeled, red, throwaway pull request
-        id: validate
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
-        env:
-          FIXTURE_BRANCH: ${{ github.event.inputs.fixture_branch }}
-          FIXTURE_SHA: ${{ github.event.inputs.fixture_sha }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          script: |
-            const { owner, repo } = context.repo;
-            const branch = process.env.FIXTURE_BRANCH;
-            const headSha = process.env.FIXTURE_SHA;
-            const expectedBaseRef = 'main';
-            const requiredCheckName = 'unit-tests';
-
-            function refPatternMatches(pattern, branchRef, defaultBranch) {
-              if (pattern === '~DEFAULT_BRANCH') return branchRef === defaultBranch;
-              if (pattern === '*') return true;
-              if (pattern.startsWith('refs/')) return pattern === `refs/heads/${branchRef}`;
-              return `refs/heads/${pattern}` === `refs/heads/${branchRef}`;
-            }
-
-            function rulesetApplies(ruleset, branchRef, defaultBranch) {
-              if (ruleset.target !== 'branch' || !ruleset.enforcement || ruleset.enforcement === 'disabled') return false;
-              const refName = ruleset.conditions?.ref_name;
-              if (!refName) return true;
-              if (refName.exclude?.some((pattern) => refPatternMatches(pattern, branchRef, defaultBranch))) return false;
-              return refName.include?.some((pattern) => refPatternMatches(pattern, branchRef, defaultBranch)) ?? false;
-            }
-
-            async function activeRequiredChecks(branchRef) {
-              const required = new Set();
-              try {
-                const protection = await github.request(
-                  'GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks',
-                  { owner, repo, branch: branchRef },
-                );
-                for (const check of protection.data.contexts || []) required.add(check);
-              } catch (error) {
-                if (![403, 404, 422].includes(error.status)) throw error;
-              }
-              const defaultBranch = (await github.rest.repos.get({ owner, repo })).data.default_branch;
-              const summaries = await github.paginate('GET /repos/{owner}/{repo}/rulesets', {
-                owner,
-                repo,
-                per_page: 100,
-              });
-              for (const summary of summaries) {
-                if (summary.target !== 'branch' || !summary.enforcement || summary.enforcement === 'disabled') continue;
-                const ruleset = await github.request('GET /repos/{owner}/{repo}/rulesets/{ruleset_id}', {
-                  owner,
-                  repo,
-                  ruleset_id: summary.id,
-                });
-                if (!rulesetApplies(ruleset.data, branchRef, defaultBranch)) continue;
-                for (const rule of ruleset.data.rules || []) {
-                  if (rule.type !== 'required_status_checks') continue;
-                  for (const check of rule.parameters?.required_status_checks || []) required.add(check.context);
-                }
-              }
-              return [...required];
-            }
-
-            async function requiredCheckIsFailing(commitSha, checkName) {
-              const checkRuns = await github.paginate('GET /repos/{owner}/{repo}/commits/{ref}/check-runs', {
-                owner,
-                repo,
-                ref: commitSha,
-                per_page: 100,
-              });
-              const completed = checkRuns
-                .filter((check) => check.name === checkName && check.status === 'completed')
-                .sort((a, b) => new Date(b.completed_at || 0).getTime() - new Date(a.completed_at || 0).getTime());
-              return completed[0]?.conclusion === 'failure';
-            }
-
-            if (!branch.startsWith('auto-merge-cleanup-fixture/') || !/^[0-9a-f]{40}$/.test(headSha || '')) {
-              core.setFailed('The cleanup evidence workflow may run only on a fixture branch');
-            } else {
-              const { data: pulls } = await github.rest.pulls.list({
-                owner,
-                repo,
-                state: 'open',
-                head: `${owner}:${branch}`,
-                per_page: 100,
-              });
-              if (pulls.length !== 1) {
-                core.setFailed(`Expected exactly one open pull request for ${branch}; found ${pulls.length}`);
-              } else {
-                const pullRequest = pulls[0];
-                const labels = new Set((pullRequest.labels || []).map((label) => label.name));
-                if (
-                  pullRequest.head.sha !== headSha ||
-                  pullRequest.base?.ref !== expectedBaseRef ||
-                  pullRequest.base?.repo?.full_name !== `${owner}/${repo}` ||
-                  pullRequest.head?.repo?.full_name !== `${owner}/${repo}` ||
-                  !labels.has('auto-merge-cleanup-fixture') ||
-                  !labels.has('no-release') ||
-                  pullRequest.user?.login !== context.actor ||
-                  !pullRequest.node_id
-                ) {
-                  core.setFailed('The pull request is not the current, operator-authored, labeled cleanup fixture on the protected base');
-                } else {
-                  const deadline = Date.now() + 20 * 60 * 1000;
-                  let mergeBlocked = false;
-                  while (Date.now() < deadline && !mergeBlocked) {
-                    const requiredChecks = await activeRequiredChecks(pullRequest.base.ref);
-                    mergeBlocked = requiredChecks.includes(requiredCheckName) && (await requiredCheckIsFailing(headSha, requiredCheckName));
-                    if (!mergeBlocked) await new Promise((resolve) => setTimeout(resolve, 15_000));
-                  }
-                  if (!mergeBlocked) {
-                    core.setFailed(`Refusing to arm a fixture whose required ${requiredCheckName} check did not fail`);
-                  } else {
-                    core.setOutput('pull_request_number', String(pullRequest.number));
-                    core.setOutput('validated_head_sha', pullRequest.head.sha);
-                    core.setOutput('validated_pr_author', pullRequest.user.login);
-                    core.setOutput('validated_base_ref', pullRequest.base.ref);
-                    core.setOutput('validated_base_sha', pullRequest.base.sha);
-                    core.setOutput('required_check_name', requiredCheckName);
-                  }
-                }
-              }
-            }
+          ref: main
+          persist-credentials: false
+      - name: Require a labeled, protected, red fixture
+        id: validate
+        uses: ./.github/actions/validate-auto-merge-cleanup-fixture
+        with:
+          fixture_branch: ${{ github.event.inputs.fixture_branch }}
+          fixture_sha: ${{ github.event.inputs.fixture_sha }}
+          expected_base_ref: main
+          required_check_name: unit-tests
+          poll_timeout_seconds: '1200'
 
   prepare-gate-fixture:
     name: Prepare gate cleanup fixture
@@ -189,16 +80,15 @@ jobs:
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
-          expected_head_sha: ${{ needs['validate-fixture'].outputs.validated_head_sha }}
-          expected_pr_author: ${{ needs['validate-fixture'].outputs.validated_pr_author }}
+          fixture_branch: ${{ github.event.inputs.fixture_branch }}
+          fixture_sha: ${{ github.event.inputs.fixture_sha }}
           expected_base_ref: ${{ needs['validate-fixture'].outputs.validated_base_ref }}
-          expected_base_sha: ${{ needs['validate-fixture'].outputs.validated_base_sha }}
           required_check_name: ${{ needs['validate-fixture'].outputs.required_check_name }}
-          head_ref: ${{ github.event.inputs.fixture_branch }}
 
   dependabot-gate-cleanup:
     name: Dependabot gate cleanup caller
     needs: [validate-fixture, prepare-gate-fixture]
+    if: always() && needs['validate-fixture'].result == 'success'
     permissions:
       contents: write
       pull-requests: write
@@ -224,16 +114,15 @@ jobs:
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
-          expected_head_sha: ${{ needs['validate-fixture'].outputs.validated_head_sha }}
-          expected_pr_author: ${{ needs['validate-fixture'].outputs.validated_pr_author }}
+          fixture_branch: ${{ github.event.inputs.fixture_branch }}
+          fixture_sha: ${{ github.event.inputs.fixture_sha }}
           expected_base_ref: ${{ needs['validate-fixture'].outputs.validated_base_ref }}
-          expected_base_sha: ${{ needs['validate-fixture'].outputs.validated_base_sha }}
           required_check_name: ${{ needs['validate-fixture'].outputs.required_check_name }}
-          head_ref: ${{ github.event.inputs.fixture_branch }}
 
   dependabot-invalidation-cleanup:
     name: Dependabot invalidation cleanup caller
     needs: [validate-fixture, prepare-invalidation-fixture]
+    if: always() && needs['validate-fixture'].result == 'success'
     permissions:
       contents: write
       pull-requests: write
@@ -243,7 +132,7 @@ jobs:
 
   close-fixture:
     name: Close fixture after cleanup
-    needs: [validate-fixture, dependabot-invalidation-cleanup]
+    needs: [validate-fixture, dependabot-gate-cleanup, dependabot-invalidation-cleanup]
     if: always() && needs['validate-fixture'].result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5

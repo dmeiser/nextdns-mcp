@@ -425,21 +425,27 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert build_env["VARIANT"] == "${{ matrix.variant }}"
     assert "amd64) PLATFORM=linux/amd64" in build_script
     assert "arm64) PLATFORM=linux/arm64" in build_script
+    assert not any(
+        str(step.get("uses", "")).startswith("./.github/actions/setup-python-uv") for step in job["steps"]
+    ), "the premerge build does not use uv, so it must not download or cache a managed Python environment"
     assert '--platform "$PLATFORM"' in build_script
-    assert 'timeout 120 docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version' in build_script
+    assert "--entrypoint deno" in build_script
+    assert "timeout 180 docker run" in build_script
     assert "docker image inspect --format '{{.Os}}/{{.Architecture}}' \"$IMAGE_TAG\"" in build_script
     assert 'if [ "$IMAGE_PLATFORM" != "$PLATFORM" ]; then' in build_script
     assert (
         'EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"'
         in build_script
     )
-    assert "IMAGE_DENO_VERSION=\"$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)\"" in build_script
+    assert "sed -nE 's/^deno ([0-9]+\\.[0-9]+\\.[0-9]+).*/\\1/p' /tmp/deno-version.txt" in build_script
     assert 'if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then' in build_script
     assert "/deno/deno" not in build_script
     assert '--cache-from "type=gha"' in build_script
-    assert '--cache-from "type=gha,scope=${CACHE_SCOPE}"' in build_script
+    assert '--cache-from "type=gha,scope=${CACHE_SCOPE}-${CACHE_MODE}"' in build_script
     assert build_env["CACHE_MODE"] == "${{ github.event_name == 'merge_group' && 'min' || 'max' }}"
-    assert '--cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}"' in build_script
+    assert (
+        '--cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}-${CACHE_MODE}"' in build_script
+    )
     assert build_script.index("EXPECTED_DENO_VERSION=") < build_script.index("docker buildx build")
 
 

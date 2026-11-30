@@ -1,4 +1,4 @@
-"""Functional tests for the privileged cleanup fixture preparation script."""
+"""Functional tests for the shared cleanup fixture validator."""
 
 import json
 import os
@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 _ROOT = Path(__file__).resolve().parents[2]
-_ACTION = _ROOT / ".github" / "actions" / "prepare-auto-merge-cleanup-fixture" / "action.yml"
+_ACTION = _ROOT / ".github" / "actions" / "validate-auto-merge-cleanup-fixture" / "action.yml"
 
 
 def _script() -> str:
@@ -19,34 +19,32 @@ def _script() -> str:
     return str(action["runs"]["steps"][0]["with"]["script"])
 
 
-def _pr(*, base_sha: str = "b" * 40, head_sha: str = "c" * 40, base_ref: str = "main") -> dict[str, object]:
+def _pr(*, head_sha: str = "c" * 40, base_sha: str = "b" * 40) -> dict[str, object]:
     return {
         "number": 902,
         "node_id": "PR_fixture",
         "state": "open",
         "user": {"login": "operator"},
-        "head": {
-            "ref": "auto-merge-cleanup-fixture/test",
-            "sha": head_sha,
-            "repo": {"full_name": "octo/repo"},
-        },
-        "base": {"ref": base_ref, "sha": base_sha, "repo": {"full_name": "octo/repo"}},
+        "head": {"ref": "auto-merge-cleanup-fixture/test", "sha": head_sha, "repo": {"full_name": "octo/repo"}},
+        "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": "octo/repo"}},
         "labels": [{"name": "auto-merge-cleanup-fixture"}, {"name": "no-release"}],
     }
 
 
-def _rulesets(*, applies: bool = True, required_context: str = "unit-tests") -> dict[str, object]:
-    conditions = {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}}
-    if not applies:
-        conditions = {"ref_name": {"include": ["feature"], "exclude": []}}
+def _rulesets(
+    *,
+    enforcement: str = "active",
+    patterns: list[str] | None = None,
+    required_context: str = "unit-tests",
+) -> dict[str, object]:
     return {
-        "rulesetSummaries": [{"id": 1, "target": "branch", "enforcement": "active"}],
+        "rulesetSummaries": [{"id": 1, "target": "branch", "enforcement": enforcement}],
         "rulesetDetails": [
             {
                 "id": 1,
                 "target": "branch",
-                "enforcement": "active",
-                "conditions": conditions,
+                "enforcement": enforcement,
+                "conditions": {"ref_name": {"include": patterns or ["~DEFAULT_BRANCH"], "exclude": []}},
                 "rules": [
                     {
                         "type": "required_status_checks",
@@ -76,10 +74,9 @@ def _harness_path(tmp_path: Path) -> Path:
 
             const state = JSON.parse(fs.readFileSync(process.env.FIXTURE_STATE_FILE, 'utf8'));
             const script = fs.readFileSync(process.env.FIXTURE_SCRIPT_FILE, 'utf8');
-            let checkRuns = [...state.checkRuns];
             let prCall = 0;
-            let graphqlCall = 0;
-            const calls = [];
+            const outputs = {};
+            let failed = false;
 
             function currentPullRequest() {
               const pullRequest = prCall < state.pullRequests.length ? state.pullRequests[prCall] : state.pullRequests.at(-1);
@@ -90,10 +87,13 @@ def _harness_path(tmp_path: Path) -> Path:
             const core = {
               setFailed(message) {
                 console.log(`FAILED: ${message}`);
-                process.exitCode = 1;
+                failed = true;
               },
               info(message) {
                 console.log(message);
+              },
+              setOutput(name, value) {
+                outputs[name] = value;
               },
             };
             const context = {
@@ -111,40 +111,40 @@ def _harness_path(tmp_path: Path) -> Path:
                   return { data: { contexts: state.branchProtectionContexts || [] } };
                 }
                 if (endpoint.includes('/rulesets/')) {
+                  if (state.rulesetDetailError) {
+                    const error = new Error('ruleset unavailable');
+                    error.status = state.rulesetDetailError.status;
+                    throw error;
+                  }
                   return { data: state.rulesetDetails.find((ruleset) => ruleset.id === Number(params.ruleset_id)) };
                 }
-                if (endpoint.includes('/rulesets')) {
-                  return { data: state.rulesetSummaries };
-                }
+                if (endpoint.includes('/rulesets')) return { data: state.rulesetSummaries };
                 throw new Error(`unhandled request: ${endpoint}`);
               },
               async paginate(endpoint) {
-                if (endpoint.includes('/rulesets')) return [...state.rulesetSummaries];
-                if (endpoint.includes('/check-runs')) return [...checkRuns];
+                if (endpoint.includes('/rulesets')) {
+                  if (state.rulesetListError) {
+                    const error = new Error('rulesets unavailable');
+                    error.status = state.rulesetListError.status;
+                    throw error;
+                  }
+                  return [...state.rulesetSummaries];
+                }
+                if (endpoint.includes('/check-runs')) return [...state.checkRuns];
                 throw new Error(`unhandled pagination: ${endpoint}`);
-              },
-              async graphql(query, variables) {
-                const mutation = /mutation\\(([^)]*)\\)[^]*?([A-Za-z]+)\\(input/.exec(query);
-                calls.push({ operation: mutation?.[2] || 'unknown', variables });
-                graphqlCall += 1;
-                if (state.approveChangesCheck && graphqlCall === 1) checkRuns = [...state.checkRunsAfterApprove];
-                return {};
               },
               rest: {
                 repos: { async get() { return { data: { default_branch: state.defaultBranch || 'main' } }; } },
                 pulls: {
-                  async get() {
-                    return { data: currentPullRequest() };
-                  },
-                  async list() {
-                    return { data: [currentPullRequest()] };
-                  },
+                  async get() { return { data: currentPullRequest() }; },
+                  async list() { return { data: [currentPullRequest()] }; },
                 },
               },
             };
 
             await new Function('context', 'github', 'core', `return (async () => {${script}})();`)(context, github, core);
-            console.log(`CALLS: ${JSON.stringify(calls)}`);
+            console.log(`OUTPUTS: ${JSON.stringify(outputs)}`);
+            if (failed) process.exitCode = 1;
             """
         ),
         encoding="utf-8",
@@ -152,7 +152,7 @@ def _harness_path(tmp_path: Path) -> Path:
     return path
 
 
-def _run_action(tmp_path: Path, state: dict[str, object]) -> subprocess.CompletedProcess[str]:
+def _run_validator(tmp_path: Path, state: dict[str, object]) -> subprocess.CompletedProcess[str]:
     node = shutil.which("node")
     if node is None:
         assert os.environ.get("CI") is None, "GitHub-hosted runners provide Node, but this test skipped locally"
@@ -170,12 +170,11 @@ def _run_action(tmp_path: Path, state: dict[str, object]) -> subprocess.Complete
             "FIXTURE_STATE_FILE": str(state_file),
             "FIXTURE_SCRIPT_FILE": str(script_file),
             "FIXTURE_PR_NUMBER": "902",
-            "FIXTURE_HEAD_REF": "auto-merge-cleanup-fixture/test",
-            "FIXTURE_EXPECTED_HEAD_SHA": "c" * 40,
-            "FIXTURE_EXPECTED_PR_AUTHOR": "operator",
-            "FIXTURE_EXPECTED_BASE_REF": "main",
-            "FIXTURE_EXPECTED_BASE_SHA": "b" * 40,
-            "FIXTURE_REQUIRED_CHECK_NAME": "unit-tests",
+            "FIXTURE_BRANCH": "auto-merge-cleanup-fixture/test",
+            "FIXTURE_SHA": "c" * 40,
+            "EXPECTED_BASE_REF": "main",
+            "REQUIRED_CHECK_NAME": "unit-tests",
+            "POLL_TIMEOUT_SECONDS": "30",
         },
         capture_output=True,
         text=True,
@@ -185,68 +184,82 @@ def _run_action(tmp_path: Path, state: dict[str, object]) -> subprocess.Complete
 
 
 @pytest.mark.parametrize(
-    "check_runs, rules, expected_message",
+    "state",
     [
-        (
-            [{"name": "Unit Tests", "status": "completed", "conclusion": "failure"}],
-            _rulesets(),
-            "not blocked",
-        ),
-        (
-            [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
-            _rulesets(applies=False),
-            "not blocked",
-        ),
-    ],
-)
-def test_prepare_refuses_when_required_check_is_not_failing(
-    tmp_path: Path,
-    check_runs: list[dict[str, object]],
-    rules: dict[str, object],
-    expected_message: str,
-) -> None:
-    result = _run_action(tmp_path, {**rules, "checkRuns": check_runs, "pullRequests": [_pr()]})
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert expected_message in result.stdout
-    assert "CALLS: []" in result.stdout
-
-
-def test_prepare_approves_only_when_active_required_check_is_failing(tmp_path: Path) -> None:
-    result = _run_action(
-        tmp_path,
         {
             **_rulesets(),
+            "checkRuns": [{"name": "Unit Tests", "status": "completed", "conclusion": "failure"}],
+            "pullRequests": [_pr()],
+        },
+        {
+            **_rulesets(enforcement="evaluate"),
+            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "pullRequests": [_pr()],
+        },
+        {
+            **_rulesets(patterns=["feature"]),
+            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "pullRequests": [_pr()],
+        },
+        {
+            "branchProtectionError": {"status": 403},
+            "rulesetListError": {"status": 403},
+            "rulesetSummaries": [],
+            "rulesetDetails": [],
+            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "pullRequests": [_pr()],
+        },
+    ],
+)
+def test_validator_refuses_without_an_active_failing_required_check(tmp_path: Path, state: dict[str, object]) -> None:
+    result = _run_validator(tmp_path, state)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
+    assert "OUTPUTS: {}" in result.stdout
+
+
+def test_validator_accepts_all_branch_rulesets_and_emits_current_identity(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(patterns=["~ALL"]),
             "checkRuns": [
                 {"name": "Unit Tests", "status": "completed", "conclusion": "failure"},
-                {
-                    "name": "unit-tests",
-                    "status": "completed",
-                    "conclusion": "failure",
-                    "completed_at": "2026-01-01T00:00:00Z",
-                },
+                {"name": "unit-tests", "status": "completed", "conclusion": "failure"},
             ],
+            "pullRequests": [_pr(base_sha="d" * 40)],
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    outputs = json.loads(result.stdout.splitlines()[-1].removeprefix("OUTPUTS: "))
+    assert outputs["pull_request_node_id"] == "PR_fixture"
+    assert outputs["validated_base_sha"] == "d" * 40
+
+
+def test_validator_uses_branch_protection_when_rulesets_are_unreadable(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            "branchProtectionContexts": ["unit-tests"],
+            "rulesetListError": {"status": 403},
+            "rulesetSummaries": [],
+            "rulesetDetails": [],
+            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
             "pullRequests": [_pr()],
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert '"operation":"addPullRequestReview"' in result.stdout
-    assert '"operation":"enablePullRequestAutoMerge"' in result.stdout
-    assert '"commitOID":"c" * 40' not in result.stdout
-    assert f'"commitOID":"{"c" * 40}"' in result.stdout
+    assert '"pull_request_number":"902"' in result.stdout
 
 
-def test_prepare_rechecks_required_check_before_arm(tmp_path: Path) -> None:
-    result = _run_action(
+def test_validator_fails_when_fixture_head_moves(tmp_path: Path) -> None:
+    result = _run_validator(
         tmp_path,
         {
             **_rulesets(),
             "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
-            "checkRunsAfterApprove": [{"name": "unit-tests", "status": "completed", "conclusion": "success"}],
-            "approveChangesCheck": True,
-            "pullRequests": [_pr()],
+            "pullRequests": [_pr(), _pr(head_sha="e" * 40)],
         },
     )
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "no longer failing before the auto-merge arm" in result.stdout
-    assert '"operation":"addPullRequestReview"' in result.stdout
-    assert '"operation":"enablePullRequestAutoMerge"' not in result.stdout
+    assert "Fixture identity changed while its required check was completing" in result.stdout

@@ -156,12 +156,9 @@ jobs:
             // approval-mutation failure must not prevent this attempt. A failed
             // REST PR lookup must not make the arm itself uninspectable: fall
             // back to the GraphQL node carried by the triggering event.
-            let prNode = context.payload?.pull_request?.node_id ?? null;
+            let prNode = pr?.node_id ?? context.payload?.pull_request?.node_id ?? null;
             let autoMerge;
             if (pr) {
-              if (!prNode) {
-                prNode = pr.node_id;
-              }
               autoMerge = pr.auto_merge
                 ? { enabledBy: pr.auto_merge.enabled_by ? { login: pr.auto_merge.enabled_by.login } : null }
                 : null;
@@ -206,7 +203,7 @@ jobs:
                          pullRequest { number }
                        }
                      }`,
-                    { pullRequestId: prNode ?? pr?.node_id },
+                    { pullRequestId: prNode },
                     { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
                   );
                   core.info(`Disarmed auto-merge for PR #${pr_number}`);

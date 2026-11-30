@@ -117,7 +117,7 @@ def test_action_resolves_uv_from_a_side_baseline_checkout(tmp_path: Path) -> Non
 
 
 def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) -> None:
-    action_path = tmp_path / "action"
+    action_path = tmp_path / ".github" / "actions" / "setup-python-uv"
     _prepare_action_dir(action_path)
     (tmp_path / ".uv-release.json").write_text('{"version": "bad version"}')
 
@@ -138,6 +138,7 @@ def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) 
     assert proc.returncode != 0
     assert "Could not resolve a valid uv version" in proc.stderr
     assert "cannot read uv release metadata" in proc.stderr
+    assert "invalid version 'bad version'" in proc.stderr
     assert "Traceback" not in proc.stderr
 
 
@@ -145,7 +146,7 @@ def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) 
 def test_action_rejects_non_string_uv_manifest_without_forwarding_a_stringified_value(
     tmp_path: Path, manifest: str
 ) -> None:
-    action_path = tmp_path / "action"
+    action_path = tmp_path / ".github" / "actions" / "setup-python-uv"
     _prepare_action_dir(action_path)
     (tmp_path / ".uv-release.json").write_text(manifest)
     env_file = tmp_path / "github-env"
@@ -167,6 +168,8 @@ def test_action_rejects_non_string_uv_manifest_without_forwarding_a_stringified_
     assert proc.returncode != 0
     assert not env_file.exists()
     assert "Could not resolve a valid uv version" in proc.stderr
+    assert "cannot read uv release metadata" in proc.stderr
+    assert "invalid version" in proc.stderr
 
 
 def test_unit_tests_cancels_only_pull_request_superseded_runs() -> None:
@@ -174,6 +177,7 @@ def test_unit_tests_cancels_only_pull_request_superseded_runs() -> None:
     workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "unit-tests.yml").read_text(encoding="utf-8"))
     concurrency = workflow["concurrency"]
     assert concurrency["group"] == (
-        "unit-tests-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+        "unit-tests-${{ github.workflow }}-${{ github.event_name }}-"
+        "${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
     )
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"

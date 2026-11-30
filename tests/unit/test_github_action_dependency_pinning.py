@@ -29,7 +29,7 @@ def test_third_party_github_actions_use_pinned_commit_shas() -> None:
                 continue
 
             uses = match.group("ref")
-            if uses.startswith(("./", "docker://")):
+            if uses.startswith(("./", "../", "docker://")):
                 continue
 
             action_name, separator, ref = uses.partition("@")

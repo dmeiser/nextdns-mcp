@@ -1230,9 +1230,19 @@ def test_gate_auto_merge_uses_the_preview_media_type_for_enable(workflow: Workfl
         flags=re.DOTALL,
     )
     assert "enablePullRequestAutoMerge.*autoMergeRequest" not in source
-    assert '__type(name: "EnablePullRequestAutoMergePayload")' in (
-        REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
-    ).read_text(encoding="utf-8")
+    unit_tests = (REPO_ROOT / ".github" / "workflows" / "unit-tests.yml").read_text(encoding="utf-8")
+    assert '__type(name: "EnablePullRequestAutoMergePayload")' in unit_tests
+    assert re.search(
+        r"""--header 'Accept: application/vnd\.github\.merge-info-preview\+json'.*__type\(name: "EnablePullRequestAutoMergePayload"\)""",
+        unit_tests,
+        flags=re.DOTALL,
+    )
+    assert 'if "pullRequest" not in fields' in unit_tests
+    assert '"actor", "clientMutationId"' not in unit_tests
+    assert "for attempt in 1 2 3" in unit_tests
+    assert unit_tests.index("Run unit tests with coverage") < unit_tests.index(
+        "Verify the auto-merge GraphQL payload contract"
+    )
 
 
 @requires_node
@@ -1814,7 +1824,9 @@ def test_gate_disarm_logic_has_one_implementation(workflow: Workflow, invalidati
     assert "autoMerge.enabledBy?.login !== GATE_IDENTITY" in joined
     assert "query GetAutoMerge" in joined
     assert "alreadyCleared" in joined
-    assert "{ pullRequestId: prNode ?? pr?.node_id }," in joined
+    assert "let prNode = pr?.node_id ?? context.payload?.pull_request?.node_id ?? null;" in joined
+    assert "{ pullRequestId: prNode }," in joined
+    assert "prNode ?? pr?.node_id" not in joined
     assert "{ headers: { accept: 'application/vnd.github.merge-info-preview+json' } }," in joined
     assert "deletePullRequestReview" not in joined
     assert "Could not fully withdraw a stale gate approval" in joined

@@ -40,12 +40,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python and uv
-        uses: ./.github/actions/setup-python-uv
-        with:
-          python-version: '3.15'
-          enable-cache: 'true'
-
       - name: Set up QEMU
         if: matrix.arch == 'arm64'
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -76,8 +70,8 @@ jobs:
             --platform "$PLATFORM" \
             --load \
             --cache-from "type=gha" \
-            --cache-from "type=gha,scope=${CACHE_SCOPE}" \
-            --cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}" \
+            --cache-from "type=gha,scope=${CACHE_SCOPE}-${CACHE_MODE}" \
+            --cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}-${CACHE_MODE}" \
             -f "$DOCKERFILE" \
             -t "$IMAGE_TAG" \
             .
@@ -86,8 +80,9 @@ jobs:
             echo "::error::${IMAGE_TAG} was built as ${IMAGE_PLATFORM}, not ${PLATFORM}" >&2
             exit 1
           fi
-          timeout 120 docker run --rm --platform "$PLATFORM" "$IMAGE_TAG" deno --version > /tmp/deno-version.txt
-          IMAGE_DENO_VERSION="$(awk 'NR == 1 { print $2 }' /tmp/deno-version.txt)"
+          timeout 180 docker run --rm --platform "$PLATFORM" --entrypoint deno \
+            "$IMAGE_TAG" --version > /tmp/deno-version.txt
+          IMAGE_DENO_VERSION="$(sed -nE 's/^deno ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' /tmp/deno-version.txt)"
           if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then
             echo "::error::${IMAGE_TAG} ships Deno ${IMAGE_DENO_VERSION} but .dvmrc selects ${EXPECTED_DENO_VERSION}" >&2
             exit 1

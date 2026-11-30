@@ -24,19 +24,17 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
         "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n        with:\n          ref: main"
         in workflow
     )
-    assert "expectedBaseRef = 'main'" in workflow
-    assert "requiredCheckName = 'unit-tests'" in workflow
-    assert "GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks" in workflow
-    assert "GET /repos/{owner}/{repo}/rulesets" in workflow
-    assert "GET /repos/{owner}/{repo}/commits/{ref}/check-runs" in workflow
-    assert "requiredCheckIsFailing" in workflow
+    assert "uses: ./.github/actions/validate-auto-merge-cleanup-fixture" in workflow
+    assert "expected_base_ref: main" in workflow
+    assert "required_check_name: unit-tests" in workflow
+    assert "poll_timeout_seconds: '1200'" in workflow
     assert "listWorkflowRunsForRepo" not in workflow
     assert "latestGateRun" not in workflow
     assert "needs: [validate-fixture, prepare-gate-fixture]" in workflow
     assert "needs: [validate-fixture, dependabot-gate-cleanup]" in workflow
     assert "needs: [validate-fixture, prepare-invalidation-fixture]" in workflow
-    assert "needs: [validate-fixture, dependabot-invalidation-cleanup]" in workflow
-    assert "if: always() && needs['validate-fixture'].result == 'success'" in workflow
+    assert "needs: [validate-fixture, dependabot-gate-cleanup, dependabot-invalidation-cleanup]" in workflow
+    assert workflow.count("if: always() && needs['validate-fixture'].result == 'success'") == 3
     assert (
         "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n      checks: read\n    outputs:"
         in workflow
@@ -60,47 +58,52 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
         == 2
     )
     assert workflow.count("./.github/workflows/disarm-stale-auto-merge.yml") == 2
-    assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 2
-    assert workflow.count("${{ needs['validate-fixture'].outputs.validated_head_sha }}") == 2
-    assert workflow.count("${{ needs['validate-fixture'].outputs.validated_base_sha }}") == 2
-    assert workflow.count("${{ needs['validate-fixture'].outputs.validated_pr_author }}") == 2
+    assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 4
+    assert workflow.count("${{ needs['validate-fixture'].outputs.validated_base_ref }}") == 2
     assert workflow.count("${{ needs['validate-fixture'].outputs.required_check_name }}") == 2
 
 
-def test_cleanup_fixture_validate_binds_operator_identity_and_head() -> None:
+def test_cleanup_fixture_validate_uses_the_trusted_shared_validator() -> None:
     workflow = yaml.safe_load(_read_workflow("auto-merge-cleanup-evidence.yml"))
     validate = workflow["jobs"]["validate-fixture"]
     assert validate["permissions"] == {"contents": "read", "pull-requests": "read", "actions": "read", "checks": "read"}
-    script = next(
-        step for step in validate["steps"] if step.get("name") == "Require a labeled, red, throwaway pull request"
-    )["with"]["script"]
-    assert "pullRequest.user?.login !== context.actor" in script
-    assert "pullRequest.head.sha !== headSha" in script
-    assert "pullRequest.base?.ref !== expectedBaseRef" in script
-    assert "pullRequest.base?.repo?.full_name" in script
-    assert "rulesetApplies" in script
-    assert validate["outputs"]["validated_head_sha"] == "${{ steps.validate.outputs.validated_head_sha }}"
-    assert validate["outputs"]["validated_pr_author"] == "${{ steps.validate.outputs.validated_pr_author }}"
-    assert validate["outputs"]["validated_base_ref"] == "${{ steps.validate.outputs.validated_base_ref }}"
-    assert validate["outputs"]["validated_base_sha"] == "${{ steps.validate.outputs.validated_base_sha }}"
-    assert validate["outputs"]["required_check_name"] == "${{ steps.validate.outputs.required_check_name }}"
+    checkout, action = validate["steps"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"] == {"ref": "main", "persist-credentials": False}
+    assert action["uses"] == "./.github/actions/validate-auto-merge-cleanup-fixture"
+    assert action["with"]["expected_base_ref"] == "main"
+    assert action["with"]["required_check_name"] == "unit-tests"
+    assert action["with"]["poll_timeout_seconds"] == "1200"
+    for output in (
+        "pull_request_number",
+        "validated_head_sha",
+        "validated_pr_author",
+        "validated_base_ref",
+        "validated_base_sha",
+        "required_check_name",
+    ):
+        assert validate["outputs"][output] == f"${{{{ steps.validate.outputs.{output} }}}}"
 
 
-def test_cleanup_fixture_preparer_uses_validated_identity_and_exact_sha() -> None:
+def test_cleanup_fixture_preparer_revalidates_before_each_write() -> None:
     action = yaml.safe_load(
         (_ROOT / ".github/actions/prepare-auto-merge-cleanup-fixture/action.yml").read_text(encoding="utf-8")
     )
-    script = action["runs"]["steps"][0]["with"]["script"]
-    assert "expectedHeadSha" in script
-    assert "pullRequest.head?.sha === expectedHeadSha" in script
-    assert "pullRequest.user?.login === expectedPrAuthor" in script
-    assert "pullRequest.base?.ref === expectedBaseRef" in script
-    assert "pullRequest.base?.sha === expectedBaseSha" in script
-    assert "activeRequiredChecks" in script
-    assert "requiredCheckIsFailing" in script
-    assert "commitOID: expectedHeadSha" in script
-    assert "expectedHeadOid: expectedHeadSha" in script
-    assert "no longer failing before the auto-merge arm" in script
+    steps = action["runs"]["steps"]
+    validate_before_approval, approve, validate_before_arm, arm = steps
+    validator = "../validate-auto-merge-cleanup-fixture"
+    assert validate_before_approval["uses"] == validator
+    assert validate_before_arm["uses"] == validator
+    assert validate_before_approval["with"]["poll_timeout_seconds"] == "180"
+    assert validate_before_arm["with"]["poll_timeout_seconds"] == "0"
+    assert (
+        approve["env"]["VALIDATED_PR_NODE_ID"] == "${{ steps.validate-before-approval.outputs.pull_request_node_id }}"
+    )
+    assert approve["env"]["VALIDATED_HEAD_SHA"] == "${{ steps.validate-before-approval.outputs.validated_head_sha }}"
+    assert "commitOID: validatedHeadSha" in approve["with"]["script"]
+    assert arm["env"]["VALIDATED_PR_NODE_ID"] == "${{ steps.validate-before-arm.outputs.pull_request_node_id }}"
+    assert arm["env"]["VALIDATED_HEAD_SHA"] == "${{ steps.validate-before-arm.outputs.validated_head_sha }}"
+    assert "expectedHeadOid: validatedHeadSha" in arm["with"]["script"]
 
 
 def test_cleanup_reusable_resolves_only_a_pr_head_ref_without_an_explicit_number() -> None:

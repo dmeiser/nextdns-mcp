@@ -5,11 +5,11 @@
 # Node.js dependencies, local npm overrides and tool caches
 node_modules/
 **/node_modules/
-# The tracked root `.npmrc` is a reviewed build input carrying CI-equivalent
-# hardening. Nested npmrc files can be credential-bearing overrides, so they
-# are excluded; the leading-slash negation re-includes only the root file.
+# Neither container image installs npm or reads an npmrc. Exclude every npmrc,
+# including the root file, so a local registry credential can never enter the
+# build context even if a future Dockerfile accidentally copies it.
 **/.npmrc
-!/.npmrc
+.npmrc
 .npmrc.local
 **/.npmrc.local
 npm-debug.log*

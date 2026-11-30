@@ -24,7 +24,7 @@ on:
   merge_group:
 
 concurrency:
-  group: unit-tests-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: unit-tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -141,16 +141,6 @@ jobs:
       - name: Check generated uv build inputs
         run: uv run python scripts/uv_release_sync.py --check
 
-      - name: Verify the auto-merge GraphQL payload contract
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # The auto-merge gate and cleanup fixture both call this mutation.
-          # GitHub's preview response payload has changed; a field that is not
-          # present on the payload is rejected before the write is applied.
-          gh api graphql -f query='{ __type(name: "EnablePullRequestAutoMergePayload") { fields { name } } }' \
-            | uv run python -c 'import json,sys; fields={field["name"] for field in json.load(sys.stdin)["data"]["__type"]["fields"]}; print("auto-merge GraphQL payload contract:", sorted(fields)); sys.exit(not {"pullRequest", "actor", "clientMutationId"}.issubset(fields))'
-
       - name: Run unit tests with coverage
         id: tests
         run: |
@@ -245,6 +235,41 @@ jobs:
           echo ""
           echo "✅ All files have $MIN_FILE_COVERAGE% statement and branch coverage"
           echo "✅ All unit tests passed!"
+
+      - name: Verify the auto-merge GraphQL payload contract
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Run this after the test suite so a transient GitHub schema lookup
+          # cannot erase the pytest/coverage evidence. The query uses the same
+          # preview media type as the auto-merge write; only the payload field
+          # actually selected by the mutation is asserted.
+          payload_file="$(mktemp)"
+          payload_ok=false
+          for attempt in 1 2 3; do
+            if gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' \
+              -f query='{ __type(name: "EnablePullRequestAutoMergePayload") { fields { name } } }' \
+              > "$payload_file"; then
+              payload_ok=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 30))
+            fi
+          done
+          if [ "$payload_ok" != true ]; then
+            echo "Could not read the auto-merge GraphQL payload contract after three attempts" >&2
+            exit 1
+          fi
+          uv run python -c 'import json,sys
+          payload=(json.load(sys.stdin).get("data") or {}).get("__type")
+          if not payload:
+              print("EnablePullRequestAutoMergePayload is absent", file=sys.stderr)
+              raise SystemExit(1)
+          fields={field["name"] for field in payload.get("fields", [])}
+          print("auto-merge GraphQL payload contract:", sorted(fields))
+          if "pullRequest" not in fields:
+              raise SystemExit(1)'
 
       - name: Upload coverage report
         if: always()
