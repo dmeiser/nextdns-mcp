@@ -22,14 +22,6 @@ updates:
     labels:
       - dependencies
       - no-release
-  # --- Docker ---
-  - package-ecosystem: "docker"
-    directory: "/"                      # location of your Dockerfile
-    schedule:
-      interval: "weekly"
-    commit-message:
-      prefix: "deps(docker)"
-      include: "scope"
-    labels:
-      - dependencies
-      - no-release
+  # Docker base pins are bumped by docker-publish.yml's nightly digest-diff,
+  # not by a weekly Dependabot job: its cooldown cannot follow a nightly
+  # cadence, and the nightly PR is the only one that carries no-release.

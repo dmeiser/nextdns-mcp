@@ -1,0 +1,286 @@
+"""The two base-image channels introduced by issue #903.
+
+`:latest` and the other rolling tags float on the nightly schedule; only the
+version tags are built from the digest pin. The tests below read the workflow
+and Dockerfile contracts directly, and execute the pin-drift github-script
+against a recording octokit so the "nightly tells a human to move the pin" path
+is checked rather than assumed. Without them, a drive-by edit can silently
+re-freeze `:latest` or re-add Dependabot's weekly cooldown to the docker pin.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+PUBLISH = WORKFLOWS / "docker-publish.yml"
+GUARD = WORKFLOWS / "version-guard.yml"
+DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
+
+BRANCH = "deps/docker-base-pin"
+AUTH_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull"
+SLIM_URL = "https://registry-1.docker.io/v2/library/python/manifests/python:3.15-slim"
+ALPINE_URL = "https://registry-1.docker.io/v2/library/python/manifests/python:3.15-alpine"
+OLD_SLIM = "a" * 64
+NEW_SLIM = "b" * 64
+OLD_ALPINE = "c" * 64
+NEW_ALPINE = "d" * 64
+
+requires_node = pytest.mark.skipif(shutil.which("node") is None, reason="executing github-script requires node")
+
+
+def _yaml(path: Path) -> dict:
+    raw = yaml.safe_load(path.read_text())
+    return {("on" if key is True else key): value for key, value in raw.items()}
+
+
+def _job(document: dict, job_id: str) -> dict:
+    return document["jobs"][job_id]
+
+
+def _step(job: dict, name: str) -> dict:
+    return next(step for step in job["steps"] if step.get("name") == name)
+
+
+def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
+    """Build-arg overrides are schedule-only; releases keep the ARG defaults."""
+    publish = _yaml(PUBLISH)
+    build = _step(_job(publish, "docker-publish"), "Build and push Docker image (${{ matrix.variant }})")
+    args = build["with"]["build-args"]
+    env = build["env"]
+
+    assert "github.event_name == 'schedule'" in args, f"no schedule-only base override in build-args: {args}"
+    assert "env.BASE_ARG" in args and "env.FLOATING_BASE" in args, args
+    assert env["BASE_ARG"] == "${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}"
+    assert env["FLOATING_BASE"] == "${{ matrix.variant == 'alpine' && 'python:3.15-alpine' || 'python:3.15-slim' }}"
+    assert "sha256" not in args, f"the nightly override must be a floating tag, not a digest: {args}"
+
+    for dockerfile, arg in (("Dockerfile", "SLIM_BASE"), ("Dockerfile.alpine", "ALPINE_BASE")):
+        text = (REPO_ROOT / dockerfile).read_text()
+        assert f"ARG {arg}=python:3.15-" in text and "@sha256:" in text, f"{dockerfile} lost its pinned default"
+
+
+def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
+    publish = _yaml(PUBLISH)
+    drift = _job(publish, "pin-drift")
+
+    assert "github.event_name == 'schedule'" in str(drift["if"])
+    assert "workflow_run" not in str(drift["if"])
+    assert "quality" in drift["needs"], "a pin PR must not be opened from a tree that failed CI"
+    assert drift["permissions"] == {"contents": "write", "pull-requests": "write", "actions": "write"}
+    assert "packages" not in drift["permissions"]
+    script = drift["steps"][0]["with"]["script"]
+    for token in ("registry-1.docker.io", "docker-content-digest", "getContent", "createRef", "pulls.create"):
+        assert token in script, f"pin-drift script cannot {token}"
+
+
+def test_docker_dependabot_ecosystem_is_removed_but_uv_stays() -> None:
+    ecosystems = [entry["package-ecosystem"] for entry in _yaml(DEPENDABOT)["updates"]]
+    assert ecosystems == ["uv"], f"weekly docker updates must be gone: {ecosystems}"
+
+
+def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
+    guard = _yaml(GUARD)
+    events = guard["on"]
+    assert "workflow_dispatch" in events, "a token-opened pin PR gets no pull_request workflows (PR #900)"
+    assert events["workflow_dispatch"]["inputs"]["ref"]["required"] is True
+    checkout = _step(_job(guard, "check-sync"), "Checkout PR branch")
+    assert str(checkout["with"]["ref"]) == "${{ inputs.ref }}"
+    labels = _step(_job(guard, "check-labels"), "Validate Labels")
+    assert "DISPATCHED_LABELS" in labels["env"]
+    for event in ("run", "script"):
+        for step in [*guard["jobs"]["check-labels"]["steps"], *guard["jobs"]["check-sync"]["steps"]]:
+            assert "${{" not in str(step.get(event, "")), "expressions must reach bash through env"
+
+
+# Execute the nightly's github-script against a recording octokit. The fake
+# refuses unmocked calls, so a silent switch to a different write path fails.
+_HARNESS = r"""
+const fs = require('fs');
+const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const script = fs.readFileSync(spec.script, 'utf8');
+const calls = [];
+const logs = [];
+
+function group(name) {
+  return new Proxy({}, {
+    get(_t, method) {
+      return async (params) => {
+        calls.push({group: name, method: method, params: params});
+        const key = name + '.' + method;
+        if (key === 'repos.getContent') {
+          const path = params.path;
+          if (!(path in spec.contents)) throw new Error('unmocked contents path: ' + path);
+          return {data: {content: spec.contents[path]}};
+        }
+        if (key === 'git.getRef' && params.head !== 'heads/main' && !spec.stale_branch) {
+          const err = new Error('Not Found');
+          err.status = 404;
+          throw err;
+        }
+        if (!(key in spec.responses)) throw new Error('unmocked octokit call: ' + key);
+        return spec.responses[key];
+      };
+    },
+  });
+}
+const github = new Proxy({}, {
+  get(_t, key) {
+    if (key !== 'rest') return undefined;
+    return new Proxy({}, {get(_t2, name) { return group(name); }});
+  },
+});
+const core = {
+  info: (m) => logs.push(String(m)),
+  warning: (m) => logs.push(String(m)),
+  setFailed: (m) => logs.push('FAILED: ' + String(m)),
+};
+const context = {repo: {owner: 'dmeiser', repo: 'nextdns-mcp'}};
+const fetch = async (url) => {
+  calls.push({group: 'fetch', method: 'GET', params: {url: url}});
+  if (!(url in spec.fetches)) throw new Error('unmocked fetch: ' + url);
+  const r = spec.fetches[url];
+  return {
+    ok: r.ok,
+    status: r.status || 200,
+    json: async () => r.json,
+    headers: {get: (name) => (r.headers || {})[name] || null},
+  };
+};
+
+const wrapped = new Function(
+  'github', 'context', 'core', 'fetch', 'console',
+  'return (async () => {\n' + script + '\n})();'
+);
+(async () => {
+  let returned = null;
+  let error = null;
+  try {
+    returned = await wrapped(github, context, core, fetch, console);
+  } catch (e) {
+    error = String(e && e.message ? e.message : e);
+  }
+  console.log('__RESULT__' + JSON.stringify({returned: returned, error: error, calls: calls, logs: logs}));
+})();
+"""
+
+
+def _dockerfile(arg: str, digest: str) -> str:
+    return (
+        f"ARG {arg}=python:3.15-{'alpine' if 'ALPINE' in arg else 'slim'}@sha256:{digest}\n"
+        f"FROM ${{{arg}}} AS builder\nFROM ${{{arg}}}\n"
+    )
+
+
+def _ref(digest: str) -> str:
+    return digest if digest.startswith("sha256:") else f"sha256:{digest}"
+
+
+def _run_drift_script(
+    tmp_path: Path, slim_digest: str, alpine_digest: str, open_pr: list[dict], *, stale_branch: bool = False
+) -> dict:
+    drift = _job(_yaml(PUBLISH), "pin-drift")
+    script = drift["steps"][0]["with"]["script"]
+    harness = tmp_path / "harness.js"
+    harness.write_text(_HARNESS)
+    spec: dict[str, Any] = {
+        "script": str(tmp_path / "script.js"),
+        "stale_branch": stale_branch,
+        "contents": {
+            "Dockerfile": base64.b64encode(_dockerfile("SLIM_BASE", OLD_SLIM).encode()).decode(),
+            "Dockerfile.alpine": base64.b64encode(_dockerfile("ALPINE_BASE", OLD_ALPINE).encode()).decode(),
+        },
+        "responses": {
+            "pulls.list": {"data": open_pr},
+            "git.getRef": {"data": {"object": {"sha": "base-sha"}}},
+            "git.getCommit": {"data": {"tree": {"sha": "base-tree"}}},
+            "git.createBlob": {"data": {"sha": "blob-sha"}},
+            "git.createTree": {"data": {"sha": "new-tree"}},
+            "git.createCommit": {"data": {"sha": "new-commit"}},
+            "git.createRef": {"data": {}},
+            "pulls.create": {"data": {"number": 123}},
+            "pulls.update": {"data": {}},
+            "actions.createWorkflowDispatch": {"data": {}},
+        },
+        "fetches": {
+            AUTH_URL: {"ok": True, "json": {"token": "anonymous"}},
+            SLIM_URL: {"ok": True, "headers": {"docker-content-digest": _ref(slim_digest)}},
+            ALPINE_URL: {"ok": True, "headers": {"docker-content-digest": _ref(alpine_digest)}},
+        },
+    }
+    (tmp_path / "script.js").write_text(script)
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    proc = subprocess.run(
+        ["node", str(harness), str(tmp_path / "spec.json")],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert "__RESULT__" in proc.stdout, f"script did not finish:\n{proc.stdout}\n{proc.stderr}"
+    return json.loads(proc.stdout.split("__RESULT__", 1)[1].splitlines()[0])
+
+
+@requires_node
+def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path) -> None:
+    """New base bytes ride a no-release PR; the next release merge ships them."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [])
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": True, "pr": 123, "branch": BRANCH}
+
+    calls = result["calls"]
+    pulls_create = next(c for c in calls if c["group"] == "pulls" and c["method"] == "create")["params"]
+    assert pulls_create["base"] == "main" and pulls_create["head"] == BRANCH
+    assert "no-release" in pulls_create["body"]
+    update = next(c for c in calls if c["group"] == "pulls" and c["method"] == "update")["params"]
+    assert update["labels"] == ["dependencies", "no-release"]
+
+    blobs = [c["params"]["content"] for c in calls if c["group"] == "git" and c["method"] == "createBlob"]
+    assert len(blobs) == 2, f"both Dockerfiles must be bumped in one PR: {blobs}"
+    assert OLD_SLIM not in blobs[0] and f"@sha256:{NEW_SLIM}" in blobs[0]
+    assert OLD_ALPINE not in blobs[1] and f"@sha256:{NEW_ALPINE}" in blobs[1]
+    assert all("${SLIM_BASE}" in blob or "${ALPINE_BASE}" in blob for blob in blobs)
+
+    dispatched = [
+        (c["params"]["workflow_id"], c["params"]["ref"], c["params"].get("inputs"))
+        for c in calls
+        if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
+    ]
+    assert dispatched == [
+        ("unit-tests.yml", BRANCH, None),
+        ("e2e-container.yml", BRANCH, {"allow_live_writes": "true"}),
+        ("version-guard.yml", BRANCH, {"ref": BRANCH}),
+    ], f"the token-opened PR needs all three required workflows dispatched: {dispatched}"
+
+
+@requires_node
+def test_matching_digests_open_nothing(tmp_path: Path) -> None:
+    result = _run_drift_script(tmp_path, f"sha256:{OLD_SLIM}", f"sha256:{OLD_ALPINE}", [])
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False}
+    assert not [c for c in result["calls"] if c["group"] == "git" and c["method"] == "createRef"]
+
+
+@requires_node
+def test_an_existing_pin_pr_is_not_duplicated(tmp_path: Path) -> None:
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [{"number": 99}])
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "existing": 99}
+    assert not [c for c in result["calls"] if c["group"] == "git" and c["method"] == "createRef"]
+
+
+@requires_node
+def test_a_stale_branch_does_not_break_the_nightly(tmp_path: Path) -> None:
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], stale_branch=True)
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "stale": True}
+    assert not [c for c in result["calls"] if c["group"] == "git" and c["method"] == "createRef"]

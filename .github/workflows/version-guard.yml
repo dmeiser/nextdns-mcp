@@ -6,8 +6,20 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
 
+  # A pin PR opened by docker-publish.yml's GITHUB_TOKEN gets no pull_request
+  # events (PR #900). The same two checks are runnable on that PR's branch by
+  # dispatching this workflow with its branch as `ref`; the pull_request path
+  # below is unchanged.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Open PR branch whose labels and version must be checked'
+        required: true
+        type: string
+
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   check-labels:
@@ -18,13 +30,36 @@ jobs:
         if: github.event_name == 'merge_group'
         run: echo "✅ Merge queue entry; release labels were validated on the PR before queueing."
 
+      - name: Resolve labels for a dispatched PR
+        id: dispatched
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          LABELS=$(gh pr list --head "$DISPATCH_REF" --state open --limit 1 \
+            --json labels --jq '.[0].labels[].name')
+          echo "labels=$(printf '%s\n' "$LABELS" | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+          if printf '%s\n' "$LABELS" | grep -qx 'no-release'; then
+            echo 'no_release=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'no_release=false' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate Labels
         if: github.event_name != 'merge_group'
         env:
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          DISPATCHED_LABELS: ${{ steps.dispatched.outputs.labels }}
         run: |
-          # Use exact matching against the labels array
+          # Use exact matching against the labels array. A workflow_dispatch
+          # has no pull_request payload, so use the labels of the open PR
+          # resolved for the dispatched branch.
           LABELS="$PR_LABELS"
+          if [ -n "$DISPATCHED_LABELS" ] && [ "$DISPATCHED_LABELS" != '[]' ]; then
+            LABELS="$DISPATCHED_LABELS"
+          fi
           echo "Current labels: $LABELS"
           
           # Check for mutual exclusivity and existence
@@ -69,8 +104,12 @@ jobs:
         id: bypass
         env:
           HAS_NO_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-release') }}
+          DISPATCHED_NO_RELEASE: ${{ steps.dispatched.outputs.no_release }}
         run: |
           HAS_LABEL="$HAS_NO_RELEASE_LABEL"
+          if [ -n "$DISPATCHED_NO_RELEASE" ]; then
+            HAS_LABEL="$DISPATCHED_NO_RELEASE"
+          fi
           echo "has_label=$HAS_LABEL" >> $GITHUB_OUTPUT
           if [ "$HAS_LABEL" = "true" ]; then
             echo "✅ 'no-release' label found. Skipping version sync check."
@@ -87,6 +126,9 @@ jobs:
         if: steps.bypass.outputs.has_label != 'true'
         uses: actions/checkout@v4
         with:
+          # Empty on pull_request/merge_group: check out the event ref as
+          # before. A dispatch carries the pin branch in its input.
+          ref: ${{ inputs.ref }}
           path: pr
 
       - name: Validate Versions
