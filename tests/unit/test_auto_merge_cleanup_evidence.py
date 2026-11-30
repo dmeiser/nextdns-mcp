@@ -28,4 +28,5 @@ def test_cleanup_reusable_accepts_an_explicit_pr_number() -> None:
     assert "pull_request_number:" in workflow
     assert "CLEANUP_PR_NUMBER" in workflow
     assert "CLEANUP_HEAD_REF" in workflow
+    assert "CLEANUP_BRANCH" in workflow
     assert "Resolved pull request" in workflow
