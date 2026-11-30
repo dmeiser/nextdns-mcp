@@ -1,5 +1,5 @@
 name: Prepare auto-merge cleanup fixture
-description: Creates a review and auto-merge arm that the cleanup workflow must withdraw.
+description: Creates a review and auto-merge arm only for a fixture whose required check is failing.
 
 inputs:
   pull_request_number:
@@ -10,6 +10,15 @@ inputs:
     required: true
   expected_pr_author:
     description: Operator account that authored the fixture pull request
+    required: true
+  expected_base_ref:
+    description: Protected base branch required by the fixture
+    required: true
+  expected_base_sha:
+    description: Exact base commit validated by the fixture evidence workflow
+    required: true
+  required_check_name:
+    description: Required status check that must be failing
     required: true
   head_ref:
     description: Head branch carrying the fixture pull request
@@ -25,6 +34,9 @@ runs:
         FIXTURE_HEAD_REF: ${{ inputs.head_ref || github.ref_name }}
         FIXTURE_EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
         FIXTURE_EXPECTED_PR_AUTHOR: ${{ inputs.expected_pr_author }}
+        FIXTURE_EXPECTED_BASE_REF: ${{ inputs.expected_base_ref }}
+        FIXTURE_EXPECTED_BASE_SHA: ${{ inputs.expected_base_sha }}
+        FIXTURE_REQUIRED_CHECK_NAME: ${{ inputs.required_check_name }}
       with:
         script: |
           const { owner, repo } = context.repo;
@@ -32,74 +44,192 @@ runs:
           const headRef = process.env.FIXTURE_HEAD_REF || '';
           const expectedHeadSha = process.env.FIXTURE_EXPECTED_HEAD_SHA || '';
           const expectedPrAuthor = process.env.FIXTURE_EXPECTED_PR_AUTHOR || '';
+          const expectedBaseRef = process.env.FIXTURE_EXPECTED_BASE_REF || '';
+          const expectedBaseSha = process.env.FIXTURE_EXPECTED_BASE_SHA || '';
+          const requiredCheckName = process.env.FIXTURE_REQUIRED_CHECK_NAME || '';
           const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
-          if (!/^[0-9a-f]{40}$/.test(expectedHeadSha) || !expectedPrAuthor) {
-            core.setFailed('The fixture preparer requires an exact validated head SHA and author');
+
+          if (
+            !/^[0-9a-f]{40}$/.test(expectedHeadSha) ||
+            !/^[0-9a-f]{40}$/.test(expectedBaseSha) ||
+            !expectedPrAuthor ||
+            !expectedBaseRef ||
+            !/^[A-Za-z0-9._/-]+$/.test(requiredCheckName)
+          ) {
+            core.setFailed('The fixture preparer requires an exact validated head, base, author, and required check');
             return;
           }
+
           if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
             if (!headRef) {
               core.setFailed(`Invalid fixture pull request number: ${process.env.FIXTURE_PR_NUMBER}`);
-            } else {
-              const { data: pulls } = await github.rest.pulls.list({
+              return;
+            }
+            const { data: pulls } = await github.rest.pulls.list({
+              owner,
+              repo,
+              state: 'open',
+              head: `${owner}:${headRef}`,
+              per_page: 100,
+            });
+            if (pulls.length !== 1) {
+              core.setFailed(`Expected exactly one open fixture PR for ${headRef}; found ${pulls.length}`);
+              return;
+            }
+            prNumber = pulls[0].number;
+          }
+
+          let cachedDefaultBranch;
+          async function defaultBranch() {
+            if (!cachedDefaultBranch) {
+              cachedDefaultBranch = (await github.rest.repos.get({ owner, repo })).data.default_branch;
+            }
+            return cachedDefaultBranch;
+          }
+
+          function refPatternMatches(pattern, branchRef, branchDefault) {
+            if (pattern === '~DEFAULT_BRANCH') return branchRef === branchDefault;
+            if (pattern === '*') return true;
+            if (pattern.startsWith('refs/')) return pattern === `refs/heads/${branchRef}`;
+            return `refs/heads/${pattern}` === `refs/heads/${branchRef}`;
+          }
+
+          function rulesetApplies(ruleset, branchRef, branchDefault) {
+            if (ruleset.target !== 'branch' || !ruleset.enforcement || ruleset.enforcement === 'disabled') return false;
+            const refName = ruleset.conditions?.ref_name;
+            if (!refName) return true;
+            if (refName.exclude?.some((pattern) => refPatternMatches(pattern, branchRef, branchDefault))) return false;
+            return refName.include?.some((pattern) => refPatternMatches(pattern, branchRef, branchDefault)) ?? false;
+          }
+
+          async function activeRequiredChecks(branchRef) {
+            const required = new Set();
+            try {
+              const protection = await github.request(
+                'GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks',
+                { owner, repo, branch: branchRef },
+              );
+              for (const check of protection.data.contexts || []) required.add(check);
+            } catch (error) {
+              if (![403, 404, 422].includes(error.status)) throw error;
+            }
+            const branchDefault = await defaultBranch();
+            const summaries = await github.paginate('GET /repos/{owner}/{repo}/rulesets', {
+              owner,
+              repo,
+              per_page: 100,
+            });
+            for (const summary of summaries) {
+              if (summary.target !== 'branch' || !summary.enforcement || summary.enforcement === 'disabled') continue;
+              const ruleset = await github.request('GET /repos/{owner}/{repo}/rulesets/{ruleset_id}', {
                 owner,
                 repo,
-                state: 'open',
-                head: `${owner}:${headRef}`,
-                per_page: 100,
+                ruleset_id: summary.id,
               });
-              if (pulls.length !== 1) {
-                core.setFailed(`Expected exactly one open fixture PR for ${headRef}; found ${pulls.length}`);
-              } else {
-                prNumber = pulls[0].number;
+              if (!rulesetApplies(ruleset.data, branchRef, branchDefault)) continue;
+              for (const rule of ruleset.data.rules || []) {
+                if (rule.type !== 'required_status_checks') continue;
+                for (const check of rule.parameters?.required_status_checks || []) required.add(check.context);
               }
             }
+            return [...required];
           }
-          if (Number.isSafeInteger(prNumber) && prNumber > 0) {
-            const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
-            if (
-              !pullRequest.head.ref.startsWith('auto-merge-cleanup-fixture/') ||
-              pullRequest.head.sha !== expectedHeadSha ||
-              pullRequest.user?.login !== expectedPrAuthor ||
-              !Array.isArray(pullRequest.labels) ||
-              !pullRequest.labels.some((label) => label.name === 'auto-merge-cleanup-fixture')
-            ) {
-              core.setFailed('Cleanup fixture target does not match the validated branch, author, head, and label');
-            } else {
-              await github.graphql(
-                `mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) {
-                   addPullRequestReview(input: {
-                     pullRequestId: $pullRequestId,
-                     commitOID: $commitOID,
-                     event: $event,
-                     body: $body
-                   }) {
-                     pullRequestReview { id }
-                   }
-                 }`,
-                {
-                  pullRequestId: pullRequest.node_id,
-                  commitOID: expectedHeadSha,
-                  event: 'APPROVE',
-                  body: `${GATE_APPROVAL_MARKER}\n\nFixture: auto-merge cleanup evidence. This approval must be withdrawn.`,
-                },
-              );
-              await github.graphql(
-                `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
-                   enablePullRequestAutoMerge(input: {
-                     pullRequestId: $pullRequestId,
-                     mergeMethod: SQUASH,
-                     expectedHeadOid: $expectedHeadOid
-                   }) {
-                     pullRequest { id }
-                   }
-                 }`,
-                {
-                  pullRequestId: pullRequest.node_id,
-                  expectedHeadOid: expectedHeadSha,
-                },
-                { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
-              );
-              core.info(`Prepared stale gate state on fixture PR #${prNumber}`);
+
+          async function requiredCheckIsFailing(commitSha) {
+            const checkRuns = await github.paginate('GET /repos/{owner}/{repo}/commits/{ref}/check-runs', {
+              owner,
+              repo,
+              ref: commitSha,
+              per_page: 100,
+            });
+            const completed = checkRuns
+              .filter((check) => check.name === requiredCheckName && check.status === 'completed')
+              .sort((a, b) => new Date(b.completed_at || 0).getTime() - new Date(a.completed_at || 0).getTime());
+            return completed[0]?.conclusion === 'failure';
+          }
+
+          async function getPullRequest() {
+            return (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
+          }
+
+          function targetMatches(pullRequest) {
+            const labels = new Set((pullRequest.labels || []).map((label) => label.name));
+            return (
+              pullRequest.state === 'open' &&
+              pullRequest.head?.ref?.startsWith('auto-merge-cleanup-fixture/') &&
+              pullRequest.head?.sha === expectedHeadSha &&
+              pullRequest.head?.repo?.full_name === `${owner}/${repo}` &&
+              pullRequest.user?.login === expectedPrAuthor &&
+              pullRequest.base?.ref === expectedBaseRef &&
+              pullRequest.base?.sha === expectedBaseSha &&
+              pullRequest.base?.repo?.full_name === `${owner}/${repo}` &&
+              labels.has('auto-merge-cleanup-fixture') &&
+              labels.has('no-release') &&
+              !!pullRequest.node_id
+            );
+          }
+
+          async function fixtureIsMergeBlocked(pullRequest) {
+            if (!targetMatches(pullRequest)) return false;
+            const requiredChecks = await activeRequiredChecks(pullRequest.base.ref);
+            if (!requiredChecks.includes(requiredCheckName)) return false;
+            return requiredCheckIsFailing(pullRequest.head.sha);
+          }
+
+          let pullRequest = await getPullRequest();
+          const deadline = Date.now() + 180_000;
+          let mergeBlocked = false;
+          while (Date.now() < deadline && !mergeBlocked) {
+            mergeBlocked = await fixtureIsMergeBlocked(pullRequest);
+            if (!mergeBlocked) {
+              await new Promise((resolve) => setTimeout(resolve, 15_000));
+              pullRequest = await getPullRequest();
             }
           }
+          if (!mergeBlocked) {
+            core.setFailed(`Fixture is not blocked by active required check ${requiredCheckName}`);
+            return;
+          }
+
+          await github.graphql(
+            `mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) {
+               addPullRequestReview(input: {
+                 pullRequestId: $pullRequestId,
+                 commitOID: $commitOID,
+                 event: $event,
+                 body: $body
+               }) {
+                 pullRequestReview { id }
+               }
+             }`,
+            {
+              pullRequestId: pullRequest.node_id,
+              commitOID: expectedHeadSha,
+              event: 'APPROVE',
+              body: `${GATE_APPROVAL_MARKER}\n\nFixture: auto-merge cleanup evidence. This approval must be withdrawn.`,
+            },
+          );
+
+          pullRequest = await getPullRequest();
+          if (!(await fixtureIsMergeBlocked(pullRequest))) {
+            core.setFailed(`Required check ${requiredCheckName} is no longer failing before the auto-merge arm`);
+            return;
+          }
+
+          await github.graphql(
+            `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+               enablePullRequestAutoMerge(input: {
+                 pullRequestId: $pullRequestId,
+                 mergeMethod: SQUASH,
+                 expectedHeadOid: $expectedHeadOid
+               }) {
+                 pullRequest { id }
+               }
+             }`,
+            {
+              pullRequestId: pullRequest.node_id,
+              expectedHeadOid: expectedHeadSha,
+            },
+            { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
+          );
+          core.info(`Prepared stale gate state on fixture PR #${prNumber}`);
