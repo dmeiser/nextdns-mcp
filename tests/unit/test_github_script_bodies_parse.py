@@ -39,9 +39,16 @@ def _sources() -> list[tuple[Path, dict[str, object]]]:
     return sources
 
 
+def _script(step: dict[str, object]) -> str:
+    config = step.get("with")
+    if not isinstance(config, dict):
+        return ""
+    return str(config.get("script", ""))
+
+
 def test_every_github_script_body_exists() -> None:
     """A fixture that silently loses its script would otherwise be a blind spot."""
-    scripts = [str(step.get("with", {}).get("script", "")) for _, source in _sources() for step in _walk_steps(source)]
+    scripts = [_script(step) for _, source in _sources() for step in _walk_steps(source)]
     assert scripts, "no actions/github-script steps found"
     assert all(script.strip() for script in scripts)
 
@@ -55,7 +62,7 @@ def test_every_github_script_body_is_async_parseable() -> None:
     failures = []
     for path, source in _sources():
         for index, step in enumerate(_walk_steps(source), start=1):
-            script = str(step.get("with", {}).get("script", ""))
+            script = _script(step)
             wrapped = f"(async () => {{\n{script}\n}})();"
             result = subprocess.run(
                 [node, "--check", "-"],
