@@ -8,6 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -125,9 +126,39 @@ def test_action_rejects_malformed_uv_manifest_without_traceback(tmp_path: Path) 
     assert "Traceback" not in proc.stderr
 
 
+@pytest.mark.parametrize("manifest", ['{"version": null}', '{"version": 0.13}'])
+def test_action_rejects_non_string_uv_manifest_without_forwarding_a_stringified_value(
+    tmp_path: Path, manifest: str
+) -> None:
+    action_path = tmp_path / "action"
+    action_path.mkdir()
+    (tmp_path / ".uv-release.json").write_text(manifest)
+    env_file = tmp_path / "github-env"
+
+    proc = subprocess.run(
+        ["bash", "-e", "-c", _resolve_action_body()],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "GITHUB_ACTION_PATH": str(action_path),
+            "GITHUB_ENV": str(env_file),
+            "UV_VERSION_INPUT": "",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert not env_file.exists()
+    assert "Could not resolve a valid uv version" in proc.stderr
+
+
 def test_unit_tests_cancels_only_pull_request_superseded_runs() -> None:
     """A release or main push must not queue-cancel the required test gate."""
     workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "unit-tests.yml").read_text(encoding="utf-8"))
     concurrency = workflow["concurrency"]
-    assert concurrency["group"] == "unit-tests-${{ github.workflow }}-${{ github.ref }}"
+    assert concurrency["group"] == (
+        "unit-tests-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+    )
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"

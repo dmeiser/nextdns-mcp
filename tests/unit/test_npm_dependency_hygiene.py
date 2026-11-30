@@ -97,7 +97,7 @@ def test_node_jobs_are_timeboxed_and_superseded_runs_cancel() -> None:
         concurrency = workflow.get("concurrency")
         assert isinstance(concurrency, dict), f"{path.name} has no concurrency group"
         expected_cancel = {
-            "openapi-lint.yml": "${{ github.event_name != 'merge_group' }}",
+            "openapi-lint.yml": "${{ github.event_name == 'pull_request' }}",
             "dependency-audit.yml": "${{ github.event_name == 'pull_request' }}",
         }[path.name]
         assert concurrency.get("cancel-in-progress") == expected_cancel, f"{path.name} can cancel a non-PR run"
@@ -127,7 +127,9 @@ def test_npm_audit_reads_the_lockfile_without_installing_toolchain() -> None:
     assert all(step["with"].get("cache") is None for step in setup_steps), "npm-audit caches a nonexistent install"
     runs = [str(step.get("run", "")) for step in job["steps"]]
     assert not any("npm ci" in run for run in runs)
-    assert any(run.strip() == "npm audit" for run in runs), "npm audit must fail on every advisory level"
+    assert any(run.strip() == "npm audit --audit-level=high" for run in runs), (
+        "the dev-only lint toolchain must block on high/critical advisories"
+    )
 
 
 def test_dependabot_auto_merge_serializes_per_pr_and_disarms_after_any_unarmed_head() -> None:

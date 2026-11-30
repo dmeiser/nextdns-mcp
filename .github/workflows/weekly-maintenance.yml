@@ -262,7 +262,7 @@ jobs:
           # Give GitHub Actions a moment to queue the triggered workflows
           sleep 60
 
-          while true; do
+          while [ "$(date +%s)" -lt "$DEADLINE_SECONDS" ]; do
             ATTEMPT=$((ATTEMPT + 1))
 
             HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
@@ -296,11 +296,6 @@ jobs:
               echo "✅ All $TOTAL check(s) passed"
               echo "checks_passed=true" >> "$GITHUB_OUTPUT"
               exit 0
-            fi
-
-            NOW_SECONDS=$(date +%s)
-            if [ "$NOW_SECONDS" -ge "$DEADLINE_SECONDS" ]; then
-              break
             fi
 
             sleep 60

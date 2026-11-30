@@ -20,8 +20,8 @@ on:
         type: string
 
 permissions:
-  contents: read
-  pull-requests: read
+  contents: write
+  pull-requests: write
   actions: read
 
 concurrency:
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -123,6 +123,9 @@ jobs:
   dependabot-gate-cleanup:
     name: Dependabot gate cleanup caller
     needs: [validate-fixture, prepare-gate-fixture]
+    permissions:
+      contents: write
+      pull-requests: write
     uses: ./.github/workflows/disarm-stale-auto-merge.yml
     with:
       pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
@@ -133,7 +136,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -149,6 +152,9 @@ jobs:
   dependabot-invalidation-cleanup:
     name: Dependabot invalidation cleanup caller
     needs: [validate-fixture, prepare-invalidation-fixture]
+    permissions:
+      contents: write
+      pull-requests: write
     uses: ./.github/workflows/disarm-stale-auto-merge.yml
     with:
       pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}

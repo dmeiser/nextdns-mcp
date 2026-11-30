@@ -36,16 +36,24 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
         "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n    outputs:"
         in workflow
     )
-    assert "    permissions:\n      contents: read\n      pull-requests: write\n    steps:" in workflow
+    assert "permissions:\n  contents: write\n  pull-requests: write\n  actions: read\n\nconcurrency:" in workflow
+    assert workflow.count("    permissions:\n      contents: write\n      pull-requests: write\n    steps:") == 3
+    assert (
+        workflow.count(
+            "    permissions:\n      contents: write\n      pull-requests: write\n    uses: "
+            "./.github/workflows/disarm-stale-auto-merge.yml"
+        )
+        == 2
+    )
     assert workflow.count("./.github/workflows/disarm-stale-auto-merge.yml") == 2
     assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 2
 
 
-def test_cleanup_reusable_accepts_an_explicit_pr_number() -> None:
+def test_cleanup_reusable_resolves_only_a_pr_head_ref_without_an_explicit_number() -> None:
     workflow = _read_workflow("disarm-stale-auto-merge.yml")
     assert "workflow_call:" in workflow
     assert "pull_request_number:" in workflow
     assert "CLEANUP_PR_NUMBER" in workflow
     assert "CLEANUP_HEAD_REF" in workflow
-    assert "CLEANUP_BRANCH" in workflow
+    assert "CLEANUP_BRANCH" not in workflow
     assert "Resolved pull request" in workflow

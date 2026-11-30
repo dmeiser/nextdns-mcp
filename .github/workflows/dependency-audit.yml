@@ -80,5 +80,9 @@ jobs:
       - name: Run npm audit
         # npm audit reads the committed lockfile directly; installing the
         # toolchain here would only add a network and post-install failure mode.
-        # No threshold is supplied: any advisory fails, matching pip-audit above.
-        run: npm audit
+        # The lockfile covers the OpenAPI lint toolchain (devDependencies only),
+        # unlike pip-audit, which scans the shipped Python runtime. High and
+        # critical dev-tool advisories remain blocking; medium or lower findings
+        # do not halt unrelated PRs. Dependabot still opens updates for every
+        # advisory it classifies as vulnerable.
+        run: npm audit --audit-level=high

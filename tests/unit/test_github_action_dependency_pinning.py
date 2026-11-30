@@ -107,8 +107,9 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
     poll_step = next(step for step in weekly["jobs"]["wait-checks"]["steps"] if step.get("id") == "poll")
     poll_script = str(poll_step["run"])
     assert "POLL_TIMEOUT_SECONDS=5400" in poll_script
+    assert 'while [ "$(date +%s)" -lt "$DEADLINE_SECONDS" ]; do' in poll_script
+    assert '"$NOW_SECONDS" -ge "$DEADLINE_SECONDS"' not in poll_script
     assert "DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))" in poll_script
-    assert '"$NOW_SECONDS" -ge "$DEADLINE_SECONDS"' in poll_script
 
 
 def test_dependabot_required_workflow_names_exist() -> None:

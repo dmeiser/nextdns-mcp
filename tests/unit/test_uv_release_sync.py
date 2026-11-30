@@ -57,6 +57,24 @@ def test_sync_rewrites_every_generated_argument(tmp_path: Path) -> None:
     assert check.returncode == 0, check.stderr
 
 
+def test_check_reports_a_missing_build_input(tmp_path: Path) -> None:
+    """Renamed or absent Dockerfiles get an actionable report, not a traceback."""
+    digest = "sha256:" + "3" * 64
+    _write_repo(tmp_path, digest)
+    (tmp_path / "Dockerfile").unlink()
+
+    result = subprocess.run(
+        ["python3", str(SCRIPT), "--check", "--repo-root", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "Dockerfile: cannot read build input" in result.stderr
+    assert "Dockerfile.alpine:" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 def test_check_reports_a_missing_argument(tmp_path: Path) -> None:
     _write_repo(tmp_path, "sha256:" + "2" * 64)
     (tmp_path / "Dockerfile").write_text("", encoding="utf-8")

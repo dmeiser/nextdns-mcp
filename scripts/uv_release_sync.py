@@ -61,7 +61,11 @@ def expected_reference(version: str, digest: str) -> str:
 
 def sync_one(path: Path, expected: str, check: bool) -> bool:
     """Synchronize one Dockerfile. False means the generated argument was invalid."""
-    source = path.read_text(encoding="utf-8")
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError as error:
+        print(f"{path.name}: cannot read build input: {error}", file=sys.stderr)
+        return False
     matches = list(UV_IMAGE.finditer(source))
     if len(matches) != 1:
         print(f"{path.name}: expected exactly one generated UV_IMAGE argument", file=sys.stderr)

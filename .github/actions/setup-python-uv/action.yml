@@ -43,7 +43,8 @@ runs:
             python3 -c '
               import json, re, sys
               try:
-                  value = str(json.load(open(sys.argv[1]))["version"])
+                  raw = json.load(open(sys.argv[1]))["version"]
+                  value = raw if isinstance(raw, str) else ""
               except Exception as error:
                   print(f"cannot read uv release metadata {sys.argv[1]}: {error}", file=sys.stderr)
                   value = ""

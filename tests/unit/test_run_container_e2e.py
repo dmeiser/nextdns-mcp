@@ -692,12 +692,11 @@ class TestE2EWorkflowLiveSerialization:
                 assert "github.ref" in group, f"{name} concurrency must be scoped to the branch or PR ref"
                 cancel = concurrency.get("cancel-in-progress")
                 pull_request_only = "${{ github.event_name == 'pull_request' }}"
-                merge_group_exempt = "${{ github.event_name != 'merge_group' }}"
                 allowed_cancel = {
                     "codeql.yml": pull_request_only,
                     "dependency-audit.yml": pull_request_only,
                     "unit-tests.yml": pull_request_only,
-                    "openapi-lint.yml": merge_group_exempt,
+                    "openapi-lint.yml": pull_request_only,
                 }
                 assert cancel is True or cancel == allowed_cancel.get(name), (
                     f"{name} concurrency must cancel superseded PR runs without cancelling non-PR evidence"
