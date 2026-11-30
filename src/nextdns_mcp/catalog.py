@@ -24,7 +24,7 @@ no longer branches on ``is_generative_ui_enabled()`` itself.
 
 from fastmcp import FastMCP
 
-from .config import is_generative_ui_enabled
+from .config import is_generative_ui_enabled, is_read_only
 
 # The three composite operations, in registration order. ``server`` imports the
 # tool functions at the registration site and asserts the registered functions
@@ -49,6 +49,11 @@ def composite_tool_names() -> tuple[str, ...]:
 def _generative_ui_enabled(enabled: bool | None) -> bool:
     """Use the decision a server already made, or read it for a direct caller."""
     return is_generative_ui_enabled() if enabled is None else enabled
+
+
+def _read_only_decision(read_only: bool | None) -> bool:
+    """Use the decision a server already made, or read it for a direct caller."""
+    return is_read_only() if read_only is None else read_only
 
 
 def generative_ui_tool_names() -> tuple[str, ...]:
@@ -80,7 +85,7 @@ def generative_ui_data_tool_names() -> tuple[str, ...]:
     return _GENERATIVE_UI_DATA_TOOLS
 
 
-def enabled_generative_ui_tool_names(enabled: bool | None = None) -> tuple[str, ...]:
+def enabled_generative_ui_tool_names(enabled: bool | None = None, read_only: bool | None = None) -> tuple[str, ...]:
     """The generative-UI names the published catalog includes, decided here.
 
     The catalog-inclusion gate the entry point used to branch on itself:
@@ -88,24 +93,37 @@ def enabled_generative_ui_tool_names(enabled: bool | None = None) -> tuple[str, 
     server built with the feature off publishes exactly the spec and
     composite tools and nothing generative. ``enabled`` is the decision the
     server already made for this build; a direct caller without one still
-    reads the setting itself.
+    reads the setting itself. ``read_only`` follows the same rule, so one build
+    resolves the access decision once and both gates agree.
+
+    ``NEXTDNS_READ_ONLY`` is an access-control input like every other write
+    gate: executing generated code is not a read, so the content tool is
+    withheld while the component search — annotated ``read_only_hint=True`` —
+    stays published.
     """
-    if _generative_ui_enabled(enabled):
-        return _GENERATIVE_UI_TOOLS
-    return ()
+    if not _generative_ui_enabled(enabled):
+        return ()
+    if _read_only_decision(read_only):
+        return _GENERATIVE_UI_DATA_TOOLS
+    return _GENERATIVE_UI_TOOLS
 
 
-def register_generative_ui_provider(server: FastMCP, enabled: bool | None = None) -> None:
+def register_generative_ui_provider(
+    server: FastMCP, enabled: bool | None = None, read_only: bool | None = None
+) -> None:
     """Register the generative-UI provider on ``server``, decided here.
 
     The provider-registration gate the entry point used to branch on itself:
     ``PrefabGenerativeUI`` is imported and added only when generative UI is
     enabled, so the heavy generative stack is never pulled in for a server
     that will not use it. The import stays inside the gate for the same
-    reason. The server passes its one already-made decision so the setting is
-    not read a second time for this build.
+    reason.
+
+    In read-only mode the provider is still registered — component search is
+    a read — but without its code-execution tool, so the tool the ACL withholds
+    from the catalog is not reachable through the provider either.
     """
     if _generative_ui_enabled(enabled):
         from .generative import PrefabGenerativeUI
 
-        server.add_provider(PrefabGenerativeUI())
+        server.add_provider(PrefabGenerativeUI(include_generate_tool=not _read_only_decision(read_only)))
