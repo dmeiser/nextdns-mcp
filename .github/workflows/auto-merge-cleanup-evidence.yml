@@ -1,0 +1,156 @@
+name: Auto-merge cleanup evidence
+
+# Controlled, throwaway proof for the Dependabot cleanup callers. A fixture
+# branch is opened only with a deliberately failing test and the fixture label.
+# The workflow waits for that red gate signal before it writes the gate's
+# marker or expected-head auto-merge arm, then invokes both cleanup callers.
+# Because the fixture is red, enabling its auto-merge cannot merge it.
+
+on:
+  push:
+    branches:
+      - auto-merge-cleanup-fixture/**
+    paths:
+      - tests/unit/test_auto_merge_cleanup_fixture.py
+      - .github/workflows/auto-merge-cleanup-evidence.yml
+      - .github/actions/prepare-auto-merge-cleanup-fixture/action.yml
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: auto-merge-cleanup-evidence-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-fixture:
+    name: Validate cleanup fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      pull_request_number: ${{ steps.validate.outputs.pull_request_number }}
+    steps:
+      - name: Require a labeled, red, throwaway pull request
+        id: validate
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          FIXTURE_BRANCH: ${{ github.ref_name }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const branch = process.env.FIXTURE_BRANCH;
+            const headSha = context.sha;
+            if (!branch.startsWith('auto-merge-cleanup-fixture/')) {
+              core.setFailed('The cleanup evidence workflow may run only on a fixture branch');
+            } else {
+              const { data: pulls } = await github.rest.pulls.list({
+                owner,
+                repo,
+                state: 'open',
+                head: `${owner}:${branch}`,
+                per_page: 100,
+              });
+              if (pulls.length !== 1) {
+                core.setFailed(`Expected exactly one open pull request for ${branch}; found ${pulls.length}`);
+              } else {
+                const pullRequest = pulls[0];
+                const labels = new Set((pullRequest.labels || []).map((label) => label.name));
+                if (
+                  pullRequest.head.sha !== headSha ||
+                  !labels.has('auto-merge-cleanup-fixture') ||
+                  !labels.has('no-release')
+                ) {
+                  core.setFailed('The pull request is not the current, labeled cleanup fixture');
+                } else {
+                  const deadline = Date.now() + 25 * 60 * 1000;
+                  let gateFailed = false;
+                  while (Date.now() < deadline && !gateFailed) {
+                    const runs = await github.rest.actions.listWorkflowRunsForRepo({
+                      owner,
+                      repo,
+                      workflow_id: 'unit-tests.yml',
+                      head_sha: headSha,
+                      per_page: 100,
+                    });
+                    gateFailed = runs.data.workflow_runs.some(
+                      (run) =>
+                        run.head_sha === headSha &&
+                        run.status === 'completed' &&
+                        run.conclusion === 'failure',
+                    );
+                    if (!gateFailed) {
+                      await new Promise((resolve) => setTimeout(resolve, 15_000));
+                    }
+                  }
+                  if (!gateFailed) {
+                    core.setFailed('Refusing to arm a fixture whose unit-test gate did not fail');
+                  } else {
+                    core.setOutput('pull_request_number', String(pullRequest.number));
+                  }
+                }
+              }
+            }
+
+  prepare-gate-fixture:
+    name: Prepare gate cleanup fixture
+    needs: validate-fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c0915a076865e259108607da7c813d9bc8a2b7b # v6.1.0
+      - name: Prepare the gate cleanup fixture
+        uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
+        with:
+          pull_request_number: ${{ needs.validate-fixture.outputs.pull_request_number }}
+
+  dependabot-gate-cleanup:
+    name: Dependabot gate cleanup caller
+    needs: prepare-gate-fixture
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    with:
+      pull_request_number: ${{ needs.validate-fixture.outputs.pull_request_number }}
+
+  prepare-invalidation-fixture:
+    name: Prepare invalidation cleanup fixture
+    needs: dependabot-gate-cleanup
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c0915a076865e259108607da7c813d9bc8a2b7b # v6.1.0
+      - name: Prepare the invalidation cleanup fixture
+        uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
+        with:
+          pull_request_number: ${{ needs.validate-fixture.outputs.pull_request_number }}
+
+  dependabot-invalidation-cleanup:
+    name: Dependabot invalidation cleanup caller
+    needs: prepare-invalidation-fixture
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    with:
+      pull_request_number: ${{ needs.validate-fixture.outputs.pull_request_number }}
+
+  close-fixture:
+    name: Close fixture after cleanup
+    needs: [validate-fixture, dependabot-invalidation-cleanup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Close and delete the fixture
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIXTURE_PR_NUMBER: ${{ needs.validate-fixture.outputs.pull_request_number }}
+          FIXTURE_BRANCH: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ "$FIXTURE_PR_NUMBER" =~ ^[1-9][0-9]*$ && "$FIXTURE_BRANCH" == auto-merge-cleanup-fixture/* ]]; then
+            gh pr close "$FIXTURE_PR_NUMBER" --repo "$REPO" --comment "Auto-merge cleanup evidence completed."
+            git push --delete origin "$FIXTURE_BRANCH"
+          else
+            echo "Invalid fixture target; leaving it under human review" >&2
+            exit 1
+          fi
