@@ -2,11 +2,14 @@
 .git/
 .github/
 
-# Node.js dependencies, local npm config and tool caches
+# Node.js dependencies, local npm overrides and tool caches
 node_modules/
 **/node_modules/
-.npmrc
+# The tracked root `.npmrc` is a reviewed build input carrying CI-equivalent
+# hardening. Nested npmrc files can be credential-bearing overrides, so they
+# are excluded; the leading-slash negation re-includes only the root file.
 **/.npmrc
+!/.npmrc
 .npmrc.local
 **/.npmrc.local
 npm-debug.log*

@@ -1,33 +1,37 @@
 name: Auto-merge cleanup evidence
 
-# Controlled, throwaway proof for the Dependabot cleanup callers. A fixture
-# branch is opened only with a deliberately failing test and the fixture label.
-# The workflow waits for that red gate signal before it writes the gate's
-# marker or expected-head auto-merge arm, then invokes both cleanup callers.
-# Because the fixture is red, enabling its auto-merge cannot merge it.
+# Controlled, throwaway proof for the Dependabot cleanup callers. The operator
+# dispatches this main-branch workflow against an already-created fixture PR.
+# Only a PR with the fixture/no-release labels, the exact selected head, and a
+# completed failing Unit Tests run may receive the fixture approval and arm.
+# The composite action is checked out from main, so dispatching an unreviewed
+# fixture branch cannot execute arbitrary code under write-capable token.
 
 on:
-  push:
-    branches:
-      - auto-merge-cleanup-fixture/**
-    paths:
-      - tests/unit/test_auto_merge_cleanup_fixture.py
-      - .github/workflows/auto-merge-cleanup-evidence.yml
-      - .github/workflows/disarm-stale-auto-merge.yml
-      - .github/actions/prepare-auto-merge-cleanup-fixture/action.yml
+  workflow_dispatch:
+    inputs:
+      fixture_branch:
+        description: Throwaway fixture branch (auto-merge-cleanup-fixture/*)
+        required: true
+        type: string
+      fixture_sha:
+        description: Full head SHA recorded by the fixture pull request
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
   actions: read
 
 concurrency:
-  group: auto-merge-cleanup-evidence-${{ github.ref }}
+  group: auto-merge-cleanup-evidence-${{ github.event.inputs.fixture_sha }}
   cancel-in-progress: false
 
 jobs:
   validate-fixture:
     name: Validate cleanup fixture
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -41,13 +45,14 @@ jobs:
         id: validate
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
-          FIXTURE_BRANCH: ${{ github.ref_name }}
+          FIXTURE_BRANCH: ${{ github.event.inputs.fixture_branch }}
+          FIXTURE_SHA: ${{ github.event.inputs.fixture_sha }}
         with:
           script: |
             const { owner, repo } = context.repo;
             const branch = process.env.FIXTURE_BRANCH;
-            const headSha = context.sha;
-            if (!branch.startsWith('auto-merge-cleanup-fixture/')) {
+            const headSha = process.env.FIXTURE_SHA;
+            if (!branch.startsWith('auto-merge-cleanup-fixture/') || !/^[0-9a-f]{40}$/.test(headSha || '')) {
               core.setFailed('The cleanup evidence workflow may run only on a fixture branch');
             } else {
               const { data: pulls } = await github.rest.pulls.list({
@@ -72,7 +77,7 @@ jobs:
                   const deadline = Date.now() + 25 * 60 * 1000;
                   let gateFailed = false;
                   while (Date.now() < deadline && !gateFailed) {
-                    const runs = await github.rest.actions.listWorkflowRunsForRepo({
+                    const runs = await github.rest.actions.listWorkflowRuns({
                       owner,
                       repo,
                       workflow_id: 'unit-tests.yml',
@@ -80,7 +85,7 @@ jobs:
                       per_page: 100,
                     });
                     const latestGateRun = runs.data.workflow_runs
-                      .filter((run) => run.head_sha === headSha && run.status === 'completed')
+                      .filter((run) => run.head_sha === headSha && run.name === 'Unit Tests' && run.status === 'completed')
                       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
                     gateFailed = latestGateRun?.conclusion === 'failure';
                     if (!gateFailed) {
@@ -101,13 +106,19 @@ jobs:
     needs: validate-fixture
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
       - name: Prepare the gate cleanup fixture
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
-          head_ref: ${{ github.ref_name }}
+          head_ref: ${{ github.event.inputs.fixture_branch }}
 
   dependabot-gate-cleanup:
     name: Dependabot gate cleanup caller
@@ -121,13 +132,19 @@ jobs:
     needs: [validate-fixture, dependabot-gate-cleanup]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
       - name: Prepare the invalidation cleanup fixture
         uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
         with:
           pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
-          head_ref: ${{ github.ref_name }}
+          head_ref: ${{ github.event.inputs.fixture_branch }}
 
   dependabot-invalidation-cleanup:
     name: Dependabot invalidation cleanup caller
@@ -150,7 +167,7 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
           FIXTURE_PR_NUMBER: ${{ needs['validate-fixture'].outputs.pull_request_number }}
-          FIXTURE_BRANCH: ${{ github.ref_name }}
+          FIXTURE_BRANCH: ${{ github.event.inputs.fixture_branch }}
         with:
           script: |
             const { owner, repo } = context.repo;

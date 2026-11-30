@@ -73,12 +73,15 @@ def test_openapi_lint_uses_the_exact_packed_toolchain_contract() -> None:
     assert tracked.returncode == 0, "package-lock.json must be tracked for npm ci"
     lock = json.loads(lockfile.read_text(encoding="utf-8"))
     assert lock["lockfileVersion"] >= 3
+    assert lock["packages"][""]["engines"]["node"] == package["engines"]["node"], (
+        "package-lock must record the same engine contract as package.json"
+    )
 
     workflow_text = (REPO_ROOT / ".github/workflows/openapi-lint.yml").read_text(encoding="utf-8")
     assert "npm ci --ignore-scripts --no-audit --no-fund" in workflow_text
     assert "npm run lint:openapi" in workflow_text
-    assert json.dumps(package["engines"]["node"]) == json.dumps("^22.0 || ^24.0"), (
-        "engine-strict must admit only Node majors exercised by CI"
+    assert json.dumps(package["engines"]["node"]) == json.dumps("^22.0 || >=24.0"), (
+        "engine-strict must admit every supported Node line used by the toolchain"
     )
     for forbidden in ("npm install", "npx "):
         assert forbidden not in workflow_text, f"the lockfile contract reintroduced {forbidden!r}"

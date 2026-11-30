@@ -103,3 +103,25 @@ def test_automation_jobs_that_wait_for_ci_are_timeboxed() -> None:
     assert codeql["jobs"]["analyze"]["timeout-minutes"] == 30
     assert "github.workflow" in codeql["concurrency"]["group"]
     assert codeql["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+
+    poll_step = next(step for step in weekly["jobs"]["wait-checks"]["steps"] if step.get("id") == "poll")
+    poll_script = str(poll_step["run"])
+    assert "POLL_TIMEOUT_SECONDS=5400" in poll_script
+    assert "DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))" in poll_script
+    assert '"$NOW_SECONDS" -ge "$DEADLINE_SECONDS"' in poll_script
+
+
+def test_dependabot_required_workflow_names_exist() -> None:
+    """The gate's polling strings cannot silently point at renamed workflows."""
+    source = (GITHUB_CONFIG_ROOT / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    declaration = re.search(r"const required_workflows = \[([^]]*)\];", source, flags=re.DOTALL)
+    assert declaration is not None, "the Dependabot gate lost its required-workflow declaration"
+    required_names = re.findall(r"'([^']+)'", declaration.group(1))
+    assert required_names == ["Unit Tests", "CodeQL", "OpenAPI Lint", "Pre-merge Container Build"]
+
+    workflow_names = {
+        yaml.safe_load(path.read_text(encoding="utf-8")).get("name")
+        for path in (GITHUB_CONFIG_ROOT / "workflows").glob("*.yml")
+    }
+    missing = [name for name in required_names if name not in workflow_names]
+    assert missing == [], f"Dependabot polls workflows that no longer exist: {missing}"

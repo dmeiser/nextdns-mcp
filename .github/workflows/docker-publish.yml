@@ -46,6 +46,7 @@ jobs:
     name: Determine release status
     permissions:
       contents: read
+      pull-requests: read
     # Only a push from this repository can produce a release merge. Unit Tests
     # also runs on pull_request, so a fork PR (even from a branch named main)
     # completes a workflow_run; without these guards the gate would run

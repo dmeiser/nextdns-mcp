@@ -438,7 +438,8 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert "/deno/deno" not in build_script
     assert '--cache-from "type=gha"' in build_script
     assert '--cache-from "type=gha,scope=${CACHE_SCOPE}"' in build_script
-    assert '--cache-to "type=gha,mode=max,ignore-error=true,scope=${CACHE_SCOPE}"' in build_script
+    assert build_env["CACHE_MODE"] == "${{ github.event_name == 'merge_group' && 'min' || 'max' }}"
+    assert '--cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}"' in build_script
     assert build_script.index("EXPECTED_DENO_VERSION=") < build_script.index("docker buildx build")
 
 

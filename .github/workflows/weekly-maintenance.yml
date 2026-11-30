@@ -252,15 +252,17 @@ jobs:
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REPO: ${{ github.repository }}
         run: |
-          MAX_ATTEMPTS=90   # 90 × 60s = 90 minutes
+          POLL_TIMEOUT_SECONDS=5400   # 90 minutes of wall-clock polling
           ATTEMPT=0
+          START_SECONDS=$(date +%s)
+          DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))
 
-          echo "Polling checks for PR #$PR_NUMBER (max ${MAX_ATTEMPTS} min)..."
+          echo "Polling checks for PR #$PR_NUMBER (max ${POLL_TIMEOUT_SECONDS}s)..."
 
           # Give GitHub Actions a moment to queue the triggered workflows
           sleep 60
 
-          while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
+          while true; do
             ATTEMPT=$((ATTEMPT + 1))
 
             HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
@@ -281,7 +283,7 @@ jobs:
             SUCCESS=$( echo "$CHECKS_JSON" | jq '[.[] | select(.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")] | length')
             FAILED=$(  echo "$CHECKS_JSON" | jq '[.[] | select(.conclusion | . == "failure" or . == "cancelled" or . == "timed_out" or . == "action_required")] | length')
 
-            echo "Attempt $ATTEMPT/$MAX_ATTEMPTS — $COMPLETE/$TOTAL complete | $SUCCESS success | $FAILED failed"
+            echo "Attempt $ATTEMPT — $COMPLETE/$TOTAL complete | $SUCCESS success | $FAILED failed"
 
             if [ "$FAILED" -gt 0 ]; then
               echo "❌ $FAILED check(s) failed:"
@@ -296,10 +298,16 @@ jobs:
               exit 0
             fi
 
+            NOW_SECONDS=$(date +%s)
+            if [ "$NOW_SECONDS" -ge "$DEADLINE_SECONDS" ]; then
+              break
+            fi
+
             sleep 60
           done
 
-          echo "⏰ Timed out after ${MAX_ATTEMPTS} minutes waiting for checks"
+          ELAPSED_SECONDS=$(( $(date +%s) - START_SECONDS ))
+          echo "⏰ Timed out after ${ELAPSED_SECONDS}s waiting for checks"
           echo "checks_passed=false" >> "$GITHUB_OUTPUT"
 
 

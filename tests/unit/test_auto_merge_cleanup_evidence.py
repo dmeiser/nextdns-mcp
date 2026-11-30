@@ -9,13 +9,21 @@ def _read_workflow(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_cleanup_evidence_is_fixture_scoped_and_red_before_it_arms() -> None:
+def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
     workflow = _read_workflow("auto-merge-cleanup-evidence.yml")
-    assert "branches:" in workflow
-    assert "auto-merge-cleanup-fixture/**" in workflow
-    assert "tests/unit/test_auto_merge_cleanup_fixture.py" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert "fixture_branch:" in workflow
+    assert "fixture_sha:" in workflow
+    assert "auto-merge-cleanup-fixture/" in workflow
     assert "auto-merge-cleanup-fixture" in workflow
     assert "no-release" in workflow
+    assert "github.ref == 'refs/heads/main'" in workflow
+    assert (
+        "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n        with:\n          ref: main"
+        in workflow
+    )
+    assert "github.rest.actions.listWorkflowRuns({" in workflow
+    assert "run.name === 'Unit Tests'" in workflow
     assert "latestGateRun" in workflow
     assert "latestGateRun?.conclusion === 'failure'" in workflow
     assert "Refusing to arm a fixture whose unit-test gate did not fail" in workflow
@@ -24,7 +32,11 @@ def test_cleanup_evidence_is_fixture_scoped_and_red_before_it_arms() -> None:
     assert "needs: [validate-fixture, prepare-invalidation-fixture]" in workflow
     assert "needs: [validate-fixture, dependabot-invalidation-cleanup]" in workflow
     assert "if: always() && needs['validate-fixture'].result == 'success'" in workflow
-    assert "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read" in workflow
+    assert (
+        "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n    outputs:"
+        in workflow
+    )
+    assert "    permissions:\n      contents: read\n      pull-requests: write\n    steps:" in workflow
     assert workflow.count("./.github/workflows/disarm-stale-auto-merge.yml") == 2
     assert workflow.count("${{ needs['validate-fixture'].outputs.pull_request_number }}") >= 2
 

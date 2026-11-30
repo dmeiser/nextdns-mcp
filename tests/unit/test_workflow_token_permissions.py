@@ -1220,6 +1220,18 @@ def test_token_cannot_write_repository_contents(workflow: Workflow) -> None:
 
 
 @requires_node
+def test_gate_auto_merge_uses_the_preview_media_type_for_enable(workflow: Workflow) -> None:
+    """All auto-merge mutations use the same documented preview media type."""
+    source = (REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml").read_text(encoding="utf-8")
+    assert "gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json'" in source
+    assert re.search(
+        r"--header 'Accept: application/vnd\.github\.merge-info-preview\+json'.*enablePullRequestAutoMerge",
+        source,
+        flags=re.DOTALL,
+    )
+
+
+@requires_node
 def test_auto_merge_succeeds_with_least_privilege_token(workflow: Workflow) -> None:
     """Happy path: checks pass -> the PR is approved and auto-merged, no 403s."""
     run = run_workflow(workflow, "auto-merge", check_conclusion="success")
@@ -1997,7 +2009,8 @@ def _audit_check_run(name: str, conclusion: str, head_sha: str = "deadbeefcafe")
         "head_sha": head_sha,
         "status": "completed",
         "conclusion": conclusion,
-        "created_at": "2024-01-01T00:00:00Z",
+        "started_at": "2024-01-01T00:00:00Z",
+        "completed_at": "2024-01-01T00:00:00Z",
     }
 
 

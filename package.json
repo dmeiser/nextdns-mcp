@@ -8,6 +8,6 @@
     "@stoplight/spectral-cli": "6.17.1"
   },
   "engines": {
-    "node": "^22.0 || ^24.0"
+    "node": "^22.0 || >=24.0"
   }
 }

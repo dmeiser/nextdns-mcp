@@ -62,10 +62,13 @@ jobs:
               'Pre-merge Container Build'
             ];
             const pr_number = context.issue.number;
-            // A 2-minute poll keeps one 90-minute gate below 100 API calls,
-            // leaving room for multiple Dependabot PRs under GITHUB_TOKEN's
-            // per-repository hourly limit. The wait must exceed the arm64
-            // premerge build budget plus runner queueing.
+            // Each poll issues pulls.get, listWorkflowRunsForRepo, and (for
+            // lockfile PRs) checks.listForRef: roughly three to five API calls
+            // per iteration, or 135-225 across a 90-minute gate before
+            // pagination. With several concurrent Dependabot PRs this can
+            // approach GITHUB_TOKEN's per-repository hourly limit, so the
+            // interval must be widened if observed call volume does. The wait
+            // must exceed the arm64 premerge build budget plus runner queueing.
             const max_wait_minutes = 90;
             const check_interval_seconds = 120;
             const max_checks = (max_wait_minutes * 60) / check_interval_seconds;
@@ -254,7 +257,9 @@ jobs:
                   return 'not_started';
                 }
                 const latest_run = matching_runs.sort(
-                  (a, b) => new Date(b.created_at) - new Date(a.created_at)
+                  (a, b) =>
+                    new Date(b.completed_at ?? b.started_at ?? b.created_at ?? 0) -
+                    new Date(a.completed_at ?? a.started_at ?? a.created_at ?? 0)
                 )[0];
                 return {
                   status: latest_run.status,
@@ -476,7 +481,7 @@ jobs:
 
           # Enable auto-merge. expectedHeadOid is evaluated by GitHub against the
           # exact reviewed head, so this call cannot arm after an unnoticed push.
-          if ! gh api graphql -f query='mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { autoMergeRequest { enabledBy { login } } } }' -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
+          if ! gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' -f query='mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { autoMergeRequest { enabledBy { login } } } }' -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
             mark_cleanup "Could not enable auto-merge for the reviewed PR head"
             exit 1
           fi

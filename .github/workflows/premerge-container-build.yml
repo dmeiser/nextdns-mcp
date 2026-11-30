@@ -52,6 +52,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
           VARIANT: ${{ matrix.variant }}
           CACHE_SCOPE: ${{ matrix.arch }}-${{ matrix.variant }}
+          CACHE_MODE: ${{ github.event_name == 'merge_group' && 'min' || 'max' }}
           IMAGE_TAG: nextdns-mcp:${{ matrix.arch }}-${{ matrix.variant }}
         run: |
           case "$ARCH" in
@@ -70,7 +71,7 @@ jobs:
             --load \
             --cache-from "type=gha" \
             --cache-from "type=gha,scope=${CACHE_SCOPE}" \
-            --cache-to "type=gha,mode=max,ignore-error=true,scope=${CACHE_SCOPE}" \
+            --cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}" \
             -f "$DOCKERFILE" \
             -t "$IMAGE_TAG" \
             .
