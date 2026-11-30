@@ -1,0 +1,68 @@
+name: Prepare auto-merge cleanup fixture
+description: Creates a review and auto-merge arm that the cleanup workflow must withdraw.
+
+inputs:
+  pull_request_number:
+    description: Throwaway fixture pull request opened by the cleanup evidence workflow
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Add the gate marker and expected-head arm
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      env:
+        FIXTURE_PR_NUMBER: ${{ inputs.pull_request_number }}
+      with:
+        script: |
+          const { owner, repo } = context.repo;
+          const prNumber = Number(process.env.FIXTURE_PR_NUMBER);
+          const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
+          if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+            core.setFailed(`Invalid fixture pull request number: ${process.env.FIXTURE_PR_NUMBER}`);
+          } else {
+            const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
+            if (
+              !pullRequest.head.ref.startsWith('auto-merge-cleanup-fixture/') ||
+              !Array.isArray(pullRequest.labels) ||
+              !pullRequest.labels.some((label) => label.name === 'auto-merge-cleanup-fixture')
+            ) {
+              core.setFailed('Cleanup fixture target is not labeled and branch-scoped to the fixture');
+            } else {
+              await github.graphql(
+                `mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) {
+                   addPullRequestReview(input: {
+                     pullRequestId: $pullRequestId,
+                     commitOID: $commitOID,
+                     event: $event,
+                     body: $body
+                   }) {
+                     pullRequestReview { id }
+                   }
+                 }`,
+                {
+                  pullRequestId: pullRequest.node_id,
+                  commitOID: pullRequest.head.sha,
+                  event: 'APPROVE',
+                  body: `${GATE_APPROVAL_MARKER}\n\nFixture: auto-merge cleanup evidence. This approval must be withdrawn.`,
+                },
+              );
+              await github.graphql(
+                `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+                   enablePullRequestAutoMerge(input: {
+                     pullRequestId: $pullRequestId,
+                     mergeMethod: SQUASH,
+                     expectedHeadOid: $expectedHeadOid
+                   }) {
+                     pullRequest { id }
+                   }
+                 }`,
+                {
+                  pullRequestId: pullRequest.node_id,
+                  expectedHeadOid: pullRequest.head.sha,
+                },
+                { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
+              );
+              core.info(`Prepared stale gate state on fixture PR #${prNumber}`);
+            }
+          }

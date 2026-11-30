@@ -576,8 +576,17 @@ def allowed(scope, level):
     order = {"none": 0, "read": 1, "write": 2}
     return order.get(perms.get(scope, "none"), 0) >= order[level]
 
+def graphql_fields(argv):
+    fields = {}
+    for index, arg in enumerate(argv):
+        if arg in ("-f", "-F") and index + 1 < len(argv):
+            key, separator, value = argv[index + 1].partition("=")
+            if separator and key != "query":
+                fields[key] = value
+    return fields
+
 for prefix, scope, level in json.loads(os.environ["GH_SCOPE_MAP"]):
-    if scope is None:
+    if scope is None or prefix == ["api", "graphql"]:
         continue
     if tuple(argv[:len(prefix)]) == tuple(prefix):
         entry["operation"] = "gh " + " ".join(prefix)
@@ -591,7 +600,16 @@ else:
         if "-X" in argv:
             method = argv[argv.index("-X") + 1].upper()
         if len(argv) > 1 and argv[1] == "graphql":
-            entry["operation"], entry["method"], entry["path"] = "gh api graphql", "POST", "/graphql"
+            query_arg = next((a for a in argv[2:] if a.startswith("query=")), "")
+            query = query_arg[6:]
+            if "addPullRequestReview" in query:
+                entry["operation"] = "gh api graphql addPullRequestReview"
+            elif "enablePullRequestAutoMerge" in query:
+                entry["operation"] = "gh api graphql enablePullRequestAutoMerge"
+            else:
+                json.dump({"unmapped": argv}, open(log, "a"))
+                sys.exit(1)
+            entry["method"], entry["path"] = "POST", "/graphql"
             entry["required_scope"], entry["required_level"] = "pull-requests", "write"
         else:
             path = next((a for a in argv[1:] if a.startswith("/")), "/")
@@ -629,7 +647,7 @@ if not ok:
 if argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and os.environ.get("GH_FAIL_DISABLE_AUTO"):
     print("HTTP 500: temporary API failure while disabling auto-merge", file=sys.stderr)
     sys.exit(1)
-if argv[:2] == ["pr", "view"] and "headRefOid" in argv:
+if argv[:2] == ["pr", "view"] and any("headRefOid" in arg for arg in argv):
     fail_call = os.environ.get("GH_FAIL_PR_VIEW_CALL")
     count_file = os.environ.get("GH_FAIL_PR_VIEW_COUNT_FILE")
     if fail_call and count_file:
@@ -651,7 +669,31 @@ if argv[:2] == ["pr", "view"] and "headRefOid" in argv:
             fh.write("\\n".join(lines[1:]) + ("\\n" if lines[1:] else ""))
     else:
         head = os.environ.get("GH_HEAD_SHA", "")
-    print(head)
+    if any("id,headRefOid" in arg for arg in argv):
+        print(f"{os.environ.get('GH_PR_NODE_ID', 'PR_kwDO_test')}\\t{head}")
+    else:
+        print(head)
+    sys.exit(0)
+if argv[:2] == ["api", "graphql"] and entry["operation"].startswith("gh api graphql "):
+    query_arg = next((a for a in argv[2:] if a.startswith("query=")), "")
+    query = query_arg[6:]
+    fields = graphql_fields(argv)
+    if os.environ.get("GH_FAIL_GRAPHQL_OPERATION") == entry["operation"]:
+        print("GraphQL error: the mutation was rejected", file=sys.stderr)
+        sys.exit(1)
+    if "addPullRequestReview" in query:
+        if fields.get("commitOID") != os.environ.get("GH_EXPECTED_HEAD_SHA"):
+            print("GraphQL error: commitOID does not match the reviewed PR head", file=sys.stderr)
+            sys.exit(1)
+        print("https://github.com/example/nextdns-mcp/pull/42#discussion_r9  (review body follows)")
+        print("---8<---")
+        print(fields.get("body", "").strip())
+        print("--->8---")
+    else:
+        if fields.get("expectedHeadOid") != os.environ.get("GH_EXPECTED_HEAD_SHA"):
+            print("GraphQL error: expectedHeadOid does not match the reviewed PR head", file=sys.stderr)
+            sys.exit(1)
+        print("enablePullRequestAutoMerge: ok")
     sys.exit(0)
 if "--body" in argv:
     body = argv[argv.index("--body") + 1]
@@ -694,6 +736,8 @@ def _run_shell_step(
         "GH_TOKEN": "ghs_fake_token_for_simulation",
         "GITHUB_OUTPUT": str(step_output_file),
         "GH_HEAD_SHA": str(context.get("head_sha", "")),
+        "GH_EXPECTED_HEAD_SHA": str(context.get("event_head_sha", context.get("head_sha", ""))),
+        "GH_PR_NODE_ID": str(context.get("pull_request_node_id", "PR_kwDO_test")),
         "GH_HEAD_SEQUENCE_FILE": str(tmp / "head-sequence"),
         # GitHub resolves expressions in a step's env block before handing the
         # environment to bash, exactly as it does for the run body above.
@@ -1181,7 +1225,9 @@ def test_auto_merge_succeeds_with_least_privilege_token(workflow: Workflow) -> N
     run = run_workflow(workflow, "auto-merge", check_conclusion="success")
     assert run.denied == [], "least-privilege token blocked a required operation:\n" + _report(run)
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
-    assert "gh pr review" in gh_ops and "gh pr merge" in gh_ops, f"approve/auto-merge not executed: {gh_ops}"
+    assert "gh api graphql addPullRequestReview" in gh_ops and "gh api graphql enablePullRequestAutoMerge" in gh_ops, (
+        f"approve/auto-merge not executed: {gh_ops}"
+    )
     if WORKFLOW_PATH in CONTENTS_WRITE_EXCEPTION_PATHS:
         # The documented exception: the token CAN push (probe 200), so the
         # guard is that the workflow never attempts it -- no contents call
@@ -1388,10 +1434,16 @@ def test_rerun_against_moved_head_does_not_approve(workflow: Workflow) -> None:
 
 
 @requires_node
-def test_head_read_error_does_not_destructively_disarm_after_arm(workflow: Workflow, tmp_path: Any) -> None:
-    """A transient head-read failure must not look like a moved head."""
+def test_transient_head_read_after_arm_withdraws_state_this_run_wrote(workflow: Workflow, tmp_path: Any) -> None:
+    """A failed post-write check cannot leave this run's approval and arm behind."""
     counter = tmp_path / "pr-view-count"
     counter.write_text("0", encoding="utf-8")
+    approve_body = next(
+        step.run for step in workflow.job("auto-merge").steps if step.name == "Approve and enable auto-merge"
+    )
+    assert "commitOID: $commitOID" in approve_body
+    assert "expectedHeadOid: $expectedHeadOid" in approve_body
+
     run = run_auto_merge_gate_and_cleanup(
         workflow,
         check_conclusion="success",
@@ -1400,19 +1452,36 @@ def test_head_read_error_does_not_destructively_disarm_after_arm(workflow: Workf
             "GH_FAIL_PR_VIEW_CALL": "3",
             "GH_FAIL_PR_VIEW_COUNT_FILE": str(counter),
         },
+        auto_merge_request={"merge_method": "squash", "enabled_by": {"login": "github-actions[bot]"}},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_gate",
+                    "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
+                    "commit_id": "deadbeefcafe",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        },
     )
     approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
     assert approve_step.exit_code != 0
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "withdrawing the gate state written by this run" in comment_step.stdout
     assert "Could not read the PR head" in approve_step.stdout
-    assert "could not be disarmed" not in approve_step.stdout
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert "gh api graphql addPullRequestReview" in gh_ops, gh_ops
+    assert "gh api graphql enablePullRequestAutoMerge" in gh_ops, gh_ops
+    assert "gh pr merge" in gh_ops, gh_ops
     api_ops = [call.operation for call in run.calls if call.source == "github-script"]
-    assert "graphql.dismissPullRequestReview" not in api_ops, api_ops
-    assert "graphql.disablePullRequestAutoMerge" not in api_ops, api_ops
+    assert "graphql.dismissPullRequestReview" in api_ops, api_ops
+    assert "graphql.disablePullRequestAutoMerge" in api_ops, api_ops
 
 
 @requires_node
 def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow) -> None:
-    """A review written for a head that moves before arming cannot remain stale."""
+    """A review and arm written for a reviewed head cannot remain after it moves."""
     run = run_auto_merge_gate_and_cleanup(
         workflow,
         check_conclusion="success",
@@ -1439,7 +1508,8 @@ def test_bot_approval_is_removed_when_head_moves_after_review(workflow: Workflow
     approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
     assert "PR head moved" in approve_step.stdout, approve_step.stdout
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
-    assert "gh pr review" in gh_ops, gh_ops
+    assert "gh api graphql addPullRequestReview" in gh_ops, gh_ops
+    assert "gh api graphql enablePullRequestAutoMerge" not in gh_ops, gh_ops
     assert "gh pr merge" not in gh_ops, gh_ops
     assert approve_step.exit_code == 1
 
@@ -1483,10 +1553,45 @@ def test_arm_cleanup_runs_even_when_disabling_auto_merge_fails(workflow: Workflo
     assert approve_step.exit_code == 1, approve_step.stdout
     assert "could not be disarmed" in approve_step.stdout, approve_step.stdout
     gh_ops = [call.operation for call in run.calls if call.source == "gh"]
-    assert gh_ops.count("gh pr merge") == 2
+    assert gh_ops.count("gh pr merge") == 1
     cleanup_ops = [call.operation for call in run.calls if call.source == "github-script"]
     assert cleanup_ops.count("graphql.dismissPullRequestReview") == 1
     assert cleanup_ops.count("graphql.disablePullRequestAutoMerge") == 1
+
+
+@requires_node
+def test_review_is_withdrawn_when_expected_head_arm_is_rejected(workflow: Workflow) -> None:
+    """A rejected expected-head arm cannot leave the matching review behind."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        head_sha="aaaa",
+        context={
+            "repo": {"owner": "example", "repo": "nextdns-mcp"},
+            "issueNumber": 42,
+            "actor": "dependabot[bot]",
+            "head_sha": "aaaa",
+        },
+        shell_env={"GH_FAIL_GRAPHQL_OPERATION": "gh api graphql enablePullRequestAutoMerge"},
+        response_overrides={
+            "pulls.listReviews": [
+                {
+                    "node_id": "RVRV_gate",
+                    "state": "APPROVED",
+                    "body": "✅ Auto-approved: every required check passed",
+                    "commit_id": "aaaa",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        },
+    )
+    approve_step = next(step for step in run.steps if step.name == "Approve and enable auto-merge")
+    assert approve_step.exit_code != 0
+    gh_ops = [c.operation for c in run.calls if c.source == "gh"]
+    assert "gh api graphql addPullRequestReview" in gh_ops, gh_ops
+    assert "gh api graphql enablePullRequestAutoMerge" in gh_ops, gh_ops
+    cleanup_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "graphql.dismissPullRequestReview" in cleanup_ops, cleanup_ops
 
 
 @requires_node
@@ -1876,8 +1981,9 @@ def test_generated_lockfile_only_change_is_auto_merged(workflow: Workflow, lockf
     )
     assert run.denied == [], _report(run)
     gh_ops = [c.operation for c in run.calls if c.source == "gh"]
-    assert "gh pr review" in gh_ops, f"{lockfile} should remain eligible for the gate: {gh_ops}"
-    assert "gh pr merge" in gh_ops, f"{lockfile} should be auto-armed after CI: {gh_ops}"
+    assert "gh api graphql addPullRequestReview" in gh_ops and "gh api graphql enablePullRequestAutoMerge" in gh_ops, (
+        f"{lockfile} should remain eligible for the gate: {gh_ops}"
+    )
     body = _approval_body(run)
     assert _claimed_checks(body) == _required_gate_checks([lockfile]), body
     assert "Dependency Audit: ✅ Passed" not in body, body
@@ -1922,8 +2028,9 @@ def test_audit_gate_only_requires_the_changed_lockfile(
         },
     )
     gh_ops = [call.operation for call in run.calls if call.source == "gh"]
-    assert "gh pr review" in gh_ops, _report(run)
-    assert "gh pr merge" in gh_ops, _report(run)
+    assert "gh api graphql addPullRequestReview" in gh_ops and "gh api graphql enablePullRequestAutoMerge" in gh_ops, (
+        _report(run)
+    )
 
 
 @requires_node
@@ -1938,8 +2045,9 @@ def test_ci_gate_paginates_workflow_runs_beyond_first_page(workflow: Workflow) -
         response_overrides={"actions.listWorkflowRunsForRepo": {"workflow_runs": filler + matching}},
     )
     gh_ops = [call.operation for call in run.calls if call.source == "gh"]
-    assert "gh pr review" in gh_ops, _report(run)
-    assert "gh pr merge" in gh_ops, _report(run)
+    assert "gh api graphql addPullRequestReview" in gh_ops and "gh api graphql enablePullRequestAutoMerge" in gh_ops, (
+        _report(run)
+    )
 
 
 @requires_node
@@ -1954,8 +2062,9 @@ def test_ci_gate_paginates_audit_check_runs_beyond_first_page(workflow: Workflow
         response_overrides={"checks.listForRef": {"check_runs": filler + [matching]}},
     )
     gh_ops = [call.operation for call in run.calls if call.source == "gh"]
-    assert "gh pr review" in gh_ops, _report(run)
-    assert "gh pr merge" in gh_ops, _report(run)
+    assert "gh api graphql addPullRequestReview" in gh_ops and "gh api graphql enablePullRequestAutoMerge" in gh_ops, (
+        _report(run)
+    )
 
 
 @requires_node

@@ -1,0 +1,86 @@
+name: Auto-merge cleanup evidence
+
+# Manual, throwaway proof that the same pull-requests:write token used by the
+# Dependabot cleanup callers can perform both cleanup mutations. Each caller
+# receives a fixture written by the same GitHub identity used in production.
+# The fixture must be human-authored, branch-scoped, labeled, and red; this
+# workflow never prepares or cleans an ordinary pull request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: "Throwaway auto-merge-cleanup-fixture PR number"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: auto-merge-cleanup-evidence
+  cancel-in-progress: false
+
+jobs:
+  prepare-gate-fixture:
+    name: Prepare gate cleanup fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c0915a076865e259108607da7c813d9bc8a2b7b # v6.1.0
+      - name: Prepare the gate cleanup fixture
+        uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
+        with:
+          pull_request_number: ${{ inputs.pull_request_number }}
+
+  dependabot-gate-cleanup:
+    name: Dependabot gate cleanup caller
+    needs: prepare-gate-fixture
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    with:
+      pull_request_number: ${{ inputs.pull_request_number }}
+
+  prepare-invalidation-fixture:
+    name: Prepare invalidation cleanup fixture
+    needs: dependabot-gate-cleanup
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c0915a076865e259108607da7c813d9bc8a2b7b # v6.1.0
+      - name: Prepare the invalidation cleanup fixture
+        uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
+        with:
+          pull_request_number: ${{ inputs.pull_request_number }}
+
+  dependabot-invalidation-cleanup:
+    name: Dependabot invalidation cleanup caller
+    needs: prepare-invalidation-fixture
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    with:
+      pull_request_number: ${{ inputs.pull_request_number }}
+
+  close-fixture:
+    name: Close fixture after cleanup
+    needs: dependabot-invalidation-cleanup
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Close and delete the fixture
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIXTURE_PR_NUMBER: ${{ inputs.pull_request_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          pr="$(gh pr view "$FIXTURE_PR_NUMBER" --repo "$REPO" --json state,headRefName --jq '[.state, .headRefName] | @tsv')"
+          state="${pr%%$'\t'*}"
+          branch="${pr#*$'\t'}"
+          if [[ "$state" != "OPEN" || "$branch" != auto-merge-cleanup-fixture/* ]]; then
+            echo "Refusing to close a fixture that is not open or whose branch is not fixture-scoped" >&2
+            exit 1
+          fi
+          gh pr close "$FIXTURE_PR_NUMBER" --repo "$REPO" --comment "Auto-merge cleanup evidence completed."
+          git push --delete origin "$branch"
