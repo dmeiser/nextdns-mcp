@@ -1439,7 +1439,9 @@ def test_transient_head_read_after_arm_withdraws_state_this_run_wrote(workflow: 
     counter = tmp_path / "pr-view-count"
     counter.write_text("0", encoding="utf-8")
     approve_body = next(
-        step.run for step in workflow.job("auto-merge").steps if step.name == "Approve and enable auto-merge"
+        step.run
+        for step in workflow.job("auto-merge").steps
+        if step.name == "Approve and enable auto-merge" and step.run is not None
     )
     assert "commitOID: $commitOID" in approve_body
     assert "expectedHeadOid: $expectedHeadOid" in approve_body
