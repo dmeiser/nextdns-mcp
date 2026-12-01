@@ -153,10 +153,21 @@ jobs:
               const pinned = /@sha256:([0-9a-f]{64})/.exec(declared[1]);
               if (!pinned) throw new Error(`${variant.arg} default is not digest-pinned`);
               const reference = declared[1].slice(0, declared[1].indexOf('@sha256:'));
-              const cut = reference.lastIndexOf(':');
-              const name = reference.slice(0, cut);
-              const tag = reference.slice(cut + 1);
-              if (!name || !tag) throw new Error(`${variant.arg} default is not a name:tag reference: ${reference}`);
+              // Anchored, not a split on the last colon: a digest-only default
+              // (`python@sha256:…`) has no tag at all, and slicing at -1 would
+              // send this job to the registry for "pytho" and report the
+              // resulting 404 as if the registry were at fault.
+              const addressed = /^(.+):([^:/]+)$/.exec(reference);
+              if (!addressed) {
+                throw new Error(`${variant.arg} default is not a name:tag reference: ${reference}`);
+              }
+              const [, name, tag] = addressed;
+              // A reference carrying a host (`registry.example.com/x:tag`,
+              // `localhost:5000/x:tag`) would be looked up on Docker Hub under
+              // that host's name; this job reads Docker Hub only.
+              if (name.includes('.') || name.includes(':')) {
+                throw new Error(`${variant.arg} default names another registry (${name}); this job reads registry-1.docker.io only`);
+              }
               pins.push({
                 dockerfile: variant.dockerfile,
                 arg: variant.arg,
@@ -172,26 +183,42 @@ jobs:
             const changes = [];
             const details = [];
             const unavailable = [];
+            // Registry weather is decided where the call is made, not inferred
+            // from a missing status: an auth reply with no token and a manifest
+            // with no usable digest also carry no status, and those are defects,
+            // not weather.
+            const registryCall = async (url, options, what) => {
+              let response;
+              try {
+                response = await fetch(url, options);
+              } catch (error) {
+                const weatherFailure = new Error(`${what} — ${error.message}`);
+                weatherFailure.registryWeather = true;
+                throw weatherFailure;
+              }
+              if (!response.ok) {
+                const rejection = new Error(`${what}: ${response.status}`);
+                rejection.status = response.status;
+                throw rejection;
+              }
+              return response;
+            };
             for (const pin of pins) {
               try {
                 // Anonymous Docker Hub pull token scoped to this repository;
                 // no secret needed.
-                const auth = await fetch(
+                const auth = await registryCall(
                   `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${pin.scope}:pull`,
-                  { signal: AbortSignal.timeout(30000) }
+                  { signal: AbortSignal.timeout(30000) },
+                  `Docker Hub authentication for ${pin.scope} failed`
                 );
-                if (!auth.ok) {
-                  const authFailure = new Error(`Docker Hub authentication failed: ${auth.status}`);
-                  authFailure.status = auth.status;
-                  throw authFailure;
-                }
                 const { token } = await auth.json();
-                if (!token) throw new Error('Docker Hub authentication returned no token');
+                if (!token) throw new Error(`Docker Hub authentication for ${pin.scope} returned no token`);
 
                 // The manifest endpoint takes the repository in the path and
                 // only the TAG as the reference: "manifests/<image>:<tag>" is
                 // 404 (a tag cannot contain ':'), "manifests/<tag>" is 200.
-                const manifest = await fetch(
+                const manifest = await registryCall(
                   `https://registry-1.docker.io/v2/${pin.scope}/manifests/${pin.tag}`,
                   {
                     headers: {
@@ -199,13 +226,9 @@ jobs:
                       Authorization: `Bearer ${token}`,
                     },
                     signal: AbortSignal.timeout(30000),
-                  }
+                  },
+                  `resolving ${pin.scope}:${pin.tag} failed`
                 );
-                if (!manifest.ok) {
-                  const resolveFailure = new Error(`resolving ${pin.scope}:${pin.tag} failed: ${manifest.status}`);
-                  resolveFailure.status = manifest.status;
-                  throw resolveFailure;
-                }
                 const floating = manifest.headers.get('docker-content-digest');
                 if (!floating || !/^sha256:[0-9a-f]{64}$/.test(floating)) {
                   throw new Error(`${pin.scope}:${pin.tag} resolved without a sha256 content digest`);
@@ -227,14 +250,18 @@ jobs:
               } catch (error) {
                 // Each pin is resolved on its own so one variant's failure
                 // cannot discard the other's drift. ADR-0006 accepts registry
-                // weather (no status, a timeout, a rate limit, a 5xx) as a
-                // no-op for that pin: the previous pin stays and the next
-                // nightly retries. A 4xx that is not a rate limit, or a reply
-                // with no usable digest, is a defect in this call and will not
-                // fix itself, so it fails loudly instead of disabling the
-                // notifier behind an annotation that looks like a bad night.
+                // weather — the request never completed, a timeout, a rate
+                // limit, a 5xx — as a no-op for that pin: the previous pin
+                // stays and the next nightly retries. A 4xx that is not a rate
+                // limit, or a reply with no usable digest, is a defect in this
+                // call and will not fix itself, so it fails loudly instead of
+                // disabling the notifier behind an annotation that looks like a
+                // bad night.
                 const transient =
-                  !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
+                  error.registryWeather === true ||
+                  error.status === 408 ||
+                  error.status === 429 ||
+                  error.status >= 500;
                 if (!transient) throw error;
                 core.warning(`Docker Hub resolution failed for ${pin.scope}:${pin.tag}; that pin stays as it is: ${error.message}`);
                 unavailable.push(`${pin.scope}:${pin.tag}`);
@@ -249,13 +276,23 @@ jobs:
             }
 
             if (changes.length === 0) {
+              if (unavailable.length > 0) {
+                // An incomplete comparison is not evidence of "no drift": the
+                // pin a PR was opened for may be exactly the one that did not
+                // resolve tonight. Closing it here would be a verdict on data
+                // that was never read.
+                core.warning(`No drift among the pins that resolved, but ${unavailable.join(', ')} did not resolve; nothing opened or closed.`);
+                return { opened: false, comparisonIncomplete: true };
+              }
               // The float can move back onto the pinned digest (a re-pushed or
               // rolled-back base tag). A pin PR opened on an earlier night then
               // still cites the superseded digest, and merging it would move
               // the pin to bytes the float no longer serves — so it must not
-              // outlive the drift it reported.
+              // outlive the drift it reported. base is pinned to main: this
+              // repository can hold two open PRs on one head branch, and the
+              // other one is nobody this job may touch.
               const { data: open } = await github.rest.pulls.list({
-                owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 5
+                owner, repo, state: 'open', base: 'main', head: `${owner}:${branch}`, per_page: 5
               });
               if (open.length > 0) {
                 await github.rest.pulls.update({
@@ -269,17 +306,35 @@ jobs:
             }
 
             // A GITHUB_TOKEN PR runs no pull_request workflows (PR #900), so the
-            // checks main requires are dispatched onto the pin branch. They are
-            // dispatched again while a pin PR is open: a dispatch that failed
-            // once would never be retried and the PR would sit uncheckable.
-            const dispatchRequiredChecks = async () => {
+            // checks main requires are dispatched onto the pin branch. Unit
+            // Tests and Version Guard are re-dispatched while a pin PR is open:
+            // a dispatch that failed once would never be retried and the PR
+            // would sit uncheckable. The live suite is different — it writes
+            // real NextDNS profiles, and re-running it every night against a
+            // commit that already passed it spends those writes and can flip a
+            // green required check red on a flaky night — so it is only
+            // re-dispatched when it has not already passed on this commit.
+            const liveSuiteIsGreenAt = async (sha) => {
+              if (!sha) return false;
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                owner, repo, workflow_id: 'e2e-container.yml', branch, event: 'workflow_dispatch', per_page: 10
+              });
+              return (data.workflow_runs || []).some(
+                (run) => run.head_sha === sha && run.status === 'completed' && run.conclusion === 'success'
+              );
+            };
+            const dispatchRequiredChecks = async (sha) => {
               await github.rest.actions.createWorkflowDispatch({
                 owner, repo, workflow_id: 'unit-tests.yml', ref: branch
               });
-              await github.rest.actions.createWorkflowDispatch({
-                owner, repo, workflow_id: 'e2e-container.yml', ref: branch,
-                inputs: { allow_live_writes: 'true' }
-              });
+              if (await liveSuiteIsGreenAt(sha)) {
+                core.info('e2e-container.yml already passed on this commit; the live suite is not re-dispatched.');
+              } else {
+                await github.rest.actions.createWorkflowDispatch({
+                  owner, repo, workflow_id: 'e2e-container.yml', ref: branch,
+                  inputs: { allow_live_writes: 'true' }
+                });
+              }
               await github.rest.actions.createWorkflowDispatch({
                 owner, repo, workflow_id: 'version-guard.yml', ref: branch,
                 inputs: { ref: branch }
@@ -318,6 +373,7 @@ jobs:
               headTree = headCommit.tree.sha;
             }
             let branchMoved = headTree !== tree.sha;
+            let commitSha = branchSha;
             if (branchMoved) {
               const { data: commit } = await github.rest.git.createCommit({
                 owner, repo,
@@ -325,6 +381,7 @@ jobs:
                 tree: tree.sha,
                 parents: [baseSha],
               });
+              commitSha = commit.sha;
               // A leftover branch from a closed pin PR is reused rather than
               // left behind: createRef would fail with "Reference already
               // exists", and every later nightly would find no open PR to
@@ -357,7 +414,7 @@ jobs:
             ].join('\n');
 
             const { data: open } = await github.rest.pulls.list({
-              owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 5
+              owner, repo, state: 'open', base: 'main', head: `${owner}:${branch}`, per_page: 5
             });
             if (open.length > 0) {
               // An open pin PR must not keep citing the digest from the night it
@@ -375,7 +432,7 @@ jobs:
               await github.rest.issues.addLabels({
                 owner, repo, issue_number: open[0].number, labels: LABELS_PIN_PR
               });
-              await dispatchRequiredChecks();
+              await dispatchRequiredChecks(commitSha);
               core.info(`Pin PR #${open[0].number} is open; ${branchMoved ? `${branch} moved to the current pin and` : 'the branch already matched the current pin and'} its checks were re-dispatched.`);
               return { opened: false, existing: open[0].number, refreshed: true, branchMoved };
             }
@@ -390,7 +447,7 @@ jobs:
             await github.rest.issues.addLabels({
               owner, repo, issue_number: pr.number, labels: LABELS_PIN_PR
             });
-            await dispatchRequiredChecks();
+            await dispatchRequiredChecks(commitSha);
 
             core.info(`Opened pin PR #${pr.number}; dispatched required checks on ${branch}.`);
             return { opened: true, pr: pr.number, branch };
@@ -401,7 +458,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [slim, alpine]
+        # One row per variant carries the file and the ARG name, so adding or
+        # renaming a variant is one row: a step that read the wrong pair would
+        # build one image while floating another variant's ARG.
+        include:
+          - variant: slim
+            dockerfile: Dockerfile
+            base_arg: SLIM_BASE
+          - variant: alpine
+            dockerfile: Dockerfile.alpine
+            base_arg: ALPINE_BASE
     needs: [quality, gate]
     if: |
       always() &&
@@ -519,8 +585,8 @@ jobs:
         if: github.event_name == 'schedule'
         id: base
         env:
-          BASE_ARG: ${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}
-          DOCKERFILE: ${{ matrix.variant == 'alpine' && 'Dockerfile.alpine' || 'Dockerfile' }}
+          BASE_ARG: ${{ matrix.base_arg }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
           set -euo pipefail
           declared=$(grep -m1 "^ARG ${BASE_ARG}=" "$DOCKERFILE" | cut -d= -f2- || true)
@@ -539,9 +605,13 @@ jobs:
           # pin-drift job shows up as drift instead of as a rolling tag built
           # from bytes nothing resolved. A registry that will not answer keeps
           # the nightly alive by falling back to the tag itself.
-          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$floating" 2>/dev/null || true)
+          # A failed resolution is reported with its cause: a mistyped tag is
+          # permanent and needs a Dockerfile fix, while a rate limit or an
+          # outage is tonight's weather, and the warning has to tell them apart.
+          inspect_error=$(mktemp)
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$floating" 2>"$inspect_error" || true)
           if [ -z "$digest" ] || ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "::warning::could not resolve ${floating} to a digest; building the bare tag"
+            echo "::warning::could not resolve ${floating} to a digest; building the bare tag: $(tr '\n' ' ' < "$inspect_error")"
             echo "build_ref=${floating}" >> "$GITHUB_OUTPUT"
           else
             echo "build_ref=${floating}@${digest}" >> "$GITHUB_OUTPUT"
@@ -552,10 +622,10 @@ jobs:
         env:
           # Only the scheduled rolling channel floats. Release and manual
           # builds keep the Dockerfile's digest-pinned ARG defaults.
-          BASE_ARG: ${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}
+          BASE_ARG: ${{ matrix.base_arg }}
         with:
           context: .
-          file: ./Dockerfile${{ matrix.variant == 'alpine' && '.alpine' || '' }}
+          file: ${{ matrix.dockerfile }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
