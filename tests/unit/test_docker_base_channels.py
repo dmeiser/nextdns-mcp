@@ -297,6 +297,9 @@ const wrapped = new Function(
 def _dockerfile(arg: str, digest: str) -> str:
     return (
         f"ARG {arg}=python:3.15-{'alpine' if 'ALPINE' in arg else 'slim'}@sha256:{digest}\n"
+        # The same digest appearing outside the ARG: a whole-file digest rewrite
+        # would move this history line too, and the pin bump would claim to.
+        f"# superseded base: @sha256:{digest}\n"
         f"FROM ${{{arg}}} AS builder\nFROM ${{{arg}}}\n"
     )
 
@@ -390,9 +393,15 @@ def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path)
 
     blobs = [c["params"]["content"] for c in calls if c["group"] == "git" and c["method"] == "createBlob"]
     assert len(blobs) == 2, f"both Dockerfiles must be bumped in one PR: {blobs}"
-    assert OLD_SLIM not in blobs[0] and f"@sha256:{NEW_SLIM}" in blobs[0]
-    assert OLD_ALPINE not in blobs[1] and f"@sha256:{NEW_ALPINE}" in blobs[1]
+    assert f"ARG SLIM_BASE=python:3.15-slim@sha256:{NEW_SLIM}" in blobs[0], blobs[0]
+    assert f"ARG ALPINE_BASE=python:3.15-alpine@sha256:{NEW_ALPINE}" in blobs[1], blobs[1]
+    assert blobs[0].count(f"@sha256:{OLD_SLIM}") == 1, f"only the ARG default is rewritten: {blobs[0]}"
+    assert blobs[1].count(f"@sha256:{OLD_ALPINE}") == 1, f"only the ARG default is rewritten: {blobs[1]}"
     assert all("${SLIM_BASE}" in blob or "${ALPINE_BASE}" in blob for blob in blobs)
+
+    # The content is read from the same commit the pin commit is built on.
+    contents = [c["params"] for c in calls if c["group"] == "repos" and c["method"] == "getContent"]
+    assert contents and all(p["ref"] == "base-sha" for p in contents), contents
 
     dispatched = [
         (c["params"]["workflow_id"], c["params"]["ref"], c["params"].get("inputs"))
@@ -455,5 +464,7 @@ def test_a_registry_failure_leaves_the_pin_and_the_nightly_green(tmp_path: Path)
     result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], registry_down=True)
     assert result["error"] is None, result
     assert result["returned"] == {"opened": False, "registryUnavailable": True}
-    assert not [c for c in result["calls"] if c["group"] in {"git", "pulls", "issues", "actions"}]
+    assert not [
+        c for c in result["calls"] if c["group"] in {"pulls", "issues", "actions"} or c["params"].get("content")
+    ], "a registry blip writes nothing: only the main ref and commit were read"
     assert any("pins stay as they are" in line for line in result["logs"]), result["logs"]
