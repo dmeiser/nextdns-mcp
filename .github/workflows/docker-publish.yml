@@ -259,8 +259,8 @@ jobs:
             const unavailable = [];
             const unavailablePins = [];
 
-            // The build legs record the digest they resolved for the tag they
-            // built from, folded into one mapping by the nightly-bases job. Drift
+            // The build legs record the digest BuildKit named in its own
+            // provenance, folded into one mapping by the nightly-bases job. Drift
             // is only reported when this read equals that record: the tag can be
             // re-pushed between the build and this comparison, and a pin PR must
             // never advertise bytes this run did not build against. An empty
@@ -927,6 +927,7 @@ jobs:
           echo "Resolved ${floating} to the multi-arch index ${digest}; that is the digest the pin PR will name."
 
       - name: Build and push Docker image (${{ matrix.variant }})
+        id: build
         env:
           # Only the scheduled rolling channel floats. A manual rebuild keeps the
           # Dockerfile's digest-pinned ARG defaults, the bytes a release ships.
@@ -954,20 +955,104 @@ jobs:
             REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
             ${{ env.FLOATING_CHANNEL == 'true' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.reference) || '' }}
 
-      # The notifier reads the floating tag again later, and a tag re-pushed in
-      # between would otherwise let it report — and open a pin PR for — bytes this
-      # run never built against. Each leg records the digest it resolved, and
-      # pin-drift reports drift only when its own read agrees with that record.
-      - name: Record the base digest this leg resolved (${{ matrix.variant }})
+      # What BuildKit actually used is in the build's own provenance:
+      # `buildx.build.provenance.materials` names every image the build pulled,
+      # with the digest it resolved and the platform it resolved it for. A registry
+      # read taken before the build and another taken after it can agree with each
+      # other while the tag was re-pushed underneath BuildKit in between, so this
+      # leg records the digest BuildKit itself named — and only once every platform
+      # the matrix built names that same one. When the pre-build read disagrees,
+      # the leg fails: the nightly must not publish a record the build never
+      # earned, and a pin PR must never name bytes this run did not build against.
+      - name: Record the base digest BuildKit used (${{ matrix.variant }})
         if: env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''
         env:
+          METADATA: ${{ steps.build.outputs.metadata }}
           REFERENCE: ${{ steps.base.outputs.reference }}
-          DIGEST: ${{ steps.base.outputs.digest }}
+          RESOLVED: ${{ steps.base.outputs.digest }}
+          # The same list the build step passes as `platforms:`. Both platforms
+          # have to name one digest before the leg can record anything, and an
+          # index that serves only one is not what the pin would name.
+          PLATFORMS: linux/amd64,linux/arm64
+          RECORD_PATH: base-record/${{ matrix.variant }}.json
         run: |
           set -euo pipefail
           mkdir -p base-record
-          python3 -c 'import json,sys; print(json.dumps({"reference": sys.argv[1], "digest": sys.argv[2]}))' \
-            "$REFERENCE" "$DIGEST" > "base-record/${{ matrix.variant }}.json"
+          python3 <<'RECORD'
+          import json, os, sys, urllib.parse
+
+          reference = os.environ["REFERENCE"]
+          resolved = os.environ.get("RESOLVED") or ""
+          wanted = [p.strip() for p in os.environ["PLATFORMS"].split(",") if p.strip()]
+          name, _, tag = reference.partition(":")
+          metadata = json.loads(os.environ.get("METADATA") or "{}")
+          # A build for one platform writes `buildx.build.provenance`; a build for
+          # several writes one provenance per platform, keyed
+          # `buildx.build.provenance/<platform>`, and no bare key at all — which is
+          # the shape of every nightly leg here. Reading only the bare key would
+          # find nothing on a two-platform build, every night.
+          provenances = {
+              key: blob
+              for key, blob in metadata.items()
+              if key == "buildx.build.provenance" or key.startswith("buildx.build.provenance/")
+          }
+          if not provenances:
+              sys.exit(
+                  "the build recorded no provenance at all, so nothing proves which base bytes it built "
+                  f"against (metadata keys: {', '.join(sorted(metadata)) or 'none'})"
+              )
+          observed = {}
+          for blob in provenances.values():
+              for material in (blob or {}).get("materials") or []:
+                  uri = material.get("uri") or ""
+                  if not uri.startswith("pkg:docker/"):
+                      continue
+                  subject, _, query = uri[len("pkg:docker/"):].partition("?")
+                  subject_name, at, subject_version = subject.rpartition("@")
+                  if not at or subject_name != name or subject_version != tag:
+                      continue
+                  platform = (urllib.parse.parse_qs(query).get("platform") or [""])[0]
+                  digest = (material.get("digest") or {}).get("sha256")
+                  if not digest:
+                      continue
+                  value = "sha256:" + digest
+                  if platform in observed and observed[platform] != value:
+                      sys.exit(
+                          f"the build provenance names two digests for {reference} on {platform}: "
+                          f"{observed[platform]} and {value}"
+                      )
+                  observed[platform] = value
+          missing = [p for p in wanted if p not in observed]
+          if missing:
+              sys.exit(
+                  f"the build recorded no base digest for {reference} on {', '.join(missing)}; "
+                  f"it named one for {', '.join(sorted(observed)) or 'no platform'}"
+              )
+          if len({observed[p] for p in wanted}) != 1:
+              sys.exit(
+                  f"the build resolved {reference} to a different digest per platform: "
+                  + ", ".join(f"{p}={observed[p]}" for p in wanted)
+              )
+          used = observed[wanted[0]]
+          if resolved and resolved != used:
+              sys.exit(
+                  f"the registry served {resolved} for {reference} before the build, but BuildKit built "
+                  f"against {used}: the float moved underneath this run, so no pin may be claimed from it"
+              )
+          if not resolved:
+              print("::warning::the pre-build registry read failed; the record is BuildKit's own observation alone")
+          with open(os.environ["RECORD_PATH"], "w") as handle:
+              json.dump(
+                  {
+                      "reference": reference,
+                      "digest": used,
+                      "platforms": wanted,
+                      "source": "buildx.build.provenance.materials",
+                  },
+                  handle,
+              )
+          print(f"BuildKit built {reference} against {used}; that is the digest a pin PR may name.")
+          RECORD
       - name: Publish the base record (${{ matrix.variant }})
         if: env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

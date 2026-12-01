@@ -59,18 +59,24 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    `tag@digest` would put a digest on exactly that line, and a reviewer verifying
    the nightly would see a pinned base. (The `FROM` line is not an oracle:
    BuildKit prints the resolved digest there even for a floating reference, as
-   run 45104978067 shows on a pre-pin build.) The same step resolves the tag and
-   records the digest — from the registry's `Docker-Content-Digest` header on a
-   manifest request that asks for an index, the same read the notifier makes —
-   and that record is what the pin PR is allowed to name, so a tag-line bump is a
-   one-line edit, build and notifier never disagree about which tag floats, and
-   the pin names the digest the run resolved for the tag it built from. The recorded digest must be the
-   multi-arch index's: a single-platform manifest is refused, because both legs
-   (linux/amd64, linux/arm64) have to build from it. An unstable channel is
-   allowed to sit on an unpinned base — that is what makes it unstable. Each
-   leg records the reference and digest it built as a one-line artifact, because
-   matrix job outputs are last-leg-wins; the notifier treats that record as the
-   thing the nightly actually published. One host rule, written the same way in
+   run 45104978067 shows on a pre-pin build.) The same step resolves the tag
+   against the registry — a manifest request that asks for an index, read from
+   `Docker-Content-Digest`, the same read the notifier makes — and that is the
+   *proposed* digest. What a leg actually records is what BuildKit named: the
+   build's own provenance (`buildx.build.provenance/<platform>`, one blob per
+   platform once the build targets more than one) lists every image the build
+   pulled with the digest it resolved and the platform it resolved it for, and
+   the leg records that digest only after every platform in the matrix names the
+   same one. A pre-build read that disagrees with BuildKit fails the leg: two
+   registry reads can agree with each other while the float moved underneath the
+   build in between, and a pin PR must never name bytes the nightly did not build
+   against. The recorded digest must be the multi-arch index's: a single-platform
+   manifest is refused, because both legs (linux/amd64, linux/arm64) have to build
+   from it — and what BuildKit names per platform is the index digest, not the
+   platform member's, which the index's own manifest list confirms (the members
+   of `python:3.15-slim` are other digests). Each leg writes its record as a
+   small artifact, because matrix job outputs are last-leg-wins; the notifier
+   treats that record as the thing the nightly actually published. One host rule, written the same way in
    both sides: a reference names another registry only when it carries a path
    separator, and then the host is its first segment. Without a separator the
    whole string is a Docker Hub repository name — `my.image:3.15` is

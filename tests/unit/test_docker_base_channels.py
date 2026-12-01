@@ -263,9 +263,10 @@ def _run_bash_step(
     gh_stdout: str = "",
     gh_fails: bool = False,
     gh_stderr: str = "gh: secondary rate limit",
+    workflow: Path = GUARD,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute one version-guard bash step against a stub `gh`."""
-    step = _step(_job(_yaml(GUARD), job_id), step_name)
+    """Execute one workflow bash step (version-guard by default) against a stub `gh`."""
+    step = _step(_job(_yaml(workflow), job_id), step_name)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     fake_gh = bin_dir / "gh"
@@ -828,14 +829,21 @@ def test_the_base_the_build_used_reaches_the_notifier(tmp_path: Path) -> None:
     """Matrix job outputs are last-leg-wins, so the record travels as an artifact."""
     publish = _yaml(PUBLISH)
     build = _job(publish, "docker-publish")
-    record = _step(build, "Record the base digest this leg resolved (${{ matrix.variant }})")
+    record = _step(build, RECORD_STEP)
     assert record["if"] == "env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''", (
         "a leg that never resolved a reference has nothing to record"
     )
     assert record["env"] == {
+        "METADATA": "${{ steps.build.outputs.metadata }}",
         "REFERENCE": "${{ steps.base.outputs.reference }}",
-        "DIGEST": "${{ steps.base.outputs.digest }}",
-    }
+        "RESOLVED": "${{ steps.base.outputs.digest }}",
+        "PLATFORMS": "linux/amd64,linux/arm64",
+        "RECORD_PATH": "base-record/${{ matrix.variant }}.json",
+    }, "the record is what the build proved, plus what the registry offered beforehand"
+    assert _step(build, BUILD_STEP)["id"] == "build", "the metadata output is only readable from a named step"
+    assert record["env"]["PLATFORMS"].replace(" ", "") == _step(build, BUILD_STEP)["with"]["platforms"].replace(
+        " ", ""
+    ), "checking fewer platforms than the build builds lets a leg record a digest one platform proved"
     publish_record = _step(build, "Publish the base record (${{ matrix.variant }})")
     assert publish_record["uses"].startswith("actions/upload-artifact@")
     assert publish_record["with"]["name"] == "nightly-base-${{ matrix.variant }}"
@@ -853,6 +861,153 @@ def test_the_base_the_build_used_reaches_the_notifier(tmp_path: Path) -> None:
         _step(_job(publish, "pin-drift"), "Compare floating base digests with the pins")["env"]["BUILT_BASES"]
         == "${{ needs.nightly-bases.outputs.bases }}"
     )
+
+
+RECORD_STEP = "Record the base digest BuildKit used (${{ matrix.variant }})"
+BUILD_STEP = "Build and push Docker image (${{ matrix.variant }})"
+
+
+def _build_metadata(reference: str, per_platform: dict[str, str], *, qualified: bool = True) -> str:
+    """Spell the build-push-action `metadata` output the way buildx spells it.
+
+    A build that targets several platforms writes one provenance blob per
+    platform, keyed `buildx.build.provenance/<platform>`, and no bare key at all;
+    a one-platform build writes a bare `buildx.build.provenance`. Both shapes
+    carry the same material: the pulled reference as a purl, the platform it was
+    resolved for, and the digest BuildKit named.
+    """
+    name, _, tag = reference.partition(":")
+    materials = [
+        {
+            "uri": f"pkg:docker/{name}@{tag}?platform={platform.replace('/', '%2F')}",
+            "digest": {"sha256": digest.removeprefix("sha256:")},
+        }
+        for platform, digest in per_platform.items()
+    ]
+    if not qualified:
+        document = {"buildx.build.provenance": {"materials": materials}, "buildx.build.ref": "buildx/1"}
+    else:
+        document = {
+            **{
+                f"buildx.build.provenance/{platform}": {"materials": [material]}
+                for platform, material in zip(per_platform, materials)
+            },
+            "buildx.build.ref": "buildx/1",
+        }
+    return json.dumps(document)
+
+
+def _run_record_step(
+    tmp_path: Path,
+    metadata: str,
+    *,
+    reference: str = "python:3.15-slim",
+    resolved: str = "sha256:" + "f" * 64,
+    platforms: str = "linux/amd64,linux/arm64",
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    record_path = tmp_path / "record.json"
+    process = _run_bash_step(
+        tmp_path,
+        "docker-publish",
+        RECORD_STEP,
+        {
+            "METADATA": metadata,
+            "REFERENCE": reference,
+            "RESOLVED": resolved,
+            "PLATFORMS": platforms,
+            "RECORD_PATH": str(record_path),
+        },
+        workflow=PUBLISH,
+    )
+    return process, record_path
+
+
+def test_the_leg_records_the_digest_buildkit_named_not_the_one_it_read_earlier(tmp_path: Path) -> None:
+    """Two registry reads can agree while BuildKit built against something else.
+
+    The resolve step reads the tag before the build and pin-drift reads it again
+    afterwards; both can return one digest while the float moved underneath the
+    build in between. What the build pulled is in its own provenance, so the leg
+    records that, and only when every platform it built names the same digest.
+    """
+    used = "sha256:" + "e" * 64
+    metadata = _build_metadata("python:3.15-slim", {"linux/amd64": used, "linux/arm64": used})
+
+    agreed, record_path = _run_record_step(tmp_path, metadata, resolved=used)
+    assert agreed.returncode == 0, agreed.stderr
+    record = json.loads(record_path.read_text())
+    assert record["digest"] == used, "the record is BuildKit's digest, not the earlier registry read"
+    assert record["reference"] == "python:3.15-slim"
+    assert record["platforms"] == ["linux/amd64", "linux/arm64"]
+    assert record["source"] == "buildx.build.provenance.materials"
+
+    single = _build_metadata("python:3.15-slim", {"linux/amd64": used}, qualified=False)
+    one_leg, one_path = _run_record_step(tmp_path, single, resolved=used, platforms="linux/amd64")
+    assert one_leg.returncode == 0, one_leg.stderr
+    assert json.loads(one_path.read_text())["digest"] == used, "the one-platform provenance shape also records"
+
+
+def test_a_build_and_a_registry_that_disagree_produce_no_record(tmp_path: Path) -> None:
+    """The leg fails rather than recording a digest either side might not have built."""
+    used = "sha256:" + "e" * 64
+    metadata = _build_metadata("python:3.15-slim", {"linux/amd64": used, "linux/arm64": used})
+
+    moved, path = _run_record_step(tmp_path, metadata, resolved="sha256:" + "9" * 64)
+    assert moved.returncode != 0
+    assert "the float moved underneath this run" in moved.stderr, moved.stderr
+    assert "sha256:" + "9" * 64 in moved.stderr and used in moved.stderr, "both observations have to be named"
+    assert not path.exists()
+
+    split = _run_record_step(
+        tmp_path,
+        _build_metadata("python:3.15-slim", {"linux/amd64": used, "linux/arm64": "sha256:" + "1" * 64}),
+        resolved=used,
+    )
+    assert split[0].returncode != 0 and "different digest per platform" in split[0].stderr, split[0].stderr
+    assert not split[1].exists(), "a record that names no single digest cannot become a pin"
+
+
+def test_a_leg_that_proved_nothing_says_so(tmp_path: Path) -> None:
+    """A missing or unrelated material is a defect, not a night with no drift."""
+    used = "sha256:" + "e" * 64
+    half = _run_record_step(tmp_path, _build_metadata("python:3.15-slim", {"linux/amd64": used}), resolved=used)
+    assert half[0].returncode != 0 and "no base digest for python:3.15-slim on linux/arm64" in half[0].stderr, half[
+        0
+    ].stderr
+    assert not half[1].exists()
+
+    blind = _run_record_step(tmp_path, json.dumps({"buildx.build.ref": "buildx/1"}), resolved=used)
+    assert blind[0].returncode != 0 and "no provenance at all" in blind[0].stderr, blind[0].stderr
+    assert not blind[1].exists()
+
+    unrelated = json.dumps(
+        {
+            f"buildx.build.provenance/{platform}": {
+                "materials": [
+                    {
+                        "uri": "pkg:docker/ghcr.io/astral-sh/uv@0.11.24?digest=sha256:" + "2" * 64,
+                        "digest": {"sha256": "2" * 64},
+                    }
+                ]
+            }
+            for platform in ("linux/amd64", "linux/arm64")
+        }
+    )
+    other = _run_record_step(tmp_path, unrelated, resolved=used)
+    assert other[0].returncode != 0 and "no base digest for python:3.15-slim" in other[0].stderr, (
+        "the toolchain image is not the base this pin is about"
+    )
+    assert not other[1].exists()
+
+
+def test_a_leg_with_no_pre_build_read_records_buildkit_alone_and_says_so(tmp_path: Path) -> None:
+    """Registry weather before the build must not silence the record afterwards."""
+    used = "sha256:" + "e" * 64
+    metadata = _build_metadata("python:3.15-slim", {"linux/amd64": used, "linux/arm64": used})
+    blind_read, record_path = _run_record_step(tmp_path, metadata, resolved="")
+    assert blind_read.returncode == 0, blind_read.stderr
+    assert "::warning::" in blind_read.stdout, "the record is thinner than usual and has to say so"
+    assert json.loads(record_path.read_text())["digest"] == used
 
 
 def test_the_variant_lists_in_the_build_and_the_notifier_agree() -> None:
