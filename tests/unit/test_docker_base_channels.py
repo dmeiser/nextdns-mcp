@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -79,6 +80,7 @@ def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
     assert "quality" in drift["needs"], "a pin PR must not be opened from a tree that failed CI"
     assert "docker-publish" in drift["needs"], "a pin PR may only cite base bytes the nightly published"
     assert "docker-publish.result == 'success'" in str(drift["if"])
+    assert drift["timeout-minutes"] == 10, "registry reads plus a few API writes must not hold a runner for 6h"
     assert drift["permissions"] == {
         "contents": "write",
         "pull-requests": "write",
@@ -143,6 +145,7 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     assert "DISPATCHED_LABELS" in labels["env"]
     resolve = _step(_job(guard, "check-labels"), "Resolve labels for a dispatched PR")
     assert "--repo" in resolve["run"], "this job has no checkout, so gh cannot infer the repository"
+    assert "no open pull request found" in resolve["run"], "a ref with no open PR must say so, not die in jq"
     # A step output cannot cross a job boundary; check-sync reads the label
     # verdict through the job's own outputs.
     assert guard["jobs"]["check-labels"]["outputs"]["no_release"] == "${{ steps.dispatched.outputs.no_release }}"
@@ -152,6 +155,63 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     for event in ("run", "script"):
         for step in [*guard["jobs"]["check-labels"]["steps"], *guard["jobs"]["check-sync"]["steps"]]:
             assert "${{" not in str(step.get(event, "")), "expressions must reach bash through env"
+
+
+def _run_guard_label_step(
+    tmp_path: Path, gh_output: str, *, input_ref: str = BRANCH, run_ref: str = BRANCH
+) -> subprocess.CompletedProcess[str]:
+    """Execute the workflow's own label-resolution steps against a stub `gh`."""
+    guard = _yaml(GUARD)
+    guard_step = _step(_job(guard, "check-labels"), "Reject a dispatch that checks a different branch")
+    resolve = _step(_job(guard, "check-labels"), "Resolve labels for a dispatched PR")
+    assert guard_step["if"] == resolve["if"] == "github.event_name == 'workflow_dispatch'"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(f"#!/bin/sh\ncat <<'JSON'\n{gh_output}\nJSON\n")
+    fake_gh.chmod(0o755)
+    script = tmp_path / "step.sh"
+    script.write_text(f"{guard_step['run']}\n{resolve['run']}\n")
+    return subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "INPUT_REF": input_ref,
+            "RUN_REF": run_ref,
+            "DISPATCH_REF": input_ref,
+            "GITHUB_REPOSITORY": "dmeiser/nextdns-mcp",
+            "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+        },
+    )
+
+
+def test_the_dispatch_step_fails_with_a_readable_cause(tmp_path: Path) -> None:
+    """Each way the dispatch path can be misused must name itself."""
+    mismatch = _run_guard_label_step(tmp_path, "[]", input_ref=BRANCH, run_ref="main")
+    assert mismatch.returncode != 0
+    assert "dispatched on 'main' but inputs.ref names" in mismatch.stderr, mismatch.stderr
+
+    missing = _run_guard_label_step(tmp_path, "[]")
+    assert missing.returncode != 0
+    assert "no open pull request found for branch" in missing.stderr, missing.stderr
+    assert "Cannot iterate over null" not in missing.stderr, missing.stderr
+
+    unlabeled = _run_guard_label_step(tmp_path, '[{"number": 9, "labels": []}]')
+    assert unlabeled.returncode != 0
+    assert "PR #9 (branch" in unlabeled.stderr and "carries no labels" in unlabeled.stderr, unlabeled.stderr
+
+    ok = _run_guard_label_step(
+        tmp_path, '[{"number": 9, "labels": [{"name": "no-release"}, {"name": "dependencies"}]}]'
+    )
+    assert ok.returncode == 0, ok.stderr
+    written = (tmp_path / "github_output").read_text()
+    assert 'labels=["no-release","dependencies"]' in written, written
+    assert "no_release=true" in written, written
 
 
 # Execute the nightly's github-script against a recording octokit. The fake

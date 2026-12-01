@@ -24,4 +24,8 @@ updates:
       - no-release
   # Docker base pins are bumped by docker-publish.yml's nightly digest-diff,
   # not by a weekly Dependabot job: its cooldown cannot follow a nightly
-  # cadence, and the nightly PR is the only one that carries no-release.
+  # cadence, and of the docker PRs that entry would raise only the nightly
+  # pin PR carries no-release. A base *tag-line* bump (python:3.15 -> 3.16)
+  # is a manual edit to the ARG defaults in Dockerfile/Dockerfile.alpine;
+  # pin-drift resolves the tag those ARGs name, so it follows the bump and
+  # never diffs a new tag against an old one's digest.

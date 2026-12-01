@@ -34,6 +34,21 @@ jobs:
         if: github.event_name == 'merge_group'
         run: echo "✅ Merge queue entry; release labels were validated on the PR before queueing."
 
+      - name: Reject a dispatch that checks a different branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          RUN_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The check result is attached to the commit this run is tied to, but
+          # the input names which branch's labels and version get read. If the
+          # two differ the run goes green while the pin PR stays unchecked.
+          if [ "$INPUT_REF" != "$RUN_REF" ]; then
+            echo "::error::dispatched on '$RUN_REF' but inputs.ref names '$INPUT_REF'" >&2
+            exit 1
+          fi
+
       - name: Resolve labels for a dispatched PR
         id: dispatched
         if: github.event_name == 'workflow_dispatch'
@@ -44,8 +59,20 @@ jobs:
           set -euo pipefail
           # This job has no actions/checkout, so gh has no git remote to infer
           # the repository from; name it explicitly.
-          LABELS=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$DISPATCH_REF" --state open --limit 1 \
-            --json labels --jq '.[0].labels[].name')
+          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$DISPATCH_REF" --state open --limit 1 \
+            --json number,labels)
+          # A bare `.[0].labels[]` would die inside jq here, which reads like a
+          # jq fault rather than the actual cause: no open PR for that ref.
+          if [ "$PR" = '[]' ]; then
+            echo "::error::no open pull request found for branch '$DISPATCH_REF'" >&2
+            exit 1
+          fi
+          PR_NUMBER=$(printf '%s' "$PR" | jq -r '.[0].number')
+          LABELS=$(printf '%s' "$PR" | jq -r '.[0].labels[].name')
+          if [ -z "$LABELS" ]; then
+            echo "::error::PR #$PR_NUMBER (branch $DISPATCH_REF) carries no labels; add one of bump-patch, bump-minor, bump-major or no-release" >&2
+            exit 1
+          fi
           echo "labels=$(printf '%s\n' "$LABELS" | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
           if printf '%s\n' "$LABELS" | grep -qx 'no-release'; then
             echo 'no_release=true' >> "$GITHUB_OUTPUT"

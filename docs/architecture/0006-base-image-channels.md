@@ -63,7 +63,10 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    Because a PR opened with `GITHUB_TOKEN` runs no `pull_request` workflows
    (PR #900 is the precedent), the job dispatches Unit Tests, E2E Container
    (`allow_live_writes=true`) and Version Guard itself on the pin branch, and
-   Version Guard accepts a `ref` input so its two checks can run there. No
+   Version Guard accepts a `ref` input so its two checks can run there. A
+   dispatch must run on the same ref its input names — otherwise the green run
+   is attached to some other commit and the pin PR stays unchecked — and it
+   fails with a named cause when the ref has no open pull request. No
    release gate is widened and no new secret is required.
 4. **The `docker` ecosystem leaves `.github/dependabot.yml`.** `uv` stays. A
    weekly updater with a seven-day cooldown cannot serve a nightly refresh

@@ -99,6 +99,9 @@ jobs:
       needs.quality.result == 'success' &&
       needs.docker-publish.result == 'success'
     runs-on: ubuntu-latest
+    # Registry reads plus a short chain of API writes; nothing here needs the
+    # 360-minute hosted-runner default.
+    timeout-minutes: 10
     needs: [quality, docker-publish]
     permissions:
       contents: write       # push the pin branch
