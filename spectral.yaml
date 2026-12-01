@@ -8,7 +8,7 @@
 # authentication is a deliberate `security: []` choice instead of an accident.
 #
 # Run locally with:
-#   npx @stoplight/spectral lint -r spectral.yaml src/nextdns_mcp/nextdns-openapi.yaml
+#   npm ci && npm run lint:openapi
 extends: []
 rules:
   require-explicit-operation-security:

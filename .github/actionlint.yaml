@@ -1,0 +1,7 @@
+# actionlint 1.7.12 predates GitHub's GITHUB_TOKEN vulnerability-alerts
+# permission, which the official workflow-syntax reference lists as
+# `vulnerability-alerts: read|none` and which gates Dependabot alert reads.
+paths:
+  .github/workflows/dependabot-auto-merge.yml:
+    ignore:
+      - 'unknown permission scope "vulnerability-alerts"'

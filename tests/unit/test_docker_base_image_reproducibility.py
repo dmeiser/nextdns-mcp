@@ -26,7 +26,8 @@ DOCKERFILES = (REPO_ROOT / "Dockerfile", REPO_ROOT / "Dockerfile.alpine")
 
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}\Z")
 _FROM = re.compile(r"\AFROM\s+(?P<image>\S+)(?:\s+AS\s+\w+)?\Z", re.IGNORECASE)
-_GLOBAL_ARG = re.compile(r"\AARG\s+(?P<name>[A-Z][A-Z0-9_]*)=(?P<value>\S+)\Z", re.IGNORECASE)
+_ARG = re.compile(r"\AARG\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S+)\Z")
+_ARGUMENT = re.compile(r"\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _instructions(text: str) -> list[str]:
@@ -46,33 +47,38 @@ def _instructions(text: str) -> list[str]:
     return instructions
 
 
-def global_args(text: str) -> dict[str, str]:
-    """Defaults of the global ``ARG`` declarations before the first ``FROM``.
+def global_build_arguments(text: str) -> dict[str, str]:
+    """Defaults declared in the Dockerfile's global ``ARG`` scope."""
+    return {
+        match.group("name"): match.group("value")
+        for instruction in _instructions(text)
+        if (match := _ARG.match(instruction)) is not None
+    }
 
-    The nightly overrides one of these through a build-arg; the release path
-    must still resolve to the digest-pinned default without any override.
-    """
-    args: dict[str, str] = {}
-    for instruction in _instructions(text):
-        if _FROM.match(instruction):
-            break
-        if match := _GLOBAL_ARG.match(instruction):
-            args[match.group("name")] = match.group("value")
-    return args
+
+def resolve_image(image: str, arguments: dict[str, str]) -> str:
+    """Resolve a global build argument used as a stage image reference."""
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group("braced") or match.group("bare")
+        return arguments.get(name, match.group(0))
+
+    return _ARGUMENT.sub(replace, image)
 
 
 def from_images(text: str) -> list[str]:
-    """The image reference of every ``FROM``, with global ``ARG``s resolved."""
-    args = global_args(text)
-    images = []
-    for instruction in _instructions(text):
-        if (match := _FROM.match(instruction)) is None:
-            continue
-        image = match.group("image")
-        for name, value in args.items():
-            image = image.replace(f"${{{name}}}", value)
-        images.append(image)
-    return images
+    """The resolved image reference of every ``FROM``, in file order."""
+    arguments = global_build_arguments(text)
+    return [
+        resolve_image(match.group("image"), arguments)
+        for instruction in _instructions(text)
+        if (match := _FROM.match(instruction)) is not None
+    ]
+
+
+def python_base_images(text: str) -> list[str]:
+    """The Python base image resolved by each Python builder/runtime stage."""
+    return [image for image in from_images(text) if image.startswith("python:")]
 
 
 def run_instructions(text: str) -> list[str]:
@@ -138,11 +144,16 @@ def test_both_stages_resolve_one_global_pinned_base_arg() -> None:
     """One hoisted ARG per variant keeps the release build on the pin."""
     for dockerfile, arg_name in zip(DOCKERFILES, ("SLIM_BASE", "ALPINE_BASE")):
         text = dockerfile.read_text()
-        args = global_args(text)
+        args = global_build_arguments(text)
 
         assert arg_name in args, f"{dockerfile.name} lost its global {arg_name}"
         assert _DIGEST.search(args[arg_name]), f"{arg_name} default is not digest-pinned: {args[arg_name]}"
-        assert from_images(text) == [args[arg_name], args[arg_name]]
+        # The uv stage main added resolves its own pinned ARG; this branch's
+        # contract is that both python stages come from one hoisted ARG.
+        python_stages = [image for image in from_images(text) if image.startswith("python:")]
+        assert python_stages == [args[arg_name], args[arg_name]], (
+            f"{dockerfile.name} resolves both python stages from {arg_name}: {from_images(text)}"
+        )
 
 
 def test_an_unpinned_global_arg_is_still_a_violation() -> None:
@@ -162,7 +173,7 @@ def test_builder_and_runtime_stages_share_one_base_digest() -> None:
     """Both stages must resolve the same base, or the runtime tracks a different
     image than the one the dependencies were built against."""
     for dockerfile in DOCKERFILES:
-        bases = from_images(dockerfile.read_text())
+        bases = python_base_images(dockerfile.read_text())
 
         assert len(bases) == 2, f"{dockerfile.name} should resolve python twice, got: {bases}"
         assert len(set(bases)) == 1, f"{dockerfile.name} stages disagree on the base: {bases}"

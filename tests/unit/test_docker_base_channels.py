@@ -144,7 +144,11 @@ def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
 
 def test_docker_dependabot_ecosystem_is_removed_but_uv_stays() -> None:
     ecosystems = [entry["package-ecosystem"] for entry in _yaml(DEPENDABOT)["updates"]]
-    assert ecosystems == ["uv"], f"weekly docker updates must be gone: {ecosystems}"
+    # main added npm and github-actions ecosystems in WORK-334; this branch's
+    # claim is narrower than the file's contents — the docker ecosystem is the
+    # one the nightly pin job replaces.
+    assert "docker" not in ecosystems, f"weekly docker updates must be gone: {ecosystems}"
+    assert "uv" in ecosystems, f"the uv ecosystem is not this branch's to remove: {ecosystems}"
 
 
 def test_all_three_required_workflows_are_dispatchable() -> None:

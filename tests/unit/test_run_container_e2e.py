@@ -678,9 +678,29 @@ class TestE2EWorkflowLiveSerialization:
     def test_pr_checks_and_unit_tests_have_no_repo_wide_concurrency_lock(self):
         import yaml
 
-        for name in ("unit-tests.yml", "codeql.yml", "openapi-lint.yml", "version-guard.yml"):
+        for name in (
+            "unit-tests.yml",
+            "codeql.yml",
+            "openapi-lint.yml",
+            "version-guard.yml",
+            "dependency-audit.yml",
+        ):
             doc = yaml.safe_load((self.WORKFLOWS_DIR / name).read_text(encoding="utf-8"))
-            assert "concurrency" not in doc, f"{name} should run concurrently across branches"
+            concurrency = doc.get("concurrency")
+            if concurrency is not None:
+                group = concurrency.get("group", "")
+                assert "github.ref" in group, f"{name} concurrency must be scoped to the branch or PR ref"
+                cancel = concurrency.get("cancel-in-progress")
+                pull_request_only = "${{ github.event_name == 'pull_request' }}"
+                allowed_cancel = {
+                    "codeql.yml": pull_request_only,
+                    "dependency-audit.yml": pull_request_only,
+                    "unit-tests.yml": pull_request_only,
+                    "openapi-lint.yml": pull_request_only,
+                }
+                assert cancel is True or cancel == allowed_cancel.get(name), (
+                    f"{name} concurrency must cancel superseded PR runs without cancelling non-PR evidence"
+                )
             for job_name, job in (doc.get("jobs") or {}).items():
                 assert "concurrency" not in job, f"{name} job {job_name} should run concurrently"
 

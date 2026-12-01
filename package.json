@@ -1,0 +1,13 @@
+{
+  "name": "nextdns-mcp-openapi-lint",
+  "private": true,
+  "scripts": {
+    "lint:openapi": "spectral lint -r spectral.yaml src/nextdns_mcp/nextdns-openapi.yaml"
+  },
+  "devDependencies": {
+    "@stoplight/spectral-cli": "6.17.1"
+  },
+  "engines": {
+    "node": "^22.0 || >=24.0"
+  }
+}
