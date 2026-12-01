@@ -19,12 +19,16 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   check-labels:
     name: Verify Release Labels
     runs-on: ubuntu-latest
+    # Only this job asks GitHub about pull requests; check-sync just checks out
+    # two trees, so it keeps the workflow-level contents: read alone.
+    permissions:
+      contents: read
+      pull-requests: read
     # Step outputs are job-scoped, so check-sync — the job that decides whether
     # the version check applies — reads the dispatched verdict through needs.
     outputs:
@@ -55,12 +59,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISPATCH_REF: ${{ inputs.ref }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
           # This job has no actions/checkout, so gh has no git remote to infer
-          # the repository from; name it explicitly.
-          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$DISPATCH_REF" --state open --limit 1 \
-            --json number,labels)
+          # the repository from; it goes in the path. The head filter is
+          # qualified with this repository's owner: an unqualified branch name
+          # also matches a fork PR that reuses it, and that PR's labels would
+          # then be validated as if they were the pin PR's. gh pr list cannot
+          # express the qualification — it filters on the head ref name itself,
+          # so `owner:branch` matches nothing — hence the list endpoint direct.
+          PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -X GET -f state=open \
+            -f head="$REPO_OWNER:$DISPATCH_REF" -f per_page=5 \
+            --jq '[.[] | {number, labels: [.labels[].name]}]')
           # A bare `.[0].labels[]` would die inside jq here, which reads like a
           # jq fault rather than the actual cause: no open PR for that ref.
           if [ "$PR" = '[]' ]; then
@@ -68,7 +79,7 @@ jobs:
             exit 1
           fi
           PR_NUMBER=$(printf '%s' "$PR" | jq -r '.[0].number')
-          LABELS=$(printf '%s' "$PR" | jq -r '.[0].labels[].name')
+          LABELS=$(printf '%s' "$PR" | jq -r '.[0].labels[]')
           if [ -z "$LABELS" ]; then
             echo "::error::PR #$PR_NUMBER (branch $DISPATCH_REF) carries no labels; add one of bump-patch, bump-minor, bump-major or no-release" >&2
             exit 1

@@ -144,7 +144,12 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     labels = _step(_job(guard, "check-labels"), "Validate Labels")
     assert "DISPATCHED_LABELS" in labels["env"]
     resolve = _step(_job(guard, "check-labels"), "Resolve labels for a dispatched PR")
-    assert "--repo" in resolve["run"], "this job has no checkout, so gh cannot infer the repository"
+    assert "repos/$GITHUB_REPOSITORY/pulls" in resolve["run"], (
+        "this job has no checkout, so gh cannot infer the repository"
+    )
+    assert "$REPO_OWNER:$DISPATCH_REF" in resolve["run"], "a bare head also matches a fork's branch of the same name"
+    assert guard["permissions"] == {"contents": "read"}, "only check-labels talks to the pull-request API"
+    assert _job(guard, "check-labels")["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert "no open pull request found" in resolve["run"], "a ref with no open PR must say so, not die in jq"
     # A step output cannot cross a job boundary; check-sync reads the label
     # verdict through the job's own outputs.
@@ -168,7 +173,7 @@ def _run_guard_label_step(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     fake_gh = bin_dir / "gh"
-    fake_gh.write_text(f"#!/bin/sh\ncat <<'JSON'\n{gh_output}\nJSON\n")
+    fake_gh.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$GH_ARGS\"\ncat <<'JSON'\n{gh_output}\nJSON\n")
     fake_gh.chmod(0o755)
     script = tmp_path / "step.sh"
     script.write_text(f"{guard_step['run']}\n{resolve['run']}\n")
@@ -184,6 +189,8 @@ def _run_guard_label_step(
             "INPUT_REF": input_ref,
             "RUN_REF": run_ref,
             "DISPATCH_REF": input_ref,
+            "REPO_OWNER": "dmeiser",
+            "GH_ARGS": str(tmp_path / "gh_args"),
             "GITHUB_REPOSITORY": "dmeiser/nextdns-mcp",
             "GITHUB_OUTPUT": str(tmp_path / "github_output"),
         },
@@ -205,10 +212,11 @@ def test_the_dispatch_step_fails_with_a_readable_cause(tmp_path: Path) -> None:
     assert unlabeled.returncode != 0
     assert "PR #9 (branch" in unlabeled.stderr and "carries no labels" in unlabeled.stderr, unlabeled.stderr
 
-    ok = _run_guard_label_step(
-        tmp_path, '[{"number": 9, "labels": [{"name": "no-release"}, {"name": "dependencies"}]}]'
-    )
+    ok = _run_guard_label_step(tmp_path, '[{"number": 9, "labels": ["no-release", "dependencies"]}]')
     assert ok.returncode == 0, ok.stderr
+    args = (tmp_path / "gh_args").read_text()
+    assert "head=dmeiser:deps/docker-base-pin" in args, args
+    assert "--state" not in args, "gh pr list --head filters on the ref name, so it cannot carry the owner"
     written = (tmp_path / "github_output").read_text()
     assert 'labels=["no-release","dependencies"]' in written, written
     assert "no_release=true" in written, written
@@ -234,7 +242,7 @@ function group(name) {
           if (!(path in spec.contents)) throw new Error('unmocked contents path: ' + path);
           return {data: {content: spec.contents[path]}};
         }
-        if (key === 'git.getRef' && params.ref !== 'heads/main' && !spec.stale_branch) {
+        if (key === 'git.getRef' && params.ref !== 'heads/main' && !spec.branch_exists) {
           const err = new Error('Not Found');
           err.status = 404;
           throw err;
@@ -309,7 +317,7 @@ def _run_drift_script(
     alpine_digest: str,
     open_pr: list[dict],
     *,
-    stale_branch: bool = False,
+    branch_exists: bool = False,
     registry_down: bool = False,
 ) -> dict:
     drift = _job(_yaml(PUBLISH), "pin-drift")
@@ -318,7 +326,7 @@ def _run_drift_script(
     harness.write_text(_HARNESS)
     spec: dict[str, Any] = {
         "script": str(tmp_path / "script.js"),
-        "stale_branch": stale_branch,
+        "branch_exists": branch_exists,
         "contents": {
             "Dockerfile": base64.b64encode(_dockerfile("SLIM_BASE", OLD_SLIM).encode()).decode(),
             "Dockerfile.alpine": base64.b64encode(_dockerfile("ALPINE_BASE", OLD_ALPINE).encode()).decode(),
@@ -333,6 +341,7 @@ def _run_drift_script(
             "git.createRef": {"data": {}},
             "git.updateRef": {"data": {}},
             "pulls.create": {"data": {"number": 123}},
+            "pulls.update": {"data": {}},
             "issues.addLabels": {"data": []},
             "actions.createWorkflowDispatch": {"data": {}},
         },
@@ -406,15 +415,20 @@ def test_matching_digests_open_nothing(tmp_path: Path) -> None:
 
 
 @requires_node
-def test_an_existing_pin_pr_is_not_duplicated(tmp_path: Path) -> None:
-    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [{"number": 99}])
+def test_an_open_pin_pr_is_moved_to_the_current_pin(tmp_path: Path) -> None:
+    """One pin PR at a time, and it never cites a superseded digest."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [{"number": 99}], branch_exists=True)
     assert result["error"] is None, result
-    assert result["returned"] == {"opened": False, "existing": 99}
-    assert not [c for c in result["calls"] if c["group"] == "git" and c["method"] == "createRef"]
+    assert result["returned"] == {"opened": False, "existing": 99, "refreshed": True}, result
+    calls = result["calls"]
+    assert not [c for c in calls if c["group"] == "git" and c["method"] == "createRef"]
+    move = next(c for c in calls if c["group"] == "git" and c["method"] == "updateRef")["params"]
+    assert move["ref"] == f"heads/{BRANCH}" and move["force"] is True
+    update = next(c for c in calls if c["group"] == "pulls" and c["method"] == "update")["params"]
+    assert update["pull_number"] == 99 and f"`sha256:{NEW_SLIM}`" in update["body"], update
+    assert "labels" not in update, "pulls.update takes no labels; the PR keeps the ones it has"
     dispatched = [
-        c["params"]["workflow_id"]
-        for c in result["calls"]
-        if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
+        c["params"]["workflow_id"] for c in calls if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
     ]
     assert dispatched == ["unit-tests.yml", "e2e-container.yml", "version-guard.yml"], (
         "an open pin PR whose dispatch failed once must be re-checked every night"
@@ -424,7 +438,7 @@ def test_an_existing_pin_pr_is_not_duplicated(tmp_path: Path) -> None:
 @requires_node
 def test_a_stale_pin_branch_is_reused_not_left_behind(tmp_path: Path) -> None:
     """A branch outliving its PR must not silence every later drift report."""
-    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], stale_branch=True)
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], branch_exists=True)
     assert result["error"] is None, result
     assert result["returned"] == {"opened": True, "pr": 123, "branch": BRANCH}, result
     calls = result["calls"]

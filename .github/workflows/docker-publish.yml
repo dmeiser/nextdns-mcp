@@ -225,23 +225,12 @@ jobs:
               });
             };
 
-            const { data: open } = await github.rest.pulls.list({
-              owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 1
-            });
-            if (open.length > 0) {
-              await dispatchRequiredChecks();
-              core.info(`Pin PR #${open[0].number} is already open; re-dispatched its required checks.`);
-              return { opened: false, existing: open[0].number };
-            }
-
-            // A branch can outlive the PR it came with (merged or closed with no
-            // branch deletion). Reuse it: createRef would fail with "Reference
-            // already exists", and every later nightly would report nothing
-            // because the open-PR guard above finds no PR to guard on.
-            let staleSha = null;
+            // The nightly owns this branch outright — it is created here and
+            // nowhere else — so the ref can be moved whenever the float moves.
+            let branchSha = null;
             try {
               const { data: existing } = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
-              staleSha = existing.object.sha;
+              branchSha = existing.object.sha;
             } catch (error) {
               if (error.status !== 404) throw error;
             }
@@ -267,30 +256,50 @@ jobs:
               tree: tree.sha,
               parents: [baseSha],
             });
-            if (staleSha) {
+            // A leftover branch from a closed pin PR is reused rather than left
+            // behind: createRef would fail with "Reference already exists", and
+            // every later nightly would find no open PR to report against.
+            if (branchSha) {
               await github.rest.git.updateRef({
                 owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true
               });
-              core.info(`Reused the leftover ${branch} branch at the new pin commit.`);
             } else {
               await github.rest.git.createRef({
                 owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha
               });
             }
 
+            const prTitle = 'deps(docker): bump pinned python base images';
+            const prBody = [
+              'The nightly float resolved a different digest than the stable pin.',
+              'The nightly build published these base bytes to the unstable channel',
+              'before this PR opened; it only moves the pin the release tags build from.',
+              '',
+              ...details,
+              '',
+              'Merge publishes no image (`no-release`); the next release merge builds',
+              'the version tags from this pin.',
+            ].join('\n');
+
+            const { data: open } = await github.rest.pulls.list({
+              owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 1
+            });
+            if (open.length > 0) {
+              // An open pin PR must not keep citing the digest from the night it
+              // opened: if the float moved again, merging would pin bytes the
+              // nightly has already replaced. Move the branch, rewrite the body
+              // to the current diff, and re-dispatch the required checks — a
+              // dispatch that failed once is otherwise never retried.
+              await github.rest.pulls.update({
+                owner, repo, pull_number: open[0].number, title: prTitle, body: prBody
+              });
+              await dispatchRequiredChecks();
+              core.info(`Pin PR #${open[0].number} is open; ${branch} moved to the current pin and its checks were re-dispatched.`);
+              return { opened: false, existing: open[0].number, refreshed: true };
+            }
+
             const { data: pr } = await github.rest.pulls.create({
-              owner, repo, base: 'main', head: branch,
-              title: 'deps(docker): bump pinned python base images',
-              body: [
-                'The nightly float resolved a different digest than the stable pin.',
-                'The nightly build published these base bytes to the unstable channel',
-                'before this PR opened; it only moves the pin the release tags build from.',
-                '',
-                ...details,
-                '',
-                'Merge publishes no image (`no-release`); the next release merge builds',
-                'the version tags from this pin.',
-              ].join('\n'),
+              owner, repo, base: 'main', head: branch, title: prTitle, body: prBody
             });
             // Labels live on the Issues API. PATCH /pulls/{n} accepts only
             // title, body, base, state and maintainer_can_modify, so an update
