@@ -35,17 +35,18 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
     assert "needs: [validate-fixture, prepare-invalidation-fixture]" in workflow
     assert "needs: [validate-fixture, dependabot-gate-cleanup, dependabot-invalidation-cleanup]" in workflow
     assert workflow.count("if: always() && needs['validate-fixture'].result == 'success'") == 3
+    assert "metadata:" not in workflow
     assert (
-        "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n      checks: read\n      metadata: read\n    outputs:"
+        "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n      checks: read\n    outputs:"
         in workflow
     )
     assert (
-        "permissions:\n  contents: write\n  pull-requests: write\n  actions: read\n  checks: read\n  metadata: read\n\nconcurrency:"
+        "permissions:\n  contents: write\n  pull-requests: write\n  actions: read\n  checks: read\n\nconcurrency:"
         in workflow
     )
     assert (
         workflow.count(
-            "    permissions:\n      contents: write\n      pull-requests: write\n      checks: read\n      metadata: read\n    steps:"
+            "    permissions:\n      contents: write\n      pull-requests: write\n      checks: read\n    steps:"
         )
         == 2
     )
@@ -71,7 +72,6 @@ def test_cleanup_fixture_validate_uses_the_trusted_shared_validator() -> None:
         "pull-requests": "read",
         "actions": "read",
         "checks": "read",
-        "metadata": "read",
     }
     checkout, action = validate["steps"]
     assert checkout["uses"].startswith("actions/checkout@")
@@ -96,6 +96,7 @@ def test_cleanup_fixture_validator_binds_required_checks_to_their_source() -> No
         (_ROOT / ".github/actions/validate-auto-merge-cleanup-fixture/action.yml").read_text(encoding="utf-8")
     )
     script = str(action["runs"]["steps"][0]["with"]["script"])
+    assert "GET /repos/{owner}/{repo}/rules/branches/{branch}" in script
     assert "check.integration_id" in script
     assert "pullRequest.merge_commit_sha" in script
     assert "GitHub evaluates the PR test merge commit first" in script

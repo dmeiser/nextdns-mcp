@@ -125,6 +125,21 @@ runs:
             }
 
             try {
+              const branchRules = await github.request(
+                'GET /repos/{owner}/{repo}/rules/branches/{branch}',
+                { owner, repo, branch: branchRef },
+              );
+              for (const rule of branchRules.data || []) {
+                if (rule.type !== 'required_status_checks') continue;
+                for (const check of rule.parameters?.required_status_checks || []) {
+                  if (check.context) addRequired(check.context, check.integration_id);
+                }
+              }
+            } catch (error) {
+              if (![403, 404, 422].includes(error.status)) throw error;
+            }
+
+            try {
               const protection = await github.request(
                 'GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks',
                 { owner, repo, branch: branchRef },

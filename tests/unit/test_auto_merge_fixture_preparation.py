@@ -95,6 +95,19 @@ def _rulesets(
     }
 
 
+def _branch_rules(
+    *,
+    required_context: str = "unit-tests",
+    integration_id: int = 15368,
+) -> list[dict[str, object]]:
+    return [
+        {
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": required_context, "integration_id": integration_id}]},
+        }
+    ]
+
+
 def _harness_path(tmp_path: Path) -> Path:
     path = tmp_path / "harness.mjs"
     path.write_text(
@@ -141,6 +154,14 @@ def _harness_path(tmp_path: Path) -> Path:
             };
             const github = {
               async request(endpoint, params) {
+                if (endpoint.includes('/rules/branches/')) {
+                  if (state.branchRulesError) {
+                    const error = new Error('branch rules unavailable');
+                    error.status = state.branchRulesError.status;
+                    throw error;
+                  }
+                  return { data: state.branchRules || [] };
+                }
                 if (endpoint.includes('/protection/required_status_checks')) {
                   if (state.branchProtectionError) {
                     const error = new Error('branch protection unavailable');
@@ -441,6 +462,39 @@ def test_validator_honors_app_bound_branch_protection_checks(
         },
     )
     assert result.returncode == expected_exit, result.stdout + result.stderr
+
+
+def test_validator_uses_metadata_readable_branch_rules_and_app_source(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            "branchRules": _branch_rules(),
+            "branchProtectionError": {"status": 403},
+            "rulesetListError": {"status": 403},
+            "rulesetSummaries": [],
+            "rulesetDetails": [],
+            "checkRuns": [_check("failure", app_id=15368)],
+            "pullRequests": [_pr()],
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_validator_refuses_branch_rules_failure_from_another_source(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            "branchRules": _branch_rules(),
+            "branchProtectionError": {"status": 403},
+            "rulesetListError": {"status": 403},
+            "rulesetSummaries": [],
+            "rulesetDetails": [],
+            "checkRuns": [_check("failure", app_id=999)],
+            "pullRequests": [_pr()],
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
 
 
 def test_validator_fails_when_fixture_head_moves(tmp_path: Path) -> None:
