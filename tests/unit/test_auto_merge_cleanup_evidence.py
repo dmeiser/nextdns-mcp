@@ -85,6 +85,17 @@ def test_cleanup_fixture_validate_uses_the_trusted_shared_validator() -> None:
         assert validate["outputs"][output] == f"${{{{ steps.validate.outputs.{output} }}}}"
 
 
+def test_cleanup_fixture_validator_binds_required_checks_to_their_source() -> None:
+    action = yaml.safe_load(
+        (_ROOT / ".github/actions/validate-auto-merge-cleanup-fixture/action.yml").read_text(encoding="utf-8")
+    )
+    script = str(action["runs"]["steps"][0]["with"]["script"])
+    assert "check.integration_id" in script
+    assert "pullRequest.merge_commit_sha" in script
+    assert "expectedIntegrations.has(check.app?.id)" in script
+    assert "expectedIntegrations.size > 0" in script
+
+
 def test_cleanup_fixture_preparer_revalidates_before_each_write() -> None:
     action = yaml.safe_load(
         (_ROOT / ".github/actions/prepare-auto-merge-cleanup-fixture/action.yml").read_text(encoding="utf-8")

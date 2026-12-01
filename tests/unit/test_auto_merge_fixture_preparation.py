@@ -19,8 +19,13 @@ def _script() -> str:
     return str(action["runs"]["steps"][0]["with"]["script"])
 
 
-def _pr(*, head_sha: str = "c" * 40, base_sha: str = "b" * 40) -> dict[str, object]:
-    return {
+def _pr(
+    *,
+    head_sha: str = "c" * 40,
+    base_sha: str = "b" * 40,
+    merge_sha: str | None = None,
+) -> dict[str, object]:
+    pull_request = {
         "number": 902,
         "node_id": "PR_fixture",
         "state": "open",
@@ -29,6 +34,29 @@ def _pr(*, head_sha: str = "c" * 40, base_sha: str = "b" * 40) -> dict[str, obje
         "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": "octo/repo"}},
         "labels": [{"name": "auto-merge-cleanup-fixture"}, {"name": "no-release"}],
     }
+    if merge_sha:
+        pull_request["merge_commit_sha"] = merge_sha
+    return pull_request
+
+
+def _check(
+    conclusion: str,
+    *,
+    name: str = "unit-tests",
+    app_id: int | None = 15368,
+    check_id: int = 1,
+    completed_at: str = "2026-01-01T00:00:00Z",
+) -> dict[str, object]:
+    check = {
+        "id": check_id,
+        "name": name,
+        "status": "completed",
+        "conclusion": conclusion,
+        "completed_at": completed_at,
+    }
+    if app_id is not None:
+        check["app"] = {"id": app_id, "slug": "github-actions"}
+    return check
 
 
 def _rulesets(
@@ -48,7 +76,9 @@ def _rulesets(
                 "rules": [
                     {
                         "type": "required_status_checks",
-                        "parameters": {"required_status_checks": [{"context": required_context}]},
+                        "parameters": {
+                            "required_status_checks": [{"context": required_context, "integration_id": 15368}]
+                        },
                     }
                 ],
             }
@@ -121,7 +151,7 @@ def _harness_path(tmp_path: Path) -> Path:
                 if (endpoint.includes('/rulesets')) return { data: state.rulesetSummaries };
                 throw new Error(`unhandled request: ${endpoint}`);
               },
-              async paginate(endpoint) {
+              async paginate(endpoint, params = {}) {
                 if (endpoint.includes('/rulesets')) {
                   if (state.rulesetListError) {
                     const error = new Error('rulesets unavailable');
@@ -130,7 +160,10 @@ def _harness_path(tmp_path: Path) -> Path:
                   }
                   return [...state.rulesetSummaries];
                 }
-                if (endpoint.includes('/check-runs')) return [...state.checkRuns];
+                if (endpoint.includes('/check-runs')) {
+                  const byRef = state.checkRunsByRef || {};
+                  return [...(byRef[params.ref] || state.checkRuns || [])];
+                }
                 throw new Error(`unhandled pagination: ${endpoint}`);
               },
               rest: {
@@ -193,17 +226,17 @@ def _run_validator(
     [
         {
             **_rulesets(),
-            "checkRuns": [{"name": "Unit Tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure", name="Unit Tests")],
             "pullRequests": [_pr()],
         },
         {
             **_rulesets(enforcement="evaluate"),
-            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure")],
             "pullRequests": [_pr()],
         },
         {
             **_rulesets(patterns=["feature"]),
-            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure")],
             "pullRequests": [_pr()],
         },
         {
@@ -211,7 +244,7 @@ def _run_validator(
             "rulesetListError": {"status": 403},
             "rulesetSummaries": [],
             "rulesetDetails": [],
-            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure")],
             "pullRequests": [_pr()],
         },
     ],
@@ -229,8 +262,8 @@ def test_validator_accepts_all_branch_rulesets_and_emits_current_identity(tmp_pa
         {
             **_rulesets(patterns=["~ALL"]),
             "checkRuns": [
-                {"name": "Unit Tests", "status": "completed", "conclusion": "failure"},
-                {"name": "unit-tests", "status": "completed", "conclusion": "failure"},
+                _check("failure", name="Unit Tests", check_id=1),
+                _check("failure", check_id=2),
             ],
             "pullRequests": [_pr(base_sha="d" * 40)],
         },
@@ -249,7 +282,7 @@ def test_validator_uses_branch_protection_when_rulesets_are_unreadable(tmp_path:
             "rulesetListError": {"status": 403},
             "rulesetSummaries": [],
             "rulesetDetails": [],
-            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure")],
             "pullRequests": [_pr()],
         },
     )
@@ -262,7 +295,7 @@ def test_validator_runs_one_poll_when_timeout_is_zero(tmp_path: Path) -> None:
         tmp_path,
         {
             **_rulesets(),
-            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure")],
             "pullRequests": [_pr()],
         },
         poll_timeout_seconds="0",
@@ -271,12 +304,75 @@ def test_validator_runs_one_poll_when_timeout_is_zero(tmp_path: Path) -> None:
     assert '"validated_head_sha":"' + "c" * 40 + '"' in result.stdout
 
 
+def test_validator_refuses_a_same_name_failure_from_another_source(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRuns": [_check("failure", app_id=999, check_id=2), _check("success", app_id=15368, check_id=1)],
+            "pullRequests": [_pr()],
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
+
+
+def test_validator_refuses_a_failure_superseded_on_the_head_commit(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRuns": [
+                _check("failure", check_id=1, completed_at="2026-01-01T00:00:00Z"),
+                _check("success", check_id=2, completed_at="2026-01-01T00:01:00Z"),
+            ],
+            "pullRequests": [_pr()],
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
+
+
+def test_validator_accepts_the_latest_required_failure_on_the_merge_commit(tmp_path: Path) -> None:
+    merge_sha = "d" * 40
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRunsByRef": {
+                "c" * 40: [_check("failure", check_id=1, completed_at="2026-01-01T00:00:00Z")],
+                merge_sha: [_check("success", check_id=2, completed_at="2026-01-01T00:01:00Z")],
+            },
+            "pullRequests": [_pr(merge_sha=merge_sha)],
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
+
+
+def test_validator_accepts_the_current_required_check_source_on_either_commit(tmp_path: Path) -> None:
+    merge_sha = "d" * 40
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRunsByRef": {
+                merge_sha: [_check("failure", check_id=3, completed_at="2026-01-01T00:02:00Z")],
+                "c" * 40: [_check("success", check_id=2, completed_at="2026-01-01T00:01:00Z")],
+            },
+            "pullRequests": [_pr(merge_sha=merge_sha)],
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"required_check_name":"unit-tests"' in result.stdout
+
+
 def test_validator_fails_when_fixture_head_moves(tmp_path: Path) -> None:
     result = _run_validator(
         tmp_path,
         {
             **_rulesets(),
-            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "checkRuns": [_check("failure")],
             "pullRequests": [_pr(), _pr(head_sha="e" * 40)],
         },
     )

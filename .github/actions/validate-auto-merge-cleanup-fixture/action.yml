@@ -118,13 +118,18 @@ runs:
           }
 
           async function activeRequiredChecks(branchRef) {
-            const required = new Set();
+            const required = new Map();
+            function addRequired(context, integrationId) {
+              if (!required.has(context)) required.set(context, new Set());
+              required.get(context).add(integrationId ?? null);
+            }
+
             try {
               const protection = await github.request(
                 'GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks',
                 { owner, repo, branch: branchRef },
               );
-              for (const check of protection.data.contexts || []) required.add(check);
+              for (const check of protection.data.contexts || []) addRequired(check, null);
             } catch (error) {
               if (![403, 404, 422].includes(error.status)) throw error;
             }
@@ -157,22 +162,39 @@ runs:
               if (!rulesetApplies(ruleset.data, branchRef, branchDefault)) continue;
               for (const rule of ruleset.data.rules || []) {
                 if (rule.type !== 'required_status_checks') continue;
-                for (const check of rule.parameters?.required_status_checks || []) required.add(check.context);
+                for (const check of rule.parameters?.required_status_checks || []) {
+                  addRequired(check.context, check.integration_id);
+                }
               }
             }
-            return [...required];
+            return required;
           }
 
-          async function requiredCheckIsFailing(commitSha) {
-            const checkRuns = await github.paginate('GET /repos/{owner}/{repo}/commits/{ref}/check-runs', {
+          async function checkRunsForCommit(commitSha) {
+            if (!/^[0-9a-f]{40}$/.test(commitSha || '')) return [];
+            return github.paginate('GET /repos/{owner}/{repo}/commits/{ref}/check-runs', {
               owner,
               repo,
               ref: commitSha,
               per_page: 100,
             });
-            const completed = checkRuns
+          }
+
+          async function requiredCheckIsFailing(pullRequest, commitSha, expectedIntegrations) {
+            const commits = new Set([commitSha, pullRequest.merge_commit_sha].filter(Boolean));
+            const checkRunsById = new Map();
+            for (const commit of commits) {
+              for (const check of await checkRunsForCommit(commit)) {
+                if (check.id !== undefined && check.id !== null) checkRunsById.set(check.id, check);
+              }
+            }
+            const completed = [...checkRunsById.values()]
               .filter((check) => check.name === requiredCheckName && check.status === 'completed')
-              .sort((a, b) => new Date(b.completed_at || 0).getTime() - new Date(a.completed_at || 0).getTime());
+              .filter((check) => expectedIntegrations.has(null) || expectedIntegrations.has(check.app?.id))
+              .sort((a, b) => {
+                const completed = new Date(b.completed_at || b.started_at || 0).getTime() - new Date(a.completed_at || a.started_at || 0).getTime();
+                return completed || (b.id || 0) - (a.id || 0);
+              });
             return completed[0]?.conclusion === 'failure';
           }
 
@@ -216,7 +238,8 @@ runs:
               return;
             }
             const requiredChecks = await activeRequiredChecks(pullRequest.base.ref);
-            blocked = requiredChecks.includes(requiredCheckName) && (await requiredCheckIsFailing(headSha));
+            const expectedIntegrations = requiredChecks.get(requiredCheckName) || new Set();
+            blocked = expectedIntegrations.size > 0 && (await requiredCheckIsFailing(pullRequest, headSha, expectedIntegrations));
             if (!blocked && Date.now() < deadline) {
               await new Promise((resolve) => setTimeout(resolve, 15_000));
             }
