@@ -91,7 +91,7 @@ jobs:
   # Matrix job outputs are last-leg-wins, so the per-variant digests reach
   # pin-drift through artifacts, folded into one JSON mapping here.
   nightly-bases:
-    name: Collect the base digests the nightly built
+    name: Collect the base digests the nightly resolved
     if: |
       github.event_name == 'schedule' &&
       always() &&
@@ -127,7 +127,7 @@ jobs:
           PY
           )
           echo "bases=$bases" >> "$GITHUB_OUTPUT"
-          echo "the nightly built: $bases"
+          echo "the nightly resolved: $bases"
 
   pin-drift:
     name: Notify base-image pin drift
@@ -152,8 +152,9 @@ jobs:
     steps:
       - name: Compare floating base digests with the pins
         env:
-          # What the build legs actually published (reference -> digest), so drift
-          # is only ever reported for bytes the unstable channel really served.
+          # What the build legs resolved for the tag they built from (reference ->
+          # digest), so drift is only ever reported for the bytes this run built
+          # against.
           BUILT_BASES: ${{ needs.nightly-bases.outputs.bases }}
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
@@ -246,11 +247,11 @@ jobs:
             const unavailable = [];
             const unavailablePins = [];
 
-            // The build legs publish the digest they resolved as an artifact,
-            // folded into one mapping by the nightly-bases job. Drift is only
-            // reported when this read equals that value: the tag can be re-pushed
-            // between the build and this comparison, and a pin PR must never
-            // advertise bytes the unstable channel did not publish. An empty
+            // The build legs record the digest they resolved for the tag they
+            // built from, folded into one mapping by the nightly-bases job. Drift
+            // is only reported when this read equals that record: the tag can be
+            // re-pushed between the build and this comparison, and a pin PR must
+            // never advertise bytes this run did not build against. An empty
             // mapping means the link between build and notifier is broken, which
             // is a defect: a notifier that quietly reports nothing is
             // indistinguishable from one that is not needed.
@@ -335,8 +336,8 @@ jobs:
                   // not addressed by a digest at all. Nothing can be claimed for
                   // this pin tonight; the next nightly tries again.
                   core.warning(
-                    `${registryLabel(pin)}: the nightly built it without resolving a digest, so drift ` +
-                      'cannot be tied to published bytes; nothing reported tonight.'
+                    `${registryLabel(pin)}: the nightly resolved no digest for it, so drift ` +
+                      'cannot be tied to the bytes this run built against; nothing reported tonight.'
                   );
                   unavailable.push(registryLabel(pin));
                   unavailablePins.push(pin);
@@ -392,7 +393,7 @@ jobs:
             }
             if (unavailable.length > 0) {
               core.warning(
-                `Reporting drift only for the pins whose current digest matches what the nightly built; unresolved: ${unavailable.join(', ')}.`,
+                `Reporting drift only for the pins whose current digest matches what the nightly resolved; unresolved: ${unavailable.join(', ')}.`,
               );
             }
 
@@ -653,14 +654,12 @@ jobs:
             dockerfile: Dockerfile.alpine
             base_arg: ALPINE_BASE
     env:
-      # Which runs publish the unstable channel, and so which must build it from
-      # resolved bytes: the nightly and a manual rebuild of a non-main ref. A
-      # dispatch that republishes the rolling tags from the pinned ARG defaults
-      # would roll :latest back to older bytes until the next 03:00 run. A
-      # dispatch from refs/heads/main is excluded because it also republishes the
-      # immutable version tags, and those belong to the stable channel: they are
-      # built from the Dockerfile's pin, exactly like a release merge.
-      FLOATING_CHANNEL: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
+      # The scheduled run is the one that floats the base, per issue #903: "on
+      # schedule only, pass the floating overrides via build-args". A manual
+      # rebuild — any workflow_dispatch — keeps the Dockerfile's digest pin, the
+      # same bytes a release merge ships. Anything wider has to supersede that
+      # decision in writing, not in a workflow condition.
+      FLOATING_CHANNEL: ${{ github.event_name == 'schedule' }}
     needs: [quality, gate]
     if: |
       always() &&
@@ -777,7 +776,15 @@ jobs:
       # tag-line bump (python:3.15-slim -> 3.16-slim) is therefore a one-line
       # edit, and the rolling channel can never keep building the old tag while
       # the notifier tracks the new one.
-      - name: Resolve the floating base for this variant (${{ matrix.variant }})
+      #
+      # This step resolves the tag; it does not pin the build. The nightly hands
+      # BuildKit the bare floating reference, which is the observable proof that
+      # the base floats: issue #903 names `load metadata for
+      # docker.io/library/python:3.15-slim` — with no `@sha256` — as the oracle,
+      # and a build-arg that carried a digest would put one on that line. What
+      # this step resolves is recorded instead, so the pin PR can name the bytes
+      # this run built against.
+      - name: Record the floating base for this variant (${{ matrix.variant }})
         if: env.FLOATING_CHANNEL == 'true'
         id: base
         env:
@@ -836,15 +843,13 @@ jobs:
           # reference with any Docker Hub host stripped, plus the digest of the
           # multi-arch index when the registry answered. The pair is uploaded as an
           # artifact and folded into the nightly-bases mapping. The digest stays
-          # empty on every fallback path, so the notifier can tell "this leg built
-          # the bare tag" from "this leg built those bytes".
+          # empty on every fallback path, so the notifier can tell "this run read
+          # nothing for the tag it built from" from "this run read those bytes".
           echo "reference=${name}:${tag}" >> "$GITHUB_OUTPUT"
-          # Build from the digest this run resolved rather than the bare tag, so
-          # the bytes published to the rolling channel are the exact bytes the
-          # comparison is about: a tag re-pushed between this build and the
-          # pin-drift job shows up as drift instead of as a rolling tag built
-          # from bytes nothing resolved. A registry that will not answer keeps
-          # the nightly alive by falling back to the tag itself.
+          # The build always gets the bare tag; what is recorded here is the
+          # digest this run read for it. A registry that will not answer keeps the
+          # nightly alive and leaves the record empty: the notifier then reports
+          # nothing for that variant instead of guessing what was published.
           # A failed resolution is reported with its cause: a mistyped tag is
           # permanent and needs a Dockerfile fix, while a rate limit or an
           # outage is tonight's weather, and the warning has to tell them apart.
@@ -864,7 +869,6 @@ jobs:
             2>"$registry_error" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token", ""))' 2>>"$registry_error" || true)
           if [ -z "$token" ]; then
             echo "::warning::Docker Hub authentication failed while resolving ${floating}; building the bare tag: $(tr '\n' ' ' < "$registry_error")"
-            echo "build_ref=${floating}" >> "$GITHUB_OUTPUT"
             echo "digest=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -875,8 +879,7 @@ jobs:
           digest=$(printf '%s\n' "$headers" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' | head -1)
           media=$(printf '%s\n' "$headers" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | head -1)
           if [ -z "$digest" ] || ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "::warning::could not resolve ${floating} to a digest; building the bare tag: $(tr '\n' ' ' < "$registry_error")"
-            echo "build_ref=${floating}" >> "$GITHUB_OUTPUT"
+            echo "::warning::could not resolve ${floating} to a digest; the pin stays as it is: $(tr '\n' ' ' < "$registry_error")"
             echo "digest=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -886,20 +889,25 @@ jobs:
           case "$media" in
             application/vnd.docker.distribution.manifest.list.v2+json | application/vnd.oci.image.index.v1+json) ;;
             *)
-              echo "::warning::${scope}:${tag} served ${media:-no media type} instead of a multi-arch index; building the bare tag"
-              echo "build_ref=${floating}" >> "$GITHUB_OUTPUT"
+              echo "::warning::${scope}:${tag} served ${media:-no media type} instead of a multi-arch index; the pin stays as it is"
               echo "digest=" >> "$GITHUB_OUTPUT"
               exit 0 ;;
           esac
-          echo "build_ref=${floating}@${digest}" >> "$GITHUB_OUTPUT"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ${floating} to the multi-arch index ${digest}; the rolling channel is built from those bytes."
+          echo "Resolved ${floating} to the multi-arch index ${digest}; that is the digest the pin PR will name."
 
       - name: Build and push Docker image (${{ matrix.variant }})
         uses: docker/build-push-action@v6
         env:
-          # Only the scheduled rolling channel floats. Release and manual
-          # builds keep the Dockerfile's digest-pinned ARG defaults.
+          # Only the scheduled rolling channel floats. A manual rebuild keeps the
+          # Dockerfile's digest-pinned ARG defaults, the bytes a release ships.
+          #
+          # The override below passes the bare reference, never tag@digest: the
+          # scheduled build log has to show BuildKit resolving the tag
+          # (`load metadata for docker.io/library/python:3.15-slim`, no @sha256),
+          # which is issue #903's oracle that the base actually floats. The FROM
+          # line is not an oracle — BuildKit prints the resolved digest there even
+          # when the reference floats.
           BASE_ARG: ${{ matrix.base_arg }}
         with:
           context: .
@@ -914,13 +922,13 @@ jobs:
             BUILDTIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
             REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
-            ${{ env.FLOATING_CHANNEL == 'true' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.build_ref) || '' }}
+            ${{ env.FLOATING_CHANNEL == 'true' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.reference) || '' }}
 
-      # The notifier reads the floating tag again after this build, and a tag
-      # re-pushed in between would otherwise let it report — and open a pin PR for —
-      # bytes this leg never published. Each leg records the digest it built, and
+      # The notifier reads the floating tag again later, and a tag re-pushed in
+      # between would otherwise let it report — and open a pin PR for — bytes this
+      # run never built against. Each leg records the digest it resolved, and
       # pin-drift reports drift only when its own read agrees with that record.
-      - name: Record the base this leg built (${{ matrix.variant }})
+      - name: Record the base digest this leg resolved (${{ matrix.variant }})
         if: env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''
         env:
           REFERENCE: ${{ steps.base.outputs.reference }}

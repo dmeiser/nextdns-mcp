@@ -64,7 +64,7 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
     args = build["with"]["build-args"]
 
     assert "env.FLOATING_CHANNEL == 'true'" in args, f"no floating-channel gate on the base override: {args}"
-    assert "env.BASE_ARG" in args and "steps.base.outputs.build_ref" in args, args
+    assert "env.BASE_ARG" in args and "steps.base.outputs.reference" in args, args
     assert build["env"]["BASE_ARG"] == "${{ matrix.base_arg }}"
     assert build["with"]["file"] == "${{ matrix.dockerfile }}"
     assert "python:3.15" not in args, f"the floating tag has one home, the Dockerfile ARG: {args}"
@@ -85,7 +85,7 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
     # pin-drift job compares — and resolved to a digest, so a tag-line bump
     # moves the build and the notifier together and the published rolling tag is
     # built from the bytes the comparison is about.
-    resolve = _step(job, "Resolve the floating base for this variant (${{ matrix.variant }})")
+    resolve = _step(job, "Record the floating base for this variant (${{ matrix.variant }})")
     assert resolve["if"] == "env.FLOATING_CHANNEL == 'true'"
     assert resolve["env"] == {"BASE_ARG": "${{ matrix.base_arg }}", "DOCKERFILE": "${{ matrix.dockerfile }}"}
     run = resolve["run"]
@@ -97,7 +97,9 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
         "buildx leaves .Manifest nil for a multi-arch index, so its template resolves nothing for these bases"
     )
     assert '2>"$registry_error"' in run, "a failed resolution reports the reason, not just that it failed"
-    assert "build_ref=" in run and "could not resolve" in run, "a registry that will not answer falls back to the tag"
+    assert 'echo "digest="' in run and "could not resolve" in run, (
+        "a run that cannot read the tag records nothing, and says why"
+    )
     assert "FLOATING_BASE" not in str(publish), "the tag must not be repeated as a workflow literal"
 
     for dockerfile, arg in (("Dockerfile", "SLIM_BASE"), ("Dockerfile.alpine", "ALPINE_BASE")):
@@ -666,7 +668,7 @@ def _run_resolve_step(
     whether a command string appears in the workflow.
     """
     step = _step(
-        _job(_yaml(PUBLISH), "docker-publish"), "Resolve the floating base for this variant (${{ matrix.variant }})"
+        _job(_yaml(PUBLISH), "docker-publish"), "Record the floating base for this variant (${{ matrix.variant }})"
     )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -709,18 +711,14 @@ def _run_resolve_step(
     )
 
 
-def test_the_nightly_builds_from_the_multi_arch_index_digest(tmp_path: Path) -> None:
-    """The step the whole feature hinges on has to produce a digest, not just look green."""
+def test_the_nightly_records_the_multi_arch_index_digest(tmp_path: Path) -> None:
+    """The record the whole notification path hinges on has to name a digest."""
     out = _run_resolve_step(tmp_path, PINNED_SLIM)
     assert out.returncode == 0, out.stderr
     written = (tmp_path / "github_output").read_text()
-    assert f"build_ref=python:3.15-slim@{LIVE_SLIM_INDEX}" in written, (
-        f"the build must pin the index the registry serves, not fall back: {written}"
-    )
     assert "reference=python:3.15-slim" in written, written
-    assert f"digest={LIVE_SLIM_INDEX}" in written, (
-        "the notifier only reports drift for a pin PR whose bytes this leg recorded"
-    )
+    assert f"digest={LIVE_SLIM_INDEX}" in written, f"the record the notifier must agree with: {written}"
+    assert "build_ref" not in written, "this step records the digest; the build gets the bare tag"
     assert "::warning" not in out.stdout, out.stdout
     args = (tmp_path / "curl_args").read_text()
     assert "library/python/manifests/3.15-slim" in args, "the manifest endpoint takes the tag alone"
@@ -764,33 +762,49 @@ def test_docker_hub_canonical_host_is_the_same_image(tmp_path: Path) -> None:
     assert "/v2/library/python/manifests/3.15-slim" in args, args
 
 
-def test_a_registry_that_will_not_answer_builds_the_tag_and_says_why(tmp_path: Path) -> None:
+def test_a_registry_that_will_not_answer_records_nothing_and_says_why(tmp_path: Path) -> None:
     out = _run_resolve_step(tmp_path, PINNED_SLIM, fail="manifest")
     assert out.returncode == 0, "a rate limit is weather: the nightly still publishes"
     written = (tmp_path / "github_output").read_text()
-    assert "build_ref=python:3.15-slim\ndigest=" in written.replace("reference=python:3.15-slim\n", ""), written
     assert written.rstrip().endswith("digest=") and written.count("digest=") == 1, (
-        "a leg that built the bare tag records no digest, or the notifier would credit bytes it never built"
+        f"a run that read nothing for the tag it built from records nothing: {written}"
     )
+    assert "could not resolve python:3.15-slim to a digest" in out.stdout, out.stdout
     assert "429" in out.stdout, "the warning carries the cause, so an outage reads differently from a bad tag"
 
 
-def test_a_broken_auth_reply_builds_the_tag(tmp_path: Path) -> None:
+def test_a_broken_auth_reply_records_nothing(tmp_path: Path) -> None:
     out = _run_resolve_step(tmp_path, PINNED_SLIM, fail="token")
     assert out.returncode == 0
     assert "Docker Hub authentication failed" in out.stdout, out.stdout
     written = (tmp_path / "github_output").read_text()
-    assert "build_ref=python:3.15-slim\ndigest=" in written, written
+    assert written.rstrip().endswith("digest=") and "build_ref" not in written, written
 
 
-def test_a_single_platform_manifest_is_not_pinned_by_the_build(tmp_path: Path) -> None:
+def test_a_single_platform_manifest_is_not_recorded_as_a_pin(tmp_path: Path) -> None:
     """linux/amd64 and linux/arm64 both build, so a one-platform digest is unusable."""
     out = _run_resolve_step(tmp_path, PINNED_SLIM, headers=SINGLE_MANIFEST_HEADERS)
     assert out.returncode == 0
     assert "instead of a multi-arch index" in out.stdout, out.stdout
     written = (tmp_path / "github_output").read_text()
-    assert "build_ref=python:3.15-slim\ndigest=" in written, (
-        "a one-platform digest is unusable, and recording it would credit the build with it"
+    assert written.rstrip().endswith("digest=") and "build_ref" not in written, (
+        "a one-platform digest cannot be a pin, so nothing is recorded"
+    )
+
+
+def test_the_scheduled_build_hands_buildkit_the_bare_tag() -> None:
+    """`load metadata for docker.io/library/python:3.15-slim` must carry no @sha256.
+
+    Issue #903 names that BuildKit line as the oracle that the base floats, and
+    warns the FROM line is not one: BuildKit prints the resolved digest there even
+    for a floating reference. Passing tag@digest would put a digest on the oracle
+    line, and a reviewer checking a scheduled run would see a pinned base.
+    """
+    build = _step(_job(_yaml(PUBLISH), "docker-publish"), "Build and push Docker image (${{ matrix.variant }})")
+    args = build["with"]["build-args"]
+    assert "steps.base.outputs.reference" in args, args
+    assert "build_ref" not in args and "sha256" not in args, (
+        "the value handed to BuildKit is the floating reference, never tag@digest"
     )
 
 
@@ -798,7 +812,7 @@ def test_the_base_the_build_used_reaches_the_notifier(tmp_path: Path) -> None:
     """Matrix job outputs are last-leg-wins, so the record travels as an artifact."""
     publish = _yaml(PUBLISH)
     build = _job(publish, "docker-publish")
-    record = _step(build, "Record the base this leg built (${{ matrix.variant }})")
+    record = _step(build, "Record the base digest this leg resolved (${{ matrix.variant }})")
     assert record["if"] == "env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''", (
         "a leg that never resolved a reference has nothing to record"
     )
@@ -838,16 +852,14 @@ def test_the_variant_lists_in_the_build_and_the_notifier_agree() -> None:
     )
 
 
-def test_the_floating_channel_is_one_condition_and_a_rebuild_cannot_undo_it() -> None:
-    """A manual rebuild of the nightly must not roll :latest back to the pinned bytes."""
+def test_only_the_scheduled_run_floats_the_base() -> None:
+    """Issue #903 authorizes the override on `schedule` only; a rebuild ships the pin."""
     job = _job(_yaml(PUBLISH), "docker-publish")
     condition = job["env"]["FLOATING_CHANNEL"]
-    assert "github.event_name == 'schedule'" in condition
-    assert "github.event_name == 'workflow_dispatch'" in condition, "re-running a failed nightly floats too"
-    assert "github.ref != 'refs/heads/main'" in condition, (
-        "a dispatch from main republishes the immutable version tags, and those are stable-channel bytes"
+    assert condition == "${{ github.event_name == 'schedule' }}", (
+        "a wider condition floats the base on a run this decision did not authorize"
     )
-    assert _step(job, "Resolve the floating base for this variant (${{ matrix.variant }})")["if"] == (
+    assert _step(job, "Record the floating base for this variant (${{ matrix.variant }})")["if"] == (
         "env.FLOATING_CHANNEL == 'true'"
     )
     assert (
@@ -1199,8 +1211,8 @@ def test_drift_is_not_reported_for_bytes_the_build_did_not_publish(tmp_path: Pat
 
 
 @requires_node
-def test_a_leg_that_built_the_bare_tag_credits_itself_with_no_digest(tmp_path: Path) -> None:
-    """An unresolved leg published bytes nobody addressed, so it cannot be a pin."""
+def test_a_leg_that_resolved_no_digest_reports_no_drift(tmp_path: Path) -> None:
+    """A run that read nothing for the tag it built from cannot substantiate a pin."""
     result = _run_drift_script(
         tmp_path,
         NEW_SLIM,
@@ -1210,7 +1222,7 @@ def test_a_leg_that_built_the_bare_tag_credits_itself_with_no_digest(tmp_path: P
     )
     assert result["error"] is None, result
     assert result["returned"] == {"opened": False, "comparisonIncomplete": True}, result
-    assert any("built it without resolving a digest" in line for line in result["logs"]), result["logs"]
+    assert any("resolved no digest for it" in line for line in result["logs"]), result["logs"]
 
 
 @requires_node

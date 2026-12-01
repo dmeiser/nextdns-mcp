@@ -44,28 +44,29 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    version tags (`X.Y.Z`, `X.Y`, `X`) are published only by a release merge
    from the digest-pinned base; the pin is the repository's statement that
    *these exact bytes passed CI*.
-2. **The run that publishes the rolling channel floats the base, and keeps
-   today's tag set.** One condition names the runs that publish the unstable
-   channel from a non-stable context — the `schedule` run and a
-   `workflow_dispatch` of a ref other than `refs/heads/main` — and the ARG
-   override is applied to exactly those runs; the tag expressions in the
-   metadata step are untouched. A manual rebuild of the nightly therefore
-   republishes the rolling tags from the same bytes the nightly published,
-   rather than rolling `:latest` back to the pinned defaults until 03:00. A
-   dispatch from `refs/heads/main` and a release merge are excluded because they
-   publish the immutable version tags: those belong to the stable channel and
-   are built from the Dockerfile's pin, and a release merge repointing `:latest`
-   at the release is re-floated by the next nightly.
+2. **The scheduled run floats the base and keeps today's tag set.** The
+   override is applied on `schedule` only, exactly as the decision scopes it; a
+   manual rebuild (`workflow_dispatch`, any ref) builds the Dockerfile's pinned
+   defaults, the same bytes a release merge ships. Widening that condition is a
+   change to the decision, not a pipeline detail. The tag expressions in the
+   metadata step are untouched — an unstable channel is allowed to sit on an
+   unpinned base, which is what makes it unstable.
    The override is not a second copy of the tag: the step reads the ARG default
-   out of the variant's Dockerfile, strips the digest, resolves that tag, and
-   builds from `tag@digest` — so a tag-line bump is a one-line edit, the rolling
-   channel and the notifier can never disagree about which tag floats, and the
-   published bytes are the bytes the comparison is about. The digest comes from
-   the registry's `Docker-Content-Digest` header on a manifest request that asks
-   for an index — the same read the notifier makes, so build and notifier name
-   one value by construction — and it must be the multi-arch index's: a
-   single-platform manifest is refused, because both legs (linux/amd64,
-   linux/arm64) have to build from the pinned bytes. An unstable channel is
+   out of the variant's Dockerfile, strips the digest, and passes BuildKit the
+   bare floating reference. It stays bare on purpose. The check that the float
+   works is the scheduled build log's `load metadata for
+   docker.io/library/python:3.15-slim` line carrying no `@sha256`; passing
+   `tag@digest` would put a digest on exactly that line, and a reviewer verifying
+   the nightly would see a pinned base. (The `FROM` line is not an oracle:
+   BuildKit prints the resolved digest there even for a floating reference, as
+   run 45104978067 shows on a pre-pin build.) The same step resolves the tag and
+   records the digest — from the registry's `Docker-Content-Digest` header on a
+   manifest request that asks for an index, the same read the notifier makes —
+   and that record is what the pin PR is allowed to name, so a tag-line bump is a
+   one-line edit, build and notifier never disagree about which tag floats, and
+   the pin names the bytes the run built against. The recorded digest must be the
+   multi-arch index's: a single-platform manifest is refused, because both legs
+   (linux/amd64, linux/arm64) have to build from it. An unstable channel is
    allowed to sit on an unpinned base — that is what makes it unstable. Each
    leg records the reference and digest it built as a one-line artifact, because
    matrix job outputs are last-leg-wins; the notifier treats that record as the
@@ -150,9 +151,10 @@ merge, not the nightly, promotes those bytes to the stable channel.**
   ever annotates is indistinguishable from one that is not needed. A manifest
   served as a single-platform manifest, not an index, is in that second group:
   it cannot be what a two-leg build pins.
-- Drift is reported for a pin only when the notifier's read equals what the
-  build legs recorded publishing. A leg that fell back to the bare tag, and a
-  tag re-pushed between the build and the comparison, therefore produce no pin
+- Drift is reported for a pin only when the notifier's read equals the digest
+  the build legs recorded resolving for the tag they built from. A leg that read
+  nothing (registry weather), and a tag re-pushed between the build and the
+  comparison, therefore produce no pin
   for that variant instead of a PR that advertises bytes the rolling channel
   never served; a run that recorded nothing at all fails the job, since that
   means the build-to-notifier link broke rather than the float standing still.
@@ -173,7 +175,9 @@ with a new issue that answers the evidence above.
 - WORK-387: global base ARGs in both Dockerfiles, schedule-only build-arg
   overrides resolved from the Dockerfile's own ARG, the pin-drift notifier and
   its check dispatches, removal of the `docker` Dependabot entry. Review rounds
-  9–10 added the build-record tie (the digest comes from the registry's index
-  read, and drift must match what the legs published), the carry and branch
-  lifecycle rules, and version-guard's split between API weather and a permanent
-  API failure.
+  9–10 added the carry and branch lifecycle rules, version-guard's split between
+  API weather and a permanent API failure, and the digest record the pin must
+  match. Round 11 restored the decision's own scope after review found the
+  implementation had widened it: the float is `schedule`-only and the value
+  handed to BuildKit is the bare reference, because the `load metadata` line is
+  the specified oracle that the base floats.
