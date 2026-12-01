@@ -1239,6 +1239,8 @@ def test_gate_auto_merge_uses_the_preview_media_type_for_enable(workflow: Workfl
     )
     assert 'if "pullRequest" not in fields' in unit_tests
     assert '"actor", "clientMutationId"' not in unit_tests
+    assert "GH_TOKEN: ${{ github.token }}" in unit_tests
+    assert "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}" not in unit_tests
     assert "for attempt in 1 2 3" in unit_tests
     assert unit_tests.index("Run unit tests with coverage") < unit_tests.index(
         "Verify the auto-merge GraphQL payload contract"

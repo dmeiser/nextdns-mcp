@@ -23,7 +23,7 @@ runs:
   steps:
     - name: Revalidate before the fixture approval
       id: validate-before-approval
-      uses: ../validate-auto-merge-cleanup-fixture
+      uses: ./.github/actions/validate-auto-merge-cleanup-fixture
       with:
         fixture_branch: ${{ inputs.fixture_branch }}
         fixture_sha: ${{ inputs.fixture_sha }}
@@ -64,7 +64,7 @@ runs:
 
     - name: Revalidate immediately before the auto-merge arm
       id: validate-before-arm
-      uses: ../validate-auto-merge-cleanup-fixture
+      uses: ./.github/actions/validate-auto-merge-cleanup-fixture
       with:
         fixture_branch: ${{ inputs.fixture_branch }}
         fixture_sha: ${{ inputs.fixture_sha }}

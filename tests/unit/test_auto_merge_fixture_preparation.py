@@ -152,7 +152,12 @@ def _harness_path(tmp_path: Path) -> Path:
     return path
 
 
-def _run_validator(tmp_path: Path, state: dict[str, object]) -> subprocess.CompletedProcess[str]:
+def _run_validator(
+    tmp_path: Path,
+    state: dict[str, object],
+    *,
+    poll_timeout_seconds: str = "30",
+) -> subprocess.CompletedProcess[str]:
     node = shutil.which("node")
     if node is None:
         assert os.environ.get("CI") is None, "GitHub-hosted runners provide Node, but this test skipped locally"
@@ -174,7 +179,7 @@ def _run_validator(tmp_path: Path, state: dict[str, object]) -> subprocess.Compl
             "FIXTURE_SHA": "c" * 40,
             "EXPECTED_BASE_REF": "main",
             "REQUIRED_CHECK_NAME": "unit-tests",
-            "POLL_TIMEOUT_SECONDS": "30",
+            "POLL_TIMEOUT_SECONDS": poll_timeout_seconds,
         },
         capture_output=True,
         text=True,
@@ -250,6 +255,20 @@ def test_validator_uses_branch_protection_when_rulesets_are_unreadable(tmp_path:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"pull_request_number":"902"' in result.stdout
+
+
+def test_validator_runs_one_poll_when_timeout_is_zero(tmp_path: Path) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRuns": [{"name": "unit-tests", "status": "completed", "conclusion": "failure"}],
+            "pullRequests": [_pr()],
+        },
+        poll_timeout_seconds="0",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"validated_head_sha":"' + "c" * 40 + '"' in result.stdout
 
 
 def test_validator_fails_when_fixture_head_moves(tmp_path: Path) -> None:

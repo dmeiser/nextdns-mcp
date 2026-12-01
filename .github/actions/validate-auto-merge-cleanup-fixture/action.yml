@@ -208,9 +208,8 @@ runs:
           }
 
           const deadline = Date.now() + pollTimeout * 1000;
-          let validated = null;
           let blocked = false;
-          while (Date.now() < deadline && !blocked) {
+          do {
             const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
             if (!identityMatches(pullRequest)) {
               core.setFailed(`Fixture PR #${prNumber} no longer has the validated head, author, labels, or protected base`);
@@ -221,7 +220,7 @@ runs:
             if (!blocked && Date.now() < deadline) {
               await new Promise((resolve) => setTimeout(resolve, 15_000));
             }
-          }
+          } while (!blocked && Date.now() < deadline);
 
           if (!blocked) {
             core.setFailed(`Refusing to arm a fixture whose required ${requiredCheckName} check is not failing`);

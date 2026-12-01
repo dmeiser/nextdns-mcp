@@ -91,7 +91,7 @@ def test_cleanup_fixture_preparer_revalidates_before_each_write() -> None:
     )
     steps = action["runs"]["steps"]
     validate_before_approval, approve, validate_before_arm, arm = steps
-    validator = "../validate-auto-merge-cleanup-fixture"
+    validator = "./.github/actions/validate-auto-merge-cleanup-fixture"
     assert validate_before_approval["uses"] == validator
     assert validate_before_arm["uses"] == validator
     assert validate_before_approval["with"]["poll_timeout_seconds"] == "180"
