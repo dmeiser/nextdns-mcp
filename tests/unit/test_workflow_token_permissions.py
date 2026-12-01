@@ -49,6 +49,7 @@ depend on the E2E Container run, whose conclusion proves nothing.
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import os
@@ -256,6 +257,8 @@ ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.listReviews": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:read"),
     "actions.listWorkflowRunsForRepo": ("GET", "/repos/{owner}/{repo}/actions/runs", "actions:read"),
     "checks.listForRef": ("GET", "/repos/{owner}/{repo}/commits/{ref}/check-runs", "checks:read"),
+    "dependabot.listAlertsForRepo": ("GET", "/repos/{owner}/{repo}/dependabot/alerts", "vulnerability-alerts:read"),
+    "repos.getContent": ("GET", "/repos/{owner}/{repo}/contents/{path}", "contents:read"),
     "pulls.createReview": ("POST", "/repos/{owner}/{repo}/pulls/{pull_number}/reviews", "pull-requests:write"),
     "pulls.update": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:write"),
     "pulls.merge": ("PUT", "/repos/{owner}/{repo}/pulls/{pull_number}/merge", "pull-requests:write"),
@@ -968,6 +971,7 @@ def run_workflow(
             "state": "open",
             "merged": False,
             "head": {"sha": context["head_sha"]},
+            "base": {"sha": "basecafe0000000000000000000000000000000000"},
             "title": "chore(deps): bump pyyaml to 6.0.3",
             "auto_merge": auto_merge_request,
         },
@@ -1005,6 +1009,8 @@ def run_workflow(
             ]
         },
         "pulls.createReview": {"id": 1, "state": "APPROVED"},
+        "dependabot.listAlertsForRepo": [],
+        "repos.getContent": {"__sequence__": []},
         "pulls.merge": {"merged": True, "merge_commit_sha": "c0ffee"},
         "graphql.GetAutoMerge": {
             "node": {"autoMergeRequest": copy.deepcopy(graphql_auto_merge) if graphql_auto_merge else None}
@@ -1674,8 +1680,8 @@ def test_trusted_build_inputs_require_manual_review(workflow: Workflow, filename
 
 
 @requires_node
-def test_security_update_requires_manual_review(workflow: Workflow) -> None:
-    """Dependabot security updates bypass cooldown and need a human gate."""
+def test_labeled_security_update_requires_manual_review(workflow: Workflow) -> None:
+    """An explicitly labeled security update still takes the manual gate."""
     run = run_auto_merge_gate_and_cleanup(
         workflow,
         check_conclusion="success",
@@ -1683,6 +1689,7 @@ def test_security_update_requires_manual_review(workflow: Workflow) -> None:
             "pulls.get": {
                 "node_id": "PR_kwDO_test",
                 "head": {"sha": "deadbeefcafe"},
+                "base": {"sha": "basecafe"},
                 "title": "chore(deps): bump vulnerable dependency",
                 "body": "Bumps the vulnerable dependency. Fixes GHSA-xxxx-xxxx-xxxx.",
                 "labels": [{"name": "dependencies"}, {"name": "security"}],
@@ -1694,6 +1701,106 @@ def test_security_update_requires_manual_review(workflow: Workflow) -> None:
     assert gh_ops == ["gh pr comment"], gh_ops
     comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
     assert "security update" in comment_step.stdout
+
+
+@requires_node
+def test_dependabot_alert_security_update_requires_manual_review(workflow: Workflow) -> None:
+    """A changed package with an open Dependabot alert is a security update.
+
+    Dependabot does not add a "security" label to these PRs. Detect them by
+    comparing the package versions that changed in the lockfile with the
+    repository's open Dependabot alerts.
+    """
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={
+            "pulls.get": {
+                "node_id": "PR_kwDO_test",
+                "head": {"sha": "deadbeefcafe"},
+                "base": {"sha": "basecafe"},
+                "title": "deps(uv)(deps): bump fastmcp from 4.2.0 to 4.2.1",
+                "body": "Bumps fastmcp from 4.2.0 to 4.2.1.",
+                "labels": [{"name": "dependencies"}],
+                "auto_merge": None,
+            },
+            "dependabot.listAlertsForRepo": [
+                {
+                    "number": 7,
+                    "dependency": {"package": {"name": "fastmcp", "ecosystem": "pip"}},
+                    "security_advisory": {"cve_id": "CVE-2026-12345", "ghsa_id": "GHSA-aaaa-bbbb-cccc"},
+                }
+            ],
+            "repos.getContent": {
+                "__sequence__": [
+                    _content_response('[[package]]\nname = "fastmcp"\nversion = "4.2.0"\n'),
+                    _content_response('[[package]]\nname = "fastmcp"\nversion = "4.2.1"\n'),
+                ]
+            },
+        },
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "security alert" in comment_step.stdout
+    assert "fastmcp" in comment_step.stdout
+
+
+@requires_node
+def test_unreadable_dependabot_alerts_require_manual_review(workflow: Workflow) -> None:
+    """A security-evidence read failure must fail toward review, not auto-merge."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={"dependabot.listAlertsForRepo": {"__throw__": 403}},
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "could not evaluate Dependabot security alerts" in comment_step.stdout
+
+
+@requires_node
+def test_unrelated_dependabot_alert_does_not_block_update(workflow: Workflow) -> None:
+    """An open alert for an unchanged package must not block an ordinary update."""
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={
+            "pulls.get": {
+                "node_id": "PR_kwDO_test",
+                "head": {"sha": "deadbeefcafe"},
+                "base": {"sha": "basecafe"},
+                "title": "deps(uv)(deps): bump anyio from 4.16.0 to 4.17.0",
+                "body": "Bumps anyio from 4.16.0 to 4.17.0.",
+                "labels": [{"name": "dependencies"}],
+                "auto_merge": None,
+            },
+            "dependabot.listAlertsForRepo": [
+                {
+                    "number": 7,
+                    "dependency": {"package": {"name": "fastmcp", "ecosystem": "pip"}},
+                    "security_advisory": {"cve_id": "CVE-2026-12345"},
+                }
+            ],
+            "repos.getContent": {
+                "__sequence__": [
+                    _content_response(
+                        '[[package]]\nname = "fastmcp"\nversion = "4.2.1"\n'
+                        '[[package]]\nname = "anyio"\nversion = "4.16.0"\n'
+                    ),
+                    _content_response(
+                        '[[package]]\nname = "fastmcp"\nversion = "4.2.1"\n'
+                        '[[package]]\nname = "anyio"\nversion = "4.17.0"\n'
+                    ),
+                ]
+            },
+        },
+    )
+    assert run.denied == [], _report(run)
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert "gh api graphql addPullRequestReview" in gh_ops, _report(run)
+    assert "gh api graphql enablePullRequestAutoMerge" in gh_ops, _report(run)
 
 
 @requires_node
@@ -1984,6 +2091,10 @@ def _approval_body(run: WorkflowRun) -> str:
     match = re.search(r"---8<---\s*(.*?)\s*--->8---", approve_step.stdout, re.DOTALL)
     assert match, f"approve step printed no review body:\n{approve_step.stdout}"
     return match.group(1)
+
+
+def _content_response(text: str) -> dict[str, str]:
+    return {"content": base64.b64encode(text.encode("utf-8")).decode("ascii"), "encoding": "base64"}
 
 
 def _required_workflows(workflow_path: Path = WORKFLOW_PATH) -> list[str]:

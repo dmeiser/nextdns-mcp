@@ -41,11 +41,13 @@ jobs:
     #   pull-requests: write - approve + comment + enable auto-merge
     #   actions: read        - list workflow runs for the PR head SHA
     #   checks: read         - read check run status
+    #   vulnerability-alerts: read - read open Dependabot alerts for the lockfile security guard
     permissions:
       contents: write
       pull-requests: write
       actions: read
       checks: read
+      vulnerability-alerts: read
     outputs:
       gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || steps.approve-and-arm.outputs.cleanup_required == 'true' }}
 
@@ -122,25 +124,6 @@ jobs:
               // elapsed; any accompanying manifest or build-input change moves
               // the PR to the manual path.
               const generated_auto_merge_allowlist = new Set(['uv.lock', 'package-lock.json']);
-              const securityLabel = (initial_pr.data.labels ?? []).some((label) => {
-                const name = typeof label === 'string' ? label : label?.name;
-                return String(name ?? '').toLowerCase() === 'security';
-              });
-              // Dependabot marks security updates with the `security` label.
-              // Ordinary release notes routinely mention CVE/GHSA ids, so a
-              // bare advisory-id scan of the full body creates false positives.
-              if (securityLabel) {
-                const reason = 'Manual review required for a Dependabot security update';
-                console.log(reason);
-                core.notice(reason);
-                cleanup_required = true;
-                return finish({
-                  success: false,
-                  reason,
-                  manual_review: true
-                });
-              }
-
               const changed_path_set = new Set();
               for (let page = 1; ; page++) {
                 const changed_files = await github.rest.pulls.listFiles({
@@ -161,6 +144,139 @@ jobs:
                 if (changed_files.data.length < 100) {
                   break;
                 }
+              }
+
+              const normalizeDependencyName = (name, ecosystem) => {
+                const normalized = String(name ?? '').toLowerCase();
+                return ecosystem === 'pip' ? normalized.replace(/[-_.]+/g, '-') : normalized;
+              };
+              const parseUvLock = (text) => {
+                const packages = new Map();
+                for (const block of String(text).split('[[package]]')) {
+                  const name = /(?:^|\n)name\s*=\s*"([^"]+)"/.exec(block)?.[1];
+                  const version = /(?:^|\n)version\s*=\s*"([^"]+)"/.exec(block)?.[1];
+                  if (name && version) {
+                    packages.set(normalizeDependencyName(name, 'pip'), version);
+                  }
+                }
+                return packages;
+              };
+              const parseNpmLock = (text) => {
+                const packages = new Map();
+                for (const [entryPath, metadata] of Object.entries(JSON.parse(text).packages ?? {})) {
+                  const name = metadata?.name ?? entryPath.replace(/^node_modules\//, '');
+                  if (name && metadata?.version) {
+                    packages.set(normalizeDependencyName(name, 'npm'), String(metadata.version));
+                  }
+                }
+                return packages;
+              };
+              const lockfilePackages = async (path, ref, ecosystem) => {
+                try {
+                  const response = await github.rest.repos.getContent({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    path,
+                    ref
+                  });
+                  if (!response.data?.content) {
+                    return new Map();
+                  }
+                  const text = Buffer.from(response.data.content, 'base64').toString('utf8');
+                  return ecosystem === 'pip' ? parseUvLock(text) : parseNpmLock(text);
+                } catch (error) {
+                  if (error.status === 404) return new Map();
+                  throw error;
+                }
+              };
+              const changedPackageNames = async (path, ecosystem) => {
+                const [basePackages, headPackages] = await Promise.all([
+                  lockfilePackages(path, initial_pr.data.base.sha, ecosystem),
+                  lockfilePackages(path, initial_pr.data.head.sha, ecosystem)
+                ]);
+                const changed = new Set();
+                for (const [name, version] of headPackages) {
+                  if (basePackages.get(name) !== version) changed.add(name);
+                }
+                for (const name of basePackages.keys()) {
+                  if (!headPackages.has(name)) changed.add(name);
+                }
+                return changed;
+              };
+              const manualReviewReasonForSecurityUpdate = async () => {
+                const securityLabel = (initial_pr.data.labels ?? []).some((label) => {
+                  const name = typeof label === 'string' ? label : label?.name;
+                  return String(name ?? '').toLowerCase() === 'security';
+                });
+                if (securityLabel) {
+                  return 'Manual review required for a labeled Dependabot security update';
+                }
+
+                const lockfiles = Object.entries({
+                  'uv.lock': 'pip',
+                  'package-lock.json': 'npm'
+                }).filter(([path]) => changed_path_set.has(path));
+                if (lockfiles.length === 0) {
+                  return null;
+                }
+
+                const alerts = [];
+                for (let page = 1; ; page++) {
+                  const alertPage = await github.rest.dependabot.listAlertsForRepo({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    state: 'open',
+                    per_page: 100,
+                    page
+                  });
+                  alerts.push(...(alertPage.data ?? []));
+                  if ((alertPage.data ?? []).length < 100) {
+                    break;
+                  }
+                }
+                if (alerts.length === 0) {
+                  return null;
+                }
+
+                const changedPackagesByEcosystem = new Map();
+                for (const [path, ecosystem] of lockfiles) {
+                  changedPackagesByEcosystem.set(ecosystem, await changedPackageNames(path, ecosystem));
+                }
+                for (const alert of alerts) {
+                  const ecosystem = alert.dependency?.package?.ecosystem;
+                  const changedPackages = changedPackagesByEcosystem.get(ecosystem);
+                  if (!changedPackages) continue;
+                  const packageName = normalizeDependencyName(alert.dependency?.package?.name, ecosystem);
+                  if (changedPackages.has(packageName)) {
+                    const identifier =
+                      alert.security_advisory?.cve_id ||
+                      alert.security_advisory?.ghsa_id ||
+                      alert.number ||
+                      'unknown advisory';
+                    return `Manual review required: this update changes package '${alert.dependency?.package?.name}' with an open Dependabot security alert (${identifier})`;
+                  }
+                }
+                return null;
+              };
+
+              let security_review_reason = null;
+              try {
+                security_review_reason = await manualReviewReasonForSecurityUpdate();
+              } catch (error) {
+                // Security evidence is unavailable, so fail toward review rather
+                // than treating an unreadable alert list as proof of "no alert".
+                const detail = error?.message || String(error);
+                security_review_reason = `Manual review required: could not evaluate Dependabot security alerts (${detail})`;
+              }
+              if (security_review_reason) {
+                console.log(security_review_reason);
+                core.notice(security_review_reason);
+                cleanup_required = true;
+                return finish({
+                  success: false,
+                  reason: security_review_reason,
+                  manual_review: true
+                });
               }
 
               // Allowlisting, not denylisting: future Dependabot ecosystems,
