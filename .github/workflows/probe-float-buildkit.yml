@@ -1,0 +1,63 @@
+# Throwaway probe branch (not part of PR #904). Two questions at this head:
+#  1. issue #903's oracle -- with the build-arg as the bare reference, the scheduled
+#     log line `load metadata for docker.io/library/python:3.15-slim` carries no
+#     @sha256, while the FROM line does (which is why it is not the oracle).
+#  2. is BuildKit's resolved base digest machine-readable to a later step?
+# Nothing is pushed; the branch is deleted once the runs have been read.
+name: Probe BuildKit base resolution
+'on': workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  real-dockerfile:
+    name: Real Dockerfile against the bare floating tag (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - name: Checkout the probe branch
+      uses: actions/checkout@v4
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    - name: Record the floating base (step copied verbatim from the PR head)
+      id: base
+      env:
+        BASE_ARG: SLIM_BASE
+        DOCKERFILE: Dockerfile
+      run: "set -euo pipefail\ndeclared=$(grep -m1 \"^ARG ${BASE_ARG}=\" \"$DOCKERFILE\" | cut -d= -f2- || true)\nif [ -z \"$declared\" ]; then\n  echo \"::error::${DOCKERFILE} declares no global ARG ${BASE_ARG}\"\n  exit 1\nfi\nfloating=${declared%@sha256:*}\nif [ \"$floating\" = \"$declared\" ]; then\n  echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} is not a digest-pinned reference: ${declared}\"\n  exit 1\nfi\n# The same anchored read the pin-drift job applies, made before\n# anything is pushed: a digest-only default (`python@sha256:\u2026`) names\n# no tag, and the registry answers library/python:latest for it, so the\n# rolling channel would be published from bytes nobody chose.\nname=${floating%:*}\ntag=${floating##*:}\n# Checked in this order on purpose: a host-qualified reference also\n# fails the tag pattern (the port is a colon), and \"names no tag\" would\n# send someone to the wrong line of the Dockerfile. Only the first path\n# segment can be a host: a repository name may legally contain a dot, and\n# `docker.io/library/<name>:<tag>` is Docker Hub's own canonical\n# spelling of the image this step reads. pin-drift applies the same rule,\n# and a reference it rejects has to fail here too \u2014 otherwise the rolling\n# channel gets published from a registry nothing in this pipeline\n# resolves while the notifier hard-fails on the same Dockerfile.\nfirst=${name%%/*}\ncase \"$first\" in\n  docker.io | index.docker.io | registry-1.docker.io) name=${name#*/} ;;\n  *)\n    if printf '%s' \"$first\" | grep -q '[:.]'; then\n      echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} default names another registry (${name}); this step reads Docker Hub only\"\n      exit 1\n    fi ;;\nesac\nif [ -z \"$name\" ]; then\n  echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} default has no repository after its host: ${floating}\"\n  exit 1\nfi\nif ! printf '%s' \"$floating\" | grep -Eq '^[^:/]+(/[^:/]+)*:[^:/]+$'; then\n  echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} default names no tag: ${floating}\"\n  exit 1\nfi\nscope=$name\ncase \"$scope\" in\n  */*) : ;;\n  *) scope=\"library/$scope\" ;;  # Docker Hub serves unnamespaced images under library/\nesac\n# What this leg is about, spelled the way pin-drift compares it: the\n# reference with any Docker Hub host stripped, plus the digest of the\n# multi-arch index when the registry answered. The pair is uploaded as an\n# artifact and folded into the nightly-bases mapping. The digest stays\n# empty on every fallback path, so the notifier can tell \"this run read\n# nothing for the tag it built from\" from \"this run read those bytes\".\necho \"reference=${name}:${tag}\" >> \"$GITHUB_OUTPUT\"\n# The build always gets the bare tag; what is recorded here is the\n# digest this run read for it. A registry that will not answer keeps the\n# nightly alive and leaves the record empty: the notifier then reports\n# nothing for that variant instead of guessing what was published.\n# A failed resolution is reported with its cause: a mistyped tag is\n# permanent and needs a Dockerfile fix, while a rate limit or an\n# outage is tonight's weather, and the warning has to tell them apart.\n#\n# The digest is read from the registry header rather than from buildx:\n# these bases are multi-arch OCI indexes, and buildx leaves .Manifest\n# nil for an index, so `{{.Manifest.Digest}}` prints nothing for them\n# and the nightly would fall back to the bare tag every night while\n# looking green. Docker-Content-Digest on the manifest request is the\n# digest of the index itself, and it is the same read the pin-drift job\n# makes, so the bytes this build pins and the bytes the notifier\n# compares are one value by construction. Anonymous pull token, as in\n# that job: no secret needed here either.\nregistry_error=$(mktemp)\ntoken=$(curl -fsS --max-time 30 \\\n  \"https://auth.docker.io/token?service=registry.docker.io&scope=repository:${scope}:pull\" \\\n  2>\"$registry_error\" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"token\", \"\"))' 2>>\"$registry_error\" || true)\nif [ -z \"$token\" ]; then\n  echo \"::warning::Docker Hub authentication failed while resolving ${floating}; building the bare tag: $(tr '\\n' ' ' < \"$registry_error\")\"\n  echo \"digest=\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nheaders=$(curl -fsS --max-time 30 -D - -o /dev/null \\\n  -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \\\n  -H \"Authorization: Bearer $token\" \\\n  \"https://registry-1.docker.io/v2/${scope}/manifests/${tag}\" 2>\"$registry_error\" | tr -d '\\r' || true)\ndigest=$(printf '%s\\n' \"$headers\" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' | head -1)\nmedia=$(printf '%s\\n' \"$headers\" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | head -1)\nif [ -z \"$digest\" ] || ! printf '%s' \"$digest\" | grep -Eq '^sha256:[0-9a-f]{64}$'; then\n  echo \"::warning::could not resolve ${floating} to a digest; the pin stays as it is: $(tr '\\n' ' ' < \"$registry_error\")\"\n  echo \"digest=\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi\n# Both channels build linux/amd64 and linux/arm64, so the digest has to\n# name the multi-arch index. A single-platform manifest would pin bytes\n# the other leg cannot build.\ncase \"$media\" in\n  application/vnd.docker.distribution.manifest.list.v2+json | application/vnd.oci.image.index.v1+json) ;;\n  *)\n    echo \"::warning::${scope}:${tag} served ${media:-no media type} instead of a multi-arch index; the pin stays as it is\"\n    echo \"digest=\" >> \"$GITHUB_OUTPUT\"\n    exit 0 ;;\nesac\necho \"digest=${digest}\" >> \"$GITHUB_OUTPUT\"\necho \"Resolved ${floating} to the multi-arch index ${digest}; that is the digest the pin PR will name.\"\n"
+    - name: Build the builder stage without pushing
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: Dockerfile
+        target: builder
+        push: false
+        platforms: linux/amd64
+        sbom: false
+        build-args: 'BUILDTIME=probe
+
+          VERSION=0.0.0
+
+          REVISION=${{ github.sha }}
+
+          SLIM_BASE=${{ steps.base.outputs.reference }}
+
+          '
+    - name: What the step recorded
+      run: 'echo "reference = ${{ steps.base.outputs.reference }}"
+
+        echo "digest    = ${{ steps.base.outputs.digest }}"
+
+        '
+  metadata-shape:
+    name: What BuildKit exposes about the base it resolved
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REF: python:3.15-slim
+    steps:
+    - name: Checkout the probe branch
+      uses: actions/checkout@v4
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    - name: Resolve with BuildKit and dump its metadata file
+      run: "set -euo pipefail\nprintf 'ARG SLIM_BASE\\nFROM ${SLIM_BASE}\\n' > probe.Dockerfile\ndocker buildx build -f probe.Dockerfile --build-arg SLIM_BASE=\"${REF}\" \\\n  --progress=plain --metadata-file probe-meta.json . 2>&1 | tee probe-build.log\necho '--- the two BuildKit lines ---'\ngrep -E 'load metadata for|FROM ' probe-build.log || true\npython3 <<'DUMP'\nimport json\nmeta = json.load(open(\"probe-meta.json\"))\nprint(\"metadata keys:\", sorted(meta))\nfor key in sorted(meta):\n    value = meta[key]\n    if isinstance(value, str) and \"sha256:\" in value:\n        print(key, \"=\", value)\nprovenance = meta.get(\"buildx.build.provenance\") or {}\ndefinition = (provenance.get(\"predicate\") or {}).get(\"buildDefinition\") or {}\nprint(\"buildDefinition keys:\", sorted(definition))\nprint(\"resolvedDependency:\", json.dumps(definition.get(\"resolvedDependency\", []))[:1500])\nprint(\"digests anywhere in buildx metadata:\", json.dumps(meta).count(\"sha256:\"))\nDUMP\n"
