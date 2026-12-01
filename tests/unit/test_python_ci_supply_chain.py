@@ -178,6 +178,10 @@ def test_unit_tests_cancels_only_pull_request_superseded_runs() -> None:
     concurrency = workflow["concurrency"]
     assert concurrency["group"] == (
         "unit-tests-${{ github.workflow }}-${{ github.event_name }}-"
-        "${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+        "${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref_type, github.sha) }}"
     )
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    triggers = workflow[True]
+    assert triggers["push"]["branches"] == ["main"]
+    assert triggers["push"]["tags"] == ["v*.*.*"]
+    assert "github.ref_type" in concurrency["group"]

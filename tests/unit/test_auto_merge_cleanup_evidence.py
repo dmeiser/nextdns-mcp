@@ -36,16 +36,16 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
     assert "needs: [validate-fixture, dependabot-gate-cleanup, dependabot-invalidation-cleanup]" in workflow
     assert workflow.count("if: always() && needs['validate-fixture'].result == 'success'") == 3
     assert (
-        "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n      checks: read\n    outputs:"
+        "    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n      checks: read\n      metadata: read\n    outputs:"
         in workflow
     )
     assert (
-        "permissions:\n  contents: write\n  pull-requests: write\n  actions: read\n  checks: read\n\nconcurrency:"
+        "permissions:\n  contents: write\n  pull-requests: write\n  actions: read\n  checks: read\n  metadata: read\n\nconcurrency:"
         in workflow
     )
     assert (
         workflow.count(
-            "    permissions:\n      contents: write\n      pull-requests: write\n      checks: read\n    steps:"
+            "    permissions:\n      contents: write\n      pull-requests: write\n      checks: read\n      metadata: read\n    steps:"
         )
         == 2
     )
@@ -66,7 +66,13 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
 def test_cleanup_fixture_validate_uses_the_trusted_shared_validator() -> None:
     workflow = yaml.safe_load(_read_workflow("auto-merge-cleanup-evidence.yml"))
     validate = workflow["jobs"]["validate-fixture"]
-    assert validate["permissions"] == {"contents": "read", "pull-requests": "read", "actions": "read", "checks": "read"}
+    assert validate["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+        "actions": "read",
+        "checks": "read",
+        "metadata": "read",
+    }
     checkout, action = validate["steps"]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"] == {"ref": "main", "persist-credentials": False}

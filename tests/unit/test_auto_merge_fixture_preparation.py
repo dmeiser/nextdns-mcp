@@ -147,7 +147,12 @@ def _harness_path(tmp_path: Path) -> Path:
                     error.status = state.branchProtectionError.status;
                     throw error;
                   }
-                  return { data: { contexts: state.branchProtectionContexts || [] } };
+                  return {
+                    data: {
+                      contexts: state.branchProtectionContexts || [],
+                      ...(state.branchProtectionChecks ? { checks: state.branchProtectionChecks } : {}),
+                    },
+                  };
                 }
                 if (endpoint.includes('/rulesets/')) {
                   if (state.rulesetDetailError) {
@@ -413,6 +418,29 @@ def test_validator_refuses_a_stale_failure_behind_a_current_pending_check(
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "is not failing" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("app_id", "expected_exit"),
+    [(15368, 0), (999, 1)],
+)
+def test_validator_honors_app_bound_branch_protection_checks(
+    tmp_path: Path,
+    app_id: int,
+    expected_exit: int,
+) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            "branchProtectionChecks": [{"context": "unit-tests", "app_id": 15368}],
+            "rulesetListError": {"status": 403},
+            "rulesetSummaries": [],
+            "rulesetDetails": [],
+            "checkRuns": [_check("failure", app_id=app_id, check_id=1)],
+            "pullRequests": [_pr()],
+        },
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
 
 
 def test_validator_fails_when_fixture_head_moves(tmp_path: Path) -> None:

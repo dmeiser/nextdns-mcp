@@ -129,7 +129,13 @@ runs:
                 'GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks',
                 { owner, repo, branch: branchRef },
               );
-              for (const check of protection.data.contexts || []) addRequired(check, null);
+              const protectionChecks =
+                Array.isArray(protection.data.checks) && protection.data.checks.length > 0
+                  ? protection.data.checks
+                  : (protection.data.contexts || []).map((context) => ({ context, app_id: null }));
+              for (const check of protectionChecks) {
+                if (check.context) addRequired(check.context, check.app_id);
+              }
             } catch (error) {
               if (![403, 404, 422].includes(error.status)) throw error;
             }
