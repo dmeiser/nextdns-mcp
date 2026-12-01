@@ -40,20 +40,29 @@ def _pr(
 
 
 def _check(
-    conclusion: str,
+    conclusion: str | None,
     *,
     name: str = "unit-tests",
     app_id: int | None = 15368,
     check_id: int = 1,
-    completed_at: str = "2026-01-01T00:00:00Z",
+    status: str = "completed",
+    completed_at: str | None = "2026-01-01T00:00:00Z",
+    started_at: str | None = None,
+    created_at: str | None = None,
 ) -> dict[str, object]:
-    check = {
+    check: dict[str, object] = {
         "id": check_id,
         "name": name,
-        "status": "completed",
-        "conclusion": conclusion,
-        "completed_at": completed_at,
+        "status": status,
     }
+    if conclusion is not None:
+        check["conclusion"] = conclusion
+    if completed_at is not None:
+        check["completed_at"] = completed_at
+    if started_at is not None:
+        check["started_at"] = started_at
+    if created_at is not None:
+        check["created_at"] = created_at
     if app_id is not None:
         check["app"] = {"id": app_id, "slug": "github-actions"}
     return check
@@ -333,7 +342,7 @@ def test_validator_refuses_a_failure_superseded_on_the_head_commit(tmp_path: Pat
     assert "is not failing" in result.stdout
 
 
-def test_validator_accepts_the_latest_required_failure_on_the_merge_commit(tmp_path: Path) -> None:
+def test_validator_refuses_a_head_failure_superseded_by_a_merge_commit_success(tmp_path: Path) -> None:
     merge_sha = "d" * 40
     result = _run_validator(
         tmp_path,
@@ -365,6 +374,45 @@ def test_validator_accepts_the_current_required_check_source_on_either_commit(tm
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"required_check_name":"unit-tests"' in result.stdout
+
+
+def test_validator_refuses_a_head_failure_when_the_test_merge_result_is_current(tmp_path: Path) -> None:
+    merge_sha = "d" * 40
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRunsByRef": {
+                merge_sha: [_check("success", check_id=1, completed_at="2026-01-01T00:00:00Z")],
+                "c" * 40: [_check("failure", check_id=2, completed_at="2026-01-01T00:10:00Z")],
+            },
+            "pullRequests": [_pr(merge_sha=merge_sha)],
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress"])
+def test_validator_refuses_a_stale_failure_behind_a_current_pending_check(
+    tmp_path: Path,
+    status: str,
+) -> None:
+    result = _run_validator(
+        tmp_path,
+        {
+            **_rulesets(),
+            "checkRunsByRef": {
+                "c" * 40: [
+                    _check("failure", check_id=1, completed_at="2026-01-01T00:00:00Z"),
+                    _check(None, check_id=2, status=status, created_at="2026-01-01T00:10:00Z", completed_at=None),
+                ],
+            },
+            "pullRequests": [_pr()],
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "is not failing" in result.stdout
 
 
 def test_validator_fails_when_fixture_head_moves(tmp_path: Path) -> None:

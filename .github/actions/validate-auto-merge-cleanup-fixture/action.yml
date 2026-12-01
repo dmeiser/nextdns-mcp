@@ -180,22 +180,47 @@ runs:
             });
           }
 
-          async function requiredCheckIsFailing(pullRequest, commitSha, expectedIntegrations) {
-            const commits = new Set([commitSha, pullRequest.merge_commit_sha].filter(Boolean));
-            const checkRunsById = new Map();
-            for (const commit of commits) {
-              for (const check of await checkRunsForCommit(commit)) {
-                if (check.id !== undefined && check.id !== null) checkRunsById.set(check.id, check);
+          function timestampValue(value) {
+            return value ? new Date(value).getTime() : 0;
+          }
+
+          function currentCheckRunOnCommit(checkRuns, expectedIntegrations) {
+            const matching = checkRuns.filter(
+              (check) =>
+                check.name === requiredCheckName &&
+                (expectedIntegrations.has(null) || expectedIntegrations.has(check.app?.id)),
+            );
+            const incomplete = matching
+              .filter((check) => check.status !== 'completed')
+              .sort(
+                (a, b) =>
+                  timestampValue(b.started_at || b.created_at) - timestampValue(a.started_at || a.created_at) ||
+                  (b.id || 0) - (a.id || 0),
+              );
+            if (incomplete.length > 0) return incomplete[0];
+            const completed = matching
+              .filter((check) => check.status === 'completed')
+              .sort(
+                (a, b) =>
+                  timestampValue(b.completed_at || b.started_at || b.created_at) -
+                    timestampValue(a.completed_at || a.started_at || a.created_at) || (b.id || 0) - (a.id || 0),
+              );
+            return completed[0];
+          }
+
+          async function requiredCheckIsFailing(pullRequest, headCommitSha, expectedIntegrations) {
+            // GitHub evaluates the PR test merge commit first. A head-commit result is
+            // relevant only when that source has no applicable result for the merge commit.
+            for (const commitSha of [pullRequest.merge_commit_sha, headCommitSha].filter(Boolean)) {
+              const current = currentCheckRunOnCommit(await checkRunsForCommit(commitSha), expectedIntegrations);
+              if (!current) continue;
+              if (current.status !== 'completed') {
+                core.info(`Required check ${requiredCheckName} is ${current.status} on ${commitSha}; not treating it as failure evidence`);
+                return false;
               }
+              return current.conclusion === 'failure';
             }
-            const completed = [...checkRunsById.values()]
-              .filter((check) => check.name === requiredCheckName && check.status === 'completed')
-              .filter((check) => expectedIntegrations.has(null) || expectedIntegrations.has(check.app?.id))
-              .sort((a, b) => {
-                const completed = new Date(b.completed_at || b.started_at || 0).getTime() - new Date(a.completed_at || a.started_at || 0).getTime();
-                return completed || (b.id || 0) - (a.id || 0);
-              });
-            return completed[0]?.conclusion === 'failure';
+            return false;
           }
 
           function identityMatches(pullRequest) {

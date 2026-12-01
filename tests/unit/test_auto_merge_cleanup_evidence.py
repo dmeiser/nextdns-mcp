@@ -92,6 +92,9 @@ def test_cleanup_fixture_validator_binds_required_checks_to_their_source() -> No
     script = str(action["runs"]["steps"][0]["with"]["script"])
     assert "check.integration_id" in script
     assert "pullRequest.merge_commit_sha" in script
+    assert "GitHub evaluates the PR test merge commit first" in script
+    assert "currentCheckRunOnCommit" in script
+    assert "current.status !== 'completed'" in script
     assert "expectedIntegrations.has(check.app?.id)" in script
     assert "expectedIntegrations.size > 0" in script
 
