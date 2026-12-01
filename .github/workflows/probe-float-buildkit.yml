@@ -5,7 +5,11 @@
 #  2. is BuildKit's resolved base digest machine-readable to a later step?
 # Nothing is pushed; the branch is deleted once the runs have been read.
 name: Probe BuildKit base resolution
-'on': workflow_dispatch
+'on':
+  workflow_dispatch: {}
+  push:
+    branches:
+    - ci/probe-float-buildkit
 permissions:
   contents: read
 jobs:
