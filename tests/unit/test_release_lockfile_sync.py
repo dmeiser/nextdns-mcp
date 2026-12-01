@@ -14,7 +14,8 @@ the job that bumps and commits the version, and then execute that job the way a
 runner does, against a scratch project:
 
 1. the scratch project is a dependency-free copy of the release-relevant file
-   set, so ``uv lock`` resolves with no network access and no cache;
+   set plus the shared ``scripts/version_sync.py`` CLI, so ``uv lock`` resolves
+   with no network access and no cache;
 2. the workflow's own version-rewrite step runs there, which reproduces the
    defect: the lockfile still pins the pre-bump version and the CI command
    ``uv lock --check`` fails;
@@ -33,7 +34,7 @@ import shutil
 import subprocess
 import tomllib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,7 @@ class Step:
     name: str
     uses: str | None
     run: str | None
+    env: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -84,8 +86,13 @@ class ReleaseJob:
         return next((step for step in self.steps if matches(step)), None)
 
     def version_edit(self) -> Step | None:
-        """The step that rewrites the version in the non-lockfile files."""
-        return self.first(lambda s: bool(s.run) and "re.sub(" in s.run and "pyproject.toml" in s.run)
+        """The step that rewrites the version in the non-lockfile files.
+
+        Both release workflows delegate the rewrite to the shared
+        ``scripts/version_sync.py bump`` CLI (issue #770), so that delegation
+        is what identifies the step.
+        """
+        return self.first(lambda s: s.run is not None and "version_sync.py" in s.run and "bump" in s.run)
 
     def lock_refresh(self) -> Step | None:
         """The first step that runs ``uv lock`` in a mode that *writes* it.
@@ -94,11 +101,14 @@ class ReleaseJob:
         and does not count as a refresh.
         """
         return self.first(
-            lambda s: bool(s.run) and any("--check" not in m.group("flags").split() for m in _UV_LOCK.finditer(s.run))
+            lambda s: (
+                s.run is not None
+                and any("--check" not in (m.group("flags") or "").split() for m in _UV_LOCK.finditer(s.run))
+            )
         )
 
     def commit(self) -> Step | None:
-        return self.first(lambda s: bool(s.run) and "git commit" in s.run)
+        return self.first(lambda s: s.run is not None and "git commit" in s.run)
 
 
 def load_release_job(path: Path, job_id: str) -> ReleaseJob:
@@ -110,6 +120,7 @@ def load_release_job(path: Path, job_id: str) -> ReleaseJob:
             name=str(step.get("name") or step.get("uses") or "<unnamed>"),
             uses=step.get("uses"),
             run=step.get("run"),
+            env=dict(step.get("env") or {}),
         )
         for index, step in enumerate((raw.get("jobs") or {})[job_id].get("steps") or [])
     ]
@@ -153,9 +164,16 @@ def write_scratch_project(root: Path, cache: Path, version: str) -> None:
     (root / "src" / "nextdns_mcp" / "__init__.py").write_text(_SCRATCH_INIT.format(version=version))
     for name in ("Dockerfile", "Dockerfile.alpine"):
         (root / name).write_text(_SCRATCH_DOCKERFILE.format(version=version))
+    # The bump step delegates to the shared CLI: weekly-maintenance runs the
+    # checkout's copy, version-bumper runs the main-ref baseline's copy, so the
+    # scratch project needs both.
+    (root / "scripts").mkdir()
+    shutil.copy(REPO_ROOT / "scripts" / "version_sync.py", root / "scripts" / "version_sync.py")
     # The baseline the bump script reads the current version from.
     baseline = root / "main-ref"
     baseline.mkdir()
+    (baseline / "scripts").mkdir()
+    shutil.copy(REPO_ROOT / "scripts" / "version_sync.py", baseline / "scripts" / "version_sync.py")
     (baseline / "pyproject.toml").write_text(_SCRATCH_PYPROJECT.format(name=PROJECT_NAME, version=version))
     locked = _uv(root, cache, "lock")
     assert locked.returncode == 0, f"could not seed a scratch lockfile:\n{locked.stdout}\n{locked.stderr}"
@@ -163,13 +181,22 @@ def write_scratch_project(root: Path, cache: Path, version: str) -> None:
 
 def run_step(step: Step, root: Path, outputs: Path, env: Mapping[str, str] | None = None) -> None:
     """Execute one ``run`` step's shell body the way the runner would."""
-    # The runner interpolates ``${{ ... }}`` expressions before bash sees them.
-    body = re.sub(r"\$\{\{[^}]*\}\}", "scratch", step.run or "")
+
+    # The runner interpolates ``${{ ... }}`` expressions before bash sees them,
+    # both in the shell body and in the step's own ``env`` block.
+    def interpolate(value: object) -> str:
+        return re.sub(r"\$\{\{[^}]*\}\}", "scratch", str(value))
+
+    body = interpolate(step.run or "")
+    step_env = {name: interpolate(value) for name, value in step.env.items()}
     proc = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", body],
         cwd=root,
         env={
             **os.environ,
+            **step_env,
+            # Harness-provided values stand in for the expressions that would
+            # resolve on the runner, so they take precedence over the raw YAML.
             "BUMP_LABEL": "bump-patch",
             "GITHUB_OUTPUT": str(outputs),
             "UV_CACHE_DIR": str(root / ".uv-cache"),

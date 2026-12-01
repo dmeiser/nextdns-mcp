@@ -1,0 +1,169 @@
+name: Auto-merge cleanup evidence
+
+# Controlled, throwaway proof for the Dependabot cleanup callers. The operator
+# dispatches this main-branch workflow against an already-created fixture PR.
+# Only a PR with the fixture/no-release labels, the exact selected head, and a
+# completed failing `unit-tests` required check may receive the fixture approval and arm.
+# The composite action is checked out from main, so dispatching an unreviewed
+# fixture branch cannot execute arbitrary code under write-capable token.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fixture_branch:
+        description: Throwaway fixture branch (auto-merge-cleanup-fixture/*)
+        required: true
+        type: string
+      fixture_sha:
+        description: Full head SHA recorded by the fixture pull request
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: read
+  checks: read
+
+concurrency:
+  group: auto-merge-cleanup-evidence-${{ github.event.inputs.fixture_sha }}
+  cancel-in-progress: false
+
+jobs:
+  validate-fixture:
+    name: Validate cleanup fixture
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      checks: read
+    outputs:
+      pull_request_number: ${{ steps.validate.outputs.pull_request_number }}
+      validated_head_sha: ${{ steps.validate.outputs.validated_head_sha }}
+      validated_pr_author: ${{ steps.validate.outputs.validated_pr_author }}
+      validated_base_ref: ${{ steps.validate.outputs.validated_base_ref }}
+      validated_base_sha: ${{ steps.validate.outputs.validated_base_sha }}
+      required_check_name: ${{ steps.validate.outputs.required_check_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Require a labeled, protected, red fixture
+        id: validate
+        uses: ./.github/actions/validate-auto-merge-cleanup-fixture
+        with:
+          fixture_branch: ${{ github.event.inputs.fixture_branch }}
+          fixture_sha: ${{ github.event.inputs.fixture_sha }}
+          expected_base_ref: main
+          required_check_name: unit-tests
+          poll_timeout_seconds: '1200'
+
+  prepare-gate-fixture:
+    name: Prepare gate cleanup fixture
+    needs: validate-fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Prepare the gate cleanup fixture
+        uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
+        with:
+          pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          fixture_branch: ${{ github.event.inputs.fixture_branch }}
+          fixture_sha: ${{ github.event.inputs.fixture_sha }}
+          expected_base_ref: ${{ needs['validate-fixture'].outputs.validated_base_ref }}
+          required_check_name: ${{ needs['validate-fixture'].outputs.required_check_name }}
+
+  dependabot-gate-cleanup:
+    name: Dependabot gate cleanup caller
+    needs: [validate-fixture, prepare-gate-fixture]
+    if: always() && needs['validate-fixture'].result == 'success'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    with:
+      pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+
+  prepare-invalidation-fixture:
+    name: Prepare invalidation cleanup fixture
+    needs: [validate-fixture, dependabot-gate-cleanup]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Prepare the invalidation cleanup fixture
+        uses: ./.github/actions/prepare-auto-merge-cleanup-fixture
+        with:
+          pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          fixture_branch: ${{ github.event.inputs.fixture_branch }}
+          fixture_sha: ${{ github.event.inputs.fixture_sha }}
+          expected_base_ref: ${{ needs['validate-fixture'].outputs.validated_base_ref }}
+          required_check_name: ${{ needs['validate-fixture'].outputs.required_check_name }}
+
+  dependabot-invalidation-cleanup:
+    name: Dependabot invalidation cleanup caller
+    needs: [validate-fixture, prepare-invalidation-fixture]
+    if: always() && needs['validate-fixture'].result == 'success'
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml
+    with:
+      pull_request_number: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+
+  close-fixture:
+    name: Close fixture after cleanup
+    needs: [validate-fixture, dependabot-gate-cleanup, dependabot-invalidation-cleanup]
+    if: always() && needs['validate-fixture'].result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Close and delete the fixture
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          FIXTURE_PR_NUMBER: ${{ needs['validate-fixture'].outputs.pull_request_number }}
+          FIXTURE_BRANCH: ${{ github.event.inputs.fixture_branch }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = Number(process.env.FIXTURE_PR_NUMBER);
+            const branch = process.env.FIXTURE_BRANCH || '';
+            if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || !branch.startsWith('auto-merge-cleanup-fixture/')) {
+              core.setFailed('Invalid fixture target; leaving it under human review');
+            } else {
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: prNumber,
+                state: 'closed',
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNumber,
+                body: 'Auto-merge cleanup evidence completed.',
+              });
+              await github.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` });
+            }

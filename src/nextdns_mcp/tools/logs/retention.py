@@ -8,7 +8,7 @@ removes everything in its registry at shutdown, so successful downloads no
 longer accumulate on disk for the life of the container.
 
 Ownership is PER SERVER, not per process. The registry a download registers
-with is the one the current server lifespan owns (the ``_download_registry``
+with is the one the current server lifespan owns (the ``download_registry``
 context var, set by ``nextdns_mcp.lifespan.server_lifespan``, or the
 resources of the FastMCP server serving this request); there is no
 process-global fallback, so a download outside any owner fails fast (see
@@ -27,9 +27,10 @@ import contextlib
 import contextvars
 import logging
 import os
+import threading
 from collections.abc import Iterator
 
-from ...state import request_resources
+from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,8 @@ def _remove_temp_file(path: str) -> bool:
     Returns True when the file is gone (or never existed) and False when the
     unlink failed. A failed unlink is logged, never raised, so it cannot mask
     the download's own error; the caller that tracks the path (the download
-    registry) keeps a False path registered so a later cleanup can retry.
+    registry) keeps a False path registered so a later cleanup can retry, and
+    the failed-download path ignores the flag and cleans up fire-and-forget.
     Parent-directory removal is attempted on every exit and its errors are
     tolerated: another download may be writing in the same parent, and that is
     not worth replacing the download's own error with an unrelated one about a
@@ -64,11 +66,6 @@ def _remove_temp_file(path: str) -> bool:
     return removed
 
 
-def _unlink_temp_file(path: str) -> None:
-    """Fire-and-forget cleanup of a failed download's temp file; ignores the outcome."""
-    _remove_temp_file(path)
-
-
 class MissingDownloadRegistryError(RuntimeError):
     """A download has no owning server lifespan to register with.
 
@@ -87,7 +84,7 @@ class MissingDownloadRegistryError(RuntimeError):
 # accumulate on disk for the life of the container.
 #
 # Ownership is PER SERVER, not per process. The registry a download registers
-# with is the one the current server lifespan owns (the ``_download_registry``
+# with is the one the current server lifespan owns (the ``download_registry``
 # context var, set by ``nextdns_mcp.lifespan.server_lifespan``). There is no
 # process-global fallback: a download handled outside any lifespan has no
 # owner that could ever reclaim it, so registration fails fast with
@@ -107,47 +104,126 @@ class DownloadRegistry:
 
     def __init__(self) -> None:
         self._paths: dict[str, None] = {}
+        # A download that registered but has not handed its payload back yet
+        # lives here, outside the retained set. Only committed paths count
+        # against MAX_RETAINED_DOWNLOADS: otherwise a cancelled in-flight
+        # registration could push another download's commit into evicting a
+        # CSV that was already returned to a caller.
+        self._in_flight: dict[str, None] = {}
+        # Registration and reclaim no longer run on the caller's event loop:
+        # they run on worker threads (see the download tool and the lifespan
+        # shutdown paths), so two servers' downloads - or one server's downloads
+        # racing its own eviction sweep - can mutate ``_paths`` concurrently.
+        # Insertion order is the eviction order, so the whole register-then-
+        # evict step is held under one lock: it is a check-then-act, and a
+        # mutation inside the eviction loop raises ``RuntimeError: dictionary
+        # changed size during iteration`` out of a download that already
+        # succeeded.
+        self._lock = threading.Lock()
 
-    def note(self, path: str, downloaded: bool) -> None:
+    def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
         """Register a fully-written CSV for reclaim; failures stay unregistered.
 
-        Registration is insertion-ordered, and past ``MAX_RETAINED_DOWNLOADS``
-        the oldest CSV is evicted and unlinked, so disk use stays bounded
-        across a long server lifetime even when shutdown (the other reclaim
-        point) is far away or never comes (SIGKILL).
+        Registration is insertion-ordered. By default, past
+        ``MAX_RETAINED_DOWNLOADS`` the oldest CSV is evicted and unlinked, so
+        disk use stays bounded. A download tool passes ``evict=False``: its
+        handoff commits only after the shielded registration await settles,
+        and evicting at registration time could delete an already returned CSV
+        if a cancellation lands while that await is queued. ``evict_excess``
+        (via ``_commit_download``) moves the path into the retained set and
+        does the eviction at the committed handoff instead.
         """
         if not downloaded:
             return
-        self._paths[path] = None
+        with self._lock:
+            if evict:
+                self._in_flight.pop(path, None)
+                self._paths[path] = None
+                self._evict_excess_locked()
+            else:
+                self._in_flight[path] = None
+
+    def commit(self, path: str, abort: threading.Event | None = None) -> bool:
+        """Move an in-flight download into the retained set and evict overflow.
+
+        Both steps share the registry lock: a cancel that forgets the path and
+        a concurrent commit cannot interleave into a double eviction. A caller
+        that was cancelled before the worker reached this point passes
+        ``abort``; the check happens under the lock so the abort wins over
+        eviction instead of racing it. Returns whether the commit landed.
+        """
+        with self._lock:
+            if abort is not None and abort.is_set():
+                return False
+            if path not in self._in_flight:
+                return False
+            del self._in_flight[path]
+            self._paths[path] = None
+            self._evict_excess_locked()
+            return True
+
+    def evict_excess(self) -> None:
+        """Unlink the oldest retained CSVs past ``MAX_RETAINED_DOWNLOADS``.
+
+        In-flight registrations are deliberately not counted: they have no
+        caller yet, and a cancellation can remove them without any eviction.
+        The unlink happens under the same lock as insertion so a concurrent
+        registration cannot mutate ``_paths`` mid-sweep.
+        """
+        with self._lock:
+            self._evict_excess_locked()
+
+    def _evict_excess_locked(self) -> None:
         while len(self._paths) > MAX_RETAINED_DOWNLOADS:
             oldest = next(iter(self._paths))
-            if not _remove_downloaded_file(oldest):
+            if not _remove_temp_file(oldest):
                 break  # cannot evict: leave the overflow for shutdown reclaim rather than spin
             self._paths.pop(oldest, None)
 
     def cleanup(self) -> None:
-        """Remove every registered temp file and its directory.
+        """Remove every committed temp file and its directory.
 
         Called once at the owning lifetime's end (server shutdown, or the end
         of a ``downloads_owned`` block). A downloadLogs CSV can be hundreds of
         MB; without this the file outlived the process that created it. Best
         effort and idempotent: a second call has nothing registered and does
-        nothing.
+        nothing. Paths still in flight are left alone: their download owns the
+        CSV until it hands the payload back or reclaims it after cancellation,
+        so unlinking here could return a ``file_path`` to a deleted file.
         """
-        for path in list(self._paths):
-            if _remove_downloaded_file(path):
-                self._paths.pop(path, None)
+        with self._lock:
+            for path in list(self._paths):
+                if _remove_temp_file(path):
+                    self._paths.pop(path, None)
+
+    def forget(self, path: str) -> None:
+        """Drop a registration whose download was cancelled before handoff.
+
+        The download is still the path's owner until its payload is returned.
+        If a cancellation landed while registration was running, settling it
+        and removing the path here keeps the registry from claiming a CSV the
+        caller is about to delete.
+        """
+        with self._lock:
+            self._paths.pop(path, None)
+            self._in_flight.pop(path, None)
 
     def __contains__(self, path: object) -> bool:
-        return path in self._paths
+        with self._lock:
+            return path in self._paths or path in self._in_flight
 
     def __len__(self) -> int:
-        return len(self._paths)
+        with self._lock:
+            return len(self._paths) + len(self._in_flight)
 
 
-_download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars.ContextVar(
+download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars.ContextVar(
     "nextdns_download_registry", default=None
 )
+
+# Pre-rename private name, kept bound for the package's compatibility
+# re-export and its callers; lifespan takes the public name (issue #783).
+_download_registry = download_registry
 
 # A long-lived server would otherwise keep every CSV it ever handed out until
 # shutdown - and shutdown never runs at all under SIGKILL. Retaining at most
@@ -170,17 +246,15 @@ def current_download_registry() -> DownloadRegistry:
             the caller is told instead of the path joining an unowned
             registry.
     """
-    owned = _download_registry.get()
-    if owned is None:
-        resources = request_resources()
-        if resources is not None:
-            owned = resources.downloads
-    if owned is None:
-        raise MissingDownloadRegistryError(
+    owned = resolve_owner(
+        download_registry,
+        lambda resources: resources.downloads,
+        lambda: MissingDownloadRegistryError(
             "No server lifespan owns this call: the downloaded CSV has no registry to be "
             "reclaimed from. Server code runs inside a server lifespan, which publishes one; "
             "standalone callers must wrap the work in `downloads_owned()`."
-        )
+        ),
+    )
     return owned
 
 
@@ -192,16 +266,8 @@ def downloads_owned(registry: DownloadRegistry | None = None) -> Iterator[Downlo
     caller's explicit decision via ``registry.cleanup()``.
     """
     owner = registry if registry is not None else DownloadRegistry()
-    token = _download_registry.set(owner)
-    try:
-        yield owner
-    finally:
-        _download_registry.reset(token)
-
-
-def _remove_downloaded_file(path: str) -> bool:
-    """Registry-side cleanup of a finished download; see ``_remove_temp_file``."""
-    return _remove_temp_file(path)
+    with publish_owner(download_registry, owner) as published:
+        yield published
 
 
 def cleanup_successful_downloads() -> None:
@@ -217,13 +283,15 @@ def cleanup_successful_downloads() -> None:
     current_download_registry().cleanup()
 
 
-def _note_successful_download(path: str, downloaded: bool) -> None:
+def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True) -> None:
     """Register a fully-written CSV for lifespan reclaim; failures stay unregistered.
 
     Registration is insertion-ordered, and past ``MAX_RETAINED_DOWNLOADS`` the
     oldest CSV is evicted and unlinked, so disk use stays bounded across a
     long server lifetime even when shutdown (the other reclaim point) is far
-    away or never comes (SIGKILL).
+    away or never comes (SIGKILL). The download tool defers that eviction to
+    ``_commit_download`` so a cancelled registration cannot evict a CSV that
+    was already handed to another caller.
 
     Raises:
         MissingDownloadRegistryError: when the download succeeded outside any
@@ -232,4 +300,21 @@ def _note_successful_download(path: str, downloaded: bool) -> None:
     """
     if not downloaded:
         return
-    current_download_registry().note(path, downloaded)
+    current_download_registry().note(path, downloaded, evict=evict)
+
+
+def _commit_download(path: str, abort: threading.Event | None = None) -> bool:
+    """Commit a successful handoff by evicting the retained CSVs past the cap."""
+    return current_download_registry().commit(path, abort)
+
+
+def _forget_download(path: str) -> None:
+    """Undo a registration when the download was cancelled before handoff.
+
+    Resolves the owner the same way registration does, so a cancelled download
+    cannot remove another server's entry (issue #642).
+    """
+    try:
+        current_download_registry().forget(path)
+    except MissingDownloadRegistryError:
+        pass  # no owner means there is no registration to undo

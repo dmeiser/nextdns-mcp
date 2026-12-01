@@ -2,6 +2,23 @@
 .git/
 .github/
 
+# Node.js dependencies, local npm overrides and tool caches
+node_modules/
+**/node_modules/
+# Neither container image installs npm or reads an npmrc. Exclude every npmrc,
+# including the root file, so a local registry credential can never enter the
+# build context even if a future Dockerfile accidentally copies it.
+**/.npmrc
+.npmrc
+.npmrc.local
+**/.npmrc.local
+npm-debug.log*
+**/npm-debug.log*
+
+# The workflow-revision checkout docker-publish.yml stages for the version CLI;
+# it is a second copy of the repository and never part of the image.
+workflow-ref/
+
 # Python cache / virtual environments
 __pycache__/
 *.pyc

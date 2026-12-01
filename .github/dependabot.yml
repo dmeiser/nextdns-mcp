@@ -10,6 +10,7 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     # Only propose versions at least 7 days old, matching the uv
     # `exclude-newer` cooldown in pyproject.toml.
     cooldown:
@@ -27,8 +28,61 @@ updates:
     directory: "/"                      # location of your Dockerfile
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
+    # Apply the same seven-day supply-chain cooldown as every other ecosystem.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "deps(docker)"
+      include: "scope"
+    labels:
+      - dependencies
+      - no-release
+  # --- npm (OpenAPI lint toolchain) ---
+  # Dependabot keeps the locked toolchain current, but the auto-merge gate
+  # deliberately treats package.json and CI configuration as manual-review
+  # inputs. This ecosystem is an inventory/refresh mechanism, not an
+  # auto-merge queue.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: "deps(npm)"
+      include: "scope"
+    labels:
+      - dependencies
+      - no-release
+  # --- GitHub Actions ---
+  # The pinned action SHAs are CI execution inputs. Dependabot proposes and
+  # validates refreshes, while the gate always routes workflow and composite
+  # action changes to a human maintainer.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+    groups:
+      actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: "deps(actions)"
       include: "scope"
     labels:
       - dependencies

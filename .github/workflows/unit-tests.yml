@@ -1,4 +1,6 @@
 name: Unit Tests
+# ``auto-merge-cleanup-evidence.yml`` polls the completed run for this exact
+# display name when proving cleanup against a red fixture. Rename only with it.
 
 on:
   workflow_call:
@@ -21,24 +23,27 @@ on:
   workflow_dispatch:
   merge_group:
 
+concurrency:
+  group: unit-tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref_type, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
   mypy:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python and uv
+        uses: ./.github/actions/setup-python-uv
         with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.15
+          python-version: '3.15'
+          enable-cache: 'true'
 
       - name: Check lockfile
         run: uv lock --check
@@ -47,22 +52,21 @@ jobs:
         run: uv sync --frozen --all-extras
 
       - name: Run mypy
-        run: uv run mypy src
+        run: uv run mypy src scripts tests
 
   ruff:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python and uv
+        uses: ./.github/actions/setup-python-uv
         with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.15
+          python-version: '3.15'
+          enable-cache: 'true'
 
       - name: Check lockfile
         run: uv lock --check
@@ -78,18 +82,17 @@ jobs:
 
   complexity:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python and uv
+        uses: ./.github/actions/setup-python-uv
         with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.15
+          python-version: '3.15'
+          enable-cache: 'true'
 
       - name: Check lockfile
         run: uv lock --check
@@ -102,28 +105,32 @@ jobs:
           # Every block must be grade A (cyclomatic complexity <= 5), and the
           # project average must be grade A. xenon fails on any block above the
           # max-absolute grade, so no function can sit at grade B or worse.
-          uv run xenon --max-absolute A --max-modules A --max-average A src/ scripts/run_container_e2e.py
+          uv run xenon --max-absolute A --max-modules A --max-average A src/ scripts/
 
   unit-tests:
     runs-on: ubuntu-latest
+    # Installing Deno enables the real generative-UI sandbox tests, which fetch
+    # their Pyodide runtime from an external CDN. Bound that network-dependent
+    # suite instead of leaving it on GitHub's six-hour runner default.
+    timeout-minutes: 20
     outputs:
       coverage: ${{ steps.tests.outputs.coverage }}
       failed_files: ${{ steps.tests.outputs.failed_files }}
     
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python and uv
+        uses: ./.github/actions/setup-python-uv
         with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.15
+          python-version: '3.15'
+          enable-cache: 'true'
 
       - name: Set up Deno
-        uses: denoland/setup-deno@v2
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version-file: .dvmrc
 
       - name: Check lockfile
         run: uv lock --check
@@ -131,11 +138,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
+      - name: Check generated uv build inputs
+        run: uv run python scripts/uv_release_sync.py --check
+
       - name: Run unit tests with coverage
         id: tests
         run: |
           # Run tests and capture output
-          uv run pytest tests/unit --cov=src/nextdns_mcp --cov-report=term-missing > test_output.txt 2>&1 || TEST_EXIT_CODE=$?
+          uv run pytest tests/unit --cov=src/nextdns_mcp --cov-report=term-missing --cov-report=html --cov-report=json > test_output.txt 2>&1 || TEST_EXIT_CODE=$?
           
           # Display output
           cat test_output.txt
@@ -226,14 +236,44 @@ jobs:
           echo "✅ All files have $MIN_FILE_COVERAGE% statement and branch coverage"
           echo "✅ All unit tests passed!"
 
-      - name: Generate coverage report
-        if: always()
+      - name: Verify the auto-merge GraphQL payload contract
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          uv run pytest tests/unit --cov=src/nextdns_mcp --cov-report=html --cov-report=json --no-cov-on-fail 2>/dev/null || true
+          # Run this after the test suite so a transient GitHub schema lookup
+          # cannot erase the pytest/coverage evidence. The query uses the same
+          # preview media type as the auto-merge write; only the payload field
+          # actually selected by the mutation is asserted.
+          payload_file="$(mktemp)"
+          payload_ok=false
+          for attempt in 1 2 3; do
+            if gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' \
+              -f query='{ __type(name: "EnablePullRequestAutoMergePayload") { fields { name } } }' \
+              > "$payload_file"; then
+              payload_ok=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 30))
+            fi
+          done
+          if [ "$payload_ok" != true ]; then
+            echo "Could not read the auto-merge GraphQL payload contract after three attempts" >&2
+            exit 1
+          fi
+          uv run python -c 'import json,sys
+          payload=(json.load(open(sys.argv[1], encoding="utf-8")).get("data") or {}).get("__type")
+          if not payload:
+              print("EnablePullRequestAutoMergePayload is absent", file=sys.stderr)
+              raise SystemExit(1)
+          fields={field["name"] for field in payload.get("fields", [])}
+          print("auto-merge GraphQL payload contract:", sorted(fields))
+          if "pullRequest" not in fields:
+              raise SystemExit(1)' "$payload_file"
 
       - name: Upload coverage report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
           path: |

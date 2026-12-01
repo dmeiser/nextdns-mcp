@@ -37,10 +37,22 @@ env.bak/
 venv.bak/
 .temp/
 
+# Node.js
+node_modules/
+npm-debug.log*
+.npmrc
+.npmrc.local
+# The repository's root npm client settings are intentionally tracked and must
+# stay visible to git. The broad pattern excludes nested credential-bearing
+# npmrc files; the root-anchored exception retains only the audited root config.
+!/.npmrc
+
 # Testing
 .pytest_cache/
 .coverage
+coverage.json
 htmlcov/
+test_output.txt
 *.cover
 .hypothesis/
 .tox/

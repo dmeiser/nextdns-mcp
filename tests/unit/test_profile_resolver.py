@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 """
 
 import os
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -83,6 +83,28 @@ class TestResolveProfileIdWithDefault:
         assert resolved == "def456"
         assert error is None
 
+    def test_falls_back_to_default_profile_when_whitespace_only(self, clean_env):
+        """A whitespace-only string carries no id, so it selects the default like ``""`` does."""
+        clean_env("NEXTDNS_DEFAULT_PROFILE", "def456")
+        resolved, error = resolve_profile_id("   ")
+        assert resolved == "def456"
+        assert error is None
+
+    def test_zero_profile_id_is_invalid_not_missing(self, clean_env):
+        """profile_id=0 is falsy but present: it must surface as invalid, never select the default."""
+        clean_env("NEXTDNS_DEFAULT_PROFILE", "def456")
+        resolved, error = resolve_profile_id(0)
+        assert resolved is None
+        assert error is not None
+        assert error["code"] == ErrorCode.INVALID_PROFILE_ID
+        assert error["error"] == "Invalid profile_id format: 0"
+
+    def test_zero_profile_id_is_invalid_even_without_default(self, clean_env):
+        resolved, error = resolve_profile_id(0)
+        assert resolved is None
+        assert error is not None
+        assert error["code"] == ErrorCode.INVALID_PROFILE_ID
+
     def test_returns_missing_error_when_no_profile_and_no_default(self, clean_env):
         resolved, error = resolve_profile_id(None)
         assert resolved is None
@@ -110,6 +132,10 @@ class TestResolveProfileIdWithDefault:
             "abc-def",
             "abc.def",
             "abc/../def",
+            # ``$`` matched before a trailing newline, so an id with one validated
+            # and then built a URL httpx refused to parse (issue #747).
+            "abc123\n",
+            "abcdefghijkl\n",
         ],
     )
     def test_rejects_invalid_explicit_profile_format(self, invalid_id):
@@ -268,12 +294,12 @@ class TestGeneratedToolProfileGuard:
             seen.append({"method": method, "url": url})
             return {"data": []}
 
-        monkeypatch.setattr(spec_tools, "_api_request_payload", fake_payload)
+        monkeypatch.setattr(spec_tools, "api_request_payload", fake_payload)
         return seen
 
     @pytest.fixture
     def routes(self) -> dict[str, Any]:
-        return {route.operation_id: route for route in spec_tools.spec_routes()}
+        return {cast(str, route.operation_id): route for route in spec_tools.spec_routes()}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation_id", ["getDenylist", "clearLogs", "getAnalyticsDomains"])

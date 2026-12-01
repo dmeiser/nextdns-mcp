@@ -7,17 +7,20 @@ import inspect
 import logging
 import os
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from typing import Any, NamedTuple
 
 from fastmcp import FastMCP
+from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
 from fastmcp.tools.base import ToolResult
+from fastmcp.utilities.mime import UI_MIME_TYPE
 from mcp.types import ToolAnnotations
 
 from .catalog import (  # noqa: F401
+    composite_tool_names,
     enabled_generative_ui_tool_names,
     generative_ui_content_tool_names,
     generative_ui_data_tool_names,
@@ -26,9 +29,12 @@ from .catalog import (  # noqa: F401
 )
 from .client import get_api_client
 from .config import (
+    ServerConfig,
     configure_logging,
     get_api_base,
     get_http_timeout,
+    is_generative_ui_enabled,
+    is_read_only,
     validate_configuration,
 )
 from .errors import StateOwnershipError
@@ -40,15 +46,15 @@ from .run_options import (  # noqa: F401
     get_mcp_run_options,
 )
 from .spec_tools import (
+    DelegatedHandler,
     endpoints_for_routes,
     register_spec_tools,
     spec_routes,
     spec_tool_names,
 )
-from .tools.dashboard import overviewDashboard
-from .tools.doh import dohLookup
-from .tools.plots import plotAnalytics
+from .tools import logs as _logs
 from .transport import is_error_payload
+from .typed_error_tool import TypedArgumentTool
 
 logger = logging.getLogger(__name__)
 
@@ -59,22 +65,37 @@ logger = logging.getLogger(__name__)
 class _CompositeTool(NamedTuple):
     """One composite operation, and the FastMCP `app` flag it is registered with.
 
-    `app` is handed straight to ``FastMCP.tool(app=...)``: ``True`` publishes the tool
-    as an interactive app, so its Prefab UI view reaches the caller beside the payload;
-    ``None`` keeps it a plain request/response tool. It is named per entry rather than
-    left to a positional slot so the difference between the chart and the lookup is
-    readable where the catalog is declared.
+    `app` marks which composites carry an interactive Prefab view beside their
+    payload; ``None`` keeps a tool plain request/response. ``build_mcp_server``
+    turns the flag into an ``AppConfig`` pointing at the bundled renderer resource
+    instead of letting FastMCP synthesize a CDN-backed one. It is named per entry
+    rather than left to a positional slot so the difference between the chart and
+    the lookup is readable where the catalog is declared.
     """
 
     tool: Callable[..., Any]
     app: bool | None
 
 
-_COMPOSITE_TOOLS = (
-    _CompositeTool(plotAnalytics, app=True),
-    _CompositeTool(dohLookup, app=None),
-    _CompositeTool(overviewDashboard, app=True),
-)
+# The operations the generated surface performs through a handler instead of an
+# endpoint call, and the handler for each. `downloadLogs` is the one: the endpoint
+# answers with a redirect to a signed URL, and the safe way to follow it - size
+# cap, per-hop public-address checks, no API key on the follow-up request - already
+# lives in `tools.logs`, so this server hands that implementation to the generated
+# tool at registration instead of making `spec_tools` import the tool layer. A
+# generated tool with no handler here calls its endpoint like any other.
+def _delegate_download_logs(profile_id: str) -> Awaitable[dict[str, Any]]:
+    """Forward to the guarded downloader, resolved on its module at call time.
+
+    The indirection is deliberate: capturing ``_download_logs_to_tempfile`` at
+    import time would freeze the original function into the registry, and the
+    tests that replace it on ``tools.logs`` would then be patching a name
+    nobody calls.
+    """
+    return _logs._download_logs_to_tempfile(profile_id)
+
+
+_DELEGATED_HANDLERS: dict[str, DelegatedHandler] = {"downloadLogs": _delegate_download_logs}
 
 # None of the composite tools mutate anything: dohLookup answers a DNS question and
 # plotAnalytics renders a chart from analytics already collected. The generated
@@ -82,6 +103,69 @@ _COMPOSITE_TOOLS = (
 # no endpoint, so the hints are stated here — without them a caller scanning for
 # destructive tools gets no signal either way.
 _COMPOSITE_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+
+# The composite tools point at this server-owned resource instead of FastMCP's
+# synthesized CDN renderer. The bundled document needs no external origin, and
+# generated Prefab Python executes in the guarded Deno sandbox, never here.
+_COMPOSITE_RENDERER_URI = "ui://nextdns/renderer.html"
+
+
+def _register_composite_renderer(server: FastMCP) -> None:
+    """Publish the self-contained renderer the app-flagged composite tools point at."""
+
+    @server.resource(
+        _COMPOSITE_RENDERER_URI,
+        name="NextDNS Prefab Renderer",
+        mime_type=UI_MIME_TYPE,
+        app=AppConfig(
+            csp=ResourceCSP(
+                resource_domains=[],
+                connect_domains=[],
+                frame_domains=[],
+                base_uri_domains=[],
+            )
+        ),
+    )
+    def _bundled_renderer() -> str:
+        # Imported where the document is rendered, not at module import: reading
+        # the catalog must not pull the Prefab UI component tree into a process
+        # that renders nothing (issue #780).
+        from prefab_ui.renderer import get_renderer_html
+
+        return get_renderer_html(mode="bundled")
+
+
+class CompositeTool(TypedArgumentTool):
+    """A composite tool whose argument failures keep the typed JSON error contract.
+
+    A ``Literal`` enum or type violation raises from the signature's pydantic
+    model before ``_with_error_flag`` can answer, so the caller would get a
+    bare message with no structured content and the middleware reporting
+    ``ignored_arguments``/``resolved_from`` would never see a result to
+    annotate. ``TypedArgumentTool`` converts that refusal into the flagged
+    typed payload; the signature's own model still applies its coercions (an
+    integer ``profile_id`` becomes a string) and the published schema,
+    enums included, is untouched.
+    """
+
+
+def _composite_tools() -> tuple[_CompositeTool, ...]:
+    """Import the composite tools and pair each with its FastMCP ``app`` flag.
+
+    The imports live here, at the registration site, so that reading the
+    catalog (``published_tool_names``) never pulls the Prefab UI component
+    tree into a process that renders nothing (issue #780). Registration
+    asserts the imported functions still carry the names ``catalog`` publishes.
+    """
+    from .tools.dashboard import overviewDashboard
+    from .tools.doh import dohLookup
+    from .tools.plots import plotAnalytics
+
+    return (
+        _CompositeTool(plotAnalytics, app=True),
+        _CompositeTool(dohLookup, app=None),
+        _CompositeTool(overviewDashboard, app=True),
+    )
 
 
 def _with_error_flag(tool_fn: Any) -> Any:
@@ -104,6 +188,56 @@ def _with_error_flag(tool_fn: Any) -> Any:
         return payload
 
     return _wrapped
+
+
+def _register_composite_tools(server: FastMCP) -> None:
+    """Register the three hand-written composites, refusing catalog drift."""
+    composites = _composite_tools()
+    _assert_composite_catalog_parity(composites)
+    for composite in composites:
+        # FastMCP publishes only the first text section of a docstring as the tool
+        # description, so the accepted values and the worked example further down
+        # would never reach a caller — and for these three tools that is exactly the
+        # part a caller needs (a chart's interval range, a lookup's record types).
+        #
+        # Registered as CompositeTool (not through server.tool, which builds a
+        # plain FunctionTool) so enum/type violations answer the typed error
+        # contract instead of raising out of pydantic argument validation. The
+        # app config is folded into meta["ui"] with FastMCP's own helper, so
+        # the tools advertise the renderer _register_composite_renderer publishes,
+        # byte-identically to server.tool(app=...).
+        server.add_tool(
+            CompositeTool.from_function(
+                _with_error_flag(composite.tool),
+                name=composite.tool.__name__,
+                description=inspect.getdoc(composite.tool) or "",
+                annotations=_COMPOSITE_ANNOTATIONS,
+                meta=_composite_meta(composite),
+            )
+        )
+
+
+def _composite_meta(composite: _CompositeTool) -> dict[str, Any] | None:
+    """Point an app-flagged composite at the bundled renderer resource."""
+    if composite.app:
+        return {"ui": app_config_to_meta_dict(AppConfig(resource_uri=_COMPOSITE_RENDERER_URI))}
+    return None
+
+
+def _assert_composite_catalog_parity(composites: tuple[_CompositeTool, ...]) -> None:
+    """Refuse registration when the imported functions drift from the catalog.
+
+    The names in ``catalog`` drive the initialize instructions and the
+    validation scripts, so a registered function that no longer carries its
+    published name fails here instead of shipping a catalog that describes
+    tools the server never registered.
+    """
+    registered_names = [composite.tool.__name__ for composite in composites]
+    if registered_names != list(composite_tool_names()):
+        raise RuntimeError(
+            f"Composite tool registration drifted from the catalog: registered {registered_names}, "
+            f"catalog publishes {list(composite_tool_names())}"
+        )
 
 
 class McpServerOwner:
@@ -160,22 +294,24 @@ def mcp_server_owned(owner: McpServerOwner) -> Iterator[McpServerOwner]:
         mcp_server_owner.reset(token)
 
 
-def published_tool_names() -> list[str]:
+def published_tool_names(generative_ui_enabled: bool | None = None, read_only: bool | None = None) -> list[str]:
     """Every tool name this server publishes, before any of them is registered.
 
     The ``initialize`` instructions describe the catalog, and they are written when
     the server is constructed — before the tools exist — so the names have to be
-    derivable without registering anything.
+    derivable without registering anything. A server passes the generative-UI
+    decision it already made so the setting is not read again here, and the
+    read-only decision for the same reason.
     """
     names = [
         *spec_tool_names(),
-        *(composite.tool.__name__ for composite in _COMPOSITE_TOOLS),
-        *enabled_generative_ui_tool_names(),
+        *composite_tool_names(),
+        *enabled_generative_ui_tool_names(generative_ui_enabled, read_only),
     ]
     return names
 
 
-def build_mcp_server() -> FastMCP:
+def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     """Create the MCP server: one tool per NextDNS API operation, plus the three composite tools (plotAnalytics, dohLookup, overviewDashboard).
 
     The catalog is generated from the shipped OpenAPI document by ``spec_tools`` — a
@@ -184,28 +320,36 @@ def build_mcp_server() -> FastMCP:
     performs itself (``plotAnalytics``, ``dohLookup``, ``overviewDashboard``), which the document cannot
     describe because there is no endpoint to describe.
 
+    Args:
+        config: A configuration snapshot taken by the caller. Without one, the
+            build takes its own snapshot — including exactly one read of the
+            generative-UI setting — and uses it for the catalog, the provider,
+            and the resources attached to the server.
+
     Returns:
         FastMCP: Configured MCP server instance with all tools registered
     """
-    logger.info(f"Creating HTTP client for {get_api_base()}")
+    snapshot = config
+    if snapshot is None:
+        snapshot = ServerConfig.from_env(generative_ui_enabled=is_generative_ui_enabled())
+    # Resolved once: the published-name list and the registered provider must
+    # not disagree about whether the code-execution tool exists.
+    read_only = is_read_only()
+    logger.info(f"Creating HTTP client for {snapshot.api_base}")
     # One parse of the shipped document feeds all three views of it: the tool
     # surface, the call-log endpoint map, and the published-name list in the
     # initialize instructions (spec_tool_names hits the process-wide route
     # cache). Each used to parse the YAML independently.
     routes = spec_routes()
-    server = create_mcp_server(tool_names=published_tool_names(), endpoints=endpoints_for_routes(routes))
-    register_spec_tools(server, routes)
-    for composite in _COMPOSITE_TOOLS:
-        # FastMCP publishes only the first text section of a docstring as the tool
-        # description, so the accepted values and the worked example further down
-        # would never reach a caller — and for these three tools that is exactly the
-        # part a caller needs (a chart's interval range, a lookup's record types).
-        server.tool(
-            description=inspect.getdoc(composite.tool) or "",
-            annotations=_COMPOSITE_ANNOTATIONS,
-            app=composite.app,
-        )(_with_error_flag(composite.tool))
-    register_generative_ui_provider(server)
+    server = create_mcp_server(
+        tool_names=published_tool_names(snapshot.generative_ui_enabled, read_only),
+        endpoints=endpoints_for_routes(routes),
+        config=snapshot,
+    )
+    register_spec_tools(server, routes, _DELEGATED_HANDLERS)
+    _register_composite_renderer(server)
+    _register_composite_tools(server)
+    register_generative_ui_provider(server, snapshot.generative_ui_enabled, read_only)
     return server
 
 
@@ -253,11 +397,34 @@ def configure() -> FastMCP:
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily expose the ``mcp_server``/``mcp`` server and ``api_client`` singletons for backward compatibility."""
+    """Lazily expose the ``mcp_server``/``mcp`` server and ``api_client`` singletons for backward compatibility.
+
+    The composite tool functions resolve lazily too: they used to be module
+    attributes through the eager imports, and ``server.plotAnalytics`` (and
+    siblings) is read that way. Resolving them here keeps that surface without
+    pulling the Prefab UI component tree into every catalog read (issue #780).
+    """
     if name in ("mcp_server", "mcp"):
         return get_mcp_server()
     if name == "api_client":
         return get_api_client()
+    return _composite_tool_attr(name)
+
+
+def _composite_tool_attr(name: str) -> Any:
+    """Resolve one composite tool function by name, or raise ``AttributeError``."""
+    if name not in composite_tool_names():
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        composites = _composite_tools()
+    except ImportError as err:
+        # A module __getattr__ may only raise AttributeError; a partially
+        # installed tool layer must still leave hasattr/getattr usable.
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from err
+    for composite in composites:
+        if composite.tool.__name__ == name:
+            return composite.tool
+    # The name may be catalogued while the imported function has been renamed.
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

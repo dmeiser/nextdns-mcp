@@ -2,29 +2,35 @@
 
 import gc
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mcp.types
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import NotFoundError, ToolError
+from fastmcp.server.middleware import MiddlewareContext
 from fastmcp.tools import ToolResult
 
 from nextdns_mcp import relaxation, spec_tools
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
 from nextdns_mcp.server import build_mcp_server
+from tests.conftest import _FakeServer
 
 
-class _FakeServer(SimpleNamespace):
-    """Server stand-in weakref-able, unlike plain ``types.SimpleNamespace``.
+def _call_context(
+    name: str, arguments: dict[str, Any] | None, *, fastmcp_context: Any = None
+) -> MiddlewareContext[mcp.types.CallToolRequestParams]:
+    """A real middleware context, so the argument copy behaves as it does in a server."""
+    return MiddlewareContext(
+        message=mcp.types.CallToolRequestParams(name=name, arguments=arguments),
+        fastmcp_context=fastmcp_context,
+    )
 
-    The middleware keys its caches on the server object via a WeakKeyDictionary;
-    fixture servers must support weak references the way real FastMCP servers do.
-    """
 
-    __slots__ = ("__weakref__",)
-    __hash__ = object.__hash__  # identity, like the real FastMCP server key
-    __eq__ = object.__eq__
+def _downstream_arguments(call_next: AsyncMock) -> dict[str, Any] | None:
+    """The arguments the next link in the chain actually received."""
+    return call_next.call_args.args[0].message.arguments
 
 
 class TestStripExtraFieldsMiddleware:
@@ -50,36 +56,38 @@ class TestStripExtraFieldsMiddleware:
     @pytest.fixture
     def mock_context(self, mock_tool):
         """Create a mock middleware context."""
-        context = MagicMock()
-        context.message.name = "testTool"
-        context.message.arguments = {
-            "domain": "example.com",
-            "record_type": "A",
-            "extra_field": "should_be_stripped",
-            "unknown": "also_stripped",
-        }
-
+        fastmcp_context = MagicMock()
         # Mock fastmcp_context and get_tool method (fastmcp 3.0.1 API, async)
-        context.fastmcp_context = MagicMock()
-        context.fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=mock_tool)
+        fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=mock_tool)
         # The ignored-argument hint builds its owner index from the registered
         # catalog; this fixture's catalog is empty, so the hint stays generic.
-        context.fastmcp_context.fastmcp.list_tools = AsyncMock(return_value=[])
-
-        return context
+        fastmcp_context.fastmcp.list_tools = AsyncMock(return_value=[])
+        return _call_context(
+            "testTool",
+            {
+                "domain": "example.com",
+                "record_type": "A",
+                "extra_field": "should_be_stripped",
+                "unknown": "also_stripped",
+            },
+            fastmcp_context=fastmcp_context,
+        )
 
     @pytest.mark.asyncio
     async def test_strips_unknown_fields(self, middleware, mock_context):
-        """Test that unknown fields are stripped from arguments."""
+        """The next link sees the filtered arguments; the original call is untouched."""
         call_next = AsyncMock(return_value=MagicMock())
+        original = dict(mock_context.message.arguments or {})
 
         await middleware.on_call_tool(mock_context, call_next)
-        # Verify arguments were filtered
-        assert mock_context.message.arguments == {
+
+        assert _downstream_arguments(call_next) == {
             "domain": "example.com",
             "record_type": "A",
         }
-        call_next.assert_called_once_with(mock_context)
+        assert mock_context.message.arguments == original
+        call_next.assert_called_once()
+        assert call_next.call_args.args[0] is not mock_context
 
     @pytest.mark.asyncio
     async def test_preserves_known_fields(self, middleware, mock_context):
@@ -93,7 +101,7 @@ class TestStripExtraFieldsMiddleware:
 
         await middleware.on_call_tool(mock_context, call_next)
 
-        assert mock_context.message.arguments == {
+        assert _downstream_arguments(call_next) == {
             "domain": "test.com",
             "record_type": "AAAA",
         }
@@ -120,17 +128,16 @@ class TestStripExtraFieldsMiddleware:
         assert mock_context.message.arguments == {}
 
     @pytest.mark.asyncio
-    async def test_handles_no_fastmcp_context(self, middleware, mock_context):
+    async def test_handles_no_fastmcp_context(self, middleware):
         """Test handling when fastmcp_context is None."""
-        mock_context.fastmcp_context = None
-        mock_context.message.arguments = {"domain": "test.com", "extra": "field"}
+        context = _call_context("testTool", {"domain": "test.com", "extra": "field"})
         call_next = AsyncMock(return_value=MagicMock())
 
-        await middleware.on_call_tool(mock_context, call_next)
+        await middleware.on_call_tool(context, call_next)
 
-        # Arguments should remain unchanged
-        assert mock_context.message.arguments == {"domain": "test.com", "extra": "field"}
-        call_next.assert_called_once_with(mock_context)
+        # Arguments should remain unchanged and the same context passed on
+        assert context.message.arguments == {"domain": "test.com", "extra": "field"}
+        call_next.assert_called_once_with(context)
 
     @pytest.mark.asyncio
     async def test_handles_tool_not_found(self, middleware, mock_context):
@@ -141,9 +148,10 @@ class TestStripExtraFieldsMiddleware:
 
         await middleware.on_call_tool(mock_context, call_next)
 
-        # Arguments should remain unchanged; call_next invoked as pass-through
+        # Arguments remain unchanged on the pass-through; call_next still runs
+        assert _downstream_arguments(call_next) == {"domain": "test.com", "extra": "field"}
         assert mock_context.message.arguments == {"domain": "test.com", "extra": "field"}
-        call_next.assert_called_once_with(mock_context)
+        call_next.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_reports_ignored_arguments_on_the_result(self, middleware, mock_context):
@@ -168,10 +176,11 @@ class TestStripExtraFieldsMiddleware:
     async def test_no_annotation_when_nothing_was_stripped(self, middleware, mock_tool):
         from fastmcp.tools import ToolResult
 
-        context = MagicMock()
-        context.message.name = "testTool"
-        context.message.arguments = {"domain": "example.com", "record_type": "A"}
-        context.fastmcp_context = MagicMock()
+        context = _call_context(
+            "testTool",
+            {"domain": "example.com", "record_type": "A"},
+            fastmcp_context=MagicMock(),
+        )
         context.fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=mock_tool)
         call_next = AsyncMock(return_value=ToolResult(structured_content={"success": True}))
 
@@ -198,6 +207,25 @@ class TestStripExtraFieldsMiddleware:
         assert "schema fetch failed" in caplog.text
 
     @pytest.mark.asyncio
+    async def test_a_result_with_no_note_carrier_still_succeeds(self, middleware, mock_context):
+        """A dropped argument is reported best-effort: an unannotatable result cannot fail the call.
+
+        A tool answer with no structured dict and no ``content`` list has nowhere to put the
+        note. Losing the note is recoverable; replacing the tool's answer with an error is not.
+        """
+        call_next = AsyncMock(return_value={"ok": True})
+
+        original = dict(mock_context.message.arguments)
+
+        result = await middleware.on_call_tool(mock_context, call_next)
+
+        assert result == {"ok": True}
+        assert mock_context.message.arguments == original
+        call_next.assert_called_once()
+        assert call_next.call_args.args[0] is not mock_context
+        assert _downstream_arguments(call_next) == {"domain": "example.com", "record_type": "A"}
+
+    @pytest.mark.asyncio
     async def test_not_found_error_passes_through_unwrapped(self, middleware, mock_context):
         """Test that NotFoundError (unknown tool) is re-raised, not wrapped as ToolError."""
         mock_context.fastmcp_context.fastmcp.get_tool = AsyncMock(side_effect=NotFoundError("Unknown tool: nope"))
@@ -220,8 +248,11 @@ class TestStripExtraFieldsMiddleware:
             await middleware.on_call_tool(mock_context, call_next)
 
         mock_logger.exception.assert_called_once()
-        msg = mock_logger.exception.call_args.args[0]
-        assert "testTool" in msg
+        call = mock_logger.exception.call_args
+        # The tool name is an escaped format argument now, not part of the
+        # format string: assert what the handler would render (issue #767).
+        rendered = call.args[0] % call.args[1:]
+        assert "testTool" in rendered
         mock_logger.warning.assert_not_called()
 
     @pytest.mark.asyncio
@@ -233,13 +264,14 @@ class TestStripExtraFieldsMiddleware:
             await middleware.on_call_tool(mock_context, call_next)
 
             # Verify call_next was called (middleware completed successfully)
-            call_next.assert_called_once_with(mock_context)
             # Fields were stripped, so debug should have been called
-            # But we need to verify the arguments were actually filtered
-            assert mock_context.message.arguments == {
+            # but only the downstream copy carries the filtered arguments.
+            call_next.assert_called_once()
+            assert _downstream_arguments(call_next) == {
                 "domain": "example.com",
                 "record_type": "A",
             }
+            assert len(mock_context.message.arguments or {}) == 4
 
     def test_get_schema_property_types_handles_various_schemas(self, middleware):
         """Test extraction of schema types from property schemas."""
@@ -296,6 +328,62 @@ class TestStripExtraFieldsMiddleware:
         result = middleware._coerce_value(["true", "false"], {"type": "array", "items": {"type": "boolean"}})
         assert result == [True, False]
 
+    def test_coerce_value_recurses_opaque_containers_without_a_schema(self, middleware):
+        """Nested dict/list values get no schema context, so their strings stay strings.
+
+        Only the declared top-level property has a schema to coerce against; anything
+        inside an opaque object is identifier-like until a schema says otherwise.
+        """
+        assert middleware._coerce_value({"a": "true", "b": "2"}) == {"a": "true", "b": "2"}
+        assert middleware._coerce_value(["1", "2.2"]) == ["1", "2.2"]
+        assert middleware._coerce_value(["1", "2.2"], {"type": "array", "items": {"type": "number"}}) == [1, 2.2]
+
+    def test_coerce_value_without_a_schema_reuses_the_input_object(self, middleware):
+        """No schema means nothing to coerce: the caller's container comes back as it went in.
+
+        The schema-less path used to rebuild every nested dict and list, allocating deep copies
+        of containers the caller already held while no value ever changed. Identity is the
+        assertion here: an equal-but-rebuilt answer passes the equality checks above and fails
+        this one, and line coverage cannot see the difference because the path is still taken.
+        """
+        value = {"entries": [{"id": "007", "enabled": "true"}]}
+
+        coerced = middleware._coerce_value(value, None)
+
+        assert coerced is value
+        # The literal strings inside are preserved, not coerced.
+        assert coerced["entries"][0]["id"] == "007"
+        assert coerced["entries"][0]["enabled"] == "true"
+
+        # A declared integer array still coerces its items.
+        assert middleware._coerce_value(["7"], {"type": "array", "items": {"type": "integer"}}) == [7]
+
+    def test_coerce_value_passes_a_non_string_scalar_through_untouched(self, middleware):
+        """A value already at its wire type is not re-parsed on the way to the tool."""
+        assert middleware._coerce_value(10) == 10
+
+    def test_coerce_value_boolean_false_follows_its_schema(self, middleware):
+        """``"false"`` must land as ``False``, not the truthy non-empty string."""
+        assert middleware._coerce_value("false", {"type": "boolean"}) is False
+
+    @pytest.mark.asyncio
+    async def test_string_typed_leading_zero_identifier_reaches_the_tool_as_a_string(
+        self, middleware, mock_tool, mock_context
+    ):
+        """``{"password": "0012"}`` was the live corruption (string -> int 12) (issue #273).
+
+        ``0012`` is integer-shaped, so only the declared ``string`` schema keeps it a
+        string; the assertion is on the arguments the tool actually receives.
+        """
+        mock_tool.parameters = {"properties": {"password": {"type": "string"}}}
+        mock_context.message.arguments = {"password": "0012"}
+        call_next = AsyncMock(side_effect=lambda context: context.message.arguments)
+
+        result = await middleware.on_call_tool(mock_context, call_next)
+
+        assert result == {"password": "0012"}
+        assert isinstance(result["password"], str)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("raw_value", "schema_type", "expected"),
@@ -324,17 +412,16 @@ class TestStripExtraFieldsMiddleware:
                 "val": {"type": schema_type},
             }
         }
-        context = MagicMock()
-        context.message.name = "testTool"
-        context.message.arguments = {"val": raw_value}
-        context.fastmcp_context = MagicMock()
-        context.fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=tool)
+        fastmcp_context = MagicMock()
+        fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=tool)
+        context = _call_context("testTool", {"val": raw_value}, fastmcp_context=fastmcp_context)
         call_next = AsyncMock(return_value=MagicMock())
 
         await middleware.on_call_tool(context, call_next)
 
-        call_next.assert_called_once_with(context)
-        assert context.message.arguments["val"] == expected
+        call_next.assert_called_once()
+        assert _downstream_arguments(call_next)["val"] == expected
+        assert context.message.arguments["val"] == raw_value
 
     @pytest.mark.asyncio
     async def test_unicode_digits_multi_field_through_middleware_path(self, middleware):
@@ -351,9 +438,9 @@ class TestStripExtraFieldsMiddleware:
                 "nested_obj": {"type": "object"},
             }
         }
-        context = MagicMock()
-        context.message.name = "testNumericTool"
-        context.message.arguments = {
+        fastmcp_context = MagicMock()
+        fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=tool)
+        original = {
             "integer_field": "²",
             "number_field": "1.²",
             "valid_int": "42",
@@ -362,14 +449,13 @@ class TestStripExtraFieldsMiddleware:
             "list_field": ["²", "42", "³"],
             "nested_obj": {"power": "²"},
         }
-        context.fastmcp_context = MagicMock()
-        context.fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=tool)
+        context = _call_context("testNumericTool", original, fastmcp_context=fastmcp_context)
         call_next = AsyncMock(return_value=MagicMock())
 
         await middleware.on_call_tool(context, call_next)
 
-        call_next.assert_called_once_with(context)
-        assert context.message.arguments == {
+        call_next.assert_called_once()
+        assert _downstream_arguments(call_next) == {
             "integer_field": "²",
             "number_field": "1.²",
             "valid_int": 42,
@@ -378,6 +464,7 @@ class TestStripExtraFieldsMiddleware:
             "list_field": ["²", 42, "³"],
             "nested_obj": {"power": "²"},
         }
+        assert context.message.arguments == original
 
     def test_coerce_string_value_float_value_error_fallback(self, middleware, monkeypatch):
         """The guarded cast is where a parse failure can still land.
@@ -435,6 +522,64 @@ class TestIgnoredArgumentOwnerHint:
 
         hint = _owner_hint(["extra_field", "unknown"], "updateSettings", {})
         assert "check the tool's parameter list" in hint
+
+    def test_a_dropped_window_argument_names_the_time_alias(self):
+        """``from``/``to`` belong to many series tools; the UI tool spells them ``_time``."""
+        from nextdns_mcp.relaxation import _owner_hint
+
+        index = {
+            "from": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries"),
+            "to": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries"),
+        }
+        own = ("metric", "profile_id", "from_time", "to_time", "interval")
+        hint = _owner_hint(["from", "to"], "plotAnalytics", index, own)
+        assert "from_time" in hint
+        assert "to_time" in hint
+        assert "check the tool's parameter list" not in hint
+
+    def test_an_alias_alongside_an_owned_argument(self):
+        """The alias note and the owner note coexist in one hint."""
+        from nextdns_mcp.relaxation import _owner_hint
+
+        index = {
+            "from": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries"),
+            "privacy": ("updatePrivacySettings",),
+        }
+        own = ("metric", "from_time", "to_time")
+        hint = _owner_hint(["from", "privacy"], "plotAnalytics", index, own)
+        assert "from_time" in hint
+        assert "updatePrivacySettings" in hint
+
+    def test_an_alias_with_no_own_time_parameter_stays_generic(self):
+        """A tool with no ``from_time`` of its own gets the owner-index answer, not an alias."""
+        from nextdns_mcp.relaxation import _owner_hint
+
+        index = {"from": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries")}
+        hint = _owner_hint(["from"], "dohLookup", index, ("domain", "profile_id"))
+        assert "from_time" not in hint
+        assert "check the tool's parameter list" in hint
+
+
+class TestOwnPropertyNames:
+    """The alias lookup reads the called tool's cached schema; an unknown tool has none."""
+
+    async def test_an_unknown_tool_has_no_own_parameters(self):
+        from fastmcp import FastMCP
+
+        mw = StripExtraFieldsMiddleware()
+        assert await mw._own_property_names(FastMCP("bare"), "no-such-tool") == ()
+
+    async def test_a_known_tool_returns_its_declared_names(self):
+        from fastmcp import FastMCP
+        from fastmcp.tools import Tool
+
+        async def echo(domain: str, enabled: bool = True) -> str:
+            return domain
+
+        server = FastMCP("bare")
+        server.add_tool(Tool.from_function(echo))
+        mw = StripExtraFieldsMiddleware()
+        assert await mw._own_property_names(server, "echo") == ("domain", "enabled")
 
 
 class TestOwnerIndexIsTheRegisteredCatalog:
@@ -625,8 +770,14 @@ class TestIgnoredArgumentsMerge:
         note = result.content[-1]
         assert note.type == "text" and "from" in note.text
 
-    def test_a_prefab_result_gets_both_content_note_and_structured_annotation(self):
-        """A Prefab UI result has a structured dict and also gets a visible content note."""
+    def test_a_prefab_result_gets_a_content_note_and_an_untouched_payload(self):
+        """A Prefab UI result carries its note in the content: the wire document keeps its keys.
+
+        The ``$prefab`` document is the renderer's contract, not this server's
+        response shape: adding ``ignored_arguments``/``hint`` to it would be
+        read by the renderer as document content. The drop is still reported -
+        in the content, beside the tool's own summary.
+        """
         result = ToolResult(
             content=[mcp.types.TextContent(type="text", text="Summary")],
             structured_content={"$prefab": {"version": "0.3"}, "view": {}},
@@ -634,8 +785,7 @@ class TestIgnoredArgumentsMerge:
         relaxation._report_ignored_arguments(result, ["from"], "from_time is this tool's name for it")
         assert len(result.content) == 2
         assert "from" in result.content[-1].text
-        assert result.structured_content["ignored_arguments"] == ["from"]
-        assert "from_time" in result.structured_content["ignored_arguments_hint"]
+        assert result.structured_content == {"$prefab": {"version": "0.3"}, "view": {}}
 
 
 class TestOwnerIndexUnderDisclosure:
@@ -648,7 +798,7 @@ class TestOwnerIndexUnderDisclosure:
             calls.append({"method": method, "url": url})
             return {"data": []}
 
-        monkeypatch.setattr(spec_tools, "_api_request_payload", fake_request)
+        monkeypatch.setattr(spec_tools, "api_request_payload", fake_request)
         server = build_mcp_server()
         async with Client(server) as client:
             found = await client.call_tool(

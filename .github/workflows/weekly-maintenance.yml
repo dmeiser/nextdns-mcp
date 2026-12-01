@@ -41,6 +41,7 @@ jobs:
   check:
     name: Check for Changes
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       has_changes:      ${{ steps.detect.outputs.has_changes }}
       deps_updated:     ${{ steps.detect.outputs.deps_updated }}
@@ -50,23 +51,19 @@ jobs:
 
     steps:
       - name: Checkout (full history for tag comparison)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - name: Set up Python and uv
+        uses: ./.github/actions/setup-python-uv
 
       - name: Detect changes
         id: detect
         run: |
           set -euo pipefail
 
-          CURRENT_VERSION=$(python3 -c "
-          import tomllib
-          with open('pyproject.toml', 'rb') as f:
-              print(tomllib.load(f)['project']['version'])
-          ")
+          CURRENT_VERSION=$(python3 scripts/version_sync.py get)
           echo "current_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
 
           # ── Dependency updates ──────────────────────────────────────────────
@@ -120,6 +117,7 @@ jobs:
     needs: check
     if: needs.check.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       issues: write
@@ -131,72 +129,30 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - name: Set up Python and uv
+        uses: ./.github/actions/setup-python-uv
         with:
-          activate-environment: "true"
-
-      - name: Set up Python
-        run: uv python install 3.15
+          python-version: '3.15'
+          activate-environment: 'true'
 
       # The Prefab sandbox shells out to the Deno binary, so the smoke tests in
       # tests/unit/test_generative_host_smoke.py need it here too. Without it
       # they skip, and the release gate silently runs fewer tests than the PR
       # gate (unit-tests.yml installs Deno the same way).
       - name: Set up Deno
-        uses: denoland/setup-deno@v2
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version-file: .dvmrc
 
       - name: Bump patch version
         id: bump
         run: |
-          python3 << 'PY'
-          import re
-          import tomllib
-          from pathlib import Path
-
-          with open("pyproject.toml", "rb") as f:
-              v = tomllib.load(f)["project"]["version"]
-
-          major, minor, patch = map(int, v.split("."))
-          patch += 1
-          new_v = f"{major}.{minor}.{patch}"
-
-          UPDATES = [
-              ("pyproject.toml",
-               r'^version\s*=\s*"[^"]*"',
-               f'version = "{new_v}"',
-               re.MULTILINE),
-              ("src/nextdns_mcp/__init__.py",
-               r'__version__\s*=\s*["\'][^"\']*["\']',
-               f'__version__ = "{new_v}"',
-               0),
-              ("Dockerfile",
-               r'LABEL org\.opencontainers\.image\.version=["\'][^"\']*["\']',
-               f'LABEL org.opencontainers.image.version="{new_v}"',
-               0),
-              ("Dockerfile.alpine",
-               r'LABEL org\.opencontainers\.image\.version=["\'][^"\']*["\']',
-               f'LABEL org.opencontainers.image.version="{new_v}"',
-               0),
-          ]
-
-          for path, pattern, replacement, flags in UPDATES:
-              p = Path(path)
-              old = p.read_text()
-              new = re.sub(pattern, replacement, old, flags=flags)
-              p.write_text(new)
-              status = "✅" if old != new else "⚠️  (no change)"
-              print(f"{status} {path}")
-
-          Path("new_version.txt").write_text(new_v)
-          print(f"\nBumped {v} → {new_v}")
-          PY
-
-          NEW_VERSION=$(cat new_version.txt)
+          set -euo pipefail
+          NEW_VERSION=$(python3 scripts/version_sync.py bump --label bump-patch)
           echo "new_version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
           echo "branch_name=release/v${NEW_VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -218,8 +174,9 @@ jobs:
         env:
           NEW_VERSION: ${{ steps.bump.outputs.new_version }}
           CHANGES: ${{ needs.check.outputs.changes_summary }}
+          BRANCH_NAME: ${{ steps.bump.outputs.branch_name }}
         run: |
-          BRANCH="${{ steps.bump.outputs.branch_name }}"
+          BRANCH="$BRANCH_NAME"
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -244,8 +201,9 @@ jobs:
           NEW_VERSION: ${{ steps.bump.outputs.new_version }}
           CURRENT_VERSION: ${{ needs.check.outputs.current_version }}
           CHANGES: ${{ needs.check.outputs.changes_summary }}
+          BRANCH_NAME: ${{ steps.bump.outputs.branch_name }}
         run: |
-          BRANCH="${{ steps.bump.outputs.branch_name }}"
+          BRANCH="$BRANCH_NAME"
 
           # Close any stale open PR for this branch before creating a new one
           EXISTING_PR=$(gh pr list --head "$BRANCH" --json number --jq '.[0].number' 2>/dev/null || echo "")
@@ -279,6 +237,7 @@ jobs:
     needs: [check, prepare]
     if: needs.prepare.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 100
     permissions:
       pull-requests: read
       checks: read
@@ -290,17 +249,20 @@ jobs:
         id: poll
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REPO: ${{ github.repository }}
         run: |
-          PR_NUMBER="${{ needs.prepare.outputs.pr_number }}"
-          MAX_ATTEMPTS=90   # 90 × 60s = 90 minutes
+          POLL_TIMEOUT_SECONDS=5400   # 90 minutes of wall-clock polling
           ATTEMPT=0
+          START_SECONDS=$(date +%s)
+          DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))
 
-          echo "Polling checks for PR #$PR_NUMBER (max ${MAX_ATTEMPTS} min)..."
+          echo "Polling checks for PR #$PR_NUMBER (max ${POLL_TIMEOUT_SECONDS}s)..."
 
           # Give GitHub Actions a moment to queue the triggered workflows
           sleep 60
 
-          while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
+          while [ "$(date +%s)" -lt "$DEADLINE_SECONDS" ]; do
             ATTEMPT=$((ATTEMPT + 1))
 
             HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
@@ -312,7 +274,7 @@ jobs:
 
             # Fetch all check runs for the head commit (up to 100)
             CHECKS_JSON=$(gh api \
-              "repos/${{ github.repository }}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+              "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" \
               --jq '[.check_runs[] | {name, status, conclusion}]' 2>/dev/null || echo "[]")
 
             TOTAL=$(   echo "$CHECKS_JSON" | jq 'length')
@@ -321,7 +283,7 @@ jobs:
             SUCCESS=$( echo "$CHECKS_JSON" | jq '[.[] | select(.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")] | length')
             FAILED=$(  echo "$CHECKS_JSON" | jq '[.[] | select(.conclusion | . == "failure" or . == "cancelled" or . == "timed_out" or . == "action_required")] | length')
 
-            echo "Attempt $ATTEMPT/$MAX_ATTEMPTS — $COMPLETE/$TOTAL complete | $SUCCESS success | $FAILED failed"
+            echo "Attempt $ATTEMPT — $COMPLETE/$TOTAL complete | $SUCCESS success | $FAILED failed"
 
             if [ "$FAILED" -gt 0 ]; then
               echo "❌ $FAILED check(s) failed:"
@@ -339,7 +301,8 @@ jobs:
             sleep 60
           done
 
-          echo "⏰ Timed out after ${MAX_ATTEMPTS} minutes waiting for checks"
+          ELAPSED_SECONDS=$(( $(date +%s) - START_SECONDS ))
+          echo "⏰ Timed out after ${ELAPSED_SECONDS}s waiting for checks"
           echo "checks_passed=false" >> "$GITHUB_OUTPUT"
 
 
@@ -355,6 +318,7 @@ jobs:
     needs: [prepare, wait-checks]
     if: needs.wait-checks.outputs.checks_passed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       pull-requests: read
       issues: write
@@ -367,10 +331,9 @@ jobs:
         id: inspect
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REPO: ${{ github.repository }}
         run: |
-          PR_NUMBER="${{ needs.prepare.outputs.pr_number }}"
-          REPO="${{ github.repository }}"
-
           # Collect all Copilot review bodies + inline comment bodies
           REVIEW_BODIES=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
             --jq '[.[] | select(.user.login | ascii_downcase | startswith("copilot")) | .body] | join("\n")' \
@@ -410,15 +373,18 @@ jobs:
         if: steps.inspect.outputs.safe_to_merge == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          BLOCK_REASON: ${{ steps.inspect.outputs.block_reason }}
+          REPO: ${{ github.repository }}
         run: |
           # Try with labels first; fall back without if labels don't exist
           gh issue create \
-            --title "⚠️ Weekly maintenance PR #${{ needs.prepare.outputs.pr_number }} blocked — critical Copilot review" \
-            --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${{ needs.prepare.outputs.pr_number }}.
+            --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
+            --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 
-          **Reason:** ${{ steps.inspect.outputs.block_reason }}
+          **Reason:** ${BLOCK_REASON}
 
-          **PR:** https://github.com/${{ github.repository }}/pull/${{ needs.prepare.outputs.pr_number }}
+          **PR:** https://github.com/${REPO}/pull/${PR_NUMBER}
 
           **Action required:** Please review the PR manually and either merge it yourself or close it.
 
@@ -426,12 +392,12 @@ jobs:
           *Opened automatically by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml).*" \
             --label "security,needs-human-review" 2>/dev/null || \
           gh issue create \
-            --title "⚠️ Weekly maintenance PR #${{ needs.prepare.outputs.pr_number }} blocked — critical Copilot review" \
-            --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${{ needs.prepare.outputs.pr_number }}.
+            --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
+            --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 
-          **Reason:** ${{ steps.inspect.outputs.block_reason }}
+          **Reason:** ${BLOCK_REASON}
 
-          **PR:** https://github.com/${{ github.repository }}/pull/${{ needs.prepare.outputs.pr_number }}
+          **PR:** https://github.com/${REPO}/pull/${PR_NUMBER}
 
           **Action required:** Please review the PR manually and either merge it yourself or close it.
 
@@ -447,6 +413,7 @@ jobs:
     needs: [prepare, wait-checks, review]
     if: needs.review.outputs.safe_to_merge == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -455,8 +422,8 @@ jobs:
       - name: Enable auto-merge and wait for completion
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
         run: |
-          PR_NUMBER="${{ needs.prepare.outputs.pr_number }}"
           echo "Enabling auto-merge on PR #$PR_NUMBER..."
 
           # Direct merge — no --auto needed because wait-checks already confirmed CI is green,
@@ -487,12 +454,13 @@ jobs:
     needs: [prepare, merge]
     if: needs.merge.result == 'success'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
 
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
@@ -500,8 +468,9 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_VERSION: ${{ needs.prepare.outputs.new_version }}
         run: |
-          TAG="v${{ needs.prepare.outputs.new_version }}"
+          TAG="v${NEW_VERSION}"
 
           # Idempotent: skip if the release already exists
           if gh release view "$TAG" >/dev/null 2>&1; then

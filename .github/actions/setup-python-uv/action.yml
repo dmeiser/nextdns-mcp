@@ -1,0 +1,77 @@
+name: Set up Python and uv
+description: Install uv and, when requested, a managed Python version for CI jobs.
+
+inputs:
+  python-version:
+    description: "Managed Python version to install. Leave empty to use the runner's Python."
+    required: false
+    default: ''
+  uv-version:
+    description: "uv release to install. Empty selects .uv-release.json, the release also consumed by the Docker build inputs."
+    required: false
+    default: ''
+  enable-cache:
+    description: "Forwarded to astral-sh/setup-uv (true, false, or auto)."
+    required: false
+    default: 'auto'
+  activate-environment:
+    description: "Forwarded to astral-sh/setup-uv to create and activate a uv venv."
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve uv version
+      shell: bash
+      env:
+        UV_VERSION_INPUT: ${{ inputs.uv-version }}
+      run: |
+        if [ -n "$UV_VERSION_INPUT" ]; then
+          if [[ ! "$UV_VERSION_INPUT" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "Invalid uv version supplied to setup-python-uv" >&2
+            exit 1
+          fi
+          echo "UV_VERSION=$UV_VERSION_INPUT" >> "$GITHUB_ENV"
+        else
+          # The manifest lives beside the action, not necessarily in the job's
+          # workspace. version-bumper.yml loads this action from a side baseline
+          # checkout precisely so the trusted uv pin comes from main rather than
+          # the PR head.
+          MANIFEST="$GITHUB_ACTION_PATH/../../../.uv-release.json"
+          UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/resolve_uv_version.py" "$MANIFEST" || true)"
+          if [ -z "$UV_VERSION_VALUE" ]; then
+            echo "Could not resolve a valid uv version from $MANIFEST" >&2
+            exit 1
+          fi
+          echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"
+        fi
+
+    - name: Refuse an unpinned uv install
+      shell: bash
+      run: |
+        if [[ ! "${UV_VERSION:-}" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+          echo "UV_VERSION was not resolved; refusing to install an unpinned uv" >&2
+          exit 1
+        fi
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        version: ${{ env.UV_VERSION }}
+        python-version: ${{ inputs.python-version }}
+        enable-cache: ${{ inputs.enable-cache }}
+        activate-environment: ${{ inputs.activate-environment }}
+
+    - name: Set up Python
+      if: ${{ inputs.python-version != '' }}
+      shell: bash
+      env:
+        PYTHON_VERSION: ${{ inputs.python-version }}
+      run: |
+        uv python install "$PYTHON_VERSION"
+        # Make every later ``uv`` command in the consuming job resolve the same
+        # managed interpreter. Without this, uv can discover a pre-release
+        # interpreter already on the runner image even after this step installs
+        # the requested stable release.
+        echo "UV_PYTHON=$PYTHON_VERSION" >> "$GITHUB_ENV"

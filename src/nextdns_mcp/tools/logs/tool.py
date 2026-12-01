@@ -11,9 +11,11 @@ successful download.
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 import logging
 import os
 import tempfile
+import threading
 from typing import Any
 
 import httpx
@@ -63,6 +65,14 @@ async def _download_logs_controlled(profile_id: str, path: str) -> tuple[dict[st
         # written CSV and its parent are removed by the caller's guard.
         logger.warning(f"Download aborted, size cap exceeded: {e}")
         return error_payload(ErrorCode.DOWNLOAD_TOO_LARGE, str(e)), False
+    except TimeoutError:
+        # The chain deadline in redirects._follow_redirects_to_tempfile is an
+        # asyncio.timeout, which raises the builtin TimeoutError - not an
+        # httpx error - so without this branch it escaped to the caller's
+        # generic handler and a download timeout was reported as
+        # internal_error with an empty message (issue #760).
+        logger.error("Timed out while downloading logs")
+        return error_payload(ErrorCode.HTTP_ERROR, "Timed out while downloading logs"), False
 
 
 def _download_error_details(error: Exception) -> tuple[Any, Any, Any]:
@@ -95,19 +105,121 @@ def _download_error_detail(status: Any, scheme: Any, host: Any) -> str:
     )
 
 
-def _register_successful_download(path: str, downloaded: bool) -> dict[str, Any] | None:
+LOG_TEMP_DIR_PREFIX = "nextdns_logs_"
+LOG_TEMP_CSV_NAME = "download.csv"
+
+
+async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
+    """Take back a temp directory whose creating await was cancelled.
+
+    The worker thread cannot be cancelled, so the directory either exists by
+    the time the creation task finishes or never will: waiting for the task is
+    what makes the reclaim exact rather than best effort. The wait itself
+    survives another cancellation, so the directory is not left empty. A
+    creation that failed left nothing behind, and its exception must not
+    replace the caller's cancellation.
+    """
+    try:
+        made, _ = await stream.settle_task(creating)
+    except Exception:
+        logger.debug("Abandoned log CSV temp-directory creation failed", exc_info=True)
+        return
+    if made is None:
+        return  # the directory was never created: there is nothing to hand back
+    removal = asyncio.ensure_future(
+        asyncio.to_thread(retention._remove_temp_file, os.path.join(made, LOG_TEMP_CSV_NAME))
+    )
+    await stream.settle_task(removal)
+
+
+async def _undo_registration(path: str) -> bool:
+    """Take a cancelled download's path back out of its owning registry."""
+    forgetting = asyncio.ensure_future(asyncio.to_thread(retention._forget_download, path))
+    _, absorbed = await stream.settle_task(forgetting)
+    return absorbed
+
+
+async def _reclaim_download(path: str) -> bool:
+    """Remove a CSV and its parent, even if this task is cancelled again."""
+    removing = asyncio.ensure_future(asyncio.to_thread(retention._remove_temp_file, path))
+    _, absorbed = await stream.settle_task(removing)
+    return absorbed
+
+
+async def _settle_registration(path: str, registration: asyncio.Future[dict[str, Any] | None] | None) -> bool:
+    """Finish a racing registration and undo it if it landed; report cancellation."""
+    if registration is None:
+        return False
+    rejection, absorbed = await stream.settle_task(registration)
+    if rejection is not None:
+        return absorbed
+    undo_cancelled = await _undo_registration(path)
+    return absorbed or undo_cancelled
+
+
+async def _finish_abandoned_download(path: str, registration: asyncio.Future[dict[str, Any] | None] | None) -> None:
+    """Undo a registration that raced a cancellation, then reclaim the CSV.
+
+    The download owns the path until it hands the payload back. When a
+    cancellation interrupted registration, let it finish before deciding: a
+    registration that landed has to be undone, or the owning lifespan would
+    keep a live entry for a file this call is about to delete. The removal runs
+    in a ``finally`` so even a failing registry wait cannot strand the CSV, and
+    a cancellation absorbed by any wait is re-raised only after cleanup.
+    """
+    absorbed = False
+    try:
+        absorbed = await _settle_registration(path, registration)
+    finally:
+        reclaimed_cancelled = await _reclaim_download(path)
+    if absorbed or reclaimed_cancelled:
+        raise asyncio.CancelledError()
+
+
+async def _create_download_path() -> str:
+    """Create this download's temp directory on the worker pool and return the CSV path.
+
+    ``mkdtemp`` is a syscall that can block - on a full or cold filesystem it
+    holds whatever thread calls it - so it runs on the pool, like the open,
+    write and unlink that follow it. The await is shielded because the
+    directory has no owner until the caller binds the path: a plain await that
+    is cancelled after the worker started would discard the created directory,
+    and the caller's cleanup guard has nothing to reclaim yet - exactly the
+    leak the cancellation contract forbids. The shield lets the creation land,
+    reclaims what it made, and re-raises the cancellation.
+    """
+    creating = asyncio.ensure_future(asyncio.to_thread(tempfile.mkdtemp, prefix=LOG_TEMP_DIR_PREFIX))
+    try:
+        temp_dir = await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        await _reclaim_abandoned_temp_dir(creating)
+        raise
+    return os.path.join(temp_dir, LOG_TEMP_CSV_NAME)
+
+
+async def _register_successful_download(path: str, downloaded: bool) -> dict[str, Any] | None:
     """Register a completed download with the owning lifespan's registry.
 
-    Returns the rejection payload when the download succeeded outside any
-    server lifespan - nothing could ever reclaim the CSV, so the caller must
-    not hand out the path - and None otherwise.
+    Returns the rejection payload when the download cannot be handed out at
+    all - it succeeded outside any server lifespan, or the registry call
+    itself failed - because in either case nothing could ever reclaim the CSV,
+    so the caller must not hand out the path and must remove the file. None
+    when the registry took ownership.
     """
     if not downloaded:
         return None
     try:
-        retention._note_successful_download(path, True)
-    except retention.MissingDownloadRegistryError as e:
-        logger.error(f"Downloaded logs could not be registered for reclaim: {client._log_safe_error(e)}")
+        # Registration is where past-MAX_RETAINED_DOWNLOADS eviction unlinks the
+        # oldest CSV, and that unlink is a filesystem call: it runs on a worker
+        # thread so the next request is not queued behind it.
+        await asyncio.to_thread(retention._note_successful_download, path, downloaded, evict=False)
+    except Exception as e:
+        # A registry that answered with anything else still did not take the
+        # path, so handing the CSV out would leave it unregistered - invisible
+        # to shutdown reclaim and to eviction. Reject it and let the caller's
+        # cleanup guard remove it. Keep the traceback: a defect in the
+        # registration path is exactly what this catch-all can otherwise hide.
+        logger.exception("Downloaded logs could not be registered for reclaim")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Downloaded logs could not be handed out: {e}")
     return None
 
@@ -121,6 +233,54 @@ def _http_error_payload(e: httpx.HTTPError) -> dict[str, Any]:
         e,
         fallback_code=ErrorCode.HTTP_ERROR,
     )
+
+
+async def _register_or_reject(
+    path: str,
+    downloaded: bool,
+    registrations: list[asyncio.Future[dict[str, Any] | None]],
+    commits: list[bool],
+) -> dict[str, Any] | None:
+    """Register a complete download and commit its eviction, or return a rejection.
+
+    A failed download has nothing to register: starting a task for it would
+    only schedule a redundant unregister in the caller's finally. The task is
+    recorded before it is awaited so a cancellation *inside* this helper still
+    leaves the caller's cleanup guard able to settle and undo the registration
+    that landed. The await is shielded for that same reason. Registration only
+    records the path: eviction of an older CSV is committed here, after the
+    registration has settled, so a cancellation while registration was queued
+    cannot delete a CSV that was already handed to another caller. A
+    cancellation that reaches the commit before its worker starts aborts it;
+    the worker re-checks the abort flag under the registry lock, so the caller
+    can reclaim the new CSV without any older one being evicted.
+    """
+    if not downloaded:
+        return None
+    registration = asyncio.ensure_future(_register_successful_download(path, downloaded))
+    registrations.append(registration)
+    rejection = await asyncio.shield(registration)
+    if rejection is not None:
+        return rejection
+    abort = threading.Event()
+    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download, path, abort))
+    try:
+        committed = await asyncio.shield(committing)
+    except asyncio.CancelledError:
+        abort.set()
+        result, _ = await stream.settle_task(committing)
+        commits.append(bool(result))
+        raise
+    commits.append(bool(committed))
+    return None
+
+
+async def _finish_download_cleanup(
+    path: str, registrations: list[asyncio.Future[dict[str, Any] | None]], commits: list[bool]
+) -> None:
+    """Reclaim a download whose commit never landed."""
+    if not any(commits):
+        await _finish_abandoned_download(path, next(iter(registrations), None))
 
 
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
@@ -144,8 +304,11 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     globally routable hosts, so a hostile ``Location`` cannot turn the download
     into a probe of an internal service.
     """
-    path = os.path.join(tempfile.mkdtemp(prefix="nextdns_logs_"), "download.csv")
+    # Created off the loop, and shielded: see ``_create_download_path``.
+    path = await _create_download_path()
     downloaded = False
+    registrations: list[asyncio.Future[dict[str, Any] | None]] = []
+    commits: list[bool] = []
     try:
         payload, downloaded = await _download_logs_controlled(profile_id, path)
         # The file must survive until the caller has read it; the server
@@ -153,10 +316,12 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # Registration requires an owning lifespan: without one the CSV could
         # never be reclaimed, so a successful download is rejected there and
         # removed like any other unsuccessful download (downloaded stays False
-        # for the finally below).
-        rejection = _register_successful_download(path, downloaded)
+        # for the finally below). Registration runs as its own shielded task:
+        # the download keeps ownership of the path until the payload is handed
+        # back, so a cancellation while the registry call is queued cannot stop
+        # the call from settling and undoing whatever it did.
+        rejection = await _register_or_reject(path, downloaded, registrations, commits)
         if rejection is not None:
-            downloaded = False
             return rejection
         return payload
     except httpx.HTTPError as e:
@@ -166,8 +331,9 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     finally:
-        # Every exit that is not a successful download — including a cancelled
+        # Every exit that is not a handed-out payload — including a cancelled
         # task, which reaches neither handler — removes the temp file and its
-        # mkdtemp parent, so an abandoned download leaves nothing behind.
-        if not downloaded:
-            retention._unlink_temp_file(path)
+        # mkdtemp parent. A registration that raced the cancellation is settled
+        # and undone first, so no caller-less CSV is left for the registry to
+        # claim or for shutdown to miss.
+        await _finish_download_cleanup(path, registrations, commits)

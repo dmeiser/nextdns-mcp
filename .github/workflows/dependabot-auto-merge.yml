@@ -13,9 +13,20 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened]
 
+concurrency:
+  # pull_request_target's github.ref is the base branch, so ref-scoping would
+  # put every PR in one group and cancel/queue them against each other. One
+  # group per PR lets concurrent Dependabot PRs run independently while still
+  # serializing repeated events for the same PR.
+  group: dependabot-auto-merge-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  # A newer push must not race an older gate and arm auto-merge after it.
+  # Keep runs serialized; the head check below rejects any moved head.
+  cancel-in-progress: false
+
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
+    timeout-minutes: 105
     # Only run on dependabot PRs
     if: github.actor == 'dependabot[bot]'
 
@@ -30,160 +41,641 @@ jobs:
     #   pull-requests: write - approve + comment + enable auto-merge
     #   actions: read        - list workflow runs for the PR head SHA
     #   checks: read         - read check run status
+    #   vulnerability-alerts: read - read open Dependabot alerts for the lockfile security guard
     permissions:
       contents: write
       pull-requests: write
       actions: read
       checks: read
+      vulnerability-alerts: read
+    outputs:
+      gate_cleanup: ${{ steps.check-workflows.outputs.cleanup_required == 'true' || steps.approve-and-arm.outputs.cleanup_required == 'true' }}
 
     steps:
       - name: Wait for required workflows
-        uses: actions/github-script@v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         id: check-workflows
         with:
           script: |
-            const required_workflows = ['Unit Tests', 'CodeQL'];
+            const required_workflows = [
+              'Unit Tests',
+              'CodeQL',
+              'OpenAPI Lint',
+              'Pre-merge Container Build'
+            ];
             const pr_number = context.issue.number;
-            const max_wait_minutes = 20;
-            const check_interval_seconds = 30;
+            // Each poll issues pulls.get, listWorkflowRunsForRepo, and (for
+            // lockfile PRs) checks.listForRef: roughly three to five API calls
+            // per iteration, or 135-225 across a 90-minute gate before
+            // pagination. With several concurrent Dependabot PRs this can
+            // approach GITHUB_TOKEN's per-repository hourly limit, so the
+            // interval must be widened if observed call volume does. The wait
+            // must exceed the arm64 premerge build budget plus runner queueing.
+            const max_wait_minutes = 90;
+            const check_interval_seconds = 120;
             const max_checks = (max_wait_minutes * 60) / check_interval_seconds;
-            
+
             console.log(`Waiting for required workflows on PR #${pr_number}`);
             console.log(`Required: ${required_workflows.join(', ')}`);
-            
-            for (let check = 0; check < max_checks; check++) {
-              // Get the PR to find the head SHA
-              const pr = await github.rest.pulls.get({
+
+            let reviewed_head_sha = null;
+            let cleanup_required = true;
+            const finish = (payload) => {
+              core.setOutput('cleanup_required', String(cleanup_required));
+              return payload;
+            };
+            try {
+              const initial_pr = await github.rest.pulls.get({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 pull_number: pr_number
               });
-              
-              const head_sha = pr.data.head.sha;
-              
-              // Get all workflow runs for this SHA
-              const workflows = await github.rest.actions.listWorkflowRunsForRepo({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                head_sha: head_sha,
-                per_page: 100
-              });
-              
-              // Check status of each required workflow
-              const workflow_status = {};
-              for (const workflow_name of required_workflows) {
-                const matching_runs = workflows.data.workflow_runs.filter(
-                  run => run.name === workflow_name && run.head_sha === head_sha
-                );
-                
-                if (matching_runs.length === 0) {
-                  workflow_status[workflow_name] = 'not_started';
-                  continue;
+              const event_head_sha = context.payload.pull_request?.head?.sha;
+              reviewed_head_sha = initial_pr.data.head.sha;
+              if (event_head_sha && reviewed_head_sha !== event_head_sha) {
+                const reason = `PR head moved since this gate run was triggered (${event_head_sha} -> ${reviewed_head_sha})`;
+                console.log(`⚠️ ${reason}`);
+                core.setFailed(reason);
+                return finish({
+                  success: false,
+                  reason
+                });
+              }
+
+              // Workflow configuration, composite actions, human-maintained
+              // dependency manifests, credential configuration, and container
+              // build inputs are executable or install-time code. package.json
+              // can carry lifecycle scripts; pyproject.toml and .python-version
+              // select the Python build; Dockerfiles, .npmrc, .dockerignore,
+              // and the Deno release metadata configure installs and published
+              // images; workflow/action files configure runners. Dependabot
+              // updates crossing one of those boundaries receive manual review.
+              // Generated lockfiles are not themselves instructions: Dependabot
+              // derives them from the manifest, and CI runs against the exact
+              // locked graph. Their CI status is evidence, not approval; the
+              // seven-day ecosystem cooldown is what admits them to this gate.
+              // Human-maintained configuration is always reviewed manually:
+              // it configures runners, install-time commands, image builds, and
+              // the Deno binary consumed by CI and the published images.
+              // Generated dependency locks are different. Dependabot produces
+              // them from the human-authored manifest, and the PR's full CI
+              // suite resolves and runs against the exact locked graph. They
+              // remain eligible for the gate once a seven-day cooldown has
+              // elapsed; any accompanying manifest or build-input change moves
+              // the PR to the manual path.
+              const generated_auto_merge_allowlist = new Set(['uv.lock', 'package-lock.json']);
+              const changed_path_set = new Set();
+              for (let page = 1; ; page++) {
+                const changed_files = await github.rest.pulls.listFiles({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page
+                });
+                const changed_paths = changed_files.data.flatMap((file) => {
+                  const paths = [file.filename];
+                  if (file.previous_filename) {
+                    paths.push(file.previous_filename);
+                  }
+                  return paths;
+                });
+                changed_paths.forEach((path) => changed_path_set.add(path));
+                if (changed_files.data.length < 100) {
+                  break;
                 }
-                
-                // Get the most recent run
-                const latest_run = matching_runs.sort((a, b) => 
-                  new Date(b.created_at) - new Date(a.created_at)
+              }
+
+              const normalizeDependencyName = (name, ecosystem) => {
+                const normalized = String(name ?? '').toLowerCase();
+                return ecosystem === 'pip' ? normalized.replace(/[-_.]+/g, '-') : normalized;
+              };
+              const installedNpmPackageName = (entryPath) => {
+                const installed = /(?:^|\/)node_modules\/((?:@[^/]+\/[^/]+)|[^/]+)$/.exec(entryPath);
+                return installed?.[1] ?? entryPath;
+              };
+              const parseUvLock = (text) => {
+                const packages = [];
+                for (const block of String(text).split('[[package]]')) {
+                  const name = /(?:^|\n)name\s*=\s*"([^"]+)"/.exec(block)?.[1];
+                  const version = /(?:^|\n)version\s*=\s*"([^"]+)"/.exec(block)?.[1];
+                  if (name && version) {
+                    packages.push({
+                      packageName: normalizeDependencyName(name, 'pip'),
+                      version
+                    });
+                  }
+                }
+                return packages;
+              };
+              const parseNpmLock = (text) => {
+                const packages = [];
+                for (const [entryPath, metadata] of Object.entries(JSON.parse(text).packages ?? {})) {
+                  if (!metadata?.version) {
+                    continue;
+                  }
+                  const packageName = normalizeDependencyName(
+                    metadata.name ?? installedNpmPackageName(entryPath),
+                    'npm'
+                  );
+                  if (!packageName) {
+                    continue;
+                  }
+                  packages.push({
+                    packageName,
+                    version: String(metadata.version)
+                  });
+                }
+                return packages;
+              };
+              const lockfilePackages = async (path, ref, ecosystem) => {
+                try {
+                  const response = await github.rest.repos.getContent({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    path,
+                    ref
+                  });
+                  if (!response.data?.content) {
+                    return [];
+                  }
+                  const text = Buffer.from(response.data.content, 'base64').toString('utf8');
+                  return ecosystem === 'pip' ? parseUvLock(text) : parseNpmLock(text);
+                } catch (error) {
+                  if (error.status === 404) return [];
+                  throw error;
+                }
+              };
+              const versionCounts = (packages) => {
+                const counts = new Map();
+                for (const {packageName, version} of packages) {
+                  const key = `${packageName}\u0000${version}`;
+                  counts.set(key, (counts.get(key) ?? 0) + 1);
+                }
+                return counts;
+              };
+              const changedPackageNames = async (path, ecosystem) => {
+                const [basePackages, headPackages] = await Promise.all([
+                  lockfilePackages(path, initial_pr.data.base.sha, ecosystem),
+                  lockfilePackages(path, initial_pr.data.head.sha, ecosystem)
+                ]);
+                const baseCounts = versionCounts(basePackages);
+                const headCounts = versionCounts(headPackages);
+                const changed = new Set();
+                for (const [key, count] of headCounts) {
+                  if ((baseCounts.get(key) ?? 0) !== count) {
+                    changed.add(key.split('\u0000')[0]);
+                  }
+                }
+                for (const key of baseCounts.keys()) {
+                  if (!headCounts.has(key)) {
+                    changed.add(key.split('\u0000')[0]);
+                  }
+                }
+                return changed;
+              };
+              const manualReviewReasonForSecurityUpdate = async () => {
+                const securityLabel = (initial_pr.data.labels ?? []).some((label) => {
+                  const name = typeof label === 'string' ? label : label?.name;
+                  return String(name ?? '').toLowerCase() === 'security';
+                });
+                if (securityLabel) {
+                  return 'Manual review required for a labeled Dependabot security update';
+                }
+
+                const lockfiles = Object.entries({
+                  'uv.lock': 'pip',
+                  'package-lock.json': 'npm'
+                }).filter(([path]) => changed_path_set.has(path));
+                if (lockfiles.length === 0) {
+                  return null;
+                }
+
+                // Dependabot alert pagination is cursor-based: passing ``page``
+                // is rejected by GitHub. Octokit follows the Link header.
+                const alerts = await github.paginate('GET /repos/{owner}/{repo}/dependabot/alerts', {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  state: 'open',
+                  per_page: 100
+                });
+                if (alerts.length === 0) {
+                  return null;
+                }
+
+                const changedPackagesByEcosystem = new Map();
+                for (const [path, ecosystem] of lockfiles) {
+                  changedPackagesByEcosystem.set(ecosystem, await changedPackageNames(path, ecosystem));
+                }
+                for (const alert of alerts) {
+                  const ecosystem = alert.dependency?.package?.ecosystem;
+                  const changedPackages = changedPackagesByEcosystem.get(ecosystem);
+                  if (!changedPackages) continue;
+                  const packageName = normalizeDependencyName(alert.dependency?.package?.name, ecosystem);
+                  if (changedPackages.has(packageName)) {
+                    const identifier =
+                      alert.security_advisory?.cve_id ||
+                      alert.security_advisory?.ghsa_id ||
+                      alert.number ||
+                      'unknown advisory';
+                    return `Manual review required: this update changes package '${alert.dependency?.package?.name}' with an open Dependabot security alert (${identifier})`;
+                  }
+                }
+                return null;
+              };
+
+              let security_review_reason = null;
+              try {
+                security_review_reason = await manualReviewReasonForSecurityUpdate();
+              } catch (error) {
+                // Security evidence is unavailable, so fail toward review rather
+                // than treating an unreadable alert list as proof of "no alert".
+                const detail = error?.message || String(error);
+                security_review_reason = `Manual review required: could not evaluate Dependabot security alerts (${detail})`;
+              }
+              if (security_review_reason) {
+                console.log(security_review_reason);
+                core.notice(security_review_reason);
+                cleanup_required = true;
+                return finish({
+                  success: false,
+                  reason: security_review_reason,
+                  manual_review: true
+                });
+              }
+
+              // Allowlisting, not denylisting: future Dependabot ecosystems,
+              // renamed manifests, or unexpected files must be reviewed rather
+              // than silently inheriting the generated-lock fast path.
+              const non_allowlisted_paths = [...changed_path_set].filter(
+                (path) => !generated_auto_merge_allowlist.has(path)
+              );
+              if (non_allowlisted_paths.length > 0) {
+                const paths = non_allowlisted_paths.join(', ');
+                const reason = `Manual review required: ${paths} is not a generated lockfile on the auto-merge allowlist`;
+                console.log(reason);
+                core.notice(reason);
+                cleanup_required = true;
+                return finish({
+                  success: false,
+                  reason,
+                  manual_review: true
+                });
+              }
+
+              const audit_check_by_lockfile = {
+                'uv.lock': 'pip-audit (uv.lock)',
+                'package-lock.json': 'npm-audit (package-lock.json)'
+              };
+              const required_audit_checks = Object.entries(audit_check_by_lockfile)
+                .filter(([lockfile]) => changed_path_set.has(lockfile))
+                .map(([, check_name]) => check_name);
+              const required_workflow_names = [...required_workflows];
+              // A lock-specific PR is gated on the audit for the ecosystem it
+              // changed. If no lockfile changed, require the normal combined
+              // audit workflow rather than inventing an unsatisfiable check.
+              if (required_audit_checks.length === 0) {
+                required_workflow_names.push('Dependency Audit');
+              }
+
+              const read_required_workflows = async (head_sha) => {
+                const runs = [];
+                for (let page = 1; ; page++) {
+                  const response = await github.rest.actions.listWorkflowRunsForRepo({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    head_sha,
+                    per_page: 100,
+                    page
+                  });
+                  const page_runs = response.data.workflow_runs ?? [];
+                  runs.push(...page_runs);
+                  if (page_runs.length < 100) {
+                    break;
+                  }
+                }
+                return runs;
+              };
+              const read_required_check_runs = async (head_sha) => {
+                if (required_audit_checks.length === 0) {
+                  return [];
+                }
+                const runs = [];
+                for (let page = 1; ; page++) {
+                  const response = await github.rest.checks.listForRef({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    ref: head_sha,
+                    per_page: 100,
+                    page
+                  });
+                  const page_runs = response.data.check_runs ?? [];
+                  runs.push(...page_runs);
+                  if (page_runs.length < 100) {
+                    break;
+                  }
+                }
+                return runs;
+              };
+              const latest_by_name = (runs, name, head_sha) => {
+                const matching_runs = runs.filter(
+                  (run) => run.name === name && run.head_sha === head_sha
+                );
+                if (matching_runs.length === 0) {
+                  return 'not_started';
+                }
+                const latest_run = matching_runs.sort(
+                  (a, b) =>
+                    new Date(b.completed_at ?? b.started_at ?? b.created_at ?? 0) -
+                    new Date(a.completed_at ?? a.started_at ?? a.created_at ?? 0)
                 )[0];
-                
-                workflow_status[workflow_name] = {
+                return {
                   status: latest_run.status,
                   conclusion: latest_run.conclusion
                 };
-              }
-              
-              console.log(`Check ${check + 1}/${max_checks}:`, JSON.stringify(workflow_status, null, 2));
-              
-              // Check if all workflows completed successfully
-              const all_completed = required_workflows.every(
-                workflow => workflow_status[workflow]?.status === 'completed'
-              );
-              
-              const all_successful = required_workflows.every(
-                workflow => workflow_status[workflow]?.conclusion === 'success'
-              );
-              
-              if (all_completed && all_successful) {
-                console.log('✅ All required workflows passed!');
-                // The approval body is built here, by the gate, from the same
-                // required_workflows list that just decided success, so the
-                // comment cannot claim a check the gate never required
-                // (issue #271). The gate only observes a workflow's conclusion,
-                // so the body states that and nothing more: no coverage or
-                // tool-coverage parentheticals the gate cannot back.
-                //
-                // 'E2E Container' is deliberately NOT in required_workflows: it
-                // cannot run for a fork or Dependabot PR (NEXTDNS_API_KEY is
-                // unavailable, so its live validation step is skipped while the
-                // run still concludes 'success'), so requiring it here would be
-                // unsatisfiable by design. The body says so rather than claim an
-                // E2E pass that did not happen.
-                const e2e_note = '- E2E Container: not among the checks that ran (it is not gated here, and for fork or Dependabot PRs its MCP tool suite is not exercised, so no E2E result is claimed)';
-                const approval_body = [
-                  '✅ Auto-approved: every required check passed',
-                  '',
-                  ...required_workflows.map(name => `- ${name}: ✅ Passed`),
-                  e2e_note
-                ].join('\n');
-                return { 
-                  success: true, 
-                  pr_number, 
-                  pr_title: pr.data.title,
-                  approval_body
-                };
-              }
-              
-              if (all_completed && !all_successful) {
-                console.log('❌ Some workflows failed');
-                const failed = required_workflows.filter(
-                  workflow => workflow_status[workflow]?.conclusion !== 'success'
+              };
+
+              for (let check = 0; check < max_checks; check++) {
+                const pr = await github.rest.pulls.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr_number
+                });
+                const pr_state = pr.data.state ?? 'open';
+                if (pr_state !== 'open' || pr.data.merged === true) {
+                  const reason = `PR is no longer open (state=${pr_state}); refusing to approve`;
+                  console.log(reason);
+                  cleanup_required = false;
+                  return finish({
+                    success: false,
+                    reason,
+                    closed: true
+                  });
+                }
+                const head_sha = pr.data.head.sha;
+
+                if (head_sha !== reviewed_head_sha) {
+                  const reason = `PR head changed after CI configuration was reviewed (${reviewed_head_sha} -> ${head_sha})`;
+                  console.log(`⚠️ PR head changed from ${reviewed_head_sha} to ${head_sha}; refusing to approve an unreviewed head`);
+                  core.setFailed(reason);
+                  cleanup_required = true;
+                  return finish({
+                    success: false,
+                    reason
+                  });
+                }
+
+                const workflows = await read_required_workflows(head_sha);
+                const check_runs = await read_required_check_runs(head_sha);
+
+                const workflow_status = {};
+                for (const workflow_name of required_workflow_names) {
+                  workflow_status[workflow_name] = latest_by_name(workflows, workflow_name, head_sha);
+                }
+                for (const check_name of required_audit_checks) {
+                  workflow_status[check_name] = latest_by_name(check_runs, check_name, head_sha);
+                }
+
+                console.log(`Check ${check + 1}/${max_checks}:`, JSON.stringify(workflow_status, null, 2));
+
+                const gate_names = [...required_workflow_names, ...required_audit_checks];
+                const all_completed = gate_names.every(
+                  (workflow) => workflow_status[workflow]?.status === 'completed'
                 );
-                return { 
-                  success: false, 
-                  reason: `Workflows failed: ${failed.join(', ')}` 
-                };
+                const all_successful = gate_names.every(
+                  (workflow) => workflow_status[workflow]?.conclusion === 'success'
+                );
+
+                if (all_completed && all_successful) {
+                  console.log('✅ All required workflows passed!');
+                  // The approval body is built here, by the gate, from the same
+                  // required_workflows list that just decided success, so the
+                  // comment cannot claim a check the gate never required
+                  // (issue #271). The gate only observes a workflow's conclusion,
+                  // so the body states that and nothing more: no coverage or
+                  // tool-coverage parentheticals the gate cannot back.
+                  //
+                  // 'E2E Container' is deliberately NOT in required_workflows:
+                  // it cannot run for a fork or Dependabot PR (NEXTDNS_API_KEY is
+                  // unavailable, so its live validation step is skipped while the
+                  // run still concludes 'success'), so requiring it here would be
+                  // unsatisfiable by design. The body says so rather than claim
+                  // an E2E pass that did not happen.
+                  const e2e_note = '- E2E Container: not among the checks that ran (it is not gated here, and for fork or Dependabot PRs its MCP tool suite is not exercised, so no E2E result is claimed)';
+                  const approval_body = [
+                    '✅ Auto-approved: every required check passed',
+                    '',
+                    ...required_workflow_names.map((name) => `- ${name}: ✅ Passed`),
+                    ...required_audit_checks.map((name) => `- ${name}: ✅ Passed`),
+                    e2e_note
+                  ].join('\n');
+                  cleanup_required = false;
+                  return finish({
+                    success: true,
+                    pr_number,
+                    reviewed_head_sha,
+                    pr_title: pr.data.title,
+                    approval_body
+                  });
+                }
+
+                if (all_completed && !all_successful) {
+                  const failed = gate_names.filter(
+                    (workflow) => workflow_status[workflow]?.conclusion !== 'success'
+                  );
+                  const reason = `Workflows failed: ${failed.join(', ')}`;
+                  console.log(`❌ ${reason}`);
+                  core.setFailed(reason);
+                  cleanup_required = true;
+                  return finish({
+                    success: false,
+                    reason
+                  });
+                }
+
+                if (check < max_checks - 1) {
+                  console.log(`Waiting ${check_interval_seconds} seconds before next check...`);
+                  await new Promise((resolve) => setTimeout(resolve, check_interval_seconds * 1000));
+                }
               }
-              
-              // Wait before next check
-              if (check < max_checks - 1) {
-                console.log(`Waiting ${check_interval_seconds} seconds before next check...`);
-                await new Promise(resolve => setTimeout(resolve, check_interval_seconds * 1000));
-              }
+
+              console.log('⏱️ Timeout waiting for workflows');
+              const reason = 'Timeout waiting for workflows to complete';
+              core.setFailed(reason);
+              // No approval or arm was written by this run, and the head has
+              // not been shown to move. A prior gate/arm remains valid.
+              cleanup_required = false;
+              return finish({
+                success: false,
+                reason
+              });
+            } catch (error) {
+              const message = error && error.message ? error.message : String(error);
+              const reason = `Workflow gate error: ${message}`;
+              core.setFailed(reason);
+              // A transient API failure is not evidence that prior gate state
+              // is stale. Preserve the arm instead of forcing every open PR
+              // through manual review when the repository token is rate-limited.
+              cleanup_required = false;
+              return finish({
+                success: false,
+                reason,
+                reviewed_head_sha
+              });
             }
-            
-            console.log('⏱️ Timeout waiting for workflows');
-            return { 
-              success: false, 
-              reason: 'Timeout waiting for workflows to complete' 
-            };
 
       - name: Approve and enable auto-merge
-        if: fromJSON(steps.check-workflows.outputs.result).success == true
+        id: approve-and-arm
+        if: steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ fromJSON(steps.check-workflows.outputs.result).pr_number }}
+          EXPECTED_HEAD_SHA: ${{ fromJSON(steps.check-workflows.outputs.result).reviewed_head_sha }}
+          APPROVAL_BODY: ${{ fromJSON(steps.check-workflows.outputs.result).approval_body }}
+          REPO: ${{ github.repository }}
         run: |
-          PR_NUMBER='${{ fromJSON(steps.check-workflows.outputs.result).pr_number }}'
-          
-          echo "✅ All required checks passed for PR #$PR_NUMBER"
+          CURRENT_HEAD_SHA=""
+          PR_NODE_ID=""
+
+          mark_cleanup() {
+            printf 'cleanup_required=true\n' >> "$GITHUB_OUTPUT"
+            if [[ -n "${1:-}" ]]; then
+              printf 'gate_failure_reason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          mark_no_cleanup() {
+            printf 'cleanup_required=false\n' >> "$GITHUB_OUTPUT"
+            if [[ -n "${1:-}" ]]; then
+              printf 'gate_failure_reason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          verify_head() {
+            local pr_info
+            if ! pr_info="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json id,headRefOid --jq '[.id, .headRefOid] | @tsv')"; then
+              echo "Could not read the PR head before completing the gate" >&2
+              return 2
+            fi
+            PR_NODE_ID="${pr_info%%$'\t'*}"
+            CURRENT_HEAD_SHA="${pr_info#*$'\t'}"
+            export PR_NODE_ID CURRENT_HEAD_SHA
+            if [[ -z "$PR_NODE_ID" || -z "$CURRENT_HEAD_SHA" ]]; then
+              echo "GitHub returned an incomplete PR before completing the gate" >&2
+              return 2
+            fi
+            if [[ "$CURRENT_HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]]; then
+              echo "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA" >&2
+              return 1
+            fi
+          }
+
+          HEAD_STATUS=0
+          verify_head || HEAD_STATUS=$?
+          if [[ "$HEAD_STATUS" -eq 2 ]]; then
+            mark_no_cleanup "Could not read the PR head before completing the gate"
+            exit 2
+          fi
+          if [[ "$HEAD_STATUS" -ne 0 ]]; then
+            mark_cleanup "PR head moved before the gate approved it: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA"
+            exit 1
+          fi
+
+          echo "✅ All required checks passed for PR #$PR_NUMBER at $EXPECTED_HEAD_SHA"
           echo "Approving and enabling auto-merge..."
-          
+
           # Approve the PR. The body was written by the gate from the same
           # required_workflows list that decided success, so the comment cannot
           # drift from the gate and cannot claim a check that did not run
-          # (issue #271).
-          gh pr review "$PR_NUMBER" --repo ${{ github.repository }} --approve \
-            --body '${{ fromJSON(steps.check-workflows.outputs.result).approval_body }}'
-          
-          # Enable auto-merge
-          gh pr merge "$PR_NUMBER" --repo ${{ github.repository }} --auto --squash
+          # (issue #271). commitOID binds the approval to the exact reviewed
+          # head, so a push in the race between verification and write makes the
+          # write itself fail rather than approving an unreviewed commit.
+          if ! gh api graphql -f query='mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) { addPullRequestReview(input: { pullRequestId: $pullRequestId, commitOID: $commitOID, event: $event, body: $body }) { pullRequestReview { id } } }' -f pullRequestId="$PR_NODE_ID" -f commitOID="$EXPECTED_HEAD_SHA" -f event=APPROVE -F body="$APPROVAL_BODY"; then
+            mark_cleanup "Could not approve the reviewed PR head"
+            exit 1
+          fi
+
+          # The review has now been written. Any post-write read failure must
+          # therefore reconcile this run's state rather than leave it unverified.
+          HEAD_STATUS=0
+          verify_head || HEAD_STATUS=$?
+          if [[ "$HEAD_STATUS" -ne 0 ]]; then
+            if [[ "$HEAD_STATUS" -eq 2 ]]; then
+              mark_cleanup "Could not verify the PR head after writing the approval; withdrawing the approval written by this run"
+            else
+              mark_cleanup "PR head moved after the reviewed head was checked: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA"
+            fi
+            exit 1
+          fi
+
+          # Enable auto-merge. expectedHeadOid is evaluated by GitHub against the
+          # exact reviewed head, so this call cannot arm after an unnoticed push.
+          if ! gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' -f query='mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { pullRequest { id } } }' -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
+            mark_cleanup "Could not enable auto-merge for the reviewed PR head"
+            exit 1
+          fi
+
+          HEAD_STATUS=0
+          verify_head || HEAD_STATUS=$?
+          if [[ "$HEAD_STATUS" -ne 0 ]]; then
+            # An expectedHeadOid arm was written only for the reviewed head,
+            # but the run cannot confirm its current state. Reconcile both the
+            # approval and the newly requested arm rather than skipping cleanup.
+            if [[ "$HEAD_STATUS" -eq 2 ]]; then
+              mark_cleanup "Could not verify the PR head after enabling auto-merge; withdrawing the gate state written by this run"
+            else
+              mark_cleanup "PR head moved after auto-merge was enabled: $EXPECTED_HEAD_SHA -> $CURRENT_HEAD_SHA"
+            fi
+            if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --disable-auto; then
+              echo "warning: auto-merge was already absent or could not be disarmed" >&2
+            fi
+            exit 1
+          fi
 
       - name: Comment on failed workflows
-        if: fromJSON(steps.check-workflows.outputs.result).success == false
+        if: always() && (steps.approve-and-arm.outputs.gate_failure_reason != '' || (steps.check-workflows.outputs.result != '' && fromJSON(steps.check-workflows.outputs.result).success == false))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHECK_RESULT: ${{ steps.check-workflows.outputs.result }}
+          GATE_FAILURE_REASON: ${{ steps.approve-and-arm.outputs.gate_failure_reason }}
+          REPO: ${{ github.repository }}
         run: |
-          PR_NUMBER='${{ github.event.pull_request.number }}'
-          REASON='${{ fromJSON(steps.check-workflows.outputs.result).reason }}'
-          
-          gh pr comment "$PR_NUMBER" --repo ${{ github.repository }} \
-            --body "❌ Auto-merge cancelled: $REASON"
+          PR_CLOSED="$(
+            python3 -c 'import json,sys; value=json.loads(sys.argv[1] or "{}").get("closed"); print(str(value).lower())' "$CHECK_RESULT"
+          )"
+          if [[ "$PR_CLOSED" == "true" ]]; then
+            exit 0
+          fi
+          if [[ -n "$GATE_FAILURE_REASON" ]]; then
+            REASON="$GATE_FAILURE_REASON"
+          else
+            REASON="$(
+              python3 -c 'import json,sys; value=json.loads(sys.argv[1] or "{}").get("reason", ""); print(value if isinstance(value, str) else "")' "$CHECK_RESULT"
+            )"
+          fi
+          MANUAL_REVIEW="$(
+            python3 -c 'import json,sys; value=json.loads(sys.argv[1] or "{}").get("manual_review"); print(str(value).lower())' "$CHECK_RESULT"
+          )"
+          if [[ "$MANUAL_REVIEW" == "true" ]]; then
+            BODY="⏸️ Manual review required: $REASON"
+          elif [[ "$REASON" == PR\ head\ changed* || "$REASON" == PR\ head\ moved* ]]; then
+            BODY="⏸️ Superseded by a newer push: $REASON"
+          else
+            BODY="❌ Auto-merge cancelled: $REASON"
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY"
+
+  disarm-stale-auto-merge-after-gate:
+    name: Withdraw a stale gate approval
+    # The gate's own token can create an approval and arm auto-merge before a
+    # later head check fails. Run one shared cleanup implementation after the
+    # gate job itself, rather than duplicating mutation code in both places.
+    needs: auto-merge
+    if: always() && github.actor == 'dependabot[bot]' && needs.auto-merge.outputs.gate_cleanup == 'true'
+    concurrency:
+      group: dependabot-cleanup-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/disarm-stale-auto-merge.yml

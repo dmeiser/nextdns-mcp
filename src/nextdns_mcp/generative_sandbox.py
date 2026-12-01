@@ -15,11 +15,13 @@ SPDX-License-Identifier: MIT
 import asyncio
 import atexit
 import json
+import logging
 import os
 import shutil
 import subprocess
 import tempfile
 import threading
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,8 @@ from uuid import uuid4
 # (module constants), not behaviour, so reading them does not couple this module
 # to any upstream class body.
 from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
+
+logger = logging.getLogger(__name__)
 
 MAX_RESULT_BYTES = 256 * 1024
 EXECUTION_TIMEOUT = 10.0
@@ -49,6 +53,13 @@ SANDBOX_V8_HEAP_MB = 1024
 WIRE_LINE_SLACK = 4096
 MAX_WIRE_LINE_BYTES = MAX_RESULT_BYTES + WIRE_LINE_SLACK
 _READ_CHUNK_SIZE = 65536
+
+# Startup stderr is diagnostic only. Bound the bytes retained across every line
+# while the worker boots: a noisy Pyodide failure must not grow without limit.
+MAX_STARTUP_STDERR_BYTES = 4096
+_DISCARDED_STDERR_LINE = b"\n"
+_READY_SIGNAL_TEXT = "pyodide:ready"
+_READY_SIGNAL = _READY_SIGNAL_TEXT.encode()
 
 # Exact host environment variables approved for the Deno sandbox subprocess.
 # Generated code executes with Pyodide's full ``os`` module, so anything in the
@@ -210,6 +221,7 @@ def _reap_process(process: subprocess.Popen[bytes]) -> None:
     try:
         process.communicate(timeout=5)
     except subprocess.TimeoutExpired:
+        logger.warning("Generative UI sandbox worker ignored terminate for 5s; it was killed")
         process.kill()
         process.communicate()
     finally:
@@ -236,7 +248,117 @@ def _startup_error(stderr_lines: list[str]) -> RuntimeError:
     return RuntimeError(f"Pyodide sandbox failed to start:\n{err}")
 
 
-async def _read_startup_line(proc_stderr: Any, stderr_lines: list[str]) -> str:
+def _diagnostic_lines(tail: bytes) -> list[str]:
+    return tail.decode(errors="replace").splitlines()
+
+
+class _BoundedStderr:
+    """File-like reader that retains a rolling ``limit``-byte stderr tail.
+
+    Unlike ``readline`` on the raw pipe, this reads in chunks and keeps only the
+    newest ``limit`` startup bytes, while still draining each line to its
+    newline. Readiness is detected independently of retention, and a noisy early
+    boot log cannot evict a later fatal diagnostic from the failure report.
+    """
+
+    def __init__(self, raw: Any, limit: int = MAX_STARTUP_STDERR_BYTES) -> None:
+        self._raw = raw
+        self._limit = limit
+        self._pending = b""
+        self._tail = b""
+        self._parts: deque[bytes] = deque()
+        self._retained_bytes = 0
+        self.ready = False
+
+    @property
+    def diagnostics(self) -> bytes:
+        return b"".join(self._parts)
+
+    def _next_chunk(self) -> bytes:
+        if self._pending:
+            chunk, self._pending = self._pending, b""
+            return chunk
+        read1 = getattr(self._raw, "read1", None)
+        if read1 is None:
+            return self._raw.read(_READ_CHUNK_SIZE)
+        return read1(_READ_CHUNK_SIZE)
+
+    def _observe(self, chunk: bytes) -> None:
+        """Record the readiness signal, including one split across chunks."""
+        if self.ready:
+            return
+        scanned = self._tail + chunk
+        if _READY_SIGNAL in scanned:
+            self.ready = True
+        self._tail = scanned[-(len(_READY_SIGNAL) - 1) :]
+
+    def _trim_retained(self) -> None:
+        """Drop the oldest bytes until the rolling retention is within budget."""
+        excess = self._retained_bytes - self._limit
+        while excess > 0:
+            first = self._parts[0]
+            drop = min(excess, len(first))
+            if drop == len(first):
+                self._parts.popleft()
+            else:
+                self._parts[0] = first[drop:]
+            self._retained_bytes -= drop
+            excess -= drop
+
+    def _retain(self, piece: bytes) -> bytes:
+        if not piece or self._limit <= 0:
+            return b""
+        kept = piece[-self._limit :]
+        self._parts.append(kept)
+        self._retained_bytes += len(kept)
+        self._trim_retained()
+        return kept
+
+    def _next_piece(self) -> tuple[bytes, bool, bool]:
+        chunk = self._next_chunk()
+        if not chunk:
+            return b"", True, True
+        newline = chunk.find(b"\n")
+        if newline == -1:
+            piece, complete, eof = chunk, False, False
+        else:
+            self._pending = chunk[newline + 1 :]
+            piece, complete, eof = chunk[: newline + 1], True, False
+        self._observe(piece)
+        return piece, complete, eof
+
+    def _diagnostic_line(self, line: bytes, eof: bool) -> bytes:
+        if line:
+            return line
+        # A zero-byte retention budget must still distinguish a completed
+        # diagnostic from the pipe reaching EOF.
+        if self.ready:
+            return _READY_SIGNAL
+        if not eof:
+            return _DISCARDED_STDERR_LINE
+        return b""
+
+    def _append_line_piece(self, line: bytearray, piece: bytes) -> None:
+        """Append bytes to the current line while retaining only its newest tail."""
+        if not piece or self._limit <= 0:
+            return
+        line += piece
+        if len(line) > self._limit:
+            del line[: len(line) - self._limit]
+
+    def readline(self) -> bytes:
+        line = bytearray()
+        eof = False
+        while True:
+            piece, complete, eof = self._next_piece()
+            self._retain(piece)
+            self._append_line_piece(line, piece)
+            if complete:
+                break
+        return self._diagnostic_line(bytes(line), eof)
+
+
+async def _read_startup_line(proc_stderr: Any) -> str:
     """Read one startup stderr line, raising if the worker stopped signalling before readiness.
 
     An empty read from a pipe is EOF, not a quiet moment: it means every write end of
@@ -248,10 +370,11 @@ async def _read_startup_line(proc_stderr: Any, stderr_lines: list[str]) -> str:
     loop = asyncio.get_event_loop()
     line = await loop.run_in_executor(None, proc_stderr.readline)
     if not line:
-        raise _startup_error(stderr_lines)
-    decoded = line.decode().rstrip()
-    stderr_lines.append(decoded)
-    return decoded
+        diagnostics = getattr(proc_stderr, "diagnostics", b"")
+        raise _startup_error(_diagnostic_lines(diagnostics))
+    # A byte cap can end in the middle of a multi-byte character; keep the
+    # diagnostics instead of failing startup on a decode error.
+    return line.decode(errors="replace").rstrip()
 
 
 async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
@@ -261,11 +384,20 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
     assert proc.stderr is not None
-    stderr_lines: list[str] = []
+    bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
-        decoded = await _read_startup_line(proc.stderr, stderr_lines)
-        if "pyodide:ready" in decoded:
+        decoded = await _read_startup_line(bounded_stderr)
+        if bounded_stderr.ready or _READY_SIGNAL_TEXT in decoded:
             break
+
+
+class _ResultTooLarge(ValueError):
+    """The worker's answer line exceeded the wire cap while it was being read.
+
+    A ``ValueError`` subclass so existing handlers keep catching it, but a
+    distinct type so the tool layer can answer ``response_too_large`` rather
+    than lumping the guard in with the generated code's own failures.
+    """
 
 
 class _BoundedStdout:
@@ -315,8 +447,11 @@ class _BoundedStdout:
                 break
             complete, total = self._feed(chunk, chunks, total)
         if total > self._limit:
+            logger.warning(
+                "Generative UI sandbox answer exceeded the %d byte wire cap; the worker was discarded", self._limit
+            )
             self._on_overflow()
-            raise ValueError(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
+            raise _ResultTooLarge(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
         return b"".join(chunks)
 
     def close(self) -> None:
@@ -337,6 +472,50 @@ class _WorkerGone(RuntimeError):
     failure type ``prefab_ui.generative.execute`` turns into the tool's
     ``ValueError``, and discards the worker.
     """
+
+
+class WirePayload(dict[str, Any]):
+    """The parsed ``data`` payload carrying the JSON text already serialized for it.
+
+    ``generate_prefab_ui`` measures ``MAX_DATA_BYTES`` against a serialization of
+    the payload and then needs that same text again for the request frame, so the
+    payload carries it: the frame is assembled from the buffer the guard already
+    produced instead of walking the same object twice.
+
+    Subclassing ``dict`` keeps the ``dict[str, Any] | None`` value that
+    :func:`prefab_ui.generative.execute` forwards to :meth:`DenoPyodideSandbox.run`
+    inside its declared type, and it compares equal to the plain dict it wraps, so
+    nothing between the tool and the wire can tell the difference. Only
+    :func:`_request_frame` reads :attr:`json_text`; re-serializing an instance
+    yields the same JSON, so a payload that never reaches the wire costs nothing.
+
+    No-mutation contract: ``json_text`` is a snapshot of the dict at guard time,
+    and the shallow ``super().__init__(data)`` copy shares nested values with the
+    caller. The tool hands this payload straight to the sandbox without changing
+    it; a caller that mutates it between the guard and the frame must not expect
+    the spliced bytes to follow.
+    """
+
+    __slots__ = ("json_text",)
+
+    def __init__(self, data: dict[str, Any], json_text: str) -> None:
+        super().__init__(data)
+        self.json_text = json_text
+
+
+def _request_frame(request_id: str, code: str, data: dict[str, Any] | None) -> bytes:
+    """Serialize one request frame, serializing the payload at most once.
+
+    A payload the size guard already serialized arrives as a :class:`WirePayload`
+    and its text is spliced in. The literal key order and separators reproduce
+    what ``json.dumps`` emits for the whole frame, so the worker is handed a
+    byte-identical request; only the second pass over ``data`` is gone.
+    """
+    # allow_nan=False: a Python float('nan') would serialize as the literal NaN and
+    # the worker's JSON.parse would fail on a frame the server already accepted.
+    data_json = data.json_text if isinstance(data, WirePayload) else json.dumps(data or {}, allow_nan=False)
+    frame = '{"id": ' + json.dumps(request_id) + ', "code": ' + json.dumps(code) + ', "data": ' + data_json + "}"
+    return (frame + "\n").encode("utf-8")
 
 
 def _round_trip(stdin: Any, stdout: Any, frame: bytes) -> bytes:
@@ -367,6 +546,14 @@ class DenoPyodideSandbox:
     def __init__(self) -> None:
         self._process: subprocess.Popen[bytes] | None = None
         self._lock = asyncio.Lock()
+        # ``stop()`` is called from a worker thread (``asyncio.to_thread``) and
+        # synchronously from the bounded-stdout overflow callback inside the
+        # executor thread that reads the answer, so the process slot and the
+        # closed flag are guarded by a threading lock — an ``asyncio.Lock``
+        # cannot be held by those callers, and an unguarded swap let a shutdown
+        # race a cold start (issue #746).
+        self._state_lock = threading.Lock()
+        self._closed = False
 
     async def start(self) -> None:
         """Cold-start the worker, outside the user-code execution timeout."""
@@ -374,8 +561,16 @@ class DenoPyodideSandbox:
             await self._ensure_worker()
 
     def stop(self) -> None:
-        """Discard the worker so the next execution gets a fresh interpreter."""
-        process, self._process = self._process, None
+        """Discard the worker and close this sandbox against any later start.
+
+        The slot is taken under ``_state_lock`` so a concurrent cold start
+        cannot publish a worker behind the shutdown, and the reaping happens
+        outside the lock because it blocks for up to 5s. Calling ``stop()``
+        twice is safe: the second call finds no process.
+        """
+        with self._state_lock:
+            self._closed = True
+            process, self._process = self._process, None
         if process is not None:
             _reap_process(process)
 
@@ -398,13 +593,25 @@ class DenoPyodideSandbox:
     async def _execute(self, code: str, data: dict[str, Any] | None) -> dict[str, Any]:
         request_id = uuid4().hex
         worker = await self._ensure_worker()
+        # Only a live worker means a dispatched execution: a sandbox that was
+        # already shut down must not leave an execution record behind.
+        logger.info(
+            "Generative UI sandbox running request %s (%d bytes of code)", request_id, len(code.encode("utf-8"))
+        )
         return _decode_response(await self._exchange(worker, request_id, code, data), request_id)
 
     async def _ensure_worker(self) -> subprocess.Popen[bytes]:
-        """Return a live worker, cold-starting one when none is running."""
+        """Return a live worker, cold-starting one when none is running.
+
+        Raises once this sandbox has been stopped: a sandbox is disposable by
+        design, and a render that arrives after teardown must not spawn a
+        worker nothing will ever reap.
+        """
         process = self._process
         if process is not None and process.poll() is None:
             return process
+        if self._closed:
+            raise _WorkerGone("Sandbox is shut down")
         return await self._start()
 
     async def _exchange(
@@ -418,7 +625,7 @@ class DenoPyodideSandbox:
         stdin, stdout = process.stdin, process.stdout
         if stdin is None or stdout is None:
             raise _WorkerGone("Sandbox failed to start")
-        frame = (json.dumps({"id": request_id, "code": code, "data": data or {}}) + "\n").encode()
+        frame = _request_frame(request_id, code, data)
         try:
             return await asyncio.get_running_loop().run_in_executor(None, _round_trip, stdin, stdout, frame)
         except OSError:
@@ -440,8 +647,20 @@ class DenoPyodideSandbox:
             await asyncio.to_thread(_reap_process, process)
             raise
         process.stdout = _BoundedStdout(process.stdout, MAX_WIRE_LINE_BYTES, self.stop)  # type: ignore[assignment]
-        self._process = process
+        if not self._register_worker(process):
+            # ``stop()`` landed while this worker was booting: reclaim it rather
+            # than hand back a subprocess no owner will ever terminate.
+            await asyncio.to_thread(_reap_process, process)
+            raise _WorkerGone("Sandbox is shut down")
         return process
+
+    def _register_worker(self, process: subprocess.Popen[bytes]) -> bool:
+        """Publish a cold-started worker, unless this sandbox was stopped while it booted."""
+        with self._state_lock:
+            if self._closed:
+                return False
+            self._process = process
+            return True
 
 
 def _frame_answers(response: Any, request_id: str) -> bool:

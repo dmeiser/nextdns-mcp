@@ -86,37 +86,41 @@ jobs:
 
       - name: Checkout Code
         if: steps.pr.outputs.proceed == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+
+      # workflow_run executes the default branch's workflow against the
+      # triggering commit, which can predate scripts/version_sync.py. The CLI
+      # comes from the workflow's own revision (workflow_sha), so a queued run
+      # keeps the helper that shipped with its workflow; the version still comes
+      # from the release tree at the workspace root.
+      - name: Checkout workflow revision (version helper)
+        if: steps.pr.outputs.proceed == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-ref
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: Extract Project Version
         if: steps.pr.outputs.proceed == 'true'
         id: version
         run: |
-          # Use Python to reliably extract version from pyproject.toml
-          python3 << 'PY'
-          import os
-          import sys
-          import tomllib
-          from pathlib import Path
-
-          p = Path("pyproject.toml")
-          with p.open("rb") as f:
-              data = tomllib.load(f)
-              v = data["project"]["version"]
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"tag=v{v}\n")
-          PY
+          set -euo pipefail
+          TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root .)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Generate Release Notes and Create Release
         if: steps.pr.outputs.proceed == 'true'
-        uses: actions/github-script@v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const tagName = '${{ steps.version.outputs.tag }}';
+            const tagName = process.env.TAG_NAME;
             const headSha = context.payload.workflow_run.head_sha;
             console.log(`Creating release for ${tagName} at commit ${headSha}...`);
 

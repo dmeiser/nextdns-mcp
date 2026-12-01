@@ -23,7 +23,8 @@ on:
 
 permissions:
   contents: read
-  packages: write  # Required to push to ghcr.io
+  # docker-publish is the only job that pushes to ghcr.io; it declares
+  # packages:write itself so the gate and quality-check tokens stay read-only.
 
 # Prevent duplicate runs for the same commit
 concurrency:
@@ -33,6 +34,8 @@ concurrency:
 jobs:
   quality:
     name: Run Quality Checks
+    permissions:
+      contents: read
     if: github.event_name != 'workflow_run'
     uses: ./.github/workflows/unit-tests.yml
 
@@ -41,6 +44,9 @@ jobs:
   # the docker-publish job below is skipped entirely.
   gate:
     name: Determine release status
+    permissions:
+      contents: read
+      pull-requests: read
     # Only a push from this repository can produce a release merge. Unit Tests
     # also runs on pull_request, so a fork PR (even from a branch named main)
     # completes a workflow_run; without these guards the gate would run
@@ -50,12 +56,13 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       is_release: ${{ steps.release.outputs.is_release }}
     steps:
       - name: Determine release status
         id: release
-        uses: actions/github-script@v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
             const headSha = context.payload.workflow_run.head_sha;
@@ -80,7 +87,11 @@ jobs:
 
   docker-publish:
     name: Build and Push Docker Image (${{ matrix.variant }})
+    permissions:
+      contents: read
+      packages: write  # Required to push to ghcr.io
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -106,26 +117,41 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # For workflow_run events, checkout the commit that triggered the workflow
           # For schedule events, checkout main (stable release code)
           ref: ${{ github.event.workflow_run.head_sha || (github.event_name == 'schedule' && 'main') || github.sha }}
+          persist-credentials: false
+
+      # A workflow_run runs the default branch's workflow against the triggering
+      # commit, which can predate scripts/version_sync.py; a workflow_dispatch of
+      # a branch runs that branch's workflow. workflow_sha is the revision of the
+      # workflow being run, so it carries the helper for every trigger, and a
+      # queued run keeps the helper that shipped with its own workflow. The
+      # version still comes from the release tree at the workspace root.
+      - name: Checkout workflow revision (version helper)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-ref
+          sparse-checkout: scripts
+          persist-credentials: false
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -134,32 +160,7 @@ jobs:
       - name: Extract project version
         id: version
         run: |
-          VERSION=$(python3 - << 'PY'
-          import pathlib
-          import sys
-          import tomllib
-
-          path = pathlib.Path("pyproject.toml")
-          if not path.is_file():
-              print("Error: pyproject.toml not found", file=sys.stderr)
-              raise SystemExit(1)
-
-          with path.open("rb") as f:
-              data = tomllib.load(f)
-
-          try:
-              version = data["project"]["version"]
-          except KeyError:
-              print("Error: 'project.version' not found in pyproject.toml", file=sys.stderr)
-              raise SystemExit(1)
-
-          if not isinstance(version, str) or not version.strip():
-              print("Error: 'project.version' is empty or not a string", file=sys.stderr)
-              raise SystemExit(1)
-
-          print(version.strip())
-          PY
-          )
+          VERSION=$(python3 workflow-ref/scripts/version_sync.py get --root .)
           if [ -z "$VERSION" ]; then
             echo "Error: Could not extract version from pyproject.toml"
             exit 1
@@ -175,65 +176,50 @@ jobs:
         id: sha
         run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Extract metadata for Docker (slim)
-        if: matrix.variant == 'slim'
-        id: meta-slim
-        uses: docker/metadata-action@v5
+      - name: Extract metadata for Docker (${{ matrix.variant }})
+        id: meta
+        env:
+          # One metadata configuration serves both variants (issue #804); the
+          # variant's tag names and suffix are the only differences. slim
+          # publishes latest/nightly and unsuffixed tags, alpine publishes
+          # alpine/nightly-alpine and -alpine-suffixed tags.
+          FLOATING_TAG: ${{ matrix.variant == 'alpine' && 'alpine' || 'latest' }}
+          NIGHTLY_TAG: ${{ matrix.variant == 'alpine' && 'nightly-alpine' || 'nightly' }}
+          TAG_SUFFIX: ${{ matrix.variant == 'alpine' && '-alpine' || '' }}
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: |
             ${{ secrets.DOCKERHUB_USERNAME }}/nextdns-mcp
             ghcr.io/${{ github.repository }}
           tags: |
-            # Floating 'latest' tag for release merges on main, scheduled, and manual rebuilds.
+            # Floating tag for release merges on main, scheduled, and manual rebuilds.
             # A no-release merge publishes no tags at all.
-            type=raw,value=latest,enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ env.FLOATING_TAG }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
             # Nightly tag for scheduled base-image rebuilds
-            type=raw,value=nightly,enable=${{ github.event_name == 'schedule' }}
+            type=raw,value=${{ env.NIGHTLY_TAG }},enable=${{ github.event_name == 'schedule' }}
             # Commit SHA tag used to identify the tested image
-            type=raw,value=${{ steps.sha.outputs.short }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ steps.sha.outputs.short }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
             # Immutable version tags are only published for release merges on main
             # and manual rebuilds from refs/heads/main
-            type=raw,value=${{ steps.version.outputs.version }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-            type=raw,value=${{ steps.version.outputs.major }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-            type=raw,value=${{ steps.version.outputs.major_minor }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-
-      - name: Extract metadata for Docker (alpine)
-        if: matrix.variant == 'alpine'
-        id: meta-alpine
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/nextdns-mcp
-            ghcr.io/${{ github.repository }}
-          tags: |
-            # Floating 'alpine' tag for release merges on main, scheduled, and manual rebuilds.
-            # A no-release merge publishes no tags at all.
-            type=raw,value=alpine,enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-            # Nightly tag for scheduled Alpine base-image rebuilds
-            type=raw,value=nightly-alpine,enable=${{ github.event_name == 'schedule' }}
-            # Commit SHA tag used to identify the tested Alpine image
-            type=raw,value=${{ steps.sha.outputs.short }}-alpine,enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-            # Immutable version tags are only published for release merges on main
-            # and manual rebuilds from refs/heads/main
-            type=raw,value=${{ steps.version.outputs.version }}-alpine,enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-            type=raw,value=${{ steps.version.outputs.major }}-alpine,enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
-            type=raw,value=${{ steps.version.outputs.major_minor }}-alpine,enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+            type=raw,value=${{ steps.version.outputs.version }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+            type=raw,value=${{ steps.version.outputs.major }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
+            type=raw,value=${{ steps.version.outputs.major_minor }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
       - name: Build and push Docker image (${{ matrix.variant }})
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ./Dockerfile${{ matrix.variant == 'alpine' && '.alpine' || '' }}
           push: true
-          tags: ${{ steps[format('meta-{0}', matrix.variant)].outputs.tags }}
-          labels: ${{ steps[format('meta-{0}', matrix.variant)].outputs.labels }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           platforms: linux/amd64,linux/arm64
           build-args: |
-            BUILDTIME=${{ fromJSON(steps[format('meta-{0}', matrix.variant)].outputs.json).labels['org.opencontainers.image.created'] }}
-            VERSION=${{ fromJSON(steps[format('meta-{0}', matrix.variant)].outputs.json).labels['org.opencontainers.image.version'] }}
-            REVISION=${{ fromJSON(steps[format('meta-{0}', matrix.variant)].outputs.json).labels['org.opencontainers.image.revision'] }}
+            BUILDTIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
+            VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
+            REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
 
       - name: Determine published platforms
         if: always()
@@ -269,7 +255,7 @@ jobs:
             echo ""
             echo "**Tags Applied:**"
             echo '```'
-            echo "${{ steps[format('meta-{0}', matrix.variant)].outputs.tags }}"
+            echo "${{ steps.meta.outputs.tags }}"
             echo '```'
             echo ""
             echo "**Platforms:** ${{ steps.platforms.outputs.list }}"
