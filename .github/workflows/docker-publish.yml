@@ -90,12 +90,20 @@ jobs:
   # an App/PAT secret is not configured in this repository.
   pin-drift:
     name: Notify base-image pin drift
-    if: github.event_name == 'schedule' && needs.quality.result == 'success'
+    # Runs after the nightly build, so a pin PR is only opened for base bytes the
+    # unstable channel actually published. On any other trigger docker-publish is
+    # skipped, so this job never runs either.
+    if: |
+      github.event_name == 'schedule' &&
+      always() &&
+      needs.quality.result == 'success' &&
+      needs.docker-publish.result == 'success'
     runs-on: ubuntu-latest
-    needs: [quality]
+    needs: [quality, docker-publish]
     permissions:
       contents: write       # push the pin branch
-      pull-requests: write  # open and label the pin PR
+      pull-requests: write  # open the pin PR
+      issues: write         # labels are an Issues-API field; pulls.update has none
       actions: write        # dispatch the checks the token-opened PR cannot trigger
     steps:
       - name: Compare floating base digests with the pins
@@ -105,21 +113,19 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const branch = 'deps/docker-base-pin';
+
+            // The floating reference comes out of the Dockerfile itself: the
+            // ARG default with its digest stripped is the tag that pin claims
+            // to track. A tag bump in a Dockerfile needs no mirror here, and the
+            // comparison is always this pin against the tag this pin names.
             const variants = [
-              { dockerfile: 'Dockerfile', arg: 'SLIM_BASE', tag: 'python:3.15-slim' },
-              { dockerfile: 'Dockerfile.alpine', arg: 'ALPINE_BASE', tag: 'python:3.15-alpine' },
+              { dockerfile: 'Dockerfile', arg: 'SLIM_BASE' },
+              { dockerfile: 'Dockerfile.alpine', arg: 'ALPINE_BASE' },
             ];
 
-            // Anonymous Docker Hub pull token for library/python; no secret needed.
-            const auth = await fetch(
-              'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull'
-            );
-            if (!auth.ok) throw new Error(`Docker Hub authentication failed: ${auth.status}`);
-            const { token } = await auth.json();
-            if (!token) throw new Error('Docker Hub authentication returned no token');
-
-            const changes = [];
-            const details = [];
+            // A pin this job cannot parse is a repository defect, not registry
+            // weather: it must fail loudly rather than report "no drift".
+            const pins = [];
             for (const variant of variants) {
               const { data: file } = await github.rest.repos.getContent({
                 owner, repo, path: variant.dockerfile, ref: 'main'
@@ -129,31 +135,68 @@ jobs:
               if (!declared) throw new Error(`${variant.dockerfile} has no global ARG ${variant.arg}`);
               const pinned = /@sha256:([0-9a-f]{64})/.exec(declared[1]);
               if (!pinned) throw new Error(`${variant.arg} default is not digest-pinned`);
+              const reference = declared[1].slice(0, declared[1].indexOf('@sha256:'));
+              const cut = reference.lastIndexOf(':');
+              const name = reference.slice(0, cut);
+              const tag = reference.slice(cut + 1);
+              if (!name || !tag) throw new Error(`${variant.arg} default is not a name:tag reference: ${reference}`);
+              pins.push({
+                dockerfile: variant.dockerfile,
+                original,
+                // Docker Hub serves unnamespaced images under `library/`.
+                scope: name.includes('/') ? name : `library/${name}`,
+                tag,
+                oldDigest: `sha256:${pinned[1]}`,
+              });
+            }
 
-              const manifest = await fetch(
-                `https://registry-1.docker.io/v2/library/python/manifests/${variant.tag}`,
-                {
-                  headers: {
-                    Accept: 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json',
-                    Authorization: `Bearer ${token}`,
-                  },
+            const changes = [];
+            const details = [];
+            try {
+              for (const pin of pins) {
+                // Anonymous Docker Hub pull token scoped to this repository;
+                // no secret needed.
+                const auth = await fetch(
+                  `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${pin.scope}:pull`,
+                  { signal: AbortSignal.timeout(30000) }
+                );
+                if (!auth.ok) throw new Error(`Docker Hub authentication failed: ${auth.status}`);
+                const { token } = await auth.json();
+                if (!token) throw new Error('Docker Hub authentication returned no token');
+
+                // The manifest endpoint takes the repository in the path and
+                // only the TAG as the reference: "manifests/<image>:<tag>" is
+                // 404 (a tag cannot contain ':'), "manifests/<tag>" is 200.
+                const manifest = await fetch(
+                  `https://registry-1.docker.io/v2/${pin.scope}/manifests/${pin.tag}`,
+                  {
+                    headers: {
+                      Accept: 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    signal: AbortSignal.timeout(30000),
+                  }
+                );
+                if (!manifest.ok) throw new Error(`resolving ${pin.scope}:${pin.tag} failed: ${manifest.status}`);
+                const floating = manifest.headers.get('docker-content-digest');
+                if (!floating || !/^sha256:[0-9a-f]{64}$/.test(floating)) {
+                  throw new Error(`${pin.scope}:${pin.tag} resolved without a sha256 content digest`);
                 }
-              );
-              if (!manifest.ok) throw new Error(`resolving ${variant.tag} failed: ${manifest.status}`);
-              const floating = manifest.headers.get('docker-content-digest');
-              if (!floating || !/^sha256:[0-9a-f]{64}$/.test(floating)) {
-                throw new Error(`${variant.tag} resolved without a sha256 content digest`);
+                if (floating === pin.oldDigest) {
+                  core.info(`${pin.scope}:${pin.tag} still resolves to the pinned ${pin.oldDigest}`);
+                  continue;
+                }
+                // Replace the digest in the ARG default only; both FROM stages
+                // resolve that ARG, so one edit moves both stages together.
+                changes.push({ path: pin.dockerfile, content: pin.original.split(pin.oldDigest).join(floating) });
+                details.push(`- \`${pin.dockerfile}\`: \`${pin.oldDigest}\` -> \`${floating}\``);
               }
-
-              const oldDigest = `sha256:${pinned[1]}`;
-              if (floating === oldDigest) {
-                core.info(`${variant.tag} still resolves to the pinned ${oldDigest}`);
-                continue;
-              }
-              // Replace the digest in the ARG default only; both FROM stages
-              // resolve that ARG, so one edit moves both stages together.
-              changes.push({ path: variant.dockerfile, content: original.split(oldDigest).join(floating) });
-              details.push(`- \`${variant.dockerfile}\`: \`${oldDigest}\` → \`${floating}\``);
+            } catch (error) {
+              // ADR-0006 accepts a registry blip as a no-op: the previous pin
+              // stays and the next nightly retries. It must not turn the nightly
+              // red, and it must not be reported as a drift result.
+              core.warning(`Docker Hub resolution failed; the pins stay as they are: ${error.message}`);
+              return { opened: false, registryUnavailable: true };
             }
 
             if (changes.length === 0) {
@@ -161,27 +204,46 @@ jobs:
               return { opened: false };
             }
 
+            // A GITHUB_TOKEN PR runs no pull_request workflows (PR #900), so the
+            // checks main requires are dispatched onto the pin branch. They are
+            // dispatched again while a pin PR is open: a dispatch that failed
+            // once would never be retried and the PR would sit uncheckable.
+            const dispatchRequiredChecks = async () => {
+              await github.rest.actions.createWorkflowDispatch({
+                owner, repo, workflow_id: 'unit-tests.yml', ref: branch
+              });
+              await github.rest.actions.createWorkflowDispatch({
+                owner, repo, workflow_id: 'e2e-container.yml', ref: branch,
+                inputs: { allow_live_writes: 'true' }
+              });
+              await github.rest.actions.createWorkflowDispatch({
+                owner, repo, workflow_id: 'version-guard.yml', ref: branch,
+                inputs: { ref: branch }
+              });
+            };
+
             const { data: open } = await github.rest.pulls.list({
               owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 1
             });
             if (open.length > 0) {
-              core.info(`Pin PR #${open[0].number} is already open; not opening another.`);
+              await dispatchRequiredChecks();
+              core.info(`Pin PR #${open[0].number} is already open; re-dispatched its required checks.`);
               return { opened: false, existing: open[0].number };
             }
-            // A branch can outlive a closed PR; do not fail the nightly on it.
-            let stale = false;
+
+            // A branch can outlive the PR it came with (merged or closed with no
+            // branch deletion). Reuse it: createRef would fail with "Reference
+            // already exists", and every later nightly would report nothing
+            // because the open-PR guard above finds no PR to guard on.
+            let staleSha = null;
             try {
-              await github.rest.git.getRef({ owner, repo, head: `heads/${branch}` });
-              stale = true;
+              const { data: existing } = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+              staleSha = existing.object.sha;
             } catch (error) {
               if (error.status !== 404) throw error;
             }
-            if (stale) {
-              core.info(`Branch ${branch} exists without an open PR; leaving it to a human.`);
-              return { opened: false, stale: true };
-            }
 
-            const { data: mainRef } = await github.rest.git.getRef({ owner, repo, head: 'heads/main' });
+            const { data: mainRef } = await github.rest.git.getRef({ owner, repo, ref: 'heads/main' });
             const baseSha = mainRef.object.sha;
             const { data: baseCommit } = await github.rest.git.getCommit({
               owner, repo, commit_sha: baseSha
@@ -202,17 +264,24 @@ jobs:
               tree: tree.sha,
               parents: [baseSha],
             });
-            await github.rest.git.createRef({
-              owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha
-            });
+            if (staleSha) {
+              await github.rest.git.updateRef({
+                owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true
+              });
+              core.info(`Reused the leftover ${branch} branch at the new pin commit.`);
+            } else {
+              await github.rest.git.createRef({
+                owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha
+              });
+            }
 
             const { data: pr } = await github.rest.pulls.create({
               owner, repo, base: 'main', head: branch,
               title: 'deps(docker): bump pinned python base images',
               body: [
                 'The nightly float resolved a different digest than the stable pin.',
-                'The nightly has already exercised these base bytes on the unstable',
-                'channel; this PR only moves the pin the release tags are built from.',
+                'The nightly build published these base bytes to the unstable channel',
+                'before this PR opened; it only moves the pin the release tags build from.',
                 '',
                 ...details,
                 '',
@@ -220,23 +289,14 @@ jobs:
                 'the version tags from this pin.',
               ].join('\n'),
             });
-            await github.rest.pulls.update({
-              owner, repo, pull_number: pr.number, labels: ['dependencies', 'no-release']
+            // Labels live on the Issues API. PATCH /pulls/{n} accepts only
+            // title, body, base, state and maintainer_can_modify, so an update
+            // call would open the PR unlabeled — and its own dispatched
+            // Verify Release Labels check would fail with "No release label found!".
+            await github.rest.issues.addLabels({
+              owner, repo, issue_number: pr.number, labels: ['dependencies', 'no-release']
             });
-
-            // The token that opened this PR cannot trigger pull_request
-            // workflows. Run the required checks on the pin branch explicitly.
-            await github.rest.actions.createWorkflowDispatch({
-              owner, repo, workflow_id: 'unit-tests.yml', ref: branch
-            });
-            await github.rest.actions.createWorkflowDispatch({
-              owner, repo, workflow_id: 'e2e-container.yml', ref: branch,
-              inputs: { allow_live_writes: 'true' }
-            });
-            await github.rest.actions.createWorkflowDispatch({
-              owner, repo, workflow_id: 'version-guard.yml', ref: branch,
-              inputs: { ref: branch }
-            });
+            await dispatchRequiredChecks();
 
             core.info(`Opened pin PR #${pr.number}; dispatched required checks on ${branch}.`);
             return { opened: true, pr: pr.number, branch };

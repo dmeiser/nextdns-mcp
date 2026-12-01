@@ -25,6 +25,10 @@ jobs:
   check-labels:
     name: Verify Release Labels
     runs-on: ubuntu-latest
+    # Step outputs are job-scoped, so check-sync — the job that decides whether
+    # the version check applies — reads the dispatched verdict through needs.
+    outputs:
+      no_release: ${{ steps.dispatched.outputs.no_release }}
     steps:
       - name: Pass through in merge queue
         if: github.event_name == 'merge_group'
@@ -38,7 +42,9 @@ jobs:
           DISPATCH_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          LABELS=$(gh pr list --head "$DISPATCH_REF" --state open --limit 1 \
+          # This job has no actions/checkout, so gh has no git remote to infer
+          # the repository from; name it explicitly.
+          LABELS=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$DISPATCH_REF" --state open --limit 1 \
             --json labels --jq '.[0].labels[].name')
           echo "labels=$(printf '%s\n' "$LABELS" | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
           if printf '%s\n' "$LABELS" | grep -qx 'no-release'; then
@@ -104,7 +110,7 @@ jobs:
         id: bypass
         env:
           HAS_NO_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-release') }}
-          DISPATCHED_NO_RELEASE: ${{ steps.dispatched.outputs.no_release }}
+          DISPATCHED_NO_RELEASE: ${{ needs.check-labels.outputs.no_release }}
         run: |
           HAS_LABEL="$HAS_NO_RELEASE_LABEL"
           if [ -n "$DISPATCHED_NO_RELEASE" ]; then

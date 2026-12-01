@@ -3,6 +3,8 @@
 # Stable channel: the pinned base bytes CI verified. The scheduled nightly
 # overrides ALPINE_BASE with the floating python:3.15-alpine tag to build the
 # unstable rolling channel; release builds use this default pin.
+# Keep this assignment on one unquoted line with no trailing comment: the
+# nightly pin-drift job reads the pin as /^ARG ALPINE_BASE=(\S+)$/.
 ARG ALPINE_BASE=python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
 
 # Builder stage

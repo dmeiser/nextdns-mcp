@@ -29,8 +29,8 @@ AGENT = REPO_ROOT / "AGENT.md"
 
 BRANCH = "deps/docker-base-pin"
 AUTH_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull"
-SLIM_URL = "https://registry-1.docker.io/v2/library/python/manifests/python:3.15-slim"
-ALPINE_URL = "https://registry-1.docker.io/v2/library/python/manifests/python:3.15-alpine"
+SLIM_URL = "https://registry-1.docker.io/v2/library/python/manifests/3.15-slim"
+ALPINE_URL = "https://registry-1.docker.io/v2/library/python/manifests/3.15-alpine"
 OLD_SLIM = "a" * 64
 NEW_SLIM = "b" * 64
 OLD_ALPINE = "c" * 64
@@ -77,11 +77,29 @@ def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
     assert "github.event_name == 'schedule'" in str(drift["if"])
     assert "workflow_run" not in str(drift["if"])
     assert "quality" in drift["needs"], "a pin PR must not be opened from a tree that failed CI"
-    assert drift["permissions"] == {"contents": "write", "pull-requests": "write", "actions": "write"}
+    assert "docker-publish" in drift["needs"], "a pin PR may only cite base bytes the nightly published"
+    assert "docker-publish.result == 'success'" in str(drift["if"])
+    assert drift["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+        "issues": "write",
+        "actions": "write",
+    }
     assert "packages" not in drift["permissions"]
     script = drift["steps"][0]["with"]["script"]
-    for token in ("registry-1.docker.io", "docker-content-digest", "getContent", "createRef", "pulls.create"):
+    for token in (
+        "registry-1.docker.io",
+        "docker-content-digest",
+        "getContent",
+        "createRef",
+        "pulls.create",
+        "issues.addLabels",
+        "AbortSignal.timeout",
+    ):
         assert token in script, f"pin-drift script cannot {token}"
+    assert "getRef({ owner, repo, ref:" in script, "git.getRef takes ref, not head"
+    for floating in ("python:3.15-slim", "python:3.15-alpine"):
+        assert floating not in script, f"the floating reference belongs in the Dockerfile ARG, not {floating}"
 
 
 def test_docker_dependabot_ecosystem_is_removed_but_uv_stays() -> None:
@@ -123,6 +141,14 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     assert str(checkout["with"]["ref"]) == "${{ inputs.ref }}"
     labels = _step(_job(guard, "check-labels"), "Validate Labels")
     assert "DISPATCHED_LABELS" in labels["env"]
+    resolve = _step(_job(guard, "check-labels"), "Resolve labels for a dispatched PR")
+    assert "--repo" in resolve["run"], "this job has no checkout, so gh cannot infer the repository"
+    # A step output cannot cross a job boundary; check-sync reads the label
+    # verdict through the job's own outputs.
+    assert guard["jobs"]["check-labels"]["outputs"]["no_release"] == "${{ steps.dispatched.outputs.no_release }}"
+    bypass = _step(_job(guard, "check-sync"), "Check for no-release label")
+    assert bypass["env"]["DISPATCHED_NO_RELEASE"] == "${{ needs.check-labels.outputs.no_release }}"
+    assert "steps.dispatched.outputs" not in str(guard["jobs"]["check-sync"]), "step outputs are job-scoped"
     for event in ("run", "script"):
         for step in [*guard["jobs"]["check-labels"]["steps"], *guard["jobs"]["check-sync"]["steps"]]:
             assert "${{" not in str(step.get(event, "")), "expressions must reach bash through env"
@@ -148,7 +174,7 @@ function group(name) {
           if (!(path in spec.contents)) throw new Error('unmocked contents path: ' + path);
           return {data: {content: spec.contents[path]}};
         }
-        if (key === 'git.getRef' && params.head !== 'heads/main' && !spec.stale_branch) {
+        if (key === 'git.getRef' && params.ref !== 'heads/main' && !spec.stale_branch) {
           const err = new Error('Not Found');
           err.status = 404;
           throw err;
@@ -211,8 +237,20 @@ def _ref(digest: str) -> str:
     return digest if digest.startswith("sha256:") else f"sha256:{digest}"
 
 
+def _manifest(digest: str, down: bool) -> dict[str, Any]:
+    if down:
+        return {"ok": False, "status": 503}
+    return {"ok": True, "headers": {"docker-content-digest": _ref(digest)}}
+
+
 def _run_drift_script(
-    tmp_path: Path, slim_digest: str, alpine_digest: str, open_pr: list[dict], *, stale_branch: bool = False
+    tmp_path: Path,
+    slim_digest: str,
+    alpine_digest: str,
+    open_pr: list[dict],
+    *,
+    stale_branch: bool = False,
+    registry_down: bool = False,
 ) -> dict:
     drift = _job(_yaml(PUBLISH), "pin-drift")
     script = drift["steps"][0]["with"]["script"]
@@ -233,14 +271,15 @@ def _run_drift_script(
             "git.createTree": {"data": {"sha": "new-tree"}},
             "git.createCommit": {"data": {"sha": "new-commit"}},
             "git.createRef": {"data": {}},
+            "git.updateRef": {"data": {}},
             "pulls.create": {"data": {"number": 123}},
-            "pulls.update": {"data": {}},
+            "issues.addLabels": {"data": []},
             "actions.createWorkflowDispatch": {"data": {}},
         },
         "fetches": {
             AUTH_URL: {"ok": True, "json": {"token": "anonymous"}},
-            SLIM_URL: {"ok": True, "headers": {"docker-content-digest": _ref(slim_digest)}},
-            ALPINE_URL: {"ok": True, "headers": {"docker-content-digest": _ref(alpine_digest)}},
+            SLIM_URL: _manifest(slim_digest, registry_down),
+            ALPINE_URL: _manifest(alpine_digest, registry_down),
         },
     }
     (tmp_path / "script.js").write_text(script)
@@ -267,8 +306,18 @@ def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path)
     pulls_create = next(c for c in calls if c["group"] == "pulls" and c["method"] == "create")["params"]
     assert pulls_create["base"] == "main" and pulls_create["head"] == BRANCH
     assert "no-release" in pulls_create["body"]
-    update = next(c for c in calls if c["group"] == "pulls" and c["method"] == "update")["params"]
+    update = next(c for c in calls if c["group"] == "issues" and c["method"] == "addLabels")["params"]
+    assert update["issue_number"] == 123
     assert update["labels"] == ["dependencies", "no-release"]
+    assert not [c for c in calls if c["group"] == "pulls" and c["method"] == "update"], (
+        "PATCH /pulls/{n} has no labels field; the label must go through the Issues API"
+    )
+
+    label_at = next(i for i, c in enumerate(calls) if c["group"] == "issues" and c["method"] == "addLabels")
+    dispatch_at = min(
+        i for i, c in enumerate(calls) if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
+    )
+    assert label_at < dispatch_at, "the dispatched label check must be able to see the label"
 
     blobs = [c["params"]["content"] for c in calls if c["group"] == "git" and c["method"] == "createBlob"]
     assert len(blobs) == 2, f"both Dockerfiles must be bumped in one PR: {blobs}"
@@ -302,11 +351,35 @@ def test_an_existing_pin_pr_is_not_duplicated(tmp_path: Path) -> None:
     assert result["error"] is None, result
     assert result["returned"] == {"opened": False, "existing": 99}
     assert not [c for c in result["calls"] if c["group"] == "git" and c["method"] == "createRef"]
+    dispatched = [
+        c["params"]["workflow_id"]
+        for c in result["calls"]
+        if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
+    ]
+    assert dispatched == ["unit-tests.yml", "e2e-container.yml", "version-guard.yml"], (
+        "an open pin PR whose dispatch failed once must be re-checked every night"
+    )
 
 
 @requires_node
-def test_a_stale_branch_does_not_break_the_nightly(tmp_path: Path) -> None:
+def test_a_stale_pin_branch_is_reused_not_left_behind(tmp_path: Path) -> None:
+    """A branch outliving its PR must not silence every later drift report."""
     result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], stale_branch=True)
     assert result["error"] is None, result
-    assert result["returned"] == {"opened": False, "stale": True}
-    assert not [c for c in result["calls"] if c["group"] == "git" and c["method"] == "createRef"]
+    assert result["returned"] == {"opened": True, "pr": 123, "branch": BRANCH}, result
+    calls = result["calls"]
+    assert not [c for c in calls if c["group"] == "git" and c["method"] == "createRef"], (
+        "createRef on an existing branch fails with 'Reference already exists'"
+    )
+    update = next(c for c in calls if c["group"] == "git" and c["method"] == "updateRef")["params"]
+    assert update["ref"] == f"heads/{BRANCH}" and update["force"] is True
+
+
+@requires_node
+def test_a_registry_failure_leaves_the_pin_and_the_nightly_green(tmp_path: Path) -> None:
+    """ADR-0006: a Docker Hub blip is a no-op, not a red nightly and not drift."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], registry_down=True)
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "registryUnavailable": True}
+    assert not [c for c in result["calls"] if c["group"] in {"git", "pulls", "issues", "actions"}]
+    assert any("pins stay as they are" in line for line in result["logs"]), result["logs"]

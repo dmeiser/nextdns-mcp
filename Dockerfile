@@ -3,6 +3,8 @@
 # Stable channel: the pinned base bytes CI verified. The scheduled nightly
 # overrides SLIM_BASE with the floating python:3.15-slim tag to build the
 # unstable rolling channel; release builds use this default pin.
+# Keep this assignment on one unquoted line with no trailing comment: the
+# nightly pin-drift job reads the pin as /^ARG SLIM_BASE=(\S+)$/.
 ARG SLIM_BASE=python:3.15-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 
 # 1. Builder stage: Install dependencies

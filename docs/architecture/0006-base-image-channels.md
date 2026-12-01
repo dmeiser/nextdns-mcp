@@ -52,7 +52,12 @@ merge, not the nightly, promotes those bytes to the stable channel.**
 3. **The same job notifies the stable channel.** It resolves the floating
    tags' digests from Docker Hub and compares them with the pinned defaults.
    When they differ it opens one `deps(docker)` PR that bumps the pins, labelled
-   `dependencies` + `no-release`. That label keeps the existing rule intact:
+   `dependencies` + `no-release` through the Issues API — the pulls API accepts
+   no labels, so an unlabeled pin PR would fail its own label check. A leftover
+   `deps/docker-base-pin` branch with no open PR is force-updated rather than
+   left alone, and the required checks are re-dispatched on every nightly that
+   finds a pin PR already open, so a dispatch that failed once is retried. That
+   label keeps the existing rule intact:
    merging the pin PR publishes no image and no version bump. The next release
    merge builds the version tags from a base the nightly has already exercised.
    Because a PR opened with `GITHUB_TOKEN` runs no `pull_request` workflows
@@ -83,8 +88,10 @@ merge, not the nightly, promotes those bytes to the stable channel.**
   satisfy `main`'s required checks; those dispatch paths are part of the
   contract and must keep using the same checks as the `pull_request` path.
 - Digest resolution depends on Docker Hub's manifest API being reachable from
-  the nightly job. A transient failure leaves the previous pin in place; the
-  next nightly tries again.
+  the nightly job. A transient failure (including a 30-second fetch timeout)
+  logs a warning, leaves the previous pin in place, and leaves the nightly
+  green; the next nightly tries again. A Dockerfile whose pin the job cannot
+  parse is the opposite case and fails the run.
 
 ## Non-overrides
 
