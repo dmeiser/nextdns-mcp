@@ -602,6 +602,14 @@ jobs:
               '',
               'Merge publishes no image (`no-release`); the next release merge builds',
               'the version tags from this pin.',
+              '',
+              'Opened with the workflow token, so the workflows a PR would normally',
+              'run itself (CodeQL, Dependency Audit, OpenAPI Lint, Pre-merge',
+              'Container Build, and the PR copies of Unit Tests, E2E Container and',
+              'Version Guard) are created held at `action_required`: a maintainer',
+              'has to approve them on the Checks page before the merge box clears.',
+              'The five required contexts are already green from the dispatches this',
+              'job filed.',
             ].join('\n');
 
             const { data: open } = await github.rest.pulls.list({

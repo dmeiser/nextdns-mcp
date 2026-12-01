@@ -1073,6 +1073,23 @@ def test_an_unreadable_label_set_does_not_eject_a_merge_queue_entry(tmp_path: Pa
 
 
 @requires_node
+def test_the_pin_pr_names_the_approvals_a_human_still_owes_it(tmp_path: Path) -> None:
+    """A token-opened PR cannot run its own workflows; the hold has to be stated.
+
+    Rehearsal #918, opened by `github-actions[bot]` through this same data-API
+    path, came up with all five ruleset-required contexts green from the job's
+    dispatches and the merge box still BLOCKED: the PR's `pull_request` suites —
+    CodeQL included — were created at `action_required` and wait for a maintainer
+    to approve them. A PR that looks green and sits unmerged with no explanation
+    is how a nightly notification stops being acted on.
+    """
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [])
+    assert result["error"] is None, result
+    body = next(c for c in result["calls"] if c["group"] == "pulls" and c["method"] == "create")["params"]["body"]
+    assert "action_required" in body and "approve" in body, "the PR has to name the click a human still owes it"
+    assert "CodeQL" in body, "the held suite that satisfies main's code-scanning rule"
+
+
 def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path) -> None:
     """New base bytes ride a no-release PR; the next release merge ships them."""
     result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [])

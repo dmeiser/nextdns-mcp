@@ -121,7 +121,15 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    merge builds the version tags from a base the nightly has already exercised.
    Because a PR opened with `GITHUB_TOKEN` runs no `pull_request` workflows
    (PR #900 is the precedent), the job dispatches Unit Tests, E2E Container
-   (`allow_live_writes=true`) and Version Guard itself on the pin branch, and
+   (`allow_live_writes=true`) and Version Guard itself on the pin branch,
+   rehearsal #918 (opened by `github-actions[bot]` through this same data-API
+   path) showing what that does and does not buy: the three dispatches put all
+   five ruleset-required contexts green on the head, while the PR's own
+   `pull_request` suites — CodeQL, Dependency Audit, OpenAPI Lint, Pre-merge
+   Container Build and the PR copies of Unit Tests, E2E Container and Version
+   Guard — are still created, but held at `action_required` until a maintainer
+   approves them, and that hold keeps the merge box blocked. The PR body states
+   the approval step rather than leaving a human to find it. and
    Version Guard accepts a `ref` input so its two checks can run there. A
    dispatch must run on the same ref its input names — otherwise the green run
    is attached to some other commit and the pin PR stays unchecked — the
