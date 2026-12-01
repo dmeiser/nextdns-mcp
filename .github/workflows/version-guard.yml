@@ -1,9 +1,7 @@
 # Probe-only copy for the throwaway branch ci/probe-buildkit-materials (never merged).
 # Two rehearsals: what buildx records for a two-platform floating build, and what gate a
-# PR opened with GITHUB_TOKEN gets. Nothing is published and nothing is merged.
-name: Probe BuildKit materials
-'on': workflow_dispatch
-name: Probe BuildKit materials
+# PR opened with GITHUB_TOKEN gets. Nothing is published; the rehearsal PR is never merged.
+name: Probe BuildKit materials and the token-opened pin PR
 'on': workflow_dispatch
 permissions:
   contents: read
@@ -46,7 +44,7 @@ jobs:
         METADATA: ${{ steps.build.outputs.metadata }}
         RECORDED: ${{ steps.base.outputs.digest }}
         REFERENCE: ${{ steps.base.outputs.reference }}
-      run: "set -euo pipefail\npython3 <<'DUMP'\nimport json, os, urllib.parse\nmeta = json.loads(os.environ[\"METADATA\"])\nprint(\"metadata top-level keys:\", sorted(meta))\nprovenance = meta.get(\"buildx.build.provenance\") or {}\nprint(\"provenance keys:\", sorted(provenance))\nmaterials = provenance.get(\"materials\") or []\nprint(\"materials count:\", len(materials))\nfor material in materials:\n    uri = material[\"uri\"]\n    if \"pkg:docker/python@\" not in uri:\n        continue\n    query = urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query)\n    print(\"material:\", uri)\n    print(\"  platform:\", query.get(\"platform\"))\n    print(\"  digest:\", material.get(\"digest\"))\n    print(\"  annotations:\", (material.get(\"annotations\") or {}).get(\"dev.buildkit.build.create.time\"))\nprint(\"record step read:\", os.environ[\"RECORDED\"])\nprint(\"reference:\", os.environ[\"REFERENCE\"])\nDUMP\n"
+      run: "set -euo pipefail\npython3 <<'DUMP'\nimport json, os, urllib.parse\nmeta = json.loads(os.environ[\"METADATA\"])\nprint(\"metadata top-level keys:\", sorted(meta))\nprovenance = meta.get(\"buildx.build.provenance\") or {}\nprint(\"provenance keys:\", sorted(provenance))\nmaterials = provenance.get(\"materials\") or []\nprint(\"materials count:\", len(materials))\nfor material in materials:\n    uri = material[\"uri\"]\n    if \"pkg:docker/python@\" not in uri:\n        continue\n    query = urllib.parse.parse_qs(urllib.parse.urlsplit(uri).query)\n    print(\"material:\", uri)\n    print(\"  platform:\", query.get(\"platform\"))\n    print(\"  digest:\", material.get(\"digest\"))\nprint(\"record step read:\", os.environ[\"RECORDED\"])\nprint(\"reference:\", os.environ[\"REFERENCE\"])\nDUMP\n"
   token_pr:
     name: Open a pin PR with GITHUB_TOKEN and report its gate
     runs-on: ubuntu-latest
@@ -58,7 +56,7 @@ jobs:
       actions: write
     steps:
     - name: Checkout the probe branch
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0'
     - name: Open the PR the way the pin-drift job does, and report its gate
       uses: actions/github-script@ed50c33e8d93542f001432ee413bb582706d3c78
       with:
