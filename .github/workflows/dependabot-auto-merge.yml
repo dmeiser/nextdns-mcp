@@ -150,24 +150,41 @@ jobs:
                 const normalized = String(name ?? '').toLowerCase();
                 return ecosystem === 'pip' ? normalized.replace(/[-_.]+/g, '-') : normalized;
               };
+              const installedNpmPackageName = (entryPath) => {
+                const installed = /(?:^|\/)node_modules\/((?:@[^/]+\/[^/]+)|[^/]+)$/.exec(entryPath);
+                return installed?.[1] ?? entryPath;
+              };
               const parseUvLock = (text) => {
-                const packages = new Map();
+                const packages = [];
                 for (const block of String(text).split('[[package]]')) {
                   const name = /(?:^|\n)name\s*=\s*"([^"]+)"/.exec(block)?.[1];
                   const version = /(?:^|\n)version\s*=\s*"([^"]+)"/.exec(block)?.[1];
                   if (name && version) {
-                    packages.set(normalizeDependencyName(name, 'pip'), version);
+                    packages.push({
+                      packageName: normalizeDependencyName(name, 'pip'),
+                      version
+                    });
                   }
                 }
                 return packages;
               };
               const parseNpmLock = (text) => {
-                const packages = new Map();
+                const packages = [];
                 for (const [entryPath, metadata] of Object.entries(JSON.parse(text).packages ?? {})) {
-                  const name = metadata?.name ?? entryPath.replace(/^node_modules\//, '');
-                  if (name && metadata?.version) {
-                    packages.set(normalizeDependencyName(name, 'npm'), String(metadata.version));
+                  if (!metadata?.version) {
+                    continue;
                   }
+                  const packageName = normalizeDependencyName(
+                    metadata.name ?? installedNpmPackageName(entryPath),
+                    'npm'
+                  );
+                  if (!packageName) {
+                    continue;
+                  }
+                  packages.push({
+                    packageName,
+                    version: String(metadata.version)
+                  });
                 }
                 return packages;
               };
@@ -180,26 +197,40 @@ jobs:
                     ref
                   });
                   if (!response.data?.content) {
-                    return new Map();
+                    return [];
                   }
                   const text = Buffer.from(response.data.content, 'base64').toString('utf8');
                   return ecosystem === 'pip' ? parseUvLock(text) : parseNpmLock(text);
                 } catch (error) {
-                  if (error.status === 404) return new Map();
+                  if (error.status === 404) return [];
                   throw error;
                 }
+              };
+              const versionCounts = (packages) => {
+                const counts = new Map();
+                for (const {packageName, version} of packages) {
+                  const key = `${packageName}\u0000${version}`;
+                  counts.set(key, (counts.get(key) ?? 0) + 1);
+                }
+                return counts;
               };
               const changedPackageNames = async (path, ecosystem) => {
                 const [basePackages, headPackages] = await Promise.all([
                   lockfilePackages(path, initial_pr.data.base.sha, ecosystem),
                   lockfilePackages(path, initial_pr.data.head.sha, ecosystem)
                 ]);
+                const baseCounts = versionCounts(basePackages);
+                const headCounts = versionCounts(headPackages);
                 const changed = new Set();
-                for (const [name, version] of headPackages) {
-                  if (basePackages.get(name) !== version) changed.add(name);
+                for (const [key, count] of headCounts) {
+                  if ((baseCounts.get(key) ?? 0) !== count) {
+                    changed.add(key.split('\u0000')[0]);
+                  }
                 }
-                for (const name of basePackages.keys()) {
-                  if (!headPackages.has(name)) changed.add(name);
+                for (const key of baseCounts.keys()) {
+                  if (!headCounts.has(key)) {
+                    changed.add(key.split('\u0000')[0]);
+                  }
                 }
                 return changed;
               };
@@ -220,20 +251,14 @@ jobs:
                   return null;
                 }
 
-                const alerts = [];
-                for (let page = 1; ; page++) {
-                  const alertPage = await github.rest.dependabot.listAlertsForRepo({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    state: 'open',
-                    per_page: 100,
-                    page
-                  });
-                  alerts.push(...(alertPage.data ?? []));
-                  if ((alertPage.data ?? []).length < 100) {
-                    break;
-                  }
-                }
+                // Dependabot alert pagination is cursor-based: passing ``page``
+                // is rejected by GitHub. Octokit follows the Link header.
+                const alerts = await github.paginate('GET /repos/{owner}/{repo}/dependabot/alerts', {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  state: 'open',
+                  per_page: 100
+                });
                 if (alerts.length === 0) {
                   return null;
                 }

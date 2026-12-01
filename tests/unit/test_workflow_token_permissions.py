@@ -389,6 +389,65 @@ function makeClient() {
           return data;
         };
       }
+      if (restKey === 'paginate') {
+        return async function (route, params) {
+          const key = Object.keys(ENDPOINTS).find((name) => ENDPOINTS[name][0] + ' ' + ENDPOINTS[name][1] === route);
+          if (!key) throw new Error('unmapped GitHub pagination route: ' + route);
+          const [verb, path, scope] = ENDPOINTS[key];
+          const [reqScope, reqLevel] = scope.split(':');
+          const raw = spec.responses[key];
+          const perPage = params?.per_page || 100;
+          if (params && Object.prototype.hasOwnProperty.call(params, 'page')) {
+            const err = new Error(
+              'HttpError: GET /repos/{owner}/{repo}/dependabot/alerts -> 400 '
+              + JSON.stringify({message: 'Pagination with page is not supported for this endpoint. Switch to page parameter based on link headers.'})
+            );
+            err.status = 400;
+            throw err;
+          }
+          let pages;
+          if (raw && raw.__throw__) {
+            pages = [raw];
+          } else if (raw && Array.isArray(raw.__pages__)) {
+            pages = raw.__pages__;
+          } else if (Array.isArray(raw)) {
+            pages = [];
+            for (let index = 0; index < raw.length; index += perPage) {
+              pages.push(raw.slice(index, index + perPage));
+            }
+            if (pages.length === 0) pages = [[]];
+          } else {
+            pages = [Array.isArray(raw?.data) ? raw.data : []];
+          }
+          if (pages.length === 0) pages = [[]];
+          const flattened = [];
+          for (const page of pages) {
+            const ok = requiredLevel(reqScope, reqLevel);
+            calls.push({
+              source: 'github-script', operation: 'paginate.' + key, method: verb, path,
+              required_scope: reqScope, required_level: reqLevel,
+              status: ok ? 200 : 403, allowed: ok
+            });
+            if (!ok) {
+              const err = new Error(
+                'HttpError: ' + verb + ' ' + path + ' -> 403 ' +
+                JSON.stringify({message: 'Resource not accessible by integration'})
+              );
+              err.status = 403;
+              throw err;
+            }
+            if (page && page.__throw__) {
+              const err = new Error('HttpError: ' + verb + ' ' + path + ' -> ' + page.__throw__);
+              err.status = page.__throw__;
+              throw err;
+            }
+            if (!Array.isArray(page)) throw new Error('GitHub pagination page must be an array');
+            flattened.push(...page);
+            if (page.length < perPage) break;
+          }
+          return flattened;
+        };
+      }
       if (restKey !== 'rest') return undefined;
       return new Proxy({}, {
         get(_t2, group) {
@@ -1801,6 +1860,104 @@ def test_unrelated_dependabot_alert_does_not_block_update(workflow: Workflow) ->
     gh_ops = [call.operation for call in run.calls if call.source == "gh"]
     assert "gh api graphql addPullRequestReview" in gh_ops, _report(run)
     assert "gh api graphql enablePullRequestAutoMerge" in gh_ops, _report(run)
+
+
+@requires_node
+def test_dependabot_alert_lookup_follows_pagination(workflow: Workflow) -> None:
+    """GitHub alerts use cursor pagination; an alert after the first page still blocks."""
+    alerts = [
+        {
+            "number": index + 1,
+            "dependency": {"package": {"name": f"pkg-{index}", "ecosystem": "pip"}},
+        }
+        for index in range(100)
+    ]
+    alerts.append(
+        {
+            "number": 101,
+            "dependency": {"package": {"name": "fastmcp", "ecosystem": "pip"}},
+            "security_advisory": {"cve_id": "CVE-2026-12345"},
+        }
+    )
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        response_overrides={
+            "pulls.get": {
+                "node_id": "PR_kwDO_test",
+                "head": {"sha": "deadbeefcafe"},
+                "base": {"sha": "basecafe"},
+                "title": "deps(uv)(deps): bump fastmcp from 4.2.0 to 4.2.1",
+                "body": "Bumps fastmcp from 4.2.0 to 4.2.1.",
+                "labels": [{"name": "dependencies"}],
+                "auto_merge": None,
+            },
+            "dependabot.listAlertsForRepo": alerts,
+            "repos.getContent": {
+                "__sequence__": [
+                    _content_response('[[package]]\nname = "fastmcp"\nversion = "4.2.0"\n'),
+                    _content_response('[[package]]\nname = "fastmcp"\nversion = "4.2.1"\n'),
+                ]
+            },
+        },
+    )
+    api_ops = [call.operation for call in run.calls if call.source == "github-script"]
+    assert "paginate.dependabot.listAlertsForRepo" in api_ops, api_ops
+    assert "dependabot.listAlertsForRepo" not in api_ops, api_ops
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "security alert" in comment_step.stdout
+
+
+@requires_node
+def test_dependabot_alert_nested_npm_package_requires_manual_review(workflow: Workflow) -> None:
+    """Nested lockfile entries without a name still resolve to the alert package."""
+    base_lock = json.dumps(
+        {
+            "packages": {
+                "node_modules/yargs": {"name": "yargs", "version": "17.0.0"},
+                "node_modules/yargs/node_modules/cliui": {"version": "8.0.0"},
+            }
+        }
+    )
+    head_lock = json.dumps(
+        {
+            "packages": {
+                "node_modules/yargs": {"name": "yargs", "version": "17.0.0"},
+                "node_modules/yargs/node_modules/cliui": {"version": "8.0.1"},
+            }
+        }
+    )
+    run = run_auto_merge_gate_and_cleanup(
+        workflow,
+        check_conclusion="success",
+        changed_files=[{"filename": "package-lock.json"}],
+        response_overrides={
+            "pulls.get": {
+                "node_id": "PR_kwDO_test",
+                "head": {"sha": "deadbeefcafe"},
+                "base": {"sha": "basecafe"},
+                "title": "deps(npm)(deps): bump cliui in / in node_modules/yargs",
+                "body": "Bumps cliui from 8.0.0 to 8.0.1.",
+                "labels": [{"name": "dependencies"}],
+                "auto_merge": None,
+            },
+            "dependabot.listAlertsForRepo": [
+                {
+                    "number": 8,
+                    "dependency": {"package": {"name": "cliui", "ecosystem": "npm"}},
+                    "security_advisory": {"cve_id": "CVE-2026-54321"},
+                }
+            ],
+            "repos.getContent": {"__sequence__": [_content_response(base_lock), _content_response(head_lock)]},
+        },
+    )
+    gh_ops = [call.operation for call in run.calls if call.source == "gh"]
+    assert gh_ops == ["gh pr comment"], gh_ops
+    comment_step = next(step for step in run.steps if step.name == "Comment on failed workflows")
+    assert "security alert" in comment_step.stdout
+    assert "cliui" in comment_step.stdout
 
 
 @requires_node
