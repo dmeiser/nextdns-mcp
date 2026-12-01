@@ -31,8 +31,11 @@ jobs:
       pull-requests: read
     # Step outputs are job-scoped, so check-sync — the job that decides whether
     # the version check applies — reads the dispatched verdict through needs.
+    # pr_number names the pull request this run answers for, whatever the
+    # trigger, so check-sync can re-read its labels at decision time.
     outputs:
       no_release: ${{ steps.dispatched.outputs.no_release }}
+      pr_number: ${{ steps.source.outputs.pr_number }}
     steps:
       - name: Pass through in merge queue
         if: github.event_name == 'merge_group'
@@ -60,6 +63,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISPATCH_REF: ${{ inputs.ref }}
           REPO_OWNER: ${{ github.repository_owner }}
+          RUN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           # This job has no actions/checkout, so gh has no git remote to infer
@@ -70,12 +74,27 @@ jobs:
           # express the qualification — it filters on the head ref name itself,
           # so `owner:branch` matches nothing — hence the list endpoint direct.
           PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -X GET -f state=open \
-            -f head="$REPO_OWNER:$DISPATCH_REF" -f per_page=5 \
-            --jq '[.[] | {number, labels: [.labels[].name]}]')
+            -f head="$REPO_OWNER:$DISPATCH_REF" -f per_page=10 \
+            --jq '[.[] | {number, head_sha: .head.sha, base: .base.ref, labels: [.labels[].name]}]')
           # A bare `.[0].labels[]` would die inside jq here, which reads like a
           # jq fault rather than the actual cause: no open PR for that ref.
           if [ "$PR" = '[]' ]; then
             echo "::error::no open pull request found for branch '$DISPATCH_REF'" >&2
+            exit 1
+          fi
+          # Two open PRs can share one head branch (a pin PR to main plus one to
+          # an fm/* stack), and taking whichever the API returns first would
+          # validate the wrong one's labels. There is no safe pick, so stop.
+          if [ "$(printf '%s' "$PR" | jq 'length')" != '1' ]; then
+            echo "::error::more than one open pull request shares branch '$DISPATCH_REF' (bases: $(printf '%s' "$PR" | jq -r '[.[].base] | join(", ")')); refusing to guess which one this run validates" >&2
+            exit 1
+          fi
+          # This run's green check lands on $RUN_SHA, and the nightly force-moves
+          # this branch. If the PR head is not that commit, the labels read here
+          # describe a tree the status reported here does not describe.
+          PR_HEAD=$(printf '%s' "$PR" | jq -r '.[0].head_sha')
+          if [ "$PR_HEAD" != "$RUN_SHA" ]; then
+            echo "::error::the open PR for '$DISPATCH_REF' is at $PR_HEAD but this run reports on $RUN_SHA" >&2
             exit 1
           fi
           PR_NUMBER=$(printf '%s' "$PR" | jq -r '.[0].number')
@@ -84,11 +103,42 @@ jobs:
             echo "::error::PR #$PR_NUMBER (branch $DISPATCH_REF) carries no labels; add one of bump-patch, bump-minor, bump-major or no-release" >&2
             exit 1
           fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "labels=$(printf '%s\n' "$LABELS" | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
           if printf '%s\n' "$LABELS" | grep -qx 'no-release'; then
             echo 'no_release=true' >> "$GITHUB_OUTPUT"
           else
             echo 'no_release=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Record the pull request this run answers for
+        id: source
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          DISPATCHED_PR_NUMBER: ${{ steps.dispatched.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          # check-sync re-reads the label state at the moment it decides, and
+          # every trigger names its pull request one way or another: the payload
+          # directly, the resolved PR for a dispatch, or the queue ref written as
+          # gh-readonly-queue/<base>/pr-<number>-<sha>. A merge_group payload has
+          # no pull_request object at all, so without this the queue entry for a
+          # no-release PR would run the version check it must skip.
+          PR_NUMBER="$DISPATCHED_PR_NUMBER"
+          if [ -z "$PR_NUMBER" ]; then
+            PR_NUMBER="$EVENT_PR_NUMBER"
+          fi
+          if [ -z "$PR_NUMBER" ] && [ "$EVENT_NAME" = 'merge_group' ]; then
+            PR_NUMBER=$(printf '%s' "$QUEUE_REF" | sed -n 's#^.*/pr-\([0-9][0-9]*\)-[0-9a-f]*$#\1#p')
+            if [ -z "$PR_NUMBER" ]; then
+              echo "::warning::queue ref '$QUEUE_REF' names no pull request; falling back to the event payload"
+            fi
+          fi
+          if [ -n "$PR_NUMBER" ]; then
+            echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Validate Labels
@@ -143,18 +193,39 @@ jobs:
     name: Verify Version Sync
     runs-on: ubuntu-latest
     needs: check-labels
+    # This job re-reads the label state when it decides, so it needs the pull
+    # request API too; the verdict handed over by check-labels alone can go
+    # stale while this job is queued.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
-      - name: Check for no-release label
+      - name: Check the no-release label at decision time
         id: bypass
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.check-labels.outputs.pr_number }}
           HAS_NO_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-release') }}
           DISPATCHED_NO_RELEASE: ${{ needs.check-labels.outputs.no_release }}
         run: |
+          set -euo pipefail
+          if [ -n "$PR_NUMBER" ]; then
+            LIVE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' | sort)
+            if printf '%s\n' "$LIVE" | grep -qx 'no-release'; then
+              echo 'has_label=true' >> "$GITHUB_OUTPUT"
+              echo "✅ 'no-release' label found on PR #$PR_NUMBER at check time. Skipping version sync check."
+            else
+              echo 'has_label=false' >> "$GITHUB_OUTPUT"
+              joined=$(printf '%s\n' "$LIVE" | paste -sd, - | sed 's/,/, /g')
+              echo "Version sync check applies: PR #$PR_NUMBER carries ${joined:-no labels} at this moment."
+            fi
+            exit 0
+          fi
           HAS_LABEL="$HAS_NO_RELEASE_LABEL"
           if [ -n "$DISPATCHED_NO_RELEASE" ]; then
             HAS_LABEL="$DISPATCHED_NO_RELEASE"
           fi
-          echo "has_label=$HAS_LABEL" >> $GITHUB_OUTPUT
+          echo "has_label=$HAS_LABEL" >> "$GITHUB_OUTPUT"
           if [ "$HAS_LABEL" = "true" ]; then
             echo "✅ 'no-release' label found. Skipping version sync check."
           fi
@@ -171,8 +242,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           # Empty on pull_request/merge_group: check out the event ref as
-          # before. A dispatch carries the pin branch in its input.
-          ref: ${{ inputs.ref }}
+          # before. On a dispatch the branch is named in the input, but the
+          # nightly force-moves that branch, and the status this run produces
+          # lands on the commit the run was created for — so check out that
+          # commit, not the branch name, and the tested tree is the one the
+          # green check describes.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || inputs.ref }}
           path: pr
 
       - name: Validate Versions

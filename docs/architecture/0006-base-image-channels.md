@@ -46,18 +46,30 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    *these exact bytes passed CI*.
 2. **The scheduled run floats the base and keeps today's tag set.**
    `docker-publish.yml` overrides the ARG through `build-args` on `schedule`
-   only, with `python:3.15-slim` / `python:3.15-alpine`; the tag expressions in
-   the metadata step are untouched. An unstable channel is allowed to sit on
-   an unpinned base — that is what makes it unstable.
+   only; the tag expressions in the metadata step are untouched. The override
+   is not a second copy of the tag: the step reads the ARG default out of the
+   variant's Dockerfile, strips the digest, resolves that tag to a digest, and
+   builds from `tag@digest` — so a tag-line bump is a one-line edit, the
+   rolling channel and the notifier can never disagree about which tag floats,
+   and the published bytes are the bytes the comparison is about. An unstable
+   channel is allowed to sit on an unpinned base — that is what makes it
+   unstable.
 3. **The same job notifies the stable channel.** It resolves the floating
    tags' digests from Docker Hub and compares them with the pinned defaults.
    When they differ it opens one `deps(docker)` PR that bumps the pins, labelled
    `dependencies` + `no-release` through the Issues API — the pulls API accepts
    no labels, so an unlabeled pin PR would fail its own label check. A leftover
    `deps/docker-base-pin` branch with no open PR is force-updated rather than
-   left alone, and the required checks are re-dispatched on every nightly that
-   finds a pin PR already open, so a dispatch that failed once is retried. That
-   label keeps the existing rule intact:
+   left alone. While a pin PR is open it stays current rather than frozen: the
+   labels are re-applied (idempotent, so a PR that lost one is repaired), the
+   body is rewritten to the current diff, and the required checks are
+   re-dispatched on every nightly so a dispatch that failed once is retried —
+   but the branch is only rewritten when the tree actually changed, so a night
+   with nothing new does not churn the PR's timeline, dismiss approvals, or
+   re-run the live E2E suite against bytes it already carries. If the float
+   moves back onto the pinned digest, the open PR cites superseded bytes and
+   is closed rather than left mergeable. That label keeps the existing rule
+   intact:
    merging the pin PR publishes no image and no version bump. The next release
    merge builds the version tags from a base the nightly has already exercised.
    Because a PR opened with `GITHUB_TOKEN` runs no `pull_request` workflows
@@ -65,9 +77,15 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    (`allow_live_writes=true`) and Version Guard itself on the pin branch, and
    Version Guard accepts a `ref` input so its two checks can run there. A
    dispatch must run on the same ref its input names — otherwise the green run
-   is attached to some other commit and the pin PR stays unchecked — and it
-   fails with a named cause when the ref has no open pull request. No
-   release gate is widened and no new secret is required.
+   is attached to some other commit and the pin PR stays unchecked — the
+   resolved PR's head must equal the commit the run reports on, an ambiguous
+   head (two open PRs on one branch) is refused rather than guessed, and it
+   fails with a named cause when the ref has no open pull request. Version Guard
+   reads the labels again at the moment it decides whether the version check
+   applies, so a label swapped after the run started cannot keep a bypass
+   alive, and a merge-queue entry resolves its pull request from the queue ref
+   because that payload carries no `pull_request` object. No release gate is
+   widened and no new secret is required.
 4. **The `docker` ecosystem leaves `.github/dependabot.yml`.** `uv` stays. A
    weekly updater with a seven-day cooldown cannot serve a nightly refresh
    cadence, and once (3) exists it only duplicates the PR.
@@ -91,10 +109,13 @@ merge, not the nightly, promotes those bytes to the stable channel.**
   satisfy `main`'s required checks; those dispatch paths are part of the
   contract and must keep using the same checks as the `pull_request` path.
 - Digest resolution depends on Docker Hub's manifest API being reachable from
-  the nightly job. A transient failure (including a 30-second fetch timeout)
-  logs a warning, leaves the previous pin in place, and leaves the nightly
-  green; the next nightly tries again. A Dockerfile whose pin the job cannot
-  parse is the opposite case and fails the run.
+  the nightly job. Registry weather (no response, a timeout, a rate limit, a
+  5xx) is a no-op for the affected pin: it logs a warning, leaves the previous
+  pin in place, and leaves the nightly green; the next nightly tries again, and
+  a pin that did resolve is still reported even when its sibling did not. A
+  response that will not fix itself — a 4xx other than a rate limit, or a
+  manifest with no usable digest — fails the run, because a notifier that only
+  ever annotates is indistinguishable from one that is not needed.
 
 ## Non-overrides
 
@@ -110,5 +131,5 @@ with a new issue that answers the evidence above.
   scheduled-run history of workflow 206036365. Amendment after intake fixed
   the channel model stated here: `:latest` floats; version tags are pinned.
 - WORK-387: global base ARGs in both Dockerfiles, schedule-only build-arg
-  overrides, the pin-drift notifier and its check dispatches, removal of the
-  `docker` Dependabot entry.
+  overrides resolved from the Dockerfile's own ARG, the pin-drift notifier and
+  its check dispatches, removal of the `docker` Dependabot entry.

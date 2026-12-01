@@ -58,13 +58,26 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
     publish = _yaml(PUBLISH)
     build = _step(_job(publish, "docker-publish"), "Build and push Docker image (${{ matrix.variant }})")
     args = build["with"]["build-args"]
-    env = build["env"]
 
     assert "github.event_name == 'schedule'" in args, f"no schedule-only base override in build-args: {args}"
-    assert "env.BASE_ARG" in args and "env.FLOATING_BASE" in args, args
-    assert env["BASE_ARG"] == "${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}"
-    assert env["FLOATING_BASE"] == "${{ matrix.variant == 'alpine' && 'python:3.15-alpine' || 'python:3.15-slim' }}"
-    assert "sha256" not in args, f"the nightly override must be a floating tag, not a digest: {args}"
+    assert "env.BASE_ARG" in args and "steps.base.outputs.build_ref" in args, args
+    assert build["env"]["BASE_ARG"] == "${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}"
+    assert "python:3.15" not in args, f"the floating tag has one home, the Dockerfile ARG: {args}"
+    assert "sha256" not in args, f"the build-arg line must not repeat a digest: {args}"
+
+    # The reference is read out of the variant's Dockerfile — the same line the
+    # pin-drift job compares — and resolved to a digest, so a tag-line bump
+    # moves the build and the notifier together and the published rolling tag is
+    # built from the bytes the comparison is about.
+    resolve = _step(
+        _job(publish, "docker-publish"), "Resolve the floating base for this variant (${{ matrix.variant }})"
+    )
+    assert resolve["if"] == "github.event_name == 'schedule'"
+    run = resolve["run"]
+    assert "^ARG ${BASE_ARG}=" in run, "the floating reference comes from the Dockerfile ARG"
+    assert "docker buildx imagetools inspect" in run, "the build must pin the digest it resolved"
+    assert "build_ref=" in run and "could not resolve" in run, "a registry that will not answer falls back to the tag"
+    assert "FLOATING_BASE" not in str(publish), "the tag must not be repeated as a workflow literal"
 
     for dockerfile, arg in (("Dockerfile", "SLIM_BASE"), ("Dockerfile.alpine", "ALPINE_BASE")):
         text = (REPO_ROOT / dockerfile).read_text()
@@ -140,7 +153,9 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     assert "workflow_dispatch" in events, "a token-opened pin PR gets no pull_request workflows (PR #900)"
     assert events["workflow_dispatch"]["inputs"]["ref"]["required"] is True
     checkout = _step(_job(guard, "check-sync"), "Checkout PR branch")
-    assert str(checkout["with"]["ref"]) == "${{ inputs.ref }}"
+    # A dispatch names a branch the nightly force-moves; the status lands on the
+    # commit the run was created for, so that commit is what gets checked out.
+    assert checkout["with"]["ref"] == "${{ github.event_name == 'workflow_dispatch' && github.sha || inputs.ref }}"
     labels = _step(_job(guard, "check-labels"), "Validate Labels")
     assert "DISPATCHED_LABELS" in labels["env"]
     resolve = _step(_job(guard, "check-labels"), "Resolve labels for a dispatched PR")
@@ -148,14 +163,24 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
         "this job has no checkout, so gh cannot infer the repository"
     )
     assert "$REPO_OWNER:$DISPATCH_REF" in resolve["run"], "a bare head also matches a fork's branch of the same name"
-    assert guard["permissions"] == {"contents": "read"}, "only check-labels talks to the pull-request API"
+    assert '$PR_HEAD" != "$RUN_SHA' in resolve["run"], "the labels must belong to the commit this run reports on"
+    assert "more than one open pull request shares branch" in resolve["run"], (
+        "two PRs on one head must not be guessed between"
+    )
+    assert guard["permissions"] == {"contents": "read"}, "only the two deciding jobs talk to the pull-request API"
     assert _job(guard, "check-labels")["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert _job(guard, "check-sync")["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert "no open pull request found" in resolve["run"], "a ref with no open PR must say so, not die in jq"
     # A step output cannot cross a job boundary; check-sync reads the label
     # verdict through the job's own outputs.
     assert guard["jobs"]["check-labels"]["outputs"]["no_release"] == "${{ steps.dispatched.outputs.no_release }}"
-    bypass = _step(_job(guard, "check-sync"), "Check for no-release label")
+    assert guard["jobs"]["check-labels"]["outputs"]["pr_number"] == "${{ steps.source.outputs.pr_number }}"
+    bypass = _step(_job(guard, "check-sync"), "Check the no-release label at decision time")
+    assert bypass["env"]["PR_NUMBER"] == "${{ needs.check-labels.outputs.pr_number }}"
     assert bypass["env"]["DISPATCHED_NO_RELEASE"] == "${{ needs.check-labels.outputs.no_release }}"
+    assert "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" in bypass["run"], (
+        "the bypass decision reads the labels carried at check time, not a snapshot"
+    )
     assert "steps.dispatched.outputs" not in str(guard["jobs"]["check-sync"]), "step outputs are job-scoped"
     for event in ("run", "script"):
         for step in [*guard["jobs"]["check-labels"]["steps"], *guard["jobs"]["check-sync"]["steps"]]:
@@ -163,7 +188,7 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
 
 
 def _run_guard_label_step(
-    tmp_path: Path, gh_output: str, *, input_ref: str = BRANCH, run_ref: str = BRANCH
+    tmp_path: Path, gh_output: str, *, input_ref: str = BRANCH, run_ref: str = BRANCH, run_sha: str = "run-sha"
 ) -> subprocess.CompletedProcess[str]:
     """Execute the workflow's own label-resolution steps against a stub `gh`."""
     guard = _yaml(GUARD)
@@ -188,11 +213,43 @@ def _run_guard_label_step(
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "INPUT_REF": input_ref,
             "RUN_REF": run_ref,
+            "RUN_SHA": run_sha,
             "DISPATCH_REF": input_ref,
             "REPO_OWNER": "dmeiser",
             "GH_ARGS": str(tmp_path / "gh_args"),
             "GITHUB_REPOSITORY": "dmeiser/nextdns-mcp",
             "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+        },
+    )
+
+
+def _run_bash_step(
+    tmp_path: Path, job_id: str, step_name: str, env: dict[str, str], gh_stdout: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """Execute one version-guard bash step against a stub `gh`."""
+    step = _step(_job(_yaml(GUARD), job_id), step_name)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake_gh = bin_dir / "gh"
+    payload = tmp_path / "gh_payload.txt"
+    payload.write_text(gh_stdout)
+    fake_gh.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$GH_ARGS"\ncat "{payload}"\n')
+    fake_gh.chmod(0o755)
+    script = tmp_path / f"{job_id}-{step_name}.sh"
+    script.write_text(step["run"])
+    return subprocess.run(
+        ["bash", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_ARGS": str(tmp_path / "gh_args"),
+            "GITHUB_REPOSITORY": "dmeiser/nextdns-mcp",
+            "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+            **env,
         },
     )
 
@@ -208,18 +265,104 @@ def test_the_dispatch_step_fails_with_a_readable_cause(tmp_path: Path) -> None:
     assert "no open pull request found for branch" in missing.stderr, missing.stderr
     assert "Cannot iterate over null" not in missing.stderr, missing.stderr
 
-    unlabeled = _run_guard_label_step(tmp_path, '[{"number": 9, "labels": []}]')
+    unlabeled = _run_guard_label_step(tmp_path, '[{"number": 9, "head_sha": "run-sha", "base": "main", "labels": []}]')
     assert unlabeled.returncode != 0
     assert "PR #9 (branch" in unlabeled.stderr and "carries no labels" in unlabeled.stderr, unlabeled.stderr
 
-    ok = _run_guard_label_step(tmp_path, '[{"number": 9, "labels": ["no-release", "dependencies"]}]')
+    ambiguous = _run_guard_label_step(
+        tmp_path,
+        '[{"number": 9, "head_sha": "run-sha", "base": "main", "labels": ["no-release"]}, '
+        '{"number": 10, "head_sha": "run-sha", "base": "fm/x", "labels": ["bump-minor"]}]',
+    )
+    assert ambiguous.returncode != 0
+    assert "more than one open pull request shares branch" in ambiguous.stderr, ambiguous.stderr
+
+    moved = _run_guard_label_step(
+        tmp_path, '[{"number": 9, "head_sha": "other-sha", "base": "main", "labels": ["no-release"]}]'
+    )
+    assert moved.returncode != 0
+    assert "is at other-sha but this run reports on run-sha" in moved.stderr, moved.stderr
+
+    ok = _run_guard_label_step(
+        tmp_path, '[{"number": 9, "head_sha": "run-sha", "base": "main", "labels": ["no-release", "dependencies"]}]'
+    )
     assert ok.returncode == 0, ok.stderr
     args = (tmp_path / "gh_args").read_text()
     assert "head=dmeiser:deps/docker-base-pin" in args, args
     assert "--state" not in args, "gh pr list --head filters on the ref name, so it cannot carry the owner"
     written = (tmp_path / "github_output").read_text()
     assert 'labels=["no-release","dependencies"]' in written, written
-    assert "no_release=true" in written, written
+    assert "no_release=true" in written and "pr_number=9" in written, written
+
+
+@requires_node
+def test_every_trigger_names_the_pull_request_it_answers_for(tmp_path: Path) -> None:
+    """A merge_group payload carries no pull_request object at all."""
+    queue = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Record the pull request this run answers for",
+        {
+            "EVENT_NAME": "merge_group",
+            "EVENT_PR_NUMBER": "",
+            "QUEUE_REF": "gh-readonly-queue/main/pr-904-abc1234",
+            "DISPATCHED_PR_NUMBER": "",
+        },
+    )
+    assert queue.returncode == 0, queue.stderr
+    assert "pr_number=904" in (tmp_path / "github_output").read_text(), queue.stdout
+
+    (tmp_path / "github_output").unlink()
+    unparsed = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Record the pull request this run answers for",
+        {
+            "EVENT_NAME": "merge_group",
+            "EVENT_PR_NUMBER": "",
+            "QUEUE_REF": "refs/heads/other",
+            "DISPATCHED_PR_NUMBER": "",
+        },
+    )
+    assert unparsed.returncode == 0, unparsed.stderr
+    assert "names no pull request" in unparsed.stdout, unparsed.stdout
+    assert not (tmp_path / "github_output").exists() or "pr_number" not in (tmp_path / "github_output").read_text()
+
+
+def test_the_version_bypass_reads_the_labels_at_decision_time(tmp_path: Path) -> None:
+    """A label swapped after the run started must not keep the bypass alive."""
+    released = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"PR_NUMBER": "9"},
+        gh_stdout="no-release\n",
+    )
+    assert released.returncode == 0, released.stderr
+    assert "has_label=true" in (tmp_path / "github_output").read_text(), released.stdout
+
+    (tmp_path / "github_output").unlink()
+    relabeled = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"PR_NUMBER": "9"},
+        gh_stdout="bump-minor\n",
+    )
+    assert relabeled.returncode == 0, relabeled.stderr
+    written = (tmp_path / "github_output").read_text()
+    assert "has_label=false" in written, written
+    assert "repos/dmeiser/nextdns-mcp/pulls/9" in (tmp_path / "gh_args").read_text(), "labels are re-read, not cached"
+
+    (tmp_path / "github_output").unlink()
+    fallback = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"PR_NUMBER": "", "HAS_NO_RELEASE_LABEL": "true", "DISPATCHED_NO_RELEASE": ""},
+    )
+    assert fallback.returncode == 0, fallback.stderr
+    assert "has_label=true" in (tmp_path / "github_output").read_text(), fallback.stdout
 
 
 # Execute the nightly's github-script against a recording octokit. The fake
@@ -242,10 +385,16 @@ function group(name) {
           if (!(path in spec.contents)) throw new Error('unmocked contents path: ' + path);
           return {data: {content: spec.contents[path]}};
         }
-        if (key === 'git.getRef' && params.ref !== 'heads/main' && !spec.branch_exists) {
-          const err = new Error('Not Found');
-          err.status = 404;
-          throw err;
+        if (key === 'git.getRef' && params.ref !== 'heads/main') {
+          if (!spec.branch_exists) {
+            const err = new Error('Not Found');
+            err.status = 404;
+            throw err;
+          }
+          return {data: {object: {sha: 'branch-sha'}}};
+        }
+        if (key === 'git.getCommit' && params.commit_sha !== 'base-sha') {
+          return {data: {tree: {sha: spec.head_tree || 'base-tree'}}};
         }
         if (!(key in spec.responses)) throw new Error('unmocked octokit call: ' + key);
         return spec.responses[key];
@@ -308,10 +457,12 @@ def _ref(digest: str) -> str:
     return digest if digest.startswith("sha256:") else f"sha256:{digest}"
 
 
-def _manifest(digest: str, down: bool) -> dict[str, Any]:
-    if down:
+def _manifest(digest: str, down: bool | int) -> dict[str, Any]:
+    if down is False:
+        return {"ok": True, "headers": {"docker-content-digest": _ref(digest)}}
+    if down is True:
         return {"ok": False, "status": 503}
-    return {"ok": True, "headers": {"docker-content-digest": _ref(digest)}}
+    return {"ok": False, "status": down}
 
 
 def _run_drift_script(
@@ -321,7 +472,9 @@ def _run_drift_script(
     open_pr: list[dict],
     *,
     branch_exists: bool = False,
-    registry_down: bool = False,
+    registry_down: bool | int = False,
+    alpine_down: bool | int | None = None,
+    head_tree: str | None = None,
 ) -> dict:
     drift = _job(_yaml(PUBLISH), "pin-drift")
     script = drift["steps"][0]["with"]["script"]
@@ -351,9 +504,11 @@ def _run_drift_script(
         "fetches": {
             AUTH_URL: {"ok": True, "json": {"token": "anonymous"}},
             SLIM_URL: _manifest(slim_digest, registry_down),
-            ALPINE_URL: _manifest(alpine_digest, registry_down),
+            ALPINE_URL: _manifest(alpine_digest, registry_down if alpine_down is None else alpine_down),
         },
     }
+    if head_tree is not None:
+        spec["head_tree"] = head_tree
     (tmp_path / "script.js").write_text(script)
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     proc = subprocess.run(
@@ -428,14 +583,18 @@ def test_an_open_pin_pr_is_moved_to_the_current_pin(tmp_path: Path) -> None:
     """One pin PR at a time, and it never cites a superseded digest."""
     result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [{"number": 99}], branch_exists=True)
     assert result["error"] is None, result
-    assert result["returned"] == {"opened": False, "existing": 99, "refreshed": True}, result
+    assert result["returned"] == {"opened": False, "existing": 99, "refreshed": True, "branchMoved": True}, result
     calls = result["calls"]
     assert not [c for c in calls if c["group"] == "git" and c["method"] == "createRef"]
     move = next(c for c in calls if c["group"] == "git" and c["method"] == "updateRef")["params"]
     assert move["ref"] == f"heads/{BRANCH}" and move["force"] is True
     update = next(c for c in calls if c["group"] == "pulls" and c["method"] == "update")["params"]
     assert update["pull_number"] == 99 and f"`sha256:{NEW_SLIM}`" in update["body"], update
-    assert "labels" not in update, "pulls.update takes no labels; the PR keeps the ones it has"
+    assert "labels" not in update, "pulls.update takes no labels; they go through the Issues API"
+    relabeled = [c["params"] for c in calls if c["group"] == "issues" and c["method"] == "addLabels"]
+    assert relabeled == [
+        {"owner": "dmeiser", "repo": "nextdns-mcp", "issue_number": 99, "labels": ["dependencies", "no-release"]}
+    ], "a PR that lost a label once would otherwise stay uncheckable forever"
     dispatched = [
         c["params"]["workflow_id"] for c in calls if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
     ]
@@ -468,3 +627,57 @@ def test_a_registry_failure_leaves_the_pin_and_the_nightly_green(tmp_path: Path)
         c for c in result["calls"] if c["group"] in {"pulls", "issues", "actions"} or c["params"].get("content")
     ], "a registry blip writes nothing: only the main ref and commit were read"
     assert any("pins stay as they are" in line for line in result["logs"]), result["logs"]
+
+
+@requires_node
+def test_a_structural_registry_error_fails_instead_of_quietly_disabling_the_notifier(tmp_path: Path) -> None:
+    """A 4xx will not fix itself overnight, so it must not look like a bad night."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], registry_down=404)
+    assert result["error"] is not None and "resolving library/python:3.15-slim failed: 404" in result["error"], result
+    assert not [c for c in result["calls"] if c["group"] in {"pulls", "issues", "actions"}], result["calls"]
+
+
+@requires_node
+def test_one_variants_failure_does_not_hide_the_others_drift(tmp_path: Path) -> None:
+    """The pin that did resolve still gets its PR; the other retries tomorrow."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], alpine_down=503)
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": True, "pr": 123, "branch": BRANCH}, result
+    blobs = [c["params"]["content"] for c in result["calls"] if c["group"] == "git" and c["method"] == "createBlob"]
+    assert len(blobs) == 1 and f"ARG SLIM_BASE=python:3.15-slim@sha256:{NEW_SLIM}" in blobs[0], blobs
+    assert any("unresolved: library/python:3.15-alpine" in line for line in result["logs"]), result["logs"]
+
+
+@requires_node
+def test_a_pin_pr_that_already_carries_the_tree_is_left_alone(tmp_path: Path) -> None:
+    """A nightly that changes nothing must not rewrite the open PR's head."""
+    result = _run_drift_script(
+        tmp_path, NEW_SLIM, NEW_ALPINE, [{"number": 99}], branch_exists=True, head_tree="new-tree"
+    )
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "existing": 99, "refreshed": True, "branchMoved": False}, result
+    calls = result["calls"]
+    assert not [
+        c for c in calls if c["group"] == "git" and c["method"] in {"createCommit", "createRef", "updateRef"}
+    ], "rewriting an unchanged head churns the timeline and re-runs the live E2E suite"
+    assert any("already carries this tree" in line for line in result["logs"]), result["logs"]
+    assert [c for c in calls if c["group"] == "pulls" and c["method"] == "update"], (
+        "the body still cites the current pin"
+    )
+    assert [c for c in calls if c["group"] == "issues" and c["method"] == "addLabels"], "labels are re-applied"
+    assert len([c for c in calls if c["group"] == "actions"]) == 3, "its checks are still re-dispatched"
+
+
+@requires_node
+def test_the_float_rolling_back_closes_a_stale_pin_pr(tmp_path: Path) -> None:
+    """A pin PR must not outlive the drift it reported and then be mergeable."""
+    result = _run_drift_script(
+        tmp_path, f"sha256:{OLD_SLIM}", f"sha256:{OLD_ALPINE}", [{"number": 99}], branch_exists=True
+    )
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "closedStalePr": 99}, result
+    update = next(c for c in result["calls"] if c["group"] == "pulls" and c["method"] == "update")["params"]
+    assert update["pull_number"] == 99 and update["state"] == "closed", update
+    assert not [
+        c for c in result["calls"] if c["group"] == "git" and c["method"] in {"createCommit", "createRef", "updateRef"}
+    ]

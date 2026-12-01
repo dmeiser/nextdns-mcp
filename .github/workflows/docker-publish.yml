@@ -116,6 +116,10 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const branch = 'deps/docker-base-pin';
+            // The label set the pin PR must carry: no-release is what keeps a
+            // pin merge from publishing an image, dependencies marks it as
+            // generated. Re-applied on every path that touches the PR.
+            const LABELS_PIN_PR = ['dependencies', 'no-release'];
 
             // The floating reference comes out of the Dockerfile itself: the
             // ARG default with its digest stripped is the tag that pin claims
@@ -167,15 +171,20 @@ jobs:
 
             const changes = [];
             const details = [];
-            try {
-              for (const pin of pins) {
+            const unavailable = [];
+            for (const pin of pins) {
+              try {
                 // Anonymous Docker Hub pull token scoped to this repository;
                 // no secret needed.
                 const auth = await fetch(
                   `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${pin.scope}:pull`,
                   { signal: AbortSignal.timeout(30000) }
                 );
-                if (!auth.ok) throw new Error(`Docker Hub authentication failed: ${auth.status}`);
+                if (!auth.ok) {
+                  const authFailure = new Error(`Docker Hub authentication failed: ${auth.status}`);
+                  authFailure.status = auth.status;
+                  throw authFailure;
+                }
                 const { token } = await auth.json();
                 if (!token) throw new Error('Docker Hub authentication returned no token');
 
@@ -192,7 +201,11 @@ jobs:
                     signal: AbortSignal.timeout(30000),
                   }
                 );
-                if (!manifest.ok) throw new Error(`resolving ${pin.scope}:${pin.tag} failed: ${manifest.status}`);
+                if (!manifest.ok) {
+                  const resolveFailure = new Error(`resolving ${pin.scope}:${pin.tag} failed: ${manifest.status}`);
+                  resolveFailure.status = manifest.status;
+                  throw resolveFailure;
+                }
                 const floating = manifest.headers.get('docker-content-digest');
                 if (!floating || !/^sha256:[0-9a-f]{64}$/.test(floating)) {
                   throw new Error(`${pin.scope}:${pin.tag} resolved without a sha256 content digest`);
@@ -211,16 +224,46 @@ jobs:
                   content: pin.original.replace(pin.declared[0], `ARG ${pin.arg}=${rewritten}`),
                 });
                 details.push(`- \`${pin.dockerfile}\`: \`${pin.oldDigest}\` -> \`${floating}\``);
+              } catch (error) {
+                // Each pin is resolved on its own so one variant's failure
+                // cannot discard the other's drift. ADR-0006 accepts registry
+                // weather (no status, a timeout, a rate limit, a 5xx) as a
+                // no-op for that pin: the previous pin stays and the next
+                // nightly retries. A 4xx that is not a rate limit, or a reply
+                // with no usable digest, is a defect in this call and will not
+                // fix itself, so it fails loudly instead of disabling the
+                // notifier behind an annotation that looks like a bad night.
+                const transient =
+                  !error.status || error.status === 408 || error.status === 429 || error.status >= 500;
+                if (!transient) throw error;
+                core.warning(`Docker Hub resolution failed for ${pin.scope}:${pin.tag}; that pin stays as it is: ${error.message}`);
+                unavailable.push(`${pin.scope}:${pin.tag}`);
               }
-            } catch (error) {
-              // ADR-0006 accepts a registry blip as a no-op: the previous pin
-              // stays and the next nightly retries. It must not turn the nightly
-              // red, and it must not be reported as a drift result.
-              core.warning(`Docker Hub resolution failed; the pins stay as they are: ${error.message}`);
+            }
+            if (unavailable.length === pins.length) {
+              core.warning('Docker Hub resolution failed for every pin; the pins stay as they are.');
               return { opened: false, registryUnavailable: true };
+            }
+            if (unavailable.length > 0) {
+              core.warning(`Reporting drift only for the pins the registry served; unresolved: ${unavailable.join(', ')}.`);
             }
 
             if (changes.length === 0) {
+              // The float can move back onto the pinned digest (a re-pushed or
+              // rolled-back base tag). A pin PR opened on an earlier night then
+              // still cites the superseded digest, and merging it would move
+              // the pin to bytes the float no longer serves — so it must not
+              // outlive the drift it reported.
+              const { data: open } = await github.rest.pulls.list({
+                owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 5
+              });
+              if (open.length > 0) {
+                await github.rest.pulls.update({
+                  owner, repo, pull_number: open[0].number, state: 'closed'
+                });
+                core.info(`Float matches the pins again; closed stale pin PR #${open[0].number}.`);
+                return { opened: false, closedStalePr: open[0].number };
+              }
               core.info('Both base pins match their floating tags; no PR needed.');
               return { opened: false };
             }
@@ -243,16 +286,6 @@ jobs:
               });
             };
 
-            // The nightly owns this branch outright — it is created here and
-            // nowhere else — so the ref can be moved whenever the float moves.
-            let branchSha = null;
-            try {
-              const { data: existing } = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
-              branchSha = existing.object.sha;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-
             const entries = [];
             for (const change of changes) {
               const { data: blob } = await github.rest.git.createBlob({
@@ -263,30 +296,59 @@ jobs:
             const { data: tree } = await github.rest.git.createTree({
               owner, repo, base_tree: baseCommit.tree.sha, tree: entries
             });
-            const { data: commit } = await github.rest.git.createCommit({
-              owner, repo,
-              message: 'deps(docker): bump pinned python base images',
-              tree: tree.sha,
-              parents: [baseSha],
-            });
-            // A leftover branch from a closed pin PR is reused rather than left
-            // behind: createRef would fail with "Reference already exists", and
-            // every later nightly would find no open PR to report against.
+            // The nightly owns this branch outright — it is created here and
+            // nowhere else — so the ref can be moved whenever the float moves.
+            let branchSha = null;
+            try {
+              const { data: existing } = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+              branchSha = existing.object.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+            // A pin PR waiting on a human keeps the same tree night after night
+            // while the float sits still, and a fresh commit every night churns
+            // its timeline, can dismiss approvals, and re-runs the live E2E
+            // suite against bytes it already carries. The ref is only written
+            // when the tree actually changed.
+            let headTree = null;
             if (branchSha) {
-              await github.rest.git.updateRef({
-                owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true
+              const { data: headCommit } = await github.rest.git.getCommit({
+                owner, repo, commit_sha: branchSha
               });
+              headTree = headCommit.tree.sha;
+            }
+            let branchMoved = headTree !== tree.sha;
+            if (branchMoved) {
+              const { data: commit } = await github.rest.git.createCommit({
+                owner, repo,
+                message: 'deps(docker): bump pinned python base images',
+                tree: tree.sha,
+                parents: [baseSha],
+              });
+              // A leftover branch from a closed pin PR is reused rather than
+              // left behind: createRef would fail with "Reference already
+              // exists", and every later nightly would find no open PR to
+              // report against.
+              if (branchSha) {
+                await github.rest.git.updateRef({
+                  owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true
+                });
+              } else {
+                await github.rest.git.createRef({
+                  owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha
+                });
+              }
             } else {
-              await github.rest.git.createRef({
-                owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha
-              });
+              core.info(`${branch} already carries this tree; the branch is not rewritten.`);
             }
 
             const prTitle = 'deps(docker): bump pinned python base images';
             const prBody = [
               'The nightly float resolved a different digest than the stable pin.',
-              'The nightly build published these base bytes to the unstable channel',
-              'before this PR opened; it only moves the pin the release tags build from.',
+              'The nightly build resolves the floating tag to a digest before it',
+              'builds and publishes the rolling channel from those bytes; this job',
+              'resolves the same tag again afterwards, so a tag re-pushed between',
+              'the two shows up here as drift instead of being claimed as built.',
               '',
               ...details,
               '',
@@ -295,20 +357,27 @@ jobs:
             ].join('\n');
 
             const { data: open } = await github.rest.pulls.list({
-              owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 1
+              owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 5
             });
             if (open.length > 0) {
               // An open pin PR must not keep citing the digest from the night it
               // opened: if the float moved again, merging would pin bytes the
-              // nightly has already replaced. Move the branch, rewrite the body
-              // to the current diff, and re-dispatch the required checks — a
-              // dispatch that failed once is otherwise never retried.
+              // nightly has already replaced. Rewrite the body to the current
+              // diff, re-apply the labels, and re-dispatch the required checks —
+              // a dispatch that failed once is otherwise never retried.
               await github.rest.pulls.update({
                 owner, repo, pull_number: open[0].number, title: prTitle, body: prBody
               });
+              // addLabels is additive and idempotent. Without it a PR that lost
+              // a label — addLabels failing once after pulls.create, or a human
+              // stripping no-release — stays unlabelled forever, and its own
+              // dispatched Verify Release Labels check fails on every nightly.
+              await github.rest.issues.addLabels({
+                owner, repo, issue_number: open[0].number, labels: LABELS_PIN_PR
+              });
               await dispatchRequiredChecks();
-              core.info(`Pin PR #${open[0].number} is open; ${branch} moved to the current pin and its checks were re-dispatched.`);
-              return { opened: false, existing: open[0].number, refreshed: true };
+              core.info(`Pin PR #${open[0].number} is open; ${branchMoved ? `${branch} moved to the current pin and` : 'the branch already matched the current pin and'} its checks were re-dispatched.`);
+              return { opened: false, existing: open[0].number, refreshed: true, branchMoved };
             }
 
             const { data: pr } = await github.rest.pulls.create({
@@ -319,7 +388,7 @@ jobs:
             // call would open the PR unlabeled — and its own dispatched
             // Verify Release Labels check would fail with "No release label found!".
             await github.rest.issues.addLabels({
-              owner, repo, issue_number: pr.number, labels: ['dependencies', 'no-release']
+              owner, repo, issue_number: pr.number, labels: LABELS_PIN_PR
             });
             await dispatchRequiredChecks();
 
@@ -441,13 +510,49 @@ jobs:
             type=raw,value=${{ steps.version.outputs.major }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
             type=raw,value=${{ steps.version.outputs.major_minor }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
+      # The floating reference has exactly one home: the ARG default in the
+      # variant's Dockerfile, which is also what the pin-drift job reads. A
+      # tag-line bump (python:3.15-slim -> 3.16-slim) is therefore a one-line
+      # edit, and the rolling channel can never keep building the old tag while
+      # the notifier tracks the new one.
+      - name: Resolve the floating base for this variant (${{ matrix.variant }})
+        if: github.event_name == 'schedule'
+        id: base
+        env:
+          BASE_ARG: ${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}
+          DOCKERFILE: ${{ matrix.variant == 'alpine' && 'Dockerfile.alpine' || 'Dockerfile' }}
+        run: |
+          set -euo pipefail
+          declared=$(grep -m1 "^ARG ${BASE_ARG}=" "$DOCKERFILE" | cut -d= -f2- || true)
+          if [ -z "$declared" ]; then
+            echo "::error::${DOCKERFILE} declares no global ARG ${BASE_ARG}"
+            exit 1
+          fi
+          floating=${declared%@sha256:*}
+          if [ "$floating" = "$declared" ]; then
+            echo "::error::${DOCKERFILE} ARG ${BASE_ARG} is not a digest-pinned reference: ${declared}"
+            exit 1
+          fi
+          # Build from the digest this run resolved rather than the bare tag, so
+          # the bytes published to the rolling channel are the exact bytes the
+          # comparison is about: a tag re-pushed between this build and the
+          # pin-drift job shows up as drift instead of as a rolling tag built
+          # from bytes nothing resolved. A registry that will not answer keeps
+          # the nightly alive by falling back to the tag itself.
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$floating" 2>/dev/null || true)
+          if [ -z "$digest" ] || ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::warning::could not resolve ${floating} to a digest; building the bare tag"
+            echo "build_ref=${floating}" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_ref=${floating}@${digest}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build and push Docker image (${{ matrix.variant }})
         uses: docker/build-push-action@v6
         env:
           # Only the scheduled rolling channel floats. Release and manual
           # builds keep the Dockerfile's digest-pinned ARG defaults.
           BASE_ARG: ${{ matrix.variant == 'alpine' && 'ALPINE_BASE' || 'SLIM_BASE' }}
-          FLOATING_BASE: ${{ matrix.variant == 'alpine' && 'python:3.15-alpine' || 'python:3.15-slim' }}
         with:
           context: .
           file: ./Dockerfile${{ matrix.variant == 'alpine' && '.alpine' || '' }}
@@ -461,7 +566,7 @@ jobs:
             BUILDTIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
             REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
-            ${{ github.event_name == 'schedule' && format('{0}={1}', env.BASE_ARG, env.FLOATING_BASE) || '' }}
+            ${{ github.event_name == 'schedule' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.build_ref) || '' }}
 
       - name: Determine published platforms
         if: always()

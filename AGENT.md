@@ -56,7 +56,10 @@ version tags (`X.Y.Z`, `X.Y`, `X`) are the only stable channel and the only
 place a digest pin governs what ships. The pin exists so a version tag names
 the exact base bytes CI verified, not merely the tag those bytes once resolved
 from. When the floating base moves, the nightly opens a `no-release` pin PR;
-the pin reaches users through review and the next release merge.
+the pin reaches users through review and the next release merge. A base
+tag-line bump (`python:3.15` → `python:3.16`) is an edit to the Dockerfile's
+`ARG` default alone: the scheduled build and the drift notifier both read that
+one line, so nothing elsewhere repeats the tag.
 
 A security, dependency or Dependabot card may tighten the stable channel, but
 may **not**:
