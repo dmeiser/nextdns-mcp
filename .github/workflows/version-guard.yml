@@ -56,7 +56,7 @@ jobs:
       actions: write
     steps:
     - name: Checkout the probe branch
-      uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0'
+      uses: 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
     - name: Open the PR the way the pin-drift job does, and report its gate
       uses: actions/github-script@ed50c33e8d93542f001432ee413bb582706d3c78
       with:
