@@ -29,6 +29,8 @@ GUARD = WORKFLOWS / "version-guard.yml"
 DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
 AGENT = REPO_ROOT / "AGENT.md"
 
+OWNER = "dmeiser"
+REPO = "nextdns-mcp"
 BRANCH = "deps/docker-base-pin"
 AUTH_URL = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull"
 SLIM_URL = "https://registry-1.docker.io/v2/library/python/manifests/3.15-slim"
@@ -111,6 +113,7 @@ def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
     assert "workflow_run" not in str(drift["if"])
     assert "quality" in drift["needs"], "a pin PR must not be opened from a tree that failed CI"
     assert "docker-publish" in drift["needs"], "a pin PR may only cite base bytes the nightly published"
+    assert "nightly-bases" in drift["needs"], "the drift report has to be tied to what the build legs recorded"
     assert "docker-publish.result == 'success'" in str(drift["if"])
     assert drift["timeout-minutes"] == 10, "registry reads plus a few API writes must not hold a runner for 6h"
     assert drift["permissions"] == {
@@ -132,6 +135,7 @@ def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
     ):
         assert token in script, f"pin-drift script cannot {token}"
     assert "getRef({ owner, repo, ref:" in script, "git.getRef takes ref, not head"
+    assert "BUILT_BASES" in drift["steps"][0]["env"], "the build legs' record reaches the comparison"
     for floating in ("python:3.15-slim", "python:3.15-alpine"):
         assert floating not in script, f"the floating reference belongs in the Dockerfile ARG, not {floating}"
 
@@ -191,7 +195,8 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     assert guard["permissions"] == {"contents": "read"}, "only the two deciding jobs talk to the pull-request API"
     assert _job(guard, "check-labels")["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert _job(guard, "check-sync")["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert "no open pull request found" in resolve["run"], "a ref with no open PR must say so, not die in jq"
+    assert "no open pull request for branch" in resolve["run"], "a ref with no open PR must say so, not die in jq"
+    assert "targeting 'main'" in resolve["run"], "the base filter is part of why a PR can be missing here"
     # A step output cannot cross a job boundary; check-sync reads the label
     # verdict through the job's own outputs.
     assert guard["jobs"]["check-labels"]["outputs"]["no_release"] == "${{ steps.dispatched.outputs.no_release }}"
@@ -251,6 +256,7 @@ def _run_bash_step(
     env: dict[str, str],
     gh_stdout: str = "",
     gh_fails: bool = False,
+    gh_stderr: str = "gh: secondary rate limit",
 ) -> subprocess.CompletedProcess[str]:
     """Execute one version-guard bash step against a stub `gh`."""
     step = _step(_job(_yaml(GUARD), job_id), step_name)
@@ -259,7 +265,7 @@ def _run_bash_step(
     fake_gh = bin_dir / "gh"
     payload = tmp_path / "gh_payload.txt"
     payload.write_text(gh_stdout)
-    body = f'cat "{payload}"' if not gh_fails else 'echo "gh: secondary rate limit" >&2; exit 1'
+    body = f'cat "{payload}"' if not gh_fails else f'echo "{gh_stderr}" >&2; exit 1'
     fake_gh.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$GH_ARGS"\n{body}\n')
     fake_gh.chmod(0o755)
     script = tmp_path / f"{job_id}-{step_name}.sh"
@@ -289,7 +295,9 @@ def test_the_dispatch_step_fails_with_a_readable_cause(tmp_path: Path) -> None:
 
     missing = _run_guard_label_step(tmp_path, "[]")
     assert missing.returncode != 0
-    assert "no open pull request found for branch" in missing.stderr, missing.stderr
+    assert "no open pull request for branch" in missing.stderr and "targeting 'main'" in missing.stderr, (
+        "the base filter is part of why a PR can be missing here"
+    )
     assert "Cannot iterate over null" not in missing.stderr, missing.stderr
 
     unlabeled = _run_guard_label_step(tmp_path, '[{"number": 9, "head_sha": "run-sha", "base": "main", "labels": []}]')
@@ -453,7 +461,8 @@ function group(name) {
           return {data: {tree: {sha: spec.head_tree || 'base-tree'}}};
         }
         if (key === 'actions.listWorkflowRuns') {
-          return {data: {workflow_runs: spec.e2e_runs || []}};
+          const green = (spec.green_runs || {})[params.workflow_id] || [];
+          return {data: {workflow_runs: green}};
         }
         if (!(key in spec.responses)) throw new Error('unmocked octokit call: ' + key);
         return spec.responses[key];
@@ -551,6 +560,8 @@ def _run_drift_script(
     alpine_network_failure: bool = False,
     slim_digest_header: bool = True,
     e2e_runs: list[dict[str, Any]] | None = None,
+    green_runs: dict[str, list[dict[str, Any]]] | None = None,
+    built_bases: dict[str, str] | None = None,
     branch_contents: dict[str, str] | None = None,
     slim_media: str = INDEX_MEDIA,
 ) -> dict:
@@ -577,11 +588,11 @@ def _run_drift_script(
             "git.createCommit": {"data": {"sha": "new-commit"}},
             "git.createRef": {"data": {}},
             "git.updateRef": {"data": {}},
+            "git.deleteRef": {"data": {}},
             "pulls.create": {"data": {"number": 123}},
             "pulls.update": {"data": {}},
             "issues.addLabels": {"data": []},
             "actions.createWorkflowDispatch": {"data": {}},
-            "actions.listWorkflowRuns": {"data": {"workflow_runs": e2e_runs or []}},
         },
         "fetches": {
             AUTH_URL: {"ok": True, "json": {"token": "anonymous"}},
@@ -591,14 +602,24 @@ def _run_drift_script(
     }
     if alpine_network_failure:
         spec["fetches"][ALPINE_URL] = {"network_failure": True}
+    if e2e_runs is not None:
+        green_runs = {"e2e-container.yml": e2e_runs, **(green_runs or {})}
+    if green_runs is not None:
+        spec["green_runs"] = green_runs
     if head_tree is not None:
         spec["head_tree"] = head_tree
-    if e2e_runs is not None:
-        spec["e2e_runs"] = e2e_runs
     if branch_contents:
         spec["branch_contents"] = {
             path: base64.b64encode(text.encode()).decode() for path, text in branch_contents.items()
         }
+    # What the nightly's build legs published, keyed the way the script reads it.
+    # Derived from the digests the registry serves unless the test overrides it:
+    # drift is only reportable when the build's record agrees with this read.
+    built = (
+        built_bases
+        if built_bases is not None
+        else {"python:3.15-slim": _ref(slim_digest), "python:3.15-alpine": _ref(alpine_digest)}
+    )
     (tmp_path / "script.js").write_text(script)
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     proc = subprocess.run(
@@ -607,6 +628,7 @@ def _run_drift_script(
         text=True,
         check=False,
         timeout=60,
+        env={**os.environ, "BUILT_BASES": json.dumps(built)},
     )
     assert "__RESULT__" in proc.stdout, f"script did not finish:\n{proc.stdout}\n{proc.stderr}"
     return json.loads(proc.stdout.split("__RESULT__", 1)[1].splitlines()[0])
@@ -695,6 +717,10 @@ def test_the_nightly_builds_from_the_multi_arch_index_digest(tmp_path: Path) -> 
     assert f"build_ref=python:3.15-slim@{LIVE_SLIM_INDEX}" in written, (
         f"the build must pin the index the registry serves, not fall back: {written}"
     )
+    assert "reference=python:3.15-slim" in written, written
+    assert f"digest={LIVE_SLIM_INDEX}" in written, (
+        "the notifier only reports drift for a pin PR whose bytes this leg recorded"
+    )
     assert "::warning" not in out.stdout, out.stdout
     args = (tmp_path / "curl_args").read_text()
     assert "library/python/manifests/3.15-slim" in args, "the manifest endpoint takes the tag alone"
@@ -717,11 +743,35 @@ def test_a_host_qualified_default_is_refused(tmp_path: Path) -> None:
     assert "names another registry (localhost:5000/python)" in out.stdout, out.stdout
 
 
+def test_a_foreign_host_without_a_port_is_refused_too(tmp_path: Path) -> None:
+    """`cgr.dev/chainguard/python:3.15` has no colon in the name, but it is not Docker Hub."""
+    out = _run_resolve_step(tmp_path, "ARG SLIM_BASE=registry.example.com/python:3.15-slim@sha256:" + "a" * 64 + "\n")
+    assert out.returncode != 0
+    assert "names another registry (registry.example.com/python)" in out.stdout, out.stdout
+    if (tmp_path / "github_output").exists():
+        assert "build_ref" not in (tmp_path / "github_output").read_text(), (
+            "the rolling channel may not be published from a registry nothing here resolves"
+        )
+
+
+def test_docker_hub_canonical_host_is_the_same_image(tmp_path: Path) -> None:
+    """`docker.io/library/python:…` is the local registry spelled out, not another one."""
+    out = _run_resolve_step(tmp_path, "ARG SLIM_BASE=docker.io/library/python:3.15-slim@sha256:" + "a" * 64 + "\n")
+    assert out.returncode == 0, out.stderr
+    written = (tmp_path / "github_output").read_text()
+    assert "reference=library/python:3.15-slim" in written, written
+    args = (tmp_path / "curl_args").read_text()
+    assert "/v2/library/python/manifests/3.15-slim" in args, args
+
+
 def test_a_registry_that_will_not_answer_builds_the_tag_and_says_why(tmp_path: Path) -> None:
     out = _run_resolve_step(tmp_path, PINNED_SLIM, fail="manifest")
     assert out.returncode == 0, "a rate limit is weather: the nightly still publishes"
     written = (tmp_path / "github_output").read_text()
-    assert written.strip().endswith("build_ref=python:3.15-slim"), written
+    assert "build_ref=python:3.15-slim\ndigest=" in written.replace("reference=python:3.15-slim\n", ""), written
+    assert written.rstrip().endswith("digest=") and written.count("digest=") == 1, (
+        "a leg that built the bare tag records no digest, or the notifier would credit bytes it never built"
+    )
     assert "429" in out.stdout, "the warning carries the cause, so an outage reads differently from a bad tag"
 
 
@@ -729,7 +779,8 @@ def test_a_broken_auth_reply_builds_the_tag(tmp_path: Path) -> None:
     out = _run_resolve_step(tmp_path, PINNED_SLIM, fail="token")
     assert out.returncode == 0
     assert "Docker Hub authentication failed" in out.stdout, out.stdout
-    assert (tmp_path / "github_output").read_text().strip().endswith("build_ref=python:3.15-slim")
+    written = (tmp_path / "github_output").read_text()
+    assert "build_ref=python:3.15-slim\ndigest=" in written, written
 
 
 def test_a_single_platform_manifest_is_not_pinned_by_the_build(tmp_path: Path) -> None:
@@ -737,7 +788,41 @@ def test_a_single_platform_manifest_is_not_pinned_by_the_build(tmp_path: Path) -
     out = _run_resolve_step(tmp_path, PINNED_SLIM, headers=SINGLE_MANIFEST_HEADERS)
     assert out.returncode == 0
     assert "instead of a multi-arch index" in out.stdout, out.stdout
-    assert (tmp_path / "github_output").read_text().strip().endswith("build_ref=python:3.15-slim")
+    written = (tmp_path / "github_output").read_text()
+    assert "build_ref=python:3.15-slim\ndigest=" in written, (
+        "a one-platform digest is unusable, and recording it would credit the build with it"
+    )
+
+
+def test_the_base_the_build_used_reaches_the_notifier(tmp_path: Path) -> None:
+    """Matrix job outputs are last-leg-wins, so the record travels as an artifact."""
+    publish = _yaml(PUBLISH)
+    build = _job(publish, "docker-publish")
+    record = _step(build, "Record the base this leg built (${{ matrix.variant }})")
+    assert record["if"] == "env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''", (
+        "a leg that never resolved a reference has nothing to record"
+    )
+    assert record["env"] == {
+        "REFERENCE": "${{ steps.base.outputs.reference }}",
+        "DIGEST": "${{ steps.base.outputs.digest }}",
+    }
+    publish_record = _step(build, "Publish the base record (${{ matrix.variant }})")
+    assert publish_record["uses"].startswith("actions/upload-artifact@")
+    assert publish_record["with"]["name"] == "nightly-base-${{ matrix.variant }}"
+    assert build["permissions"]["actions"] == "write", "upload-artifact needs the actions scope"
+
+    fan_in = _job(publish, "nightly-bases")
+    download = _step(fan_in, "Download the base records")
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert download["with"]["pattern"] == "nightly-base-*"
+    assert fan_in["permissions"] == {"actions": "read"}
+    assert "no base records" in _step(fan_in, "Fold the legs into one mapping")["run"], (
+        "a missing artifact is a broken link, not a quiet night"
+    )
+    assert (
+        _step(_job(publish, "pin-drift"), "Compare floating base digests with the pins")["env"]["BUILT_BASES"]
+        == "${{ needs.nightly-bases.outputs.bases }}"
+    )
 
 
 def test_the_variant_lists_in_the_build_and_the_notifier_agree() -> None:
@@ -1036,9 +1121,11 @@ def test_the_live_suite_is_not_re_run_on_a_commit_that_already_passed(tmp_path: 
         if c["group"] == "actions" and c["method"] == "createWorkflowDispatch"
     ]
     assert dispatched == ["unit-tests.yml", "version-guard.yml"], dispatched
-    assert any("the live suite is not re-dispatched" in line for line in result["logs"]), result["logs"]
+    assert any("already passed on this commit; it is not re-dispatched" in line for line in result["logs"]), result[
+        "logs"
+    ]
     listed = [c["params"] for c in result["calls"] if c["method"] == "listWorkflowRuns"]
-    assert listed and listed[0]["workflow_id"] == "e2e-container.yml", listed
+    assert {p["workflow_id"] for p in listed} == {"unit-tests.yml", "e2e-container.yml", "version-guard.yml"}, listed
 
 
 @requires_node
@@ -1083,3 +1170,169 @@ def test_the_float_rolling_back_closes_a_stale_pin_pr(tmp_path: Path) -> None:
     assert not [
         c for c in result["calls"] if c["group"] == "git" and c["method"] in {"createCommit", "createRef", "updateRef"}
     ]
+    deleted = [c["params"] for c in result["calls"] if c["group"] == "git" and c["method"] == "deleteRef"]
+    assert deleted == [{"owner": OWNER, "repo": REPO, "ref": f"heads/{BRANCH}"}], (
+        "a branch left at the superseded bump would be offered again as a kept pin"
+    )
+
+
+# --- round 10: the reported drift has to be the bytes the build published ---
+
+
+@requires_node
+def test_drift_is_not_reported_for_bytes_the_build_did_not_publish(tmp_path: Path) -> None:
+    """The tag can be re-pushed between the build and this comparison."""
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        OLD_ALPINE,
+        [],
+        built_bases={"python:3.15-slim": f"sha256:{'e' * 64}", "python:3.15-alpine": f"sha256:{OLD_ALPINE}"},
+    )
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "comparisonIncomplete": True}, result
+    assert not [c for c in result["calls"] if c["group"] in {"pulls", "issues"}], result["calls"]
+    assert any(
+        f"the float moved between the build (sha256:{'e' * 64}) and this comparison (sha256:{NEW_SLIM})" in line
+        for line in result["logs"]
+    ), result["logs"]
+
+
+@requires_node
+def test_a_leg_that_built_the_bare_tag_credits_itself_with_no_digest(tmp_path: Path) -> None:
+    """An unresolved leg published bytes nobody addressed, so it cannot be a pin."""
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        OLD_ALPINE,
+        [],
+        built_bases={"python:3.15-slim": "", "python:3.15-alpine": f"sha256:{OLD_ALPINE}"},
+    )
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": False, "comparisonIncomplete": True}, result
+    assert any("built it without resolving a digest" in line for line in result["logs"]), result["logs"]
+
+
+@requires_node
+def test_a_missing_build_record_fails_instead_of_silencing_the_notifier(tmp_path: Path) -> None:
+    """An empty mapping means the artifact or the fan-in job broke, not a quiet night."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], built_bases={})
+    assert result["error"] is not None, result
+    assert "recorded no base digests" in result["error"], result["error"]
+    assert not [c for c in result["calls"] if c["group"] in {"pulls", "issues"}], result["calls"]
+
+
+@requires_node
+def test_docker_hub_canonical_host_drifts_like_any_other_spelling(tmp_path: Path) -> None:
+    """`docker.io/library/python` is one image, and a repository name may hold a dot."""
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        NEW_ALPINE,
+        [],
+        contents={"Dockerfile": "ARG SLIM_BASE=docker.io/library/python:3.15-slim@sha256:" + OLD_SLIM + "\n"},
+    )
+    assert result["error"] is None, result
+    assert result["returned"] == {"opened": True, "pr": 123, "branch": BRANCH}, result
+    assert any(c["params"]["url"] == SLIM_URL for c in result["calls"] if c["group"] == "fetch"), result["calls"]
+
+
+@requires_node
+def test_a_foreign_host_without_a_port_is_not_a_docker_hub_pin(tmp_path: Path) -> None:
+    """The build step refuses this reference; the notifier must not quietly differ."""
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        NEW_ALPINE,
+        [],
+        contents={"Dockerfile": "ARG SLIM_BASE=registry.example.com/python:3.15-slim@sha256:" + OLD_SLIM + "\n"},
+    )
+    assert result["error"] is not None and "names another registry (registry.example.com/python)" in result["error"], (
+        result
+    )
+
+
+# --- round 10: a carried bump moves one line, not a whole file ---
+
+
+@requires_node
+def test_a_carried_bump_does_not_revert_a_change_main_made_since_the_branch_was_cut(tmp_path: Path) -> None:
+    """The branch is old; lifting its file would undo main's edit inside the pin PR."""
+    edited_main = _dockerfile("ALPINE_BASE", OLD_ALPINE) + "COPY permissions.json /etc/permissions.json\n"
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        OLD_ALPINE,
+        [{"number": 99}],
+        branch_exists=True,
+        alpine_down=True,
+        contents={"Dockerfile.alpine": edited_main},
+        branch_contents={"Dockerfile.alpine": _dockerfile("ALPINE_BASE", NEW_ALPINE)},
+    )
+    assert result["error"] is None, result
+    carried = next(
+        text
+        for text in (c["params"]["content"] for c in result["calls"] if c["method"] == "createBlob")
+        if "ALPINE_BASE" in text
+    )
+    assert f"ARG ALPINE_BASE=python:3.15-alpine@sha256:{NEW_ALPINE}" in carried, carried
+    assert "COPY permissions.json /etc/permissions.json" in carried, (
+        "the pin PR may not undo a main-side edit made after the branch was cut"
+    )
+    assert f"# superseded base: @sha256:{OLD_ALPINE}" in carried, (
+        "only the matched ARG assignment moves, so an unrelated digest elsewhere is untouched"
+    )
+
+
+@requires_node
+def test_a_bump_for_a_tag_main_no_longer_names_is_not_carried(tmp_path: Path) -> None:
+    """A 3.15 digest kept under a 3.16 ARG line would pin bytes the float never served."""
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        OLD_ALPINE,
+        [{"number": 99}],
+        branch_exists=True,
+        alpine_down=True,
+        branch_contents={
+            "Dockerfile.alpine": "ARG ALPINE_BASE=python:3.16-slim@sha256:" + NEW_ALPINE + "\nFROM ${{ALPINE_BASE}}\n"
+        },
+    )
+    assert result["error"] is None, result
+    blobs = [c["params"]["content"] for c in result["calls"] if c["method"] == "createBlob"]
+    assert len(blobs) == 1 and "SLIM_BASE" in blobs[0], blobs
+    body = next(c for c in result["calls"] if c["method"] == "update")["params"]["body"]
+    assert "kept at" not in body, body
+
+
+# --- round 10: a required check does not stop comparing on a permanent API failure ---
+
+
+def test_a_permanent_label_api_failure_fails_the_check(tmp_path: Path) -> None:
+    """A 403 that is not a rate limit will repeat forever; skipping it would be silent."""
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"PR_NUMBER": "9", "DISPATCHED_NO_RELEASE": "true"},
+        gh_fails=True,
+        gh_stderr="gh: Resource not accessible by integration (HTTP 403)",
+    )
+    assert out.returncode != 0, out.stdout
+    assert "That is not a rate limit" in out.stderr, out.stderr
+
+
+def test_a_merge_queue_entry_falls_back_only_for_weather_and_says_why(tmp_path: Path) -> None:
+    """Its payload has no labels, so the cause has to appear in the warning."""
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"EVENT_NAME": "merge_group", "PR_NUMBER": "9"},
+        gh_fails=True,
+        gh_stderr="gh: API rate limit exceeded for user ID 1 (HTTP 403)",
+    )
+    assert out.returncode == 0, out.stderr
+    assert "already ran on the pull request" in out.stdout, out.stdout
+    assert "API rate limit exceeded" in out.stdout, "the warning names the failure it worked around"
+    assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout

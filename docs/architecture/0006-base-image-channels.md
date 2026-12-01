@@ -66,7 +66,15 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    one value by construction — and it must be the multi-arch index's: a
    single-platform manifest is refused, because both legs (linux/amd64,
    linux/arm64) have to build from the pinned bytes. An unstable channel is
-   allowed to sit on an unpinned base — that is what makes it unstable.
+   allowed to sit on an unpinned base — that is what makes it unstable. Each
+   leg records the reference and digest it built as a one-line artifact, because
+   matrix job outputs are last-leg-wins; the notifier treats that record as the
+   thing the nightly actually published. Only the first path segment of a
+   reference can name another registry, and both sides apply that rule
+   identically: `docker.io/<name>:<tag>` is Docker Hub's canonical spelling of
+   the image already being built, while a host outside Docker Hub fails the
+   build step and the notifier alike rather than publishing bytes nothing
+   resolves.
 3. **The same job notifies the stable channel.** It resolves the floating
    tags' digests from Docker Hub and compares them with the pinned defaults.
    When they differ it opens one `deps(docker)` PR that bumps the pins, labelled
@@ -76,14 +84,23 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    left alone. While a pin PR is open it stays current rather than frozen: the
    labels are re-applied (idempotent, so a PR that lost one is repaired), the
    body is rewritten to the current diff, and the required checks are
-   re-dispatched on every nightly so a dispatch that failed once is retried —
-   but the branch is only rewritten when the tree actually changed, so a night
-   with nothing new does not churn the PR's timeline, dismiss approvals, or
-   re-run the live E2E suite against bytes it already carries; a pin whose tag
+   re-dispatched so a dispatch that failed once is retried — unless that
+   workflow already passed on the commit the branch points at, because a fresh
+   dispatch creates a fresh check run and branch protection judges the latest
+   one, so re-running a green check lets one bad night turn a required check red
+   for hours. The branch is only rewritten when the tree actually changed, so a
+   night with nothing new does not churn the PR's timeline, dismiss approvals,
+   or re-run the live E2E suite against bytes it already carries; a pin whose tag
    the registry would not serve tonight keeps the bump the branch already
-   reported rather than being dropped from the tree, the body and the diff. If the float
-   moves back onto the pinned digest, the open PR cites superseded bytes and
-   is closed rather than left mergeable. That label keeps the existing rule
+   reported rather than being dropped from the tree, the body and the diff. That
+   carry moves one line — the matched ARG assignment, applied to main's current
+   file — since the branch was cut from an older main and lifting its whole file
+   would undo main-side edits inside the pin PR; a bump whose tag no longer
+   matches the one being compared is not carried at all. If the float moves back
+   onto the pinned digest, the open PR cites superseded bytes and is closed
+   rather than left mergeable, and the branch is deleted with it: the carry path
+   reads whatever that ref holds, so a branch left at the superseded digest would
+   be offered again as a kept pin. That label keeps the existing rule
    intact:
    merging the pin PR publishes no image and no version bump. The next release
    merge builds the version tags from a base the nightly has already exercised.
@@ -133,6 +150,12 @@ merge, not the nightly, promotes those bytes to the stable channel.**
   ever annotates is indistinguishable from one that is not needed. A manifest
   served as a single-platform manifest, not an index, is in that second group:
   it cannot be what a two-leg build pins.
+- Drift is reported for a pin only when the notifier's read equals what the
+  build legs recorded publishing. A leg that fell back to the bare tag, and a
+  tag re-pushed between the build and the comparison, therefore produce no pin
+  for that variant instead of a PR that advertises bytes the rolling channel
+  never served; a run that recorded nothing at all fails the job, since that
+  means the build-to-notifier link broke rather than the float standing still.
 
 ## Non-overrides
 
@@ -149,4 +172,8 @@ with a new issue that answers the evidence above.
   the channel model stated here: `:latest` floats; version tags are pinned.
 - WORK-387: global base ARGs in both Dockerfiles, schedule-only build-arg
   overrides resolved from the Dockerfile's own ARG, the pin-drift notifier and
-  its check dispatches, removal of the `docker` Dependabot entry.
+  its check dispatches, removal of the `docker` Dependabot entry. Review rounds
+  9–10 added the build-record tie (the digest comes from the registry's index
+  read, and drift must match what the legs published), the carry and branch
+  lifecycle rules, and version-guard's split between API weather and a permanent
+  API failure.

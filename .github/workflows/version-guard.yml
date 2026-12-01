@@ -85,7 +85,7 @@ jobs:
           # A bare `.[0].labels[]` would die inside jq here, which reads like a
           # jq fault rather than the actual cause: no open PR for that ref.
           if [ "$PR" = '[]' ]; then
-            echo "::error::no open pull request found for branch '$DISPATCH_REF'" >&2
+            echo "::error::no open pull request for branch '$DISPATCH_REF' targeting 'main'" >&2
             exit 1
           fi
           # Two open PRs can share one head branch (a pin PR to main plus one to
@@ -230,12 +230,18 @@ jobs:
           # fresh payload. Reading live on that path would let an edit made while
           # this job sat queued flip the verdict for a commit that was validated
           # against different labels.
-          # The re-read is best-effort: this is a required check on every PR, so
-          # a transient API failure or a secondary rate limit must not block an
-          # unrelated merge. The fallback is the verdict check-labels already
-          # validated for this same commit.
+          # The re-read is best-effort against weather only: this is a required
+          # check on every PR, so a transient API failure or a secondary rate
+          # limit must not block an unrelated merge, and the fallback is the
+          # verdict check-labels already validated for this same commit. A
+          # permanent failure is the opposite: a 403 from a tightened permission
+          # or a 404 for a vanished PR fails the same way every run, and a
+          # required check that quietly stops performing its comparison is a
+          # defect, not a bad night. Same split the pin-drift job applies to
+          # registry reads, and the cause is kept in the message either way.
           if [ -n "$PR_NUMBER" ] && [ "${EVENT_NAME:-}" != 'pull_request' ]; then
-            if LIVE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' 2>/dev/null | sort); then
+            label_error=$(mktemp)
+            if LIVE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' 2>"$label_error" | sort); then
               if printf '%s\n' "$LIVE" | grep -qx 'no-release'; then
                 echo 'has_label=true' >> "$GITHUB_OUTPUT"
                 echo "✅ 'no-release' label found on PR #$PR_NUMBER at check time. Skipping version sync check."
@@ -246,6 +252,21 @@ jobs:
               fi
               exit 0
             fi
+            cause=$(tr '\n' ' ' < "$label_error")
+            # gh names the HTTP status in its error text; no status at all means
+            # the request never got an answer, which is weather too.
+            status=$(printf '%s' "$cause" | sed -n 's/.*HTTP \([0-9][0-9][0-9]\).*/\1/p')
+            weather=0
+            case "$cause" in
+              *[Rr]ate*[Ll]imit*) weather=1 ;;
+            esac
+            case "$status" in
+              '' | 408 | 429 | 5*) weather=1 ;;
+            esac
+            if [ "$weather" != 1 ]; then
+              echo "::error::could not read the labels of PR #$PR_NUMBER (${cause:-gh reported no error}). That is not a rate limit: it will fail the same way every run, and this check cannot decide whether the version sync applies." >&2
+              exit 1
+            fi
             # A dispatch has a verdict to fall back to; a merge queue entry does
             # not — its payload has no pull_request object, so HAS_NO_RELEASE_LABEL
             # is false there no matter what the PR is labeled. Running the version
@@ -255,10 +276,10 @@ jobs:
             # required check already ran, green, on the pull request itself.
             if [ "${EVENT_NAME:-}" = 'merge_group' ]; then
               echo 'has_label=true' >> "$GITHUB_OUTPUT"
-              echo "::warning::could not read the labels of PR #$PR_NUMBER for this merge queue entry; skipping the version check, which already ran on the pull request"
+              echo "::warning::could not read the labels of PR #$PR_NUMBER for this merge queue entry (${cause:-gh reported no error}); skipping the version check, which already ran on the pull request"
               exit 0
             fi
-            echo "::warning::could not re-read the labels of PR #$PR_NUMBER; falling back to the verdict check-labels validated"
+            echo "::warning::could not re-read the labels of PR #$PR_NUMBER (${cause:-gh reported no error}); falling back to the verdict check-labels validated"
           fi
           HAS_LABEL="${HAS_NO_RELEASE_LABEL:-}"
           if [ -n "${DISPATCHED_NO_RELEASE:-}" ]; then
