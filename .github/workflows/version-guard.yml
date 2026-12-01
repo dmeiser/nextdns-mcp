@@ -75,8 +75,12 @@ jobs:
           # then be validated as if they were the pin PR's. gh pr list cannot
           # express the qualification — it filters on the head ref name itself,
           # so `owner:branch` matches nothing — hence the list endpoint direct.
+          # base is pinned to main for the same reason: two open PRs can share
+          # one head branch, and a stacked PR out of it would trip the ambiguity
+          # abort below on every nightly, so the pin PR could never get its
+          # required checks. Same qualifier the pin-drift job uses.
           PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -X GET -f state=open \
-            -f head="$REPO_OWNER:$DISPATCH_REF" -f per_page=10 \
+            -f head="$REPO_OWNER:$DISPATCH_REF" -f base=main -f per_page=10 \
             --jq '[.[] | {number, head_sha: .head.sha, base: .base.ref, labels: [.labels[].name]}]')
           # A bare `.[0].labels[]` would die inside jq here, which reads like a
           # jq fault rather than the actual cause: no open PR for that ref.
@@ -212,16 +216,25 @@ jobs:
         id: bypass
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ needs.check-labels.outputs.pr_number }}
           HAS_NO_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-release') }}
           DISPATCHED_NO_RELEASE: ${{ needs.check-labels.outputs.no_release }}
         run: |
           set -euo pipefail
+          # Only the triggers that resolve labels through the API re-read them:
+          # a dispatch carries no pull_request payload at all, and a merge_group
+          # payload has none either. The pull_request path decides from the
+          # payload that triggered this run, as it always did — labeled and
+          # unlabeled are trigger types, so a label edit starts a new run with a
+          # fresh payload. Reading live on that path would let an edit made while
+          # this job sat queued flip the verdict for a commit that was validated
+          # against different labels.
           # The re-read is best-effort: this is a required check on every PR, so
           # a transient API failure or a secondary rate limit must not block an
           # unrelated merge. The fallback is the verdict check-labels already
           # validated for this same commit.
-          if [ -n "$PR_NUMBER" ]; then
+          if [ -n "$PR_NUMBER" ] && [ "${EVENT_NAME:-}" != 'pull_request' ]; then
             if LIVE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' 2>/dev/null | sort); then
               if printf '%s\n' "$LIVE" | grep -qx 'no-release'; then
                 echo 'has_label=true' >> "$GITHUB_OUTPUT"
@@ -231,6 +244,18 @@ jobs:
                 joined=$(printf '%s\n' "$LIVE" | paste -sd, - | sed 's/,/, /g')
                 echo "Version sync check applies: PR #$PR_NUMBER carries ${joined:-no labels} at this moment."
               fi
+              exit 0
+            fi
+            # A dispatch has a verdict to fall back to; a merge queue entry does
+            # not — its payload has no pull_request object, so HAS_NO_RELEASE_LABEL
+            # is false there no matter what the PR is labeled. Running the version
+            # check on a queued no-release PR fails it: version_sync rejects a
+            # version that is not greater than main's, which is exactly why the
+            # bypass exists. Skipping with a warning is the safe read — the same
+            # required check already ran, green, on the pull request itself.
+            if [ "${EVENT_NAME:-}" = 'merge_group' ]; then
+              echo 'has_label=true' >> "$GITHUB_OUTPUT"
+              echo "::warning::could not read the labels of PR #$PR_NUMBER for this merge queue entry; skipping the version check, which already ran on the pull request"
               exit 0
             fi
             echo "::warning::could not re-read the labels of PR #$PR_NUMBER; falling back to the verdict check-labels validated"
@@ -255,13 +280,15 @@ jobs:
         if: steps.bypass.outputs.has_label != 'true'
         uses: actions/checkout@v4
         with:
-          # Empty on pull_request/merge_group: check out the event ref as
-          # before. On a dispatch the branch is named in the input, but the
-          # nightly force-moves that branch, and the status this run produces
-          # lands on the commit the run was created for — so check out that
-          # commit, not the branch name, and the tested tree is the one the
-          # green check describes.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || inputs.ref }}
+          # '' on pull_request/merge_group: actions/checkout uses the event ref,
+          # as it always did. Not inputs.ref — that context is merely empty for
+          # those triggers today, and a workflow_call trigger (unit-tests.yml has
+          # one) would hand a caller's ref to every PR run. On a dispatch the
+          # branch is named in the input, but the nightly force-moves that branch,
+          # and the status this run produces lands on the commit the run was
+          # created for — so check out that commit, not the branch name, and the
+          # tested tree is the one the green check describes.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           path: pr
 
       - name: Validate Versions

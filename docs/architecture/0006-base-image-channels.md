@@ -44,16 +44,29 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    version tags (`X.Y.Z`, `X.Y`, `X`) are published only by a release merge
    from the digest-pinned base; the pin is the repository's statement that
    *these exact bytes passed CI*.
-2. **The scheduled run floats the base and keeps today's tag set.**
-   `docker-publish.yml` overrides the ARG through `build-args` on `schedule`
-   only; the tag expressions in the metadata step are untouched. The override
-   is not a second copy of the tag: the step reads the ARG default out of the
-   variant's Dockerfile, strips the digest, resolves that tag to a digest, and
-   builds from `tag@digest` — so a tag-line bump is a one-line edit, the
-   rolling channel and the notifier can never disagree about which tag floats,
-   and the published bytes are the bytes the comparison is about. An unstable
-   channel is allowed to sit on an unpinned base — that is what makes it
-   unstable.
+2. **The run that publishes the rolling channel floats the base, and keeps
+   today's tag set.** One condition names the runs that publish the unstable
+   channel from a non-stable context — the `schedule` run and a
+   `workflow_dispatch` of a ref other than `refs/heads/main` — and the ARG
+   override is applied to exactly those runs; the tag expressions in the
+   metadata step are untouched. A manual rebuild of the nightly therefore
+   republishes the rolling tags from the same bytes the nightly published,
+   rather than rolling `:latest` back to the pinned defaults until 03:00. A
+   dispatch from `refs/heads/main` and a release merge are excluded because they
+   publish the immutable version tags: those belong to the stable channel and
+   are built from the Dockerfile's pin, and a release merge repointing `:latest`
+   at the release is re-floated by the next nightly.
+   The override is not a second copy of the tag: the step reads the ARG default
+   out of the variant's Dockerfile, strips the digest, resolves that tag, and
+   builds from `tag@digest` — so a tag-line bump is a one-line edit, the rolling
+   channel and the notifier can never disagree about which tag floats, and the
+   published bytes are the bytes the comparison is about. The digest comes from
+   the registry's `Docker-Content-Digest` header on a manifest request that asks
+   for an index — the same read the notifier makes, so build and notifier name
+   one value by construction — and it must be the multi-arch index's: a
+   single-platform manifest is refused, because both legs (linux/amd64,
+   linux/arm64) have to build from the pinned bytes. An unstable channel is
+   allowed to sit on an unpinned base — that is what makes it unstable.
 3. **The same job notifies the stable channel.** It resolves the floating
    tags' digests from Docker Hub and compares them with the pinned defaults.
    When they differ it opens one `deps(docker)` PR that bumps the pins, labelled
@@ -66,7 +79,9 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    re-dispatched on every nightly so a dispatch that failed once is retried —
    but the branch is only rewritten when the tree actually changed, so a night
    with nothing new does not churn the PR's timeline, dismiss approvals, or
-   re-run the live E2E suite against bytes it already carries. If the float
+   re-run the live E2E suite against bytes it already carries; a pin whose tag
+   the registry would not serve tonight keeps the bump the branch already
+   reported rather than being dropped from the tree, the body and the diff. If the float
    moves back onto the pinned digest, the open PR cites superseded bytes and
    is closed rather than left mergeable. That label keeps the existing rule
    intact:
@@ -115,7 +130,9 @@ merge, not the nightly, promotes those bytes to the stable channel.**
   a pin that did resolve is still reported even when its sibling did not. A
   response that will not fix itself — a 4xx other than a rate limit, or a
   manifest with no usable digest — fails the run, because a notifier that only
-  ever annotates is indistinguishable from one that is not needed.
+  ever annotates is indistinguishable from one that is not needed. A manifest
+  served as a single-platform manifest, not an index, is in that second group:
+  it cannot be what a two-leg build pins.
 
 ## Non-overrides
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -60,7 +61,7 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
     build = _step(job, "Build and push Docker image (${{ matrix.variant }})")
     args = build["with"]["build-args"]
 
-    assert "github.event_name == 'schedule'" in args, f"no schedule-only base override in build-args: {args}"
+    assert "env.FLOATING_CHANNEL == 'true'" in args, f"no floating-channel gate on the base override: {args}"
     assert "env.BASE_ARG" in args and "steps.base.outputs.build_ref" in args, args
     assert build["env"]["BASE_ARG"] == "${{ matrix.base_arg }}"
     assert build["with"]["file"] == "${{ matrix.dockerfile }}"
@@ -83,12 +84,17 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
     # moves the build and the notifier together and the published rolling tag is
     # built from the bytes the comparison is about.
     resolve = _step(job, "Resolve the floating base for this variant (${{ matrix.variant }})")
-    assert resolve["if"] == "github.event_name == 'schedule'"
+    assert resolve["if"] == "env.FLOATING_CHANNEL == 'true'"
     assert resolve["env"] == {"BASE_ARG": "${{ matrix.base_arg }}", "DOCKERFILE": "${{ matrix.dockerfile }}"}
     run = resolve["run"]
     assert "^ARG ${BASE_ARG}=" in run, "the floating reference comes from the Dockerfile ARG"
-    assert "docker buildx imagetools inspect" in run, "the build must pin the digest it resolved"
-    assert '2>"$inspect_error"' in run, "a failed resolution reports the reason, not just that it failed"
+    assert "[Dd]ocker-[Cc]ontent-[Dd]igest" in run and "registry-1.docker.io/v2/${scope}/manifests/${tag}" in run, (
+        "the pinned digest has to be the registry's own read of the tag, the same one pin-drift makes"
+    )
+    assert "buildx imagetools" not in run, (
+        "buildx leaves .Manifest nil for a multi-arch index, so its template resolves nothing for these bases"
+    )
+    assert '2>"$registry_error"' in run, "a failed resolution reports the reason, not just that it failed"
     assert "build_ref=" in run and "could not resolve" in run, "a registry that will not answer falls back to the tag"
     assert "FLOATING_BASE" not in str(publish), "the tag must not be repeated as a workflow literal"
 
@@ -168,7 +174,9 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     checkout = _step(_job(guard, "check-sync"), "Checkout PR branch")
     # A dispatch names a branch the nightly force-moves; the status lands on the
     # commit the run was created for, so that commit is what gets checked out.
-    assert checkout["with"]["ref"] == "${{ github.event_name == 'workflow_dispatch' && github.sha || inputs.ref }}"
+    assert checkout["with"]["ref"] == "${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}", (
+        "a non-dispatch trigger gets an explicit empty ref, not an inputs context that happens to be empty"
+    )
     labels = _step(_job(guard, "check-labels"), "Validate Labels")
     assert "DISPATCHED_LABELS" in labels["env"]
     resolve = _step(_job(guard, "check-labels"), "Resolve labels for a dispatched PR")
@@ -308,6 +316,7 @@ def test_the_dispatch_step_fails_with_a_readable_cause(tmp_path: Path) -> None:
     assert ok.returncode == 0, ok.stderr
     args = (tmp_path / "gh_args").read_text()
     assert "head=dmeiser:deps/docker-base-pin" in args, args
+    assert "base=main" in args, "a stacked PR out of the same branch would make every nightly abort here"
     assert "--state" not in args, "gh pr list --head filters on the ref name, so it cannot carry the owner"
     written = (tmp_path / "github_output").read_text()
     assert 'labels=["no-release","dependencies"]' in written, written
@@ -427,8 +436,10 @@ function group(name) {
         const key = name + '.' + method;
         if (key === 'repos.getContent') {
           const path = params.path;
-          if (!(path in spec.contents)) throw new Error('unmocked contents path: ' + path);
-          return {data: {content: spec.contents[path]}};
+          const from = params.ref === 'branch-sha' ? spec.branch_contents || {} : spec.contents;
+          const source = path in from ? from : spec.contents;
+          if (!(path in source)) throw new Error('unmocked contents path: ' + path);
+          return {data: {content: source[path]}};
         }
         if (key === 'git.getRef' && params.ref !== 'heads/main') {
           if (!spec.branch_exists) {
@@ -506,9 +517,20 @@ def _ref(digest: str) -> str:
     return digest if digest.startswith("sha256:") else f"sha256:{digest}"
 
 
-def _manifest(digest: str, down: bool | int, digest_header: bool = True) -> dict[str, Any]:
+INDEX_MEDIA = "application/vnd.oci.image.index.v1+json"
+SINGLE_MEDIA = "application/vnd.docker.distribution.manifest.v2+json"
+
+
+def _manifest(
+    digest: str,
+    down: bool | int,
+    digest_header: bool = True,
+    media: str = INDEX_MEDIA,
+) -> dict[str, Any]:
     if down is False:
-        headers = {"docker-content-digest": _ref(digest)} if digest_header else {}
+        headers: dict[str, str] = {"content-type": media}
+        if digest_header:
+            headers["docker-content-digest"] = _ref(digest)
         return {"ok": True, "headers": headers}
     if down is True:
         return {"ok": False, "status": 503}
@@ -529,6 +551,8 @@ def _run_drift_script(
     alpine_network_failure: bool = False,
     slim_digest_header: bool = True,
     e2e_runs: list[dict[str, Any]] | None = None,
+    branch_contents: dict[str, str] | None = None,
+    slim_media: str = INDEX_MEDIA,
 ) -> dict:
     drift = _job(_yaml(PUBLISH), "pin-drift")
     script = drift["steps"][0]["with"]["script"]
@@ -561,7 +585,7 @@ def _run_drift_script(
         },
         "fetches": {
             AUTH_URL: {"ok": True, "json": {"token": "anonymous"}},
-            SLIM_URL: _manifest(slim_digest, registry_down, slim_digest_header),
+            SLIM_URL: _manifest(slim_digest, registry_down, slim_digest_header, slim_media),
             ALPINE_URL: _manifest(alpine_digest, registry_down if alpine_down is None else alpine_down),
         },
     }
@@ -571,6 +595,10 @@ def _run_drift_script(
         spec["head_tree"] = head_tree
     if e2e_runs is not None:
         spec["e2e_runs"] = e2e_runs
+    if branch_contents:
+        spec["branch_contents"] = {
+            path: base64.b64encode(text.encode()).decode() for path, text in branch_contents.items()
+        }
     (tmp_path / "script.js").write_text(script)
     (tmp_path / "spec.json").write_text(json.dumps(spec))
     proc = subprocess.run(
@@ -582,6 +610,198 @@ def _run_drift_script(
     )
     assert "__RESULT__" in proc.stdout, f"script did not finish:\n{proc.stdout}\n{proc.stderr}"
     return json.loads(proc.stdout.split("__RESULT__", 1)[1].splitlines()[0])
+
+
+# Captured from Docker Hub on 2026-12-01 for the tags both Dockerfiles pin. This
+# is the digest of the multi-arch OCI index — the same value the pin-drift job
+# compares — so a build that pins it and a notifier that reports it name one set
+# of bytes.
+LIVE_SLIM_INDEX = "sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e"
+INDEX_HEADERS = (
+    "HTTP/2 200\r\n"
+    "content-type: application/vnd.oci.image.index.v1+json\r\n"
+    f"docker-content-digest: {LIVE_SLIM_INDEX}\r\n"
+)
+SINGLE_MANIFEST_HEADERS = (
+    "HTTP/2 200\r\n"
+    "content-type: application/vnd.docker.distribution.manifest.v2+json\r\n"
+    f"docker-content-digest: {LIVE_SLIM_INDEX}\r\n"
+)
+PINNED_SLIM = "ARG SLIM_BASE=python:3.15-slim@sha256:" + "a" * 64 + "\n"
+
+
+def _run_resolve_step(
+    tmp_path: Path,
+    dockerfile_text: str,
+    *,
+    headers: str = INDEX_HEADERS,
+    fail: str = "",
+) -> subprocess.CompletedProcess[str]:
+    """Execute the nightly's base-resolution step against a stub `curl`.
+
+    The stub answers with the header block Docker Hub really returns, so the
+    assertion is about the digest this step ends up building from — not about
+    whether a command string appears in the workflow.
+    """
+    step = _step(
+        _job(_yaml(PUBLISH), "docker-publish"), "Resolve the floating base for this variant (${{ matrix.variant }})"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$@" >> "$CURL_ARGS"\n'
+        'for arg in "$@"; do\n'
+        '  case "$arg" in\n'
+        "    *auth.docker.io*)\n"
+        '      if [ "$CURL_FAIL" = token ]; then echo "curl: (22) returned error: 503" >&2; exit 22; fi\n'
+        '      printf %s "{\\"token\\": \\"anonymous\\"}"\n'
+        "      exit 0;;\n"
+        "  esac\n"
+        "done\n"
+        'if [ "$CURL_FAIL" = manifest ]; then echo "curl: (22) returned error: 429" >&2; exit 22; fi\n'
+        'printf %s "$MANIFEST_HEADERS"\n'
+    )
+    fake_curl.chmod(0o755)
+    (tmp_path / "Dockerfile").write_text(dockerfile_text)
+    script = tmp_path / "resolve-step.sh"
+    script.write_text(step["run"])
+    return subprocess.run(
+        ["bash", str(script)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "BASE_ARG": "SLIM_BASE",
+            "DOCKERFILE": "Dockerfile",
+            "CURL_ARGS": str(tmp_path / "curl_args"),
+            "MANIFEST_HEADERS": headers,
+            "CURL_FAIL": fail,
+            "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+        },
+    )
+
+
+def test_the_nightly_builds_from_the_multi_arch_index_digest(tmp_path: Path) -> None:
+    """The step the whole feature hinges on has to produce a digest, not just look green."""
+    out = _run_resolve_step(tmp_path, PINNED_SLIM)
+    assert out.returncode == 0, out.stderr
+    written = (tmp_path / "github_output").read_text()
+    assert f"build_ref=python:3.15-slim@{LIVE_SLIM_INDEX}" in written, (
+        f"the build must pin the index the registry serves, not fall back: {written}"
+    )
+    assert "::warning" not in out.stdout, out.stdout
+    args = (tmp_path / "curl_args").read_text()
+    assert "library/python/manifests/3.15-slim" in args, "the manifest endpoint takes the tag alone"
+    assert "application/vnd.oci.image.index.v1+json" in args, (
+        "the request has to ask for an index: only an index digest can serve both build legs"
+    )
+
+
+def test_a_tagless_default_fails_before_the_registry_is_asked(tmp_path: Path) -> None:
+    """`python@sha256:…` names no tag, and the registry answers :latest for it."""
+    out = _run_resolve_step(tmp_path, "ARG SLIM_BASE=python@sha256:" + "a" * 64 + "\n")
+    assert out.returncode != 0
+    assert "names no tag" in out.stdout, out.stdout
+    assert not (tmp_path / "curl_args").exists(), "nothing may be resolved for a reference nobody chose"
+
+
+def test_a_host_qualified_default_is_refused(tmp_path: Path) -> None:
+    out = _run_resolve_step(tmp_path, "ARG SLIM_BASE=localhost:5000/python:3.15@sha256:" + "a" * 64 + "\n")
+    assert out.returncode != 0
+    assert "names another registry (localhost:5000/python)" in out.stdout, out.stdout
+
+
+def test_a_registry_that_will_not_answer_builds_the_tag_and_says_why(tmp_path: Path) -> None:
+    out = _run_resolve_step(tmp_path, PINNED_SLIM, fail="manifest")
+    assert out.returncode == 0, "a rate limit is weather: the nightly still publishes"
+    written = (tmp_path / "github_output").read_text()
+    assert written.strip().endswith("build_ref=python:3.15-slim"), written
+    assert "429" in out.stdout, "the warning carries the cause, so an outage reads differently from a bad tag"
+
+
+def test_a_broken_auth_reply_builds_the_tag(tmp_path: Path) -> None:
+    out = _run_resolve_step(tmp_path, PINNED_SLIM, fail="token")
+    assert out.returncode == 0
+    assert "Docker Hub authentication failed" in out.stdout, out.stdout
+    assert (tmp_path / "github_output").read_text().strip().endswith("build_ref=python:3.15-slim")
+
+
+def test_a_single_platform_manifest_is_not_pinned_by_the_build(tmp_path: Path) -> None:
+    """linux/amd64 and linux/arm64 both build, so a one-platform digest is unusable."""
+    out = _run_resolve_step(tmp_path, PINNED_SLIM, headers=SINGLE_MANIFEST_HEADERS)
+    assert out.returncode == 0
+    assert "instead of a multi-arch index" in out.stdout, out.stdout
+    assert (tmp_path / "github_output").read_text().strip().endswith("build_ref=python:3.15-slim")
+
+
+def test_the_variant_lists_in_the_build_and_the_notifier_agree() -> None:
+    """The matrix row and the pin-drift pair list are two spellings of one fact."""
+    publish = _yaml(PUBLISH)
+    rows = _job(publish, "docker-publish")["strategy"]["matrix"]["include"]
+    script = _step(_job(publish, "pin-drift"), "Compare floating base digests with the pins")["with"]["script"]
+    start = script.index("const variants = [")
+    block = script[start : script.index("];", start)]
+    pairs = [(m.group(1), m.group(2)) for m in re.finditer(r"\{ dockerfile: '([^']+)', arg: '([^']+)' \}", block)]
+    assert [(row["dockerfile"], row["base_arg"]) for row in rows] == pairs, (
+        "a variant in the matrix that pin-drift does not know floats in the nightly while its pin is never compared"
+    )
+
+
+def test_the_floating_channel_is_one_condition_and_a_rebuild_cannot_undo_it() -> None:
+    """A manual rebuild of the nightly must not roll :latest back to the pinned bytes."""
+    job = _job(_yaml(PUBLISH), "docker-publish")
+    condition = job["env"]["FLOATING_CHANNEL"]
+    assert "github.event_name == 'schedule'" in condition
+    assert "github.event_name == 'workflow_dispatch'" in condition, "re-running a failed nightly floats too"
+    assert "github.ref != 'refs/heads/main'" in condition, (
+        "a dispatch from main republishes the immutable version tags, and those are stable-channel bytes"
+    )
+    assert _step(job, "Resolve the floating base for this variant (${{ matrix.variant }})")["if"] == (
+        "env.FLOATING_CHANNEL == 'true'"
+    )
+    assert (
+        "env.FLOATING_CHANNEL == 'true'"
+        in _step(job, "Build and push Docker image (${{ matrix.variant }})")["with"]["build-args"]
+    )
+    assert "github.event_name == 'schedule' && format" not in str(job), "one spelling of the condition, not two"
+
+
+def test_the_pull_request_path_still_decides_from_its_own_payload(tmp_path: Path) -> None:
+    """Labels are trigger types: the payload belongs to this run, and reading live would not."""
+    step = _step(_job(_yaml(GUARD), "check-sync"), "Check the no-release label at decision time")
+    assert step["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"EVENT_NAME": "pull_request", "PR_NUMBER": "904", "HAS_NO_RELEASE_LABEL": "true"},
+    )
+    assert out.returncode == 0, out.stderr
+    assert not (tmp_path / "gh_args").exists(), "no live read on the path that already carries a payload"
+    assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
+
+
+def test_an_unreadable_label_set_does_not_eject_a_merge_queue_entry(tmp_path: Path) -> None:
+    """version_sync rejects a version equal to main's, so a queued no-release PR must skip."""
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {"EVENT_NAME": "merge_group", "PR_NUMBER": "9"},
+        gh_fails=True,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "could not read the labels of PR #9" in out.stdout, out.stdout
+    written = (tmp_path / "github_output").read_text()
+    assert "has_label=true" in written, (
+        "falling back to false here runs the version check the bypass exists to skip: " + written
+    )
 
 
 @requires_node
@@ -758,6 +978,44 @@ def test_an_unaddressable_pin_names_the_defect(tmp_path: Path) -> None:
     assert foreign["error"] is not None and "names another registry (localhost:5000/python)" in foreign["error"], (
         foreign
     )
+
+
+@requires_node
+def test_a_single_platform_manifest_is_not_a_pin(tmp_path: Path) -> None:
+    """Both legs build from one digest, so a one-platform reply cannot become the pin."""
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], slim_media=SINGLE_MEDIA)
+    assert result["error"] is not None, result
+    assert "instead of a multi-arch index" in result["error"], result["error"]
+    assert not [c for c in result["calls"] if c["group"] in {"pulls", "issues", "actions"}], result["calls"]
+
+
+@requires_node
+def test_an_unreadable_tag_keeps_the_bump_the_branch_already_reported(tmp_path: Path) -> None:
+    """A quiet night for one variant must not delete the other variant's reported bump."""
+    branch_alpine = _dockerfile("ALPINE_BASE", NEW_ALPINE)
+    result = _run_drift_script(
+        tmp_path,
+        NEW_SLIM,
+        OLD_ALPINE,
+        [{"number": 99}],
+        branch_exists=True,
+        alpine_down=True,
+        branch_contents={"Dockerfile.alpine": branch_alpine},
+    )
+    assert result["error"] is None, result
+    blobs = [c["params"]["content"] for c in result["calls"] if c["method"] == "createBlob"]
+    assert len(blobs) == 2, blobs
+    assert any(f"python:3.15-alpine@sha256:{NEW_ALPINE}" in text for text in blobs), (
+        "the carried bump must survive the tree rebuild, not fall back to main's pin"
+    )
+    tree = next(c for c in result["calls"] if c["method"] == "createTree")["params"]["tree"]
+    assert sorted(e["path"] for e in tree) == ["Dockerfile", "Dockerfile.alpine"], tree
+    body = next(c for c in result["calls"] if c["method"] == "update")["params"]["body"]
+    assert f"kept at `sha256:{NEW_ALPINE}`" in body, (
+        "the body has to name the digest that was carried, not just that something was carried"
+    )
+    assert "did not answer for library/python:3.15-alpine tonight" in body, body
+    assert "carried forward unchanged" in body, body
 
 
 @requires_node
