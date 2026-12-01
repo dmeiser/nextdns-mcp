@@ -64,18 +64,26 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    manifest request that asks for an index, the same read the notifier makes —
    and that record is what the pin PR is allowed to name, so a tag-line bump is a
    one-line edit, build and notifier never disagree about which tag floats, and
-   the pin names the bytes the run built against. The recorded digest must be the
+   the pin names the digest the run resolved for the tag it built from. The recorded digest must be the
    multi-arch index's: a single-platform manifest is refused, because both legs
    (linux/amd64, linux/arm64) have to build from it. An unstable channel is
    allowed to sit on an unpinned base — that is what makes it unstable. Each
    leg records the reference and digest it built as a one-line artifact, because
    matrix job outputs are last-leg-wins; the notifier treats that record as the
-   thing the nightly actually published. Only the first path segment of a
-   reference can name another registry, and both sides apply that rule
-   identically: `docker.io/<name>:<tag>` is Docker Hub's canonical spelling of
-   the image already being built, while a host outside Docker Hub fails the
-   build step and the notifier alike rather than publishing bytes nothing
-   resolves.
+   thing the nightly actually published. One host rule, written the same way in
+   both sides: a reference names another registry only when it carries a path
+   separator, and then the host is its first segment. Without a separator the
+   whole string is a Docker Hub repository name — `my.image:3.15` is
+   `docker.io/library/my.image`, which is what Docker itself would pull — and
+   `docker.io/<name>:<tag>` is Hub's canonical spelling of the image already
+   being built; a host outside Docker Hub fails the build step and the notifier
+   alike rather than publishing bytes nothing resolves. Both sides also fold
+   Hub's `library/` namespace away, so `docker.io/library/python`, `library/python`
+   and `python` are one reference and one build record; without that the same
+   base would key two records depending on how a Dockerfile spells it, and the
+   drift report would go quiet. A test drives one reference table through both
+   paths, because the two sides disagreeing about a host is the one way this
+   pipeline can be wrong about a base.
 3. **The same job notifies the stable channel.** It resolves the floating
    tags' digests from Docker Hub and compares them with the pinned defaults.
    When they differ it opens one `deps(docker)` PR that bumps the pins, labelled

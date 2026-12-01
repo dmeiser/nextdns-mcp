@@ -231,7 +231,12 @@ jobs:
               if (host.includes(':') || (host.includes('.') && !DOCKER_HUB_HOSTS.includes(host))) {
                 throw new Error(`${variant.arg} default names another registry (${rawName}); this job reads Docker Hub only`);
               }
-              const name = DOCKER_HUB_HOSTS.includes(host) ? rawName.slice(host.length + 1) : rawName;
+              let name = DOCKER_HUB_HOSTS.includes(host) ? rawName.slice(host.length + 1) : rawName;
+              // `library/` is Docker Hub's namespace for the unnamespaced images,
+              // so `library/python` and `python` are one image. Without this the
+              // build leg and the notifier would key the same base under two
+              // references and the drift report would go quiet.
+              if (name.startsWith('library/') && name.split('/').length === 2) name = name.slice('library/'.length);
               if (!name) {
                 throw new Error(`${variant.arg} default has no repository after its host: ${reference}`);
               }
@@ -265,7 +270,13 @@ jobs:
             let builtBases = null;
             try {
               const parsed = JSON.parse(process.env.BUILT_BASES || '');
-              if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) builtBases = parsed;
+              // An array is an object with keys, so a bare typeof check would
+              // accept it and then find nothing under any reference — the quiet
+              // version of a broken fan-in job. The record is a mapping from the
+              // reference the nightly built to the digest it read.
+              const isMapping =
+                parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0;
+              if (isMapping) builtBases = parsed;
             } catch (error) {
               // Fall through to the named failure below.
             }
@@ -819,21 +830,31 @@ jobs:
           tag=${floating##*:}
           # Checked in this order on purpose: a host-qualified reference also
           # fails the tag pattern (the port is a colon), and "names no tag" would
-          # send someone to the wrong line of the Dockerfile. Only the first path
-          # segment can be a host: a repository name may legally contain a dot, and
-          # `docker.io/library/<name>:<tag>` is Docker Hub's own canonical
-          # spelling of the image this step reads. pin-drift applies the same rule,
-          # and a reference it rejects has to fail here too — otherwise the rolling
-          # channel gets published from a registry nothing in this pipeline
-          # resolves while the notifier hard-fails on the same Dockerfile.
-          first=${name%%/*}
-          case "$first" in
-            docker.io | index.docker.io | registry-1.docker.io) name=${name#*/} ;;
-            *)
-              if printf '%s' "$first" | grep -q '[:.]'; then
-                echo "::error::${DOCKERFILE} ARG ${BASE_ARG} default names another registry (${name}); this step reads Docker Hub only"
-                exit 1
-              fi ;;
+          # send someone to the wrong line of the Dockerfile. One host rule, shared
+          # with pin-drift: a reference names another registry only when it carries
+          # a path separator, and then the host is its first segment. Without a
+          # separator the whole string is a Docker Hub repository name, which may
+          # legally contain a dot (`my.image:3.15` is `docker.io/library/my.image`,
+          # exactly what Docker itself would pull); `docker.io/library/<name>:<tag>`
+          # is Hub's own canonical spelling of the image already being built.
+          # Diverging here would publish the rolling channel from bytes the
+          # notifier refuses to name, or refuse a Dockerfile the notifier is happy
+          # to report on, and the two sides disagreeing is the only way this
+          # pipeline can be wrong about a base.
+          if printf '%s' "$name" | grep -q '/'; then
+            first=${name%%/*}
+            case "$first" in
+              docker.io | index.docker.io | registry-1.docker.io) name=${name#*/} ;;
+              *)
+                if printf '%s' "$first" | grep -q '[:.]'; then
+                  echo "::error::${DOCKERFILE} ARG ${BASE_ARG} default names another registry (${name}); this step reads Docker Hub only"
+                  exit 1
+                fi ;;
+            esac
+          fi
+          case "$name" in
+            library/*/*) : ;;  # not Hub's two-segment official namespace; leave it alone
+            library/*) name=${name#library/} ;;
           esac
           if [ -z "$name" ]; then
             echo "::error::${DOCKERFILE} ARG ${BASE_ARG} default has no repository after its host: ${floating}"

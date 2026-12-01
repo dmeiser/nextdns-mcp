@@ -567,7 +567,8 @@ def _run_drift_script(
     slim_digest_header: bool = True,
     e2e_runs: list[dict[str, Any]] | None = None,
     green_runs: dict[str, list[dict[str, Any]]] | None = None,
-    built_bases: dict[str, str] | None = None,
+    built_bases: dict[str, str] | list[str] | None = None,
+    extra_fetches: dict[str, Any] | None = None,
     branch_contents: dict[str, str] | None = None,
     slim_media: str = INDEX_MEDIA,
 ) -> dict:
@@ -608,6 +609,8 @@ def _run_drift_script(
     }
     if alpine_network_failure:
         spec["fetches"][ALPINE_URL] = {"network_failure": True}
+    if extra_fetches:
+        spec["fetches"].update(extra_fetches)
     if e2e_runs is not None:
         green_runs = {"e2e-container.yml": e2e_runs, **(green_runs or {})}
     if green_runs is not None:
@@ -656,6 +659,12 @@ SINGLE_MANIFEST_HEADERS = (
     f"docker-content-digest: {LIVE_SLIM_INDEX}\r\n"
 )
 PINNED_SLIM = "ARG SLIM_BASE=python:3.15-slim@sha256:" + "a" * 64 + "\n"
+
+# A repository name that holds a dot but no path separator is a Docker Hub
+# image (`docker.io/library/my.image`), not a host-qualified reference. Both
+# sides have to read it that way, so the notifier needs its own mock URLs.
+MY_IMAGE_AUTH = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/my.image:pull"
+MY_IMAGE_URL = "https://registry-1.docker.io/v2/library/my.image/manifests/3.15-slim"
 
 
 def _run_resolve_step(
@@ -761,7 +770,10 @@ def test_docker_hub_canonical_host_is_the_same_image(tmp_path: Path) -> None:
     out = _run_resolve_step(tmp_path, "ARG SLIM_BASE=docker.io/library/python:3.15-slim@sha256:" + "a" * 64 + "\n")
     assert out.returncode == 0, out.stderr
     written = (tmp_path / "github_output").read_text()
-    assert "reference=library/python:3.15-slim" in written, written
+    # Hub's `library/` namespace is normalized away, so one image keys one
+    # record however the Dockerfile spells it; the registry call still names
+    # the official namespace.
+    assert "reference=python:3.15-slim" in written, written
     args = (tmp_path / "curl_args").read_text()
     assert "/v2/library/python/manifests/3.15-slim" in args, args
 
@@ -1352,3 +1364,81 @@ def test_a_merge_queue_entry_falls_back_only_for_weather_and_says_why(tmp_path: 
     assert "already ran on the pull request" in out.stdout, out.stdout
     assert "API rate limit exceeded" in out.stdout, "the warning names the failure it worked around"
     assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
+
+
+# --- round 12: one host rule, and the record has to be a mapping ---
+
+
+@requires_node
+def test_the_build_step_and_the_notifier_share_one_host_rule(tmp_path: Path) -> None:
+    """Every reference is the same image on both sides, or refused on both.
+
+    Round 12 found the build step deriving a host from the first path segment
+    even when the reference carried no separator: `my.image:3.15-slim` failed
+    the build while the notifier resolved `docker.io/library/my.image` —
+    opposite decisions about one Dockerfile line, with the rolling channel
+    published on one side and the pin refused on the other. ADR-0006 claims one
+    rule; this table is the check that the claim holds, not the prose.
+    """
+    cases = [
+        ("python:3.15-slim", "library/python"),
+        ("docker.io/library/python:3.15-slim", "library/python"),
+        ("index.docker.io/library/python:3.15-slim", "library/python"),
+        ("my.image:3.15-slim", "library/my.image"),
+        ("my.image.io/python:3.15-slim", None),
+        ("registry.example.com/python:3.15-slim", None),
+        ("localhost:5000/python:3.15-slim", None),
+    ]
+    for index, (reference, scope) in enumerate(cases):
+        line = f"ARG SLIM_BASE={reference}@sha256:{OLD_SLIM}\n"
+        build_dir, drift_dir = tmp_path / f"build{index}", tmp_path / f"drift{index}"
+        build_dir.mkdir()
+        drift_dir.mkdir()
+        extra: dict[str, Any] = {}
+        built: dict[str, str] | None = None
+        if scope == "library/my.image":
+            extra = {
+                MY_IMAGE_AUTH: {"ok": True, "json": {"token": "anonymous"}},
+                MY_IMAGE_URL: _manifest(NEW_SLIM, False),
+            }
+            built = {"my.image:3.15-slim": _ref(NEW_SLIM), "python:3.15-alpine": _ref(NEW_ALPINE)}
+
+        build = _run_resolve_step(build_dir, line)
+        drift = _run_drift_script(
+            drift_dir, NEW_SLIM, NEW_ALPINE, [], contents={"Dockerfile": line}, extra_fetches=extra, built_bases=built
+        )
+
+        if scope is None:
+            refused = f"names another registry ({reference.removesuffix(':3.15-slim')})"
+            assert build.returncode != 0, f"{reference} must fail the build step: {build.stdout}"
+            assert refused in build.stdout, f"build step disagrees about {reference}: {build.stdout}"
+            assert drift["error"] is not None and refused in drift["error"], (
+                f"notifier disagrees about {reference}: {drift}"
+            )
+            continue
+
+        assert build.returncode == 0, f"{reference} must build: {build.stdout}"
+        name = scope.removeprefix("library/")
+        assert f"reference={name}:3.15-slim" in (build_dir / "github_output").read_text(), (reference, build.stdout)
+        assert drift["error"] is None, f"notifier disagrees about {reference}: {drift}"
+        urls = [c["params"]["url"] for c in drift["calls"] if c["group"] == "fetch"]
+        assert f"https://registry-1.docker.io/v2/{scope}/manifests/3.15-slim" in urls, (reference, urls)
+
+
+@requires_node
+def test_a_record_that_is_not_a_mapping_fails_loudly(tmp_path: Path) -> None:
+    """An array is an object with keys, so `typeof` alone would accept it.
+
+    The notifier would then find no digest under any reference and report
+    nothing — the quiet half of a broken fan-in job, when the absent-mapping
+    path already says so out loud.
+    """
+    result = _run_drift_script(tmp_path, NEW_SLIM, NEW_ALPINE, [], built_bases=["python:3.15-slim"])
+    assert result["error"] is not None, result
+    assert "the nightly recorded no base digests for this run" in result["error"], result
+    writes = [
+        c
+        for c in result["calls"]
+        if c["group"] in {"pulls", "issues"} or c["method"].startswith(("create", "update", "delete"))
+    ]
+    assert not writes, writes
