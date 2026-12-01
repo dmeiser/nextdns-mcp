@@ -20,7 +20,7 @@ while every path the Dockerfiles actually copy is not.
 
 from __future__ import annotations
 
-import fnmatch
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,14 +28,43 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 DOCKERFILES = (REPO_ROOT / "Dockerfile", REPO_ROOT / "Dockerfile.alpine")
 
-# The two largest local cache directories the issue reported as missing.
-TOOL_CACHE_DIRS = (".mypy_cache", ".ruff_cache")
+# Local dependency and cache directories that must stay out of the build context.
+TOOL_CACHE_DIRS = (
+    ".mypy_cache",
+    ".ruff_cache",
+    "node_modules",
+    "**/node_modules/",
+    "**/.npmrc",
+    ".npmrc.local",
+    "**/.npmrc.local",
+    "npm-debug.log*",
+    "**/npm-debug.log*",
+)
+
+# Local npm configuration and logs can contain registry credentials; like the
+# tool caches, they are never inputs to an image build.
+LOCAL_NPM_PATHS = (
+    "**/.npmrc",
+    ".npmrc",
+    ".npmrc.local",
+    "**/.npmrc.local",
+    "npm-debug.log*",
+    "**/npm-debug.log*",
+)
 
 # Representative files a local tool run leaves behind (see the issue).
 TOOL_CACHE_FILES = (
     ".mypy_cache/3.12/nextdns_mcp/server.data.db",
     ".ruff_cache/0.14.0/CACHEDIR.TAG",
     ".mypy_cache/CACHEDIR.TAG",
+    "node_modules/@stoplight/spectral-cli/package.json",
+    "web/node_modules/@stoplight/spectral-cli/package.json",
+    ".npmrc",
+    "web/.npmrc",
+    ".npmrc.local",
+    "web/.npmrc.local",
+    "npm-debug.log",
+    "web/npm-debug.log",
 )
 
 # Files in the second checkout staged by docker-publish.yml; that checkout
@@ -53,6 +82,9 @@ REQUIRED_CONTEXT_PATHS = (
     "src/nextdns_mcp/nextdns-openapi.yaml",
     "pyproject.toml",
     "uv.lock",
+    ".dvmrc",
+    ".deno-release.json",
+    "scripts/deno_release_metadata.py",
 )
 
 
@@ -82,6 +114,26 @@ def parse_patterns(text: str) -> list[Pattern]:
     return patterns
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a Dockerignore glob, including multi-segment ``**`` support."""
+    parts: list[str] = []
+    index = 0
+    while index < len(pattern):
+        if pattern.startswith("**", index):
+            parts.append(".*")
+            index += 2
+        elif pattern[index] == "*":
+            parts.append("[^/]*")
+            index += 1
+        elif pattern[index] == "?":
+            parts.append("[^/]")
+            index += 1
+        else:
+            parts.append(re.escape(pattern[index]))
+            index += 1
+    return re.compile("".join(parts))
+
+
 def is_excluded(patterns: list[Pattern], path: str) -> bool:
     """True when ``path`` is excluded from the build context.
 
@@ -92,10 +144,11 @@ def is_excluded(patterns: list[Pattern], path: str) -> bool:
     """
     excluded = False
     for pattern in patterns:
-        prefix = f"{pattern.body}/"
-        matched = path.startswith(prefix) or path == pattern.body
-        if not matched and not pattern.dir_only:
-            matched = fnmatch.fnmatch(path, pattern.body) or fnmatch.fnmatch(Path(path).name, pattern.body)
+        regex = _glob_to_regex(pattern.body)
+        if pattern.dir_only:
+            matched = re.fullmatch(regex.pattern + r"(?:/.*)?", path) is not None
+        else:
+            matched = regex.fullmatch(path) is not None
         if matched:
             excluded = not pattern.negated
     return excluded
@@ -135,12 +188,13 @@ def test_tool_cache_omission_is_what_the_test_detects() -> None:
     run means the patterns are present rather than a vacuous assertion.
     """
     text = DOCKERIGNORE_PATH.read_text()
-    pre_fix = "\n".join(line for line in text.splitlines() if line.strip().rstrip("/") not in TOOL_CACHE_DIRS)
+    pre_fix_patterns = tuple(pattern.rstrip("/") for pattern in (*TOOL_CACHE_DIRS, *LOCAL_NPM_PATHS))
+    pre_fix = "\n".join(line for line in text.splitlines() if line.strip().rstrip("/") not in pre_fix_patterns)
     patterns = parse_patterns(pre_fix)
 
-    leaked = [path for path in TOOL_CACHE_FILES if not is_excluded(patterns, path)]
+    leaked = {path for path in TOOL_CACHE_FILES if not is_excluded(patterns, path)}
 
-    assert len(leaked) == len(TOOL_CACHE_FILES), f"expected the pre-fix .dockerignore to leak {TOOL_CACHE_FILES}"
+    assert leaked == set(TOOL_CACHE_FILES), f"pre-fix behavior regressed: {leaked}"
 
 
 def test_required_context_files_are_not_excluded() -> None:

@@ -20,27 +20,34 @@ pre-fix image still carries ``/usr/bin/curl``. These tests read ``Dockerfile``
 as the build contract it is -- the pinned release, the per-architecture
 checksums, the download/verify/extract order, and which stage may carry fetch
 tooling -- so reinstating the unverified install fails the suite instead of
-shipping. ``Dockerfile.alpine`` is deliberately out of scope: it takes Deno from
-the Alpine package manager, which is signed by the distro.
+shipping. ``Dockerfile.alpine`` is covered through its version-keyed APK
+revision; unlike the slim build, it receives the musl binary from the signed
+Alpine package repository rather than downloading a GitHub release archive.
 """
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 from pathlib import Path
+from typing import TypedDict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERFILE = REPO_ROOT / "Dockerfile"
 
-#: Pinned Deno release, and the SHA256 of each architecture's release asset.
-VERSION_ARG = "DENO_VERSION"
-CHECKSUM_ARGS = ("DENO_X86_64_SHA256", "DENO_AARCH64_SHA256")
+#: ``.dvmrc`` selects the release; ``.deno-release.json`` carries the metadata
+#: under that exact version. The build resolver prevents stale checksums from
+#: being paired with a new release.
+DENO_VERSION_FILE = REPO_ROOT / ".dvmrc"
+DENO_RELEASE_FILE = REPO_ROOT / ".deno-release.json"
+DENO_METADATA_SCRIPT = REPO_ROOT / "scripts" / "deno_release_metadata.py"
+DENO_BUILD_INPUTS = (".dvmrc", ".deno-release.json", "scripts/deno_release_metadata.py")
 
 #: Tooling needed to fetch and unpack Deno; the shipped stage must not install it.
 RUNTIME_FORBIDDEN_PACKAGES = ("curl", "unzip")
 
 _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
-_ARG = re.compile(r"\AARG\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)\Z", re.IGNORECASE)
 #: A pipe into a shell, optionally behind ``VAR=value`` assignments as the old
 #: Deno installer used. ``| sha256sum`` is not a shell and must not match. The
 #: possessive quantifiers (Python 3.11+) commit the matcher to each assignment,
@@ -77,15 +84,16 @@ def dockerfile_stages(text: str) -> list[list[str]]:
     return stages
 
 
-def arg_values(stages: list[list[str]]) -> dict[str, str]:
-    """``ARG name=value`` pairs declared anywhere in the Dockerfile."""
-    values: dict[str, str] = {}
-    for stage in stages:
+def copied_paths(dockerfile: Path) -> set[str]:
+    """Every build-context path named as a ``COPY`` or ``ADD`` source."""
+    paths: set[str] = set()
+    for stage in dockerfile_stages(dockerfile.read_text(encoding="utf-8")):
         for instruction in stage:
-            match = _ARG.match(instruction)
-            if match:
-                values[match.group(1)] = match.group(2)
-    return values
+            parts = instruction.split()
+            if not parts or not parts[0].upper() in {"COPY", "ADD"} or len(parts) < 3:
+                continue
+            paths.update(source.removeprefix("./").strip().rstrip("/") for source in parts[1:-1])
+    return paths
 
 
 def run_steps(instruction: str) -> list[str]:
@@ -111,19 +119,36 @@ def _first_index(steps: list[str], predicate) -> int:
     return -1
 
 
+class _ReleaseMetadata(TypedDict):
+    alpine_revision: str
+    sha256: dict[str, str]
+
+
+def _deno_version_file_contents() -> str:
+    """The one Deno release selected by Docker and CI."""
+    version = DENO_VERSION_FILE.read_text(encoding="utf-8").strip()
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), f".dvmrc is not an exact Deno version: {version!r}"
+    return version
+
+
+def release_metadata() -> dict[str, dict[str, _ReleaseMetadata]]:
+    """The version-keyed release inputs consumed by both image builds."""
+    value = json.loads(DENO_RELEASE_FILE.read_text(encoding="utf-8"))
+    assert isinstance(value, dict), ".deno-release.json must be an object"
+    releases = value.get("releases")
+    assert isinstance(releases, dict), ".deno-release.json must contain a releases object"
+    return {"releases": releases}
+
+
 def pinning_violations(stages: list[list[str]]) -> list[str]:
-    """The Deno release and its checksums must be pinned, per architecture."""
-    declared = arg_values(stages)
-    violations = [
-        f"{name} is not declared as a pinned ARG" for name in (VERSION_ARG, *CHECKSUM_ARGS) if name not in declared
-    ]
-    violations += [
-        f"{name} is not a 64-digit hex SHA256 (got {declared[name]!r})"
-        for name in CHECKSUM_ARGS
-        if name in declared and not _SHA256.match(declared[name])
-    ]
-    if not declared.get(VERSION_ARG):
-        violations.append(f"{VERSION_ARG} has no value, so the Deno release is not pinned")
+    """The release and each architecture's checksum must resolve from one file."""
+    dockerfile_text = "\n".join(instruction for stage in stages for instruction in stage)
+    copied = copied_paths(DOCKERFILE)
+    violations = [f"{path} is not copied into the image build" for path in DENO_BUILD_INPUTS if path not in copied]
+    if "deno_release_metadata.py" not in dockerfile_text:
+        violations.append("the Docker build does not resolve Deno metadata from .deno-release.json")
+    if 'deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH"' not in dockerfile_text:
+        violations.append("the Docker build does not select the checksum for the build architecture")
     return violations
 
 
@@ -271,17 +296,197 @@ def test_a_piped_shell_under_another_name_is_still_rejected() -> None:
     )
 
 
-def test_the_sha256_of_a_tampered_archive_does_not_match_the_pin() -> None:
-    """The pin has teeth: swapping the checksum for the real bytes fails to match.
+def test_release_metadata_is_keyed_to_the_selected_deno_version() -> None:
+    """A new ``.dvmrc`` version cannot inherit an unrelated checksum or APK revision."""
+    version = _deno_version_file_contents()
+    release = release_metadata()["releases"].get(version)
+    assert isinstance(release, dict), f".deno-release.json has no metadata for .dvmrc version {version!r}"
 
-    Both pinned values are the hashes of the official v2.3.7 release assets; a
-    different asset for the same file name produces a different digest, which is
-    what ``sha256sum -c`` in the build compares.
-    """
-    declared = arg_values(dockerfile_stages(DOCKERFILE.read_text()))
-    hashes = {name: declared.get(name, "") for name in CHECKSUM_ARGS}
-
-    assert len(set(hashes.values())) == len(CHECKSUM_ARGS), (
-        f"the architectures must pin distinct digests, or a wrong-architecture or tampered archive would match: {hashes}"
+    alpine_revision = release.get("alpine_revision")
+    assert isinstance(alpine_revision, str) and re.fullmatch(r"r[0-9]+", alpine_revision), (
+        f"invalid Alpine revision for Deno {version}: {alpine_revision!r}"
     )
-    assert all(_SHA256.match(value) for value in hashes.values()), f"checksums are not 64-digit hex SHA256: {hashes}"
+
+    hashes = release.get("sha256")
+    assert isinstance(hashes, dict)
+    assert set(hashes) == {"x86_64", "aarch64"}, f"each published architecture needs its own checksum: {hashes}"
+    assert all(isinstance(value, str) and _SHA256.fullmatch(value) for value in hashes.values()), (
+        f"release checksums are not 64-digit hex SHA256 values: {hashes}"
+    )
+    assert len(set(hashes.values())) == 2, f"the architectures must pin distinct digests: {hashes}"
+
+
+def test_metadata_resolver_reports_a_clear_invalid_version_failure(tmp_path: Path, capsys) -> None:
+    """A version file typo must fail before Docker reaches the release URL."""
+    version_file = tmp_path / ".dvmrc"
+    version_file.write_text("v2.7.4\n", encoding="utf-8")
+
+    result = subprocess.run(
+        ["python3", str(DENO_METADATA_SCRIPT), str(DENO_RELEASE_FILE), str(version_file), "version"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "invalid Deno version" in result.stderr
+    assert repr("v2.7.4") in result.stderr
+
+
+def test_metadata_resolver_names_an_undecodable_version_file(tmp_path: Path) -> None:
+    """A non-UTF-8 ``.dvmrc`` must fail with its path instead of a traceback."""
+    version_file = tmp_path / ".dvmrc"
+    version_file.write_bytes("2.7.4\n".encode("utf-16"))
+
+    result = subprocess.run(
+        ["python3", str(DENO_METADATA_SCRIPT), str(DENO_RELEASE_FILE), str(version_file), "version"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "cannot read Deno version file" in result.stderr
+    assert str(version_file) in result.stderr
+
+
+def test_metadata_resolver_names_an_undecodable_release_file(tmp_path: Path) -> None:
+    """A non-UTF-8 release metadata file must fail with its path instead of a traceback."""
+    version_file = tmp_path / ".dvmrc"
+    version_file.write_text("2.7.4\n", encoding="utf-8")
+    release_file = tmp_path / ".deno-release.json"
+    release_file.write_bytes(json.dumps({"releases": {}}).encode("utf-16"))
+
+    result = subprocess.run(
+        ["python3", str(DENO_METADATA_SCRIPT), str(release_file), str(version_file), "x86_64"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "Traceback" not in result.stderr
+    assert "cannot read Deno release metadata" in result.stderr
+    assert str(release_file) in result.stderr
+
+
+def test_metadata_resolver_requires_metadata_for_each_version(tmp_path: Path) -> None:
+    """Bumping ``.dvmrc`` cannot silently reuse the previous release's hashes."""
+    version_file = tmp_path / ".dvmrc"
+    version_file.write_text("9.9.9\n", encoding="utf-8")
+    result = subprocess.run(
+        ["python3", str(DENO_METADATA_SCRIPT), str(DENO_RELEASE_FILE), str(version_file), "x86_64"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "missing Deno release metadata for version 9.9.9" in result.stderr
+
+
+def test_metadata_resolver_outputs_the_version_keyed_values(capsys) -> None:
+    """The image build consumes the exact metadata under the selected release."""
+    import subprocess
+
+    for field in ("x86_64", "aarch64", "alpine_revision"):
+        result = subprocess.run(
+            ["python3", str(DENO_METADATA_SCRIPT), str(DENO_RELEASE_FILE), str(DENO_VERSION_FILE), field],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        expected = release_metadata()["releases"][_deno_version_file_contents()]
+        expected_value = expected["alpine_revision"] if field == "alpine_revision" else expected["sha256"][field]
+        assert result.stdout.strip() == expected_value
+
+
+def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
+    """Each architecture not already built by E2E must be smoke-checked before merge."""
+    import yaml
+
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "premerge-container-build.yml"
+    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["container-build"]
+
+    assert "push" not in (workflow[True] or {}), (
+        "post-merge push must not couple this architecture check to Auto Release and Revert Watchdog"
+    )
+    assert job["strategy"]["matrix"] == {"arch": ["arm64"], "variant": ["slim", "alpine"]}
+    qemu_step = next(step for step in job["steps"] if step.get("uses", "").startswith("docker/setup-qemu-action@"))
+    assert qemu_step["if"] == "matrix.arch == 'arm64'"
+
+    build_step = next(step for step in job["steps"] if step.get("run"))
+    build_script = str(build_step.get("run", ""))
+    build_env = build_step.get("env", {})
+    checkout_step = next(step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout_step["with"]["persist-credentials"] is False, (
+        "a PR-supplied Docker build must not leave the workflow token in the checkout"
+    )
+    assert build_env["ARCH"] == "${{ matrix.arch }}"
+    assert build_env["VARIANT"] == "${{ matrix.variant }}"
+    assert "amd64) PLATFORM=linux/amd64" in build_script
+    assert "arm64) PLATFORM=linux/arm64" in build_script
+    assert not any(
+        str(step.get("uses", "")).startswith("./.github/actions/setup-python-uv") for step in job["steps"]
+    ), "the premerge build does not use uv, so it must not download or cache a managed Python environment"
+    assert '--platform "$PLATFORM"' in build_script
+    assert "--entrypoint deno" in build_script
+    assert "timeout 180 docker run" in build_script
+    assert "docker image inspect --format '{{.Os}}/{{.Architecture}}' \"$IMAGE_TAG\"" in build_script
+    assert 'if [ "$IMAGE_PLATFORM" != "$PLATFORM" ]; then' in build_script
+    assert (
+        'EXPECTED_DENO_VERSION="$(python3 scripts/deno_release_metadata.py .deno-release.json .dvmrc version)"'
+        in build_script
+    )
+    assert "sed -nE 's/^deno ([0-9]+\\.[0-9]+\\.[0-9]+).*/\\1/p' /tmp/deno-version.txt" in build_script
+    assert 'if [ "$IMAGE_DENO_VERSION" != "$EXPECTED_DENO_VERSION" ]; then' in build_script
+    assert "/deno/deno" not in build_script
+    assert '--cache-from "type=gha"' in build_script
+    assert '--cache-from "type=gha,scope=${CACHE_SCOPE}-${CACHE_MODE}"' in build_script
+    assert build_env["CACHE_MODE"] == "${{ github.event_name == 'merge_group' && 'min' || 'max' }}"
+    assert (
+        '--cache-to "type=gha,mode=${CACHE_MODE},ignore-error=true,scope=${CACHE_SCOPE}-${CACHE_MODE}"' in build_script
+    )
+    assert build_script.index("EXPECTED_DENO_VERSION=") < build_script.index("docker buildx build")
+
+
+def test_all_deno_runtimes_use_the_same_release() -> None:
+    """Neither image nor CI may select a Deno release different from ``.dvmrc``."""
+    version = _deno_version_file_contents()
+    sources: dict[str, str] = {".dvmrc": version}
+
+    slim_text = DOCKERFILE.read_text(encoding="utf-8")
+    assert copied_paths(DOCKERFILE) >= set(DENO_BUILD_INPUTS), f"{DOCKERFILE.name} omits release metadata inputs"
+    assert 'DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)"' in slim_text
+    assert slim_text.index("DENO_VERSION=") < slim_text.index("apt-get update")
+    assert 'DENO_SHA256="$(python3 deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH")"' in slim_text
+    sources["Dockerfile"] = version
+
+    alpine_text = (REPO_ROOT / "Dockerfile.alpine").read_text(encoding="utf-8")
+    assert copied_paths(REPO_ROOT / "Dockerfile.alpine") >= set(DENO_BUILD_INPUTS), "Dockerfile.alpine omits inputs"
+    assert (
+        'DENO_APK_REVISION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc alpine_revision)"'
+        in alpine_text
+    )
+    assert 'apk add --no-cache "deno=${DENO_VERSION}-${DENO_APK_REVISION}"' in alpine_text
+    sources["Dockerfile.alpine"] = version
+
+    for path in (DOCKERFILE, REPO_ROOT / "Dockerfile.alpine"):
+        text = path.read_text(encoding="utf-8")
+        assert re.search(r"COPY pyproject\.toml uv\.lock \./", text), (
+            f"{path.name} places the Deno release file in the dependency-install layer"
+        )
+        dependency_install = text.index("uv pip install")
+        deno_copy = text.index("COPY .dvmrc")
+        assert deno_copy > dependency_install, f"{path.name} copies .dvmrc before the dependency install"
+        assert "deno_release_metadata.py" in text, f"{path.name} does not use the shared metadata resolver"
+
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        text = workflow.read_text(encoding="utf-8")
+        if "denoland/setup-deno@" not in text:
+            continue
+        assert re.search(r"deno-version-file:\s*['\"]?\.dvmrc", text), (
+            f"{workflow.name} installs Deno without the shared version file"
+        )
+        assert not re.search(r"deno-version:\s*['\"]?[0-9]", text), f"{workflow.name} hard-codes a Deno release"
+
+    assert set(sources.values()) == {version}

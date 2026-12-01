@@ -1,7 +1,8 @@
 name: Dependency Audit
 
 # Scans the Python dependency versions resolved in uv.lock for published
-# advisories (PyPI/OSV sources) with pip-audit. Runs on every PR and every
+# advisories (PyPI/OSV sources) with pip-audit, and the OpenAPI lint toolchain
+# resolved in package-lock.json with npm audit. Runs on every PR and every
 # main push, so a dependency bump is audited at the moment it lands.
 #
 # pip-audit reads requirements files, not uv.lock, so the exact locked pins are
@@ -18,6 +19,10 @@ on:
   merge_group:
   workflow_dispatch:
 
+concurrency:
+  group: dependency-audit-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || format('{0}-{1}', github.ref_type, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -25,10 +30,11 @@ jobs:
   pip-audit:
     name: pip-audit (uv.lock)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Python and uv
         uses: ./.github/actions/setup-python-uv
@@ -53,3 +59,30 @@ jobs:
         run: |
           uvx --from 'pip-audit==2.10.1' pip-audit \
             --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
+
+  npm-audit:
+    name: npm-audit (package-lock.json)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          # Exact patch: `npm audit` advisory behavior is tied to the npm
+          # version bundled with the runtime, so this keeps a required check
+          # reproducible the same way pip-audit is pinned above.
+          node-version: 22.20.0
+
+      - name: Run npm audit
+        # npm audit reads the committed lockfile directly; installing the
+        # toolchain here would only add a network and post-install failure mode.
+        # The lockfile covers the OpenAPI lint toolchain (devDependencies only),
+        # unlike pip-audit, which scans the shipped Python runtime. High and
+        # critical dev-tool advisories remain blocking; medium or lower findings
+        # do not halt unrelated PRs. Dependabot still opens updates for every
+        # advisory it classifies as vulnerable.
+        run: npm audit --audit-level=high

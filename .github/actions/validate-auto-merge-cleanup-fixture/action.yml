@@ -1,0 +1,311 @@
+name: Validate auto-merge cleanup fixture
+description: Proves that an operator fixture is protected and its exact required check is currently failing.
+
+inputs:
+  fixture_branch:
+    description: Throwaway fixture branch (auto-merge-cleanup-fixture/*)
+    required: true
+  fixture_sha:
+    description: Exact fixture head SHA
+    required: true
+  pull_request_number:
+    description: Validated fixture PR number; resolved from the branch when empty
+    required: false
+  expected_base_ref:
+    description: Branch that must carry the fixture (normally main)
+    required: true
+  required_check_name:
+    description: Required status check that must be failing
+    required: true
+  poll_timeout_seconds:
+    description: Maximum wait for the required check to complete red
+    required: false
+    default: '1200'
+
+outputs:
+  pull_request_number: ${{ steps.validate.outputs.pull_request_number }}
+  pull_request_node_id: ${{ steps.validate.outputs.pull_request_node_id }}
+  validated_head_sha: ${{ steps.validate.outputs.validated_head_sha }}
+  validated_pr_author: ${{ steps.validate.outputs.validated_pr_author }}
+  validated_base_ref: ${{ steps.validate.outputs.validated_base_ref }}
+  validated_base_sha: ${{ steps.validate.outputs.validated_base_sha }}
+  required_check_name: ${{ steps.validate.outputs.required_check_name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Require a labeled, protected, red fixture
+      id: validate
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      env:
+        FIXTURE_BRANCH: ${{ inputs.fixture_branch }}
+        FIXTURE_SHA: ${{ inputs.fixture_sha }}
+        FIXTURE_PR_NUMBER: ${{ inputs.pull_request_number }}
+        EXPECTED_BASE_REF: ${{ inputs.expected_base_ref }}
+        REQUIRED_CHECK_NAME: ${{ inputs.required_check_name }}
+        POLL_TIMEOUT_SECONDS: ${{ inputs.poll_timeout_seconds }}
+      with:
+        script: |
+          const { owner, repo } = context.repo;
+          const branch = process.env.FIXTURE_BRANCH || '';
+          const headSha = process.env.FIXTURE_SHA || '';
+          const expectedBaseRef = process.env.EXPECTED_BASE_REF || '';
+          const requiredCheckName = process.env.REQUIRED_CHECK_NAME || '';
+          const pollTimeout = Number.parseInt(process.env.POLL_TIMEOUT_SECONDS || '1200', 10);
+          let prNumber = Number.parseInt(process.env.FIXTURE_PR_NUMBER || '0', 10);
+
+          if (
+            !branch.startsWith('auto-merge-cleanup-fixture/') ||
+            !/^[0-9a-f]{40}$/.test(headSha) ||
+            !expectedBaseRef ||
+            !/^[A-Za-z0-9._/-]+$/.test(expectedBaseRef) ||
+            !/^[A-Za-z0-9._/-]+$/.test(requiredCheckName) ||
+            !Number.isInteger(pollTimeout) ||
+            pollTimeout < 0 ||
+            pollTimeout > 1800
+          ) {
+            core.setFailed('The cleanup fixture validator received an invalid branch, SHA, base, check, or timeout');
+            return;
+          }
+
+          let cachedDefaultBranch;
+          async function defaultBranch() {
+            if (!cachedDefaultBranch) {
+              cachedDefaultBranch = (await github.rest.repos.get({ owner, repo })).data.default_branch;
+            }
+            return cachedDefaultBranch;
+          }
+
+          function globMatches(pattern, ref) {
+            let source = '';
+            let index = 0;
+            while (index < pattern.length) {
+              if (pattern.startsWith('**', index)) {
+                source += '.*';
+                index += 2;
+              } else if (pattern[index] === '*') {
+                source += '[^/]*';
+                index += 1;
+              } else if (pattern[index] === '?') {
+                source += '[^/]';
+                index += 1;
+              } else {
+                source += pattern[index].replace(/[.+^${}()|[\]\\]/g, '\\$&');
+                index += 1;
+              }
+            }
+            return new RegExp(`^${source}$`).test(ref);
+          }
+
+          function refPatternMatches(pattern, branchRef, branchDefault) {
+            if (pattern === '~ALL') return true;
+            if (pattern === '~DEFAULT_BRANCH') return branchRef === branchDefault;
+            if (pattern.startsWith('~')) return false;
+            const headRef = `refs/heads/${branchRef}`;
+            if (pattern.includes('*') || pattern.includes('?')) {
+              return globMatches(pattern, headRef) || (!pattern.startsWith('refs/') && globMatches(pattern, branchRef));
+            }
+            if (pattern.startsWith('refs/')) return pattern === headRef;
+            return pattern === branchRef;
+          }
+
+          function rulesetApplies(ruleset, branchRef, branchDefault) {
+            if (ruleset.target !== 'branch' || ruleset.enforcement !== 'active') return false;
+            const refName = ruleset.conditions?.ref_name;
+            if (!refName) return true;
+            if (refName.exclude?.some((pattern) => refPatternMatches(pattern, branchRef, branchDefault))) return false;
+            return refName.include?.some((pattern) => refPatternMatches(pattern, branchRef, branchDefault)) ?? false;
+          }
+
+          async function activeRequiredChecks(branchRef) {
+            const required = new Map();
+            function addRequired(context, integrationId) {
+              if (!required.has(context)) required.set(context, new Set());
+              required.get(context).add(integrationId ?? null);
+            }
+
+            try {
+              const branchRules = await github.request(
+                'GET /repos/{owner}/{repo}/rules/branches/{branch}',
+                { owner, repo, branch: branchRef },
+              );
+              for (const rule of branchRules.data || []) {
+                if (rule.type !== 'required_status_checks') continue;
+                for (const check of rule.parameters?.required_status_checks || []) {
+                  if (check.context) addRequired(check.context, check.integration_id);
+                }
+              }
+            } catch (error) {
+              if (![403, 404, 422].includes(error.status)) throw error;
+            }
+
+            try {
+              const protection = await github.request(
+                'GET /repos/{owner}/{repo}/branches/{branch}/protection/required_status_checks',
+                { owner, repo, branch: branchRef },
+              );
+              const protectionChecks =
+                Array.isArray(protection.data.checks) && protection.data.checks.length > 0
+                  ? protection.data.checks
+                  : (protection.data.contexts || []).map((context) => ({ context, app_id: null }));
+              for (const check of protectionChecks) {
+                if (check.context) addRequired(check.context, check.app_id);
+              }
+            } catch (error) {
+              if (![403, 404, 422].includes(error.status)) throw error;
+            }
+
+            let summaries = [];
+            try {
+              summaries = await github.paginate('GET /repos/{owner}/{repo}/rulesets', {
+                owner,
+                repo,
+                per_page: 100,
+              });
+            } catch (error) {
+              if (![403, 404, 422].includes(error.status)) throw error;
+            }
+
+            const branchDefault = await defaultBranch();
+            for (const summary of summaries) {
+              if (summary.target !== 'branch' || summary.enforcement !== 'active') continue;
+              let ruleset;
+              try {
+                ruleset = await github.request('GET /repos/{owner}/{repo}/rulesets/{ruleset_id}', {
+                  owner,
+                  repo,
+                  ruleset_id: summary.id,
+                });
+              } catch (error) {
+                if (![403, 404, 422].includes(error.status)) throw error;
+                continue;
+              }
+              if (!rulesetApplies(ruleset.data, branchRef, branchDefault)) continue;
+              for (const rule of ruleset.data.rules || []) {
+                if (rule.type !== 'required_status_checks') continue;
+                for (const check of rule.parameters?.required_status_checks || []) {
+                  addRequired(check.context, check.integration_id);
+                }
+              }
+            }
+            return required;
+          }
+
+          async function checkRunsForCommit(commitSha) {
+            if (!/^[0-9a-f]{40}$/.test(commitSha || '')) return [];
+            return github.paginate('GET /repos/{owner}/{repo}/commits/{ref}/check-runs', {
+              owner,
+              repo,
+              ref: commitSha,
+              per_page: 100,
+            });
+          }
+
+          function timestampValue(value) {
+            return value ? new Date(value).getTime() : 0;
+          }
+
+          function currentCheckRunOnCommit(checkRuns, expectedIntegrations) {
+            const matching = checkRuns.filter(
+              (check) =>
+                check.name === requiredCheckName &&
+                (expectedIntegrations.has(null) || expectedIntegrations.has(check.app?.id)),
+            );
+            const incomplete = matching
+              .filter((check) => check.status !== 'completed')
+              .sort(
+                (a, b) =>
+                  timestampValue(b.started_at || b.created_at) - timestampValue(a.started_at || a.created_at) ||
+                  (b.id || 0) - (a.id || 0),
+              );
+            if (incomplete.length > 0) return incomplete[0];
+            const completed = matching
+              .filter((check) => check.status === 'completed')
+              .sort(
+                (a, b) =>
+                  timestampValue(b.completed_at || b.started_at || b.created_at) -
+                    timestampValue(a.completed_at || a.started_at || a.created_at) || (b.id || 0) - (a.id || 0),
+              );
+            return completed[0];
+          }
+
+          async function requiredCheckIsFailing(pullRequest, headCommitSha, expectedIntegrations) {
+            // GitHub evaluates the PR test merge commit first. A head-commit result is
+            // relevant only when that source has no applicable result for the merge commit.
+            for (const commitSha of [pullRequest.merge_commit_sha, headCommitSha].filter(Boolean)) {
+              const current = currentCheckRunOnCommit(await checkRunsForCommit(commitSha), expectedIntegrations);
+              if (!current) continue;
+              if (current.status !== 'completed') {
+                core.info(`Required check ${requiredCheckName} is ${current.status} on ${commitSha}; not treating it as failure evidence`);
+                return false;
+              }
+              return current.conclusion === 'failure';
+            }
+            return false;
+          }
+
+          function identityMatches(pullRequest) {
+            const labels = new Set((pullRequest.labels || []).map((label) => label.name));
+            return (
+              pullRequest.state === 'open' &&
+              pullRequest.head?.ref === branch &&
+              pullRequest.head?.sha === headSha &&
+              pullRequest.head?.repo?.full_name === `${owner}/${repo}` &&
+              pullRequest.user?.login === context.actor &&
+              pullRequest.base?.ref === expectedBaseRef &&
+              pullRequest.base?.repo?.full_name === `${owner}/${repo}` &&
+              labels.has('auto-merge-cleanup-fixture') &&
+              labels.has('no-release') &&
+              !!pullRequest.node_id
+            );
+          }
+
+          if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
+            const { data: pulls } = await github.rest.pulls.list({
+              owner,
+              repo,
+              state: 'open',
+              head: `${owner}:${branch}`,
+              per_page: 100,
+            });
+            if (pulls.length !== 1) {
+              core.setFailed(`Expected exactly one open fixture PR for ${branch}; found ${pulls.length}`);
+              return;
+            }
+            prNumber = pulls[0].number;
+          }
+
+          const deadline = Date.now() + pollTimeout * 1000;
+          let blocked = false;
+          do {
+            const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
+            if (!identityMatches(pullRequest)) {
+              core.setFailed(`Fixture PR #${prNumber} no longer has the validated head, author, labels, or protected base`);
+              return;
+            }
+            const requiredChecks = await activeRequiredChecks(pullRequest.base.ref);
+            const expectedIntegrations = requiredChecks.get(requiredCheckName) || new Set();
+            blocked = expectedIntegrations.size > 0 && (await requiredCheckIsFailing(pullRequest, headSha, expectedIntegrations));
+            if (!blocked && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 15_000));
+            }
+          } while (!blocked && Date.now() < deadline);
+
+          if (!blocked) {
+            core.setFailed(`Refusing to arm a fixture whose required ${requiredCheckName} check is not failing`);
+            return;
+          }
+
+          const pullRequest = (await github.rest.pulls.get({ owner, repo, pull_number: prNumber })).data;
+          if (!identityMatches(pullRequest)) {
+            core.setFailed('Fixture identity changed while its required check was completing');
+            return;
+          }
+
+          core.setOutput('pull_request_number', String(pullRequest.number));
+          core.setOutput('pull_request_node_id', pullRequest.node_id);
+          core.setOutput('validated_head_sha', pullRequest.head.sha);
+          core.setOutput('validated_pr_author', pullRequest.user.login);
+          core.setOutput('validated_base_ref', pullRequest.base.ref);
+          core.setOutput('validated_base_sha', pullRequest.base.sha);
+          core.setOutput('required_check_name', requiredCheckName);

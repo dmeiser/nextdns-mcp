@@ -1,0 +1,226 @@
+name: Disarm stale auto-merge
+
+# Called after the Dependabot gate becomes invalid, either because the gate job
+# itself did not succeed or because a human pushed a new head to a Dependabot
+# PR. It withdraws every approval made by the gate identity and disarms only an
+# auto-merge that the same identity enabled. Human approvals and human-enabled
+# auto-merges remain untouched.
+
+on:
+  workflow_call:
+    inputs:
+      pull_request_number:
+        description: "Pull request to inspect; defaults to the triggering event PR"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  disarm:
+    name: Disarm a stale auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Withdraw gate approvals and disable its auto-merge
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          CLEANUP_PR_NUMBER: ${{ inputs.pull_request_number || github.event.pull_request.number || github.event.issue.number }}
+          CLEANUP_HEAD_REF: ${{ github.head_ref }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const errors = [];
+            let pr_number = Number(process.env.CLEANUP_PR_NUMBER || context.payload?.pull_request?.number || context.issue.number);
+            const branchRef = process.env.CLEANUP_HEAD_REF || '';
+
+            if (!Number.isSafeInteger(pr_number) || pr_number <= 0) {
+              if (branchRef) {
+                try {
+                  const { data: pulls } = await github.rest.pulls.list({
+                    owner,
+                    repo,
+                    state: 'open',
+                    head: `${owner}:${branchRef}`,
+                    per_page: 100,
+                  });
+                  if (pulls.length === 1) {
+                    pr_number = pulls[0].number;
+                    core.info(`Resolved pull request #${pr_number} from head branch ${branchRef}`);
+                  } else {
+                    errors.push(`Could not resolve exactly one open PR for head branch ${branchRef}`);
+                  }
+                } catch (error) {
+                  errors.push(`PR lookup by head branch failed: ${error.message || String(error)}`);
+                }
+              }
+            }
+
+            if (!Number.isSafeInteger(pr_number) || pr_number <= 0) {
+              core.setFailed(`Invalid pull request number: ${process.env.CLEANUP_PR_NUMBER}`);
+            } else {
+            const GATE_IDENTITY = 'github-actions[bot]';
+            const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
+
+            const errorText = (error) => error && error.message ? error.message : String(error);
+
+            // Only recognized idempotent responses are treated as success.
+            // A broad 404 could hide a wrong review ID or missing permission
+            // and leave exactly the stale approval/arm this workflow exists to
+            // remove.
+            const alreadyCleared = (message) =>
+              /already (dismissed|deleted|disabled)|no auto-merge|not enabled|not in a pending state/i.test(message);
+
+            let pr = null;
+            let prLookupError = '';
+            try {
+              pr = (await github.rest.pulls.get({ owner, repo, pull_number: pr_number })).data;
+            } catch (error) {
+              // A transient REST failure is not itself a cleanup failure: the
+              // event node_id can still authorize the GraphQL lookup below.
+              prLookupError = errorText(error);
+              core.warning(`PR lookup failed: ${prLookupError}`);
+            }
+
+            let gateApprovals = [];
+            try {
+              for (let page = 1; ; page++) {
+                const reviews = await github.rest.pulls.listReviews({
+                  owner,
+                  repo,
+                  pull_number: pr_number,
+                  per_page: 100,
+                  page,
+                });
+                if (!Array.isArray(reviews.data)) {
+                  throw new Error('unexpected response from pulls.listReviews');
+                }
+
+                for (const review of reviews.data) {
+                  if (
+                    review.user?.login === GATE_IDENTITY &&
+                    review.state === 'APPROVED' &&
+                    typeof review.body === 'string' &&
+                    review.body.startsWith(GATE_APPROVAL_MARKER)
+                  ) {
+                    if (!review.node_id) {
+                      errors.push(`GitHub returned a ${GATE_IDENTITY} approval without a node_id`);
+                    } else {
+                      gateApprovals.push(review);
+                    }
+                  }
+                }
+
+                if (reviews.data.length < 100) {
+                  break;
+                }
+              }
+            } catch (error) {
+              errors.push(`approval lookup failed: ${errorText(error)}`);
+            }
+
+            // Once the gate is invalid, every approval it wrote is untrusted,
+            // including a current-head review created while its head moved.
+            for (const review of gateApprovals) {
+              try {
+                await github.graphql(
+                  `mutation($pullRequestReviewId: ID!, $message: String!) {
+                     dismissPullRequestReview(input: {
+                       pullRequestReviewId: $pullRequestReviewId,
+                       message: $message
+                     }) {
+                       pullRequestReview { id }
+                     }
+                   }`,
+                  {
+                    pullRequestReviewId: review.node_id,
+                    message: 'The Dependabot auto-merge gate withdrew this approval because its head or gate decision changed.',
+                  },
+                );
+              } catch (error) {
+                const message = errorText(error);
+                if (alreadyCleared(message)) {
+                  core.info(`Approval was already withdrawn for PR #${pr_number}`);
+                } else {
+                  errors.push(`approval dismissal failed: ${message}`);
+                }
+              }
+            }
+            if (gateApprovals.length > 0) {
+              core.info(`Withdrew ${gateApprovals.length} ${GATE_IDENTITY} approval(s) for PR #${pr_number}`);
+            }
+
+            // The arm and the review are separate pieces of stale state. An
+            // approval-mutation failure must not prevent this attempt. A failed
+            // REST PR lookup must not make the arm itself uninspectable: fall
+            // back to the GraphQL node carried by the triggering event.
+            let prNode = pr?.node_id ?? context.payload?.pull_request?.node_id ?? null;
+            let autoMerge;
+            if (pr) {
+              autoMerge = pr.auto_merge
+                ? { enabledBy: pr.auto_merge.enabled_by ? { login: pr.auto_merge.enabled_by.login } : null }
+                : null;
+            } else {
+              if (!prNode) {
+                errors.push(`auto-merge lookup failed: ${prLookupError || 'PR lookup failed'} and no event node_id is available`);
+              } else {
+                try {
+                  const nodeResult = await github.graphql(
+                    `query GetAutoMerge($pullRequestId: ID!) {
+                       node(id: $pullRequestId) {
+                         ... on PullRequest {
+                           autoMergeRequest { enabledBy { login } }
+                         }
+                       }
+                     }`,
+                    { pullRequestId: prNode },
+                  );
+                  if (!nodeResult?.node) {
+                    errors.push('auto-merge lookup failed: PullRequest node did not resolve');
+                  } else {
+                    autoMerge = nodeResult.node.autoMergeRequest ?? null;
+                  }
+                } catch (error) {
+                  errors.push(`auto-merge lookup failed: ${errorText(error)}`);
+                }
+              }
+            }
+            if (autoMerge !== undefined) {
+              if (!autoMerge) {
+                core.info(`No auto-merge was enabled for PR #${pr_number}`);
+              } else if (autoMerge.enabledBy?.login !== GATE_IDENTITY) {
+                core.info(
+                  `Leaving auto-merge enabled for PR #${pr_number}; it was not proven to be enabled by ` +
+                  `${autoMerge.enabledBy?.login || 'an unknown identity'}`,
+                );
+              } else {
+                try {
+                  await github.graphql(
+                    `mutation($pullRequestId: ID!) {
+                       disablePullRequestAutoMerge(input: {pullRequestId: $pullRequestId}) {
+                         pullRequest { number }
+                       }
+                     }`,
+                    { pullRequestId: prNode },
+                    { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
+                  );
+                  core.info(`Disarmed auto-merge for PR #${pr_number}`);
+                } catch (error) {
+                  const message = errorText(error);
+                  if (alreadyCleared(message)) {
+                    core.info(`Auto-merge was already disabled for PR #${pr_number}`);
+                  } else {
+                    errors.push(`auto-merge disable failed: ${message}`);
+                  }
+                }
+              }
+            }
+
+            if (errors.length > 0) {
+              core.setFailed(
+                `Could not fully withdraw a stale gate approval or auto-merge for PR #${pr_number}: ${errors.join('; ')}`,
+              );
+            }
+            }

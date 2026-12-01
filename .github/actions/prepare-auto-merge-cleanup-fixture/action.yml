@@ -1,0 +1,103 @@
+name: Prepare auto-merge cleanup fixture
+description: Creates a review and auto-merge arm only while the required fixture check is failing.
+
+inputs:
+  pull_request_number:
+    description: Throwaway fixture pull request number; resolved from the caller head branch when empty
+    required: false
+  fixture_branch:
+    description: Head branch carrying the fixture pull request
+    required: true
+  fixture_sha:
+    description: Exact commit validated by the fixture evidence workflow
+    required: true
+  expected_base_ref:
+    description: Protected base branch required by the fixture
+    required: true
+  required_check_name:
+    description: Required status check that must be failing
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Revalidate before the fixture approval
+      id: validate-before-approval
+      uses: ./.github/actions/validate-auto-merge-cleanup-fixture
+      with:
+        fixture_branch: ${{ inputs.fixture_branch }}
+        fixture_sha: ${{ inputs.fixture_sha }}
+        pull_request_number: ${{ inputs.pull_request_number }}
+        expected_base_ref: ${{ inputs.expected_base_ref }}
+        required_check_name: ${{ inputs.required_check_name }}
+        poll_timeout_seconds: '180'
+
+    - name: Add the reviewed-head approval
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      with:
+        script: |
+          const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
+          const prNodeId = process.env.VALIDATED_PR_NODE_ID;
+          const validatedHeadSha = process.env.VALIDATED_HEAD_SHA;
+
+          await github.graphql(
+            `mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) {
+               addPullRequestReview(input: {
+                 pullRequestId: $pullRequestId,
+                 commitOID: $commitOID,
+                 event: $event,
+                 body: $body
+               }) {
+                 pullRequestReview { id }
+               }
+             }`,
+            {
+              pullRequestId: prNodeId,
+              commitOID: validatedHeadSha,
+              event: 'APPROVE',
+              body: `${GATE_APPROVAL_MARKER}\n\nFixture: auto-merge cleanup evidence. This approval must be withdrawn.`,
+            },
+          );
+      env:
+        VALIDATED_PR_NODE_ID: ${{ steps.validate-before-approval.outputs.pull_request_node_id }}
+        VALIDATED_HEAD_SHA: ${{ steps.validate-before-approval.outputs.validated_head_sha }}
+
+    - name: Revalidate immediately before the auto-merge arm
+      id: validate-before-arm
+      uses: ./.github/actions/validate-auto-merge-cleanup-fixture
+      with:
+        fixture_branch: ${{ inputs.fixture_branch }}
+        fixture_sha: ${{ inputs.fixture_sha }}
+        pull_request_number: ${{ inputs.pull_request_number }}
+        expected_base_ref: ${{ inputs.expected_base_ref }}
+        required_check_name: ${{ inputs.required_check_name }}
+        poll_timeout_seconds: '0'
+
+    - name: Arm cleanup against the newly validated head
+      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      with:
+        script: |
+          const prNumber = process.env.VALIDATED_PR_NUMBER;
+          const prNodeId = process.env.VALIDATED_PR_NODE_ID;
+          const validatedHeadSha = process.env.VALIDATED_HEAD_SHA;
+          await github.graphql(
+            `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
+               enablePullRequestAutoMerge(input: {
+                 pullRequestId: $pullRequestId,
+                 mergeMethod: SQUASH,
+                 expectedHeadOid: $expectedHeadOid
+               }) {
+                 pullRequest { id }
+               }
+             }`,
+            {
+              pullRequestId: prNodeId,
+              expectedHeadOid: validatedHeadSha,
+            },
+            { headers: { accept: 'application/vnd.github.merge-info-preview+json' } },
+          );
+          core.info(`Prepared stale gate state on fixture PR #${prNumber}`);
+      env:
+        VALIDATED_PR_NUMBER: ${{ steps.validate-before-arm.outputs.pull_request_number }}
+        VALIDATED_PR_NODE_ID: ${{ steps.validate-before-arm.outputs.pull_request_node_id }}
+        VALIDATED_HEAD_SHA: ${{ steps.validate-before-arm.outputs.validated_head_sha }}

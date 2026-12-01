@@ -26,6 +26,8 @@ DOCKERFILES = (REPO_ROOT / "Dockerfile", REPO_ROOT / "Dockerfile.alpine")
 
 _DIGEST = re.compile(r"@sha256:[0-9a-f]{64}\Z")
 _FROM = re.compile(r"\AFROM\s+(?P<image>\S+)(?:\s+AS\s+\w+)?\Z", re.IGNORECASE)
+_ARG = re.compile(r"\AARG\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S+)\Z")
+_ARGUMENT = re.compile(r"\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)")
 
 
 def _instructions(text: str) -> list[str]:
@@ -45,11 +47,38 @@ def _instructions(text: str) -> list[str]:
     return instructions
 
 
+def global_build_arguments(text: str) -> dict[str, str]:
+    """Defaults declared in the Dockerfile's global ``ARG`` scope."""
+    return {
+        match.group("name"): match.group("value")
+        for instruction in _instructions(text)
+        if (match := _ARG.match(instruction)) is not None
+    }
+
+
+def resolve_image(image: str, arguments: dict[str, str]) -> str:
+    """Resolve a global build argument used as a stage image reference."""
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group("braced") or match.group("bare")
+        return arguments.get(name, match.group(0))
+
+    return _ARGUMENT.sub(replace, image)
+
+
 def from_images(text: str) -> list[str]:
-    """The image reference of every ``FROM`` instruction, in file order."""
+    """The resolved image reference of every ``FROM``, in file order."""
+    arguments = global_build_arguments(text)
     return [
-        match.group("image") for instruction in _instructions(text) if (match := _FROM.match(instruction)) is not None
+        resolve_image(match.group("image"), arguments)
+        for instruction in _instructions(text)
+        if (match := _FROM.match(instruction)) is not None
     ]
+
+
+def python_base_images(text: str) -> list[str]:
+    """The Python base image resolved by each Python builder/runtime stage."""
+    return [image for image in from_images(text) if image.startswith("python:")]
 
 
 def run_instructions(text: str) -> list[str]:
@@ -115,7 +144,7 @@ def test_builder_and_runtime_stages_share_one_base_digest() -> None:
     """Both stages must resolve the same base, or the runtime tracks a different
     image than the one the dependencies were built against."""
     for dockerfile in DOCKERFILES:
-        bases = from_images(dockerfile.read_text())
+        bases = python_base_images(dockerfile.read_text())
 
         assert len(bases) == 2, f"{dockerfile.name} should resolve python twice, got: {bases}"
         assert len(set(bases)) == 1, f"{dockerfile.name} stages disagree on the base: {bases}"
