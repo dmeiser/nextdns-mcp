@@ -7,13 +7,13 @@ stages. Two rebuilds of the same revision therefore produced different
 images: the base layer moved under the tag, and each upgrade pulled whatever
 the distro mirrors served that day.
 
-The fix pins every `FROM` to a digest (Dependabot's docker ecosystem proposes
-digest updates weekly) and drops the upgrades, leaving the distro's package set
-exactly as the pinned base ships it. No CI job tells the two builds apart —
-both build and run fine either way — so these tests read the Dockerfiles as the
-build contract they are, the same way `test_deno_install_provenance.py` reads
-the Deno install: every `FROM` carries an explicit digest, and no `RUN`
-upgrades the distro in place.
+The fix pins every `FROM` to a digest (the nightly's digest-diff opens a
+`no-release` pin PR when the floating tag moves) and drops the upgrades,
+leaving the distro's package set exactly as the pinned base ships it. No CI
+job tells the two builds apart — both build and run fine either way — so these
+tests read the Dockerfiles as the build contract they are, the same way
+`test_deno_install_provenance.py` reads the Deno install: every `FROM` resolves
+to an explicit digest, and no `RUN` upgrades the distro in place.
 """
 
 from __future__ import annotations
@@ -123,6 +123,14 @@ FROM python:3.15-alpine
 RUN apk upgrade --no-cache
 """
 
+#: The nightly's build-arg override must be unable to remove the pin from the
+#: release path: a global ARG default without a digest fails the guard.
+UNPINNED_ARG_DOCKERFILE = """
+ARG SLIM_BASE=python:3.15-slim
+FROM ${SLIM_BASE} AS builder
+FROM ${SLIM_BASE}
+"""
+
 
 def test_every_stage_of_every_dockerfile_is_digest_pinned() -> None:
     """A mutable tag means the base layer moves under an unchanged revision."""
@@ -130,6 +138,27 @@ def test_every_stage_of_every_dockerfile_is_digest_pinned() -> None:
         violations = pinning_violations(dockerfile.read_text())
 
         assert not violations, f"{dockerfile.name} has unpinned stages: {violations}"
+
+
+def test_both_stages_resolve_one_global_pinned_base_arg() -> None:
+    """One hoisted ARG per variant keeps the release build on the pin."""
+    for dockerfile, arg_name in zip(DOCKERFILES, ("SLIM_BASE", "ALPINE_BASE")):
+        text = dockerfile.read_text()
+        args = global_build_arguments(text)
+
+        assert arg_name in args, f"{dockerfile.name} lost its global {arg_name}"
+        assert _DIGEST.search(args[arg_name]), f"{arg_name} default is not digest-pinned: {args[arg_name]}"
+        # The uv stage main added resolves its own pinned ARG; this branch's
+        # contract is that both python stages come from one hoisted ARG.
+        python_stages = [image for image in from_images(text) if image.startswith("python:")]
+        assert python_stages == [args[arg_name], args[arg_name]], (
+            f"{dockerfile.name} resolves both python stages from {arg_name}: {from_images(text)}"
+        )
+
+
+def test_an_unpinned_global_arg_is_still_a_violation() -> None:
+    """Resolving ARGs must not turn the pinning guard into a no-op."""
+    assert pinning_violations(UNPINNED_ARG_DOCKERFILE), "a floating ARG default must fail the pinning check"
 
 
 def test_no_stage_runs_a_build_time_upgrade() -> None:
