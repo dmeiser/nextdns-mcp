@@ -47,6 +47,35 @@ This file contains repository-specific agent rules. Agents should follow these w
 - API Key: Ensure that a valid API key is not in any files that will be committed to git.
 - Logging: no log record at INFO or above may contain a query string or httpx's merged-URL exception text; use `_redacted()` / `_log_safe_error()` from `src/nextdns_mcp/client.py` at any new log site, and keep the `httpx`/`httpcore` loggers at WARNING. See docs/safety.md.
 
+## Container channels and base-image pins
+
+This is a rule, not a description of today's pipeline. `:latest`, `:alpine`,
+`:nightly`, `:nightly-alpine` and the short-sha tags are the unstable channel:
+the scheduled 03:00 UTC build floats the base image and republishes them. The
+version tags (`X.Y.Z`, `X.Y`, `X`) are the only stable channel and the only
+place a digest pin governs what ships. The pin exists so a version tag names
+the exact base bytes CI verified, not merely the tag those bytes once resolved
+from. When the floating base moves, the nightly opens a `no-release` pin PR;
+the pin reaches users through review and the next release merge. A base
+tag-line bump (`python:3.15` → `python:3.16`) is an edit to the Dockerfile's
+`ARG` default alone: the scheduled build and the drift notifier both read that
+one line, so nothing elsewhere repeats the tag.
+
+A security, dependency or Dependabot card may tighten the stable channel, but
+may **not**:
+
+- remove the scheduled float or stop floating `:latest`;
+- re-pin `:latest` or make the nightly build from the digest pin;
+- re-add the `docker` ecosystem to `.github/dependabot.yml`;
+- restore build-time `apt-get upgrade` / `apk upgrade`.
+
+Precedent: WORK-248 and WORK-251 were each locally correct supply-chain
+changes, and together they turned the nightly into a byte-identical rebuild of
+a frozen base. SEC-10 (WORK-334, PR #835, open) proposes more of the same.
+The evidence, the two channels and the non-overrides are recorded in
+`docs/architecture/0006-*.md`; a change that wants a different shape must
+supersede that ADR in writing, not as a drive-by cleanup.
+
 ## Middleware order invariants
 
 `create_mcp_server()` (`src/nextdns_mcp/openapi.py`) assembles a middleware chain whose order is load-bearing. FastMCP applies the chain so that **the middleware added first runs outermost**; the add order below therefore reads as the execution order, outside in.

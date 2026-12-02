@@ -23,21 +23,16 @@ updates:
     labels:
       - dependencies
       - no-release
-  # --- Docker ---
-  - package-ecosystem: "docker"
-    directory: "/"                      # location of your Dockerfile
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    # Apply the same seven-day supply-chain cooldown as every other ecosystem.
-    cooldown:
-      default-days: 7
-    commit-message:
-      prefix: "deps(docker)"
-      include: "scope"
-    labels:
-      - dependencies
-      - no-release
+  # Docker base pins are bumped by docker-publish.yml's nightly digest-diff,
+  # not by a weekly Dependabot job: a weekly schedule with a cooldown cannot
+  # serve a nightly refresh cadence, and once the nightly pin PR exists the
+  # entry only duplicates that PR (ADR-0006). A base *tag-line* bump
+  # (python:3.15 -> 3.16) is a manual edit to the ARG default in
+  # Dockerfile/Dockerfile.alpine: docker-publish.yml's nightly build and
+  # pin-drift both read the floating reference out of that one line rather
+  # than repeating it, so a tag bump moves the build and the notifier
+  # together and never diffs a new tag against an old one's digest.
+
   # --- npm (OpenAPI lint toolchain) ---
   # Dependabot keeps the locked toolchain current, but the auto-merge gate
   # deliberately treats package.json and CI configuration as manual-review

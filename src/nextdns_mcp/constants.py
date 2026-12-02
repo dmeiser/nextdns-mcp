@@ -30,20 +30,23 @@ import re
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # Safe identifier patterns to prevent path traversal and ACL bypass.
-# Profile IDs are 6 to 10 lowercase alphanumeric characters (legacy profiles
-# use 6, newer ones span up to 10); anything else fails fast locally instead
-# of 404ing upstream.
+# Profile IDs must match what api.nextdns.io actually issues, not the stale
+# nextdns-openapi.yaml ProfileId parameter (which once claimed 6 characters).
+# The live API returns 10-character IDs for newly created profiles (observed
+# 2026-10-03 in CI run 37139687479) while legacy profiles keep 6-character IDs,
+# so both shapes are accepted and everything else still fails fast locally
+# instead of 404ing upstream.
 # The anchors are ``\A``/``\Z``, not ``^``/``$``: ``$`` also matches just before a
 # trailing newline, so ``"abc123\n"`` validated as a profile id. An upstream
 # ``/profiles/abc123%0a/settings`` decodes to exactly that, and the newline keeps
 # the id out of the ``NEXTDNS_PROTECTED_PROFILES`` denylist comparison, so the
 # request was classified against a profile the ACL never named (issue #747).
-SAFE_PROFILE_ID_PATTERN = re.compile(r"\A[a-z0-9]{6,10}\Z")
+SAFE_PROFILE_ID_PATTERN = re.compile(r"\A(?:[a-z0-9]{6}|[a-z0-9]{10})\Z")
 
 # The hint every profile-id failure repeats: the shape, and where a real id
 # comes from. One string so the generated tools, the delegation guard and the
 # 404 diagnosis can never word the same contract differently.
-PROFILE_ID_HINT = "the profile id is 6 to 10 characters; listProfiles() returns the ids this API key can access"
+PROFILE_ID_HINT = "the profile id is 6 or 10 characters; listProfiles() returns the ids this API key can access"
 
 # HTTP methods that change server state. A tool bound to one of these wrote,
 # whatever it was named; the call log's ``write`` field is derived from this.
