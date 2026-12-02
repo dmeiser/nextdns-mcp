@@ -18,8 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      PR_HEAD: ed2bb9c5807894804824c2aa44be134e1d30c1b8
-      REHEARSAL_BRANCH: deps/docker-base-pin-fresh-3
+      PR_HEAD: afa32623ff3e2ffbfa7f03d46997f2dd9a77fffd
+      REHEARSAL_BRANCH: deps/docker-base-pin-fresh-4
     steps:
       - name: Open a fresh token-created pin PR
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
