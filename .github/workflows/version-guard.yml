@@ -6,6 +6,17 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
 
+  # A pin PR opened by docker-publish.yml's GITHUB_TOKEN gets no pull_request
+  # events (PR #900). The same two checks are runnable on that PR's branch by
+  # dispatching this workflow with its branch as `ref`; the pull_request path
+  # below is unchanged.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Open PR branch whose labels and version must be checked'
+        required: true
+        type: string
+
 permissions:
   contents: read
 
@@ -13,19 +24,213 @@ jobs:
   check-labels:
     name: Verify Release Labels
     runs-on: ubuntu-latest
+    # Both jobs query the pull-request API: this one resolves the dispatched PR's
+    # labels and publishes the set it validated; check-sync re-reads only for the
+    # triggers that carry no label state of their own. Neither needs more than
+    # contents: read and pull-requests: read.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    # Step outputs are job-scoped, so check-sync — the job that decides whether
+    # the version check applies — reads the dispatched verdict through needs.
+    # pr_number names the pull request this run answers for, whatever the trigger,
+    # so check-sync can name the PR its decision belongs to; labels is the set this
+    # job accepted, which is the set check-sync judges too.
+    outputs:
+      no_release: ${{ steps.dispatched.outputs.no_release }}
+      labels: ${{ steps.validate.outputs.labels }}
+      pr_number: ${{ steps.source.outputs.pr_number }}
     steps:
       - name: Pass through in merge queue
         if: github.event_name == 'merge_group'
         run: echo "✅ Merge queue entry; release labels were validated on the PR before queueing."
 
+      - name: Reject a dispatch that checks a different branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          RUN_REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The check result is attached to the commit this run is tied to, but
+          # the input names which branch's labels and version get read. If the
+          # two differ the run goes green while the pin PR stays unchecked.
+          if [ "$INPUT_REF" != "$RUN_REF" ]; then
+            echo "::error::dispatched on '$RUN_REF' but inputs.ref names '$INPUT_REF'" >&2
+            exit 1
+          fi
+
+      - name: Resolve labels for a dispatched PR
+        id: dispatched
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISPATCH_REF: ${{ inputs.ref }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # This job has no actions/checkout, so gh has no git remote to infer
+          # the repository from; it goes in the path. The head filter is
+          # qualified with this repository's owner: an unqualified branch name
+          # also matches a fork PR that reuses it, and that PR's labels would
+          # then be validated as if they were the pin PR's. gh pr list cannot
+          # express the qualification — it filters on the head ref name itself,
+          # so `owner:branch` matches nothing — hence the list endpoint direct.
+          # base is pinned to main for the same reason: two open PRs can share
+          # one head branch, and a stacked PR out of it would trip the ambiguity
+          # abort below on every nightly, so the pin PR could never get its
+          # required checks. Same qualifier the pin-drift job uses.
+          PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -X GET -f state=open \
+            -f head="$REPO_OWNER:$DISPATCH_REF" -f base=main -f per_page=10 \
+            --jq '[.[] | {number, head_sha: .head.sha, base: .base.ref, labels: [.labels[].name]}]')
+          # A bare `.[0].labels[]` would die inside jq here, which reads like a
+          # jq fault rather than the actual cause: no open PR for that ref.
+          if [ "$PR" = '[]' ]; then
+            echo "::error::no open pull request for branch '$DISPATCH_REF' targeting 'main'" >&2
+            exit 1
+          fi
+          # Two open PRs can share one head branch (a pin PR to main plus one to
+          # an fm/* stack), and taking whichever the API returns first would
+          # validate the wrong one's labels. There is no safe pick, so stop.
+          if [ "$(printf '%s' "$PR" | jq 'length')" != '1' ]; then
+            echo "::error::more than one open pull request shares branch '$DISPATCH_REF' (bases: $(printf '%s' "$PR" | jq -r '[.[].base] | join(", ")')); refusing to guess which one this run validates" >&2
+            exit 1
+          fi
+          # This run's green check lands on $RUN_SHA, and the nightly force-moves
+          # this branch. If the PR head is not that commit, the labels read here
+          # describe a tree the status reported here does not describe.
+          PR_HEAD=$(printf '%s' "$PR" | jq -r '.[0].head_sha')
+          if [ "$PR_HEAD" != "$RUN_SHA" ]; then
+            echo "::error::the open PR for '$DISPATCH_REF' is at $PR_HEAD but this run reports on $RUN_SHA" >&2
+            exit 1
+          fi
+          PR_NUMBER=$(printf '%s' "$PR" | jq -r '.[0].number')
+          LABELS=$(printf '%s' "$PR" | jq -r '.[0].labels[]')
+          if [ -z "$LABELS" ]; then
+            echo "::error::PR #$PR_NUMBER (branch $DISPATCH_REF) carries no labels; add one of bump-patch, bump-minor, bump-major or no-release" >&2
+            exit 1
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "labels=$(printf '%s\n' "$LABELS" | jq -R -s -c 'split("\n") | map(select(length > 0))')" >> "$GITHUB_OUTPUT"
+          if printf '%s\n' "$LABELS" | grep -qx 'no-release'; then
+            echo 'no_release=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'no_release=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Record the pull request this run answers for
+        id: source
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          DISPATCHED_PR_NUMBER: ${{ steps.dispatched.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          # check-sync re-reads the label state at the moment it decides, and
+          # every trigger names its pull request one way or another: the payload
+          # directly, the resolved PR for a dispatch, or the queue ref written as
+          # gh-readonly-queue/<base>/pr-<number>-<sha>. A merge_group payload has
+          # no pull_request object at all, so without this the queue entry for a
+          # no-release PR would run the version check it must skip.
+          PR_NUMBER="$DISPATCHED_PR_NUMBER"
+          if [ -z "$PR_NUMBER" ]; then
+            PR_NUMBER="$EVENT_PR_NUMBER"
+          fi
+          if [ -z "$PR_NUMBER" ] && [ "$EVENT_NAME" = 'merge_group' ]; then
+            PR_NUMBER=$(printf '%s' "$QUEUE_REF" | sed -n 's#^.*/pr-\([0-9][0-9]*\)-[0-9a-f]*$#\1#p')
+            if [ -z "$PR_NUMBER" ]; then
+              # A merge_group payload carries no pull_request object, so there
+              # is no label source to fall back to: continuing would run the
+              # version check on a no-release PR and report a version failure
+              # for what is really an unparsable queue ref.
+              echo "::error::queue ref '$QUEUE_REF' names no pull request, and a merge_group payload carries no labels to fall back to" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$PR_NUMBER" ]; then
+            echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate Labels
+        id: validate
         if: github.event_name != 'merge_group'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          DISPATCHED_LABELS: ${{ steps.dispatched.outputs.labels }}
+          PR_NUMBER: ${{ steps.source.outputs.pr_number }}
+          # How long to wait out the window in which a PR that was just opened
+          # is still being labelled. A real run gets two minutes; the suite
+          # shortens both numbers so the empty case is still exercised.
+          LABEL_READ_ATTEMPTS: 12
+          LABEL_READ_INTERVAL: 10
         run: |
-          # Use exact matching against the labels array
+          # Use exact matching against the labels array. A workflow_dispatch
+          # has no pull_request payload, so use the labels of the open PR
+          # resolved for the dispatched branch.
           LABELS="$PR_LABELS"
-          echo "Current labels: $LABELS"
+          if [ -n "$DISPATCHED_LABELS" ] && [ "$DISPATCHED_LABELS" != '[]' ]; then
+            LABELS="$DISPATCHED_LABELS"
+          fi
+          # A pull_request payload is the label state this run was created for,
+          # and it stays authoritative while it carries labels. labeled and
+          # unlabeled are trigger types, so an edit starts a new run with a fresh
+          # payload; reading live over a payload would let an edit made while this
+          # job sat queued rewrite the verdict. Round 16 put a price on that: with
+          # a payload of `no-release` + `bump-patch` and a live read of only
+          # `bump-patch`, this job accepted the label set and the sync job skipped
+          # the version check that set belongs to — a run that validated a bump
+          # label and waived the bump in the same breath.
+          # The one payload that is not a label state is an empty list on a PR a
+          # workflow just opened: POST /pulls documents no labels field at all, so
+          # labelling is a second call, and the opening run can hold [] for a PR
+          # that is labelled seconds later — rehearsal #918 at eb19dc8, `Current
+          # labels: []` and "No release label found!" on a PR that carried
+          # `dependencies` and `no-release`. Only that case is re-read, from
+          # GET /repos/{owner}/{repo}/pulls/{number}, whose response carries them
+          # and which this job's pull-requests: read already covers, waiting while
+          # the answer is empty. Waiting is not excusing a missing label: when the
+          # window closes and the PR still has nothing, the check below fails it
+          # exactly as before. Whatever set this step settles on is published as an
+          # output, so the sync job decides from the same labels rather than from a
+          # second read at a second moment.
+          payload_has_label=1
+          if [ -z "$PR_LABELS" ] || [ "$PR_LABELS" = '[]' ]; then
+            payload_has_label=0
+          fi
+          attempts=0
+          if [ "$payload_has_label" = '0' ] && [ -z "$DISPATCHED_LABELS" ] && [ -n "$PR_NUMBER" ]; then
+            while [ "$attempts" -lt "$LABEL_READ_ATTEMPTS" ]; do
+              attempts=$((attempts + 1))
+              live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels | map(.name) | tojson' 2>/dev/null || true)
+              if [ -n "$live" ]; then
+                # An empty string here means the call failed, not that the PR is
+                # empty: keep the previous answer rather than turning API weather
+                # into a failed required check.
+                LABELS="$live"
+              fi
+              if [ "$LABELS" != '[]' ]; then
+                break
+              fi
+              if [ "$attempts" -lt "$LABEL_READ_ATTEMPTS" ]; then
+                sleep "$LABEL_READ_INTERVAL"
+              fi
+            done
+          fi
+          # The payload arrives pretty-printed across lines, and a workflow output
+          # value must be a single line — PR #904's run at afa3262 failed with
+          # "Unable to process file command 'output'" and "Invalid format '"no-release'""
+          # the moment this step published the set verbatim. Compact it first; a
+          # value jq cannot read is left alone rather than losing the check.
+          compact=$(printf '%s' "$LABELS" | jq -c . 2>/dev/null || true)
+          if [ -n "$compact" ]; then
+            LABELS="$compact"
+          fi
+          echo "Current labels: $LABELS (label reads this step made: $attempts)"
           
           # Check for mutual exclusivity and existence
           HAS_BUMP_PATCH=$(echo "$LABELS" | grep -q '"bump-patch"' && echo true || echo false)
@@ -59,19 +264,129 @@ jobs:
           fi
           
           echo "✅ Valid release label configuration found."
+          # Hand the set this job accepted to the sync job, so one run cannot
+          # judge the same PR by two different label sets.
+          echo "labels=$LABELS" >> "$GITHUB_OUTPUT"
 
   check-sync:
     name: Verify Version Sync
     runs-on: ubuntu-latest
     needs: check-labels
+    timeout-minutes: 15
+    # Every trigger except a merge-queue entry carries a label set: the payload
+    # when the event is a pull_request, the resolved open PR for a dispatch, and
+    # the set check-labels settled on when the payload arrived empty. This job
+    # still needs the pull-request API because a dispatch and a merge_group carry
+    # no payload of their own.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
-      - name: Check for no-release label
+      - name: Check the no-release label at decision time
         id: bypass
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ needs.check-labels.outputs.pr_number }}
           HAS_NO_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-release') }}
+          PAYLOAD_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          RESOLVED_LABELS: ${{ needs.check-labels.outputs.labels }}
+          DISPATCHED_NO_RELEASE: ${{ needs.check-labels.outputs.no_release }}
         run: |
-          HAS_LABEL="$HAS_NO_RELEASE_LABEL"
-          echo "has_label=$HAS_LABEL" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          # Only the triggers that resolve labels through the API re-read them:
+          # a dispatch carries no pull_request payload at all, and a merge_group
+          # payload has none either. The pull_request path decides from the
+          # payload that triggered this run, as it always did — labeled and
+          # unlabeled are trigger types, so a label edit starts a new run with a
+          # fresh payload. Reading live on that path would let an edit made while
+          # this job sat queued flip the verdict for a commit that was validated
+          # against different labels.
+          # The re-read is best-effort against weather only: this is a required
+          # check on every PR, so a transient API failure or a secondary rate
+          # limit must not block an unrelated merge, and the fallback is the
+          # verdict check-labels already validated for this same commit. A
+          # permanent failure is the opposite: a 403 from a tightened permission
+          # or a 404 for a vanished PR fails the same way every run, and a
+          # required check that quietly stops performing its comparison is a
+          # defect, not a bad night. Same split the pin-drift job applies to
+          # registry reads, and the cause is kept in the message either way.
+          # One pull_request case is not weather: a payload carrying no labels at
+          # all. GitHub snapshots the PR when it creates the run, and a PR that a
+          # workflow opens is labelled in a later call — POST /pulls documents no
+          # labels field — so the opening run can hold an empty list for a PR that
+          # does carry `no-release`, and deciding from that snapshot runs the
+          # version check on a PR that must skip it. Rehearsal #921's first head
+          # failed exactly that way. An empty list is not a label choice anyone can
+          # edit into place, so it is not the state this job should protect.
+          # The label set to use in that case is the one check-labels already
+          # settled on, after its own bounded wait, and judged the PR against:
+          # re-reading here, seconds later, would have the two jobs rule on two
+          # different sets, which is how round 16's run validated a bump label and
+          # waived the version check in the same breath. The live read below stays
+          # for the triggers that resolve labels through the API themselves, and as
+          # the fallback when that set did not arrive.
+          payload_has_label=1
+          if [ -z "${PAYLOAD_LABELS:-}" ] || [ "${PAYLOAD_LABELS:-}" = '[]' ]; then
+            payload_has_label=0
+          fi
+          if [ "$payload_has_label" = '0' ] && [ -n "${RESOLVED_LABELS:-}" ] && [ "${RESOLVED_LABELS:-}" != '[]' ]; then
+            if printf '%s' "$RESOLVED_LABELS" | grep -q '"no-release"'; then
+              echo 'has_label=true' >> "$GITHUB_OUTPUT"
+              echo "✅ 'no-release' is in the label set check-labels accepted for PR #$PR_NUMBER. Skipping version sync check."
+            else
+              echo 'has_label=false' >> "$GITHUB_OUTPUT"
+              echo "Version sync check applies: the set check-labels accepted for PR #$PR_NUMBER is ${RESOLVED_LABELS}."
+            fi
+            exit 0
+          fi
+          if [ -n "$PR_NUMBER" ] && { [ "${EVENT_NAME:-}" != 'pull_request' ] || [ "$payload_has_label" = '0' ]; }; then
+            label_error=$(mktemp)
+            if LIVE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' 2>"$label_error" | sort); then
+              if printf '%s\n' "$LIVE" | grep -qx 'no-release'; then
+                echo 'has_label=true' >> "$GITHUB_OUTPUT"
+                echo "✅ 'no-release' label found on PR #$PR_NUMBER at check time. Skipping version sync check."
+              else
+                echo 'has_label=false' >> "$GITHUB_OUTPUT"
+                joined=$(printf '%s\n' "$LIVE" | paste -sd, - | sed 's/,/, /g')
+                echo "Version sync check applies: PR #$PR_NUMBER carries ${joined:-no labels} at this moment."
+              fi
+              exit 0
+            fi
+            cause=$(tr '\n' ' ' < "$label_error")
+            # gh names the HTTP status in its error text; no status at all means
+            # the request never got an answer, which is weather too.
+            status=$(printf '%s' "$cause" | sed -n 's/.*HTTP \([0-9][0-9][0-9]\).*/\1/p')
+            weather=0
+            case "$cause" in
+              *[Rr]ate*[Ll]imit*) weather=1 ;;
+            esac
+            case "$status" in
+              '' | 408 | 429 | 5*) weather=1 ;;
+            esac
+            if [ "$weather" != 1 ]; then
+              echo "::error::could not read the labels of PR #$PR_NUMBER (${cause:-gh reported no error}). That is not a rate limit: it will fail the same way every run, and this check cannot decide whether the version sync applies." >&2
+              exit 1
+            fi
+            # A dispatch has a verdict to fall back to; a merge queue entry does
+            # not — its payload has no pull_request object, so HAS_NO_RELEASE_LABEL
+            # is false there no matter what the PR is labeled. Running the version
+            # check on a queued no-release PR fails it: version_sync rejects a
+            # version that is not greater than main's, which is exactly why the
+            # bypass exists. Skipping with a warning is the safe read — the same
+            # required check already ran, green, on the pull request itself.
+            if [ "${EVENT_NAME:-}" = 'merge_group' ]; then
+              echo 'has_label=true' >> "$GITHUB_OUTPUT"
+              echo "::warning::could not read the labels of PR #$PR_NUMBER for this merge queue entry (${cause:-gh reported no error}); skipping the version check, which already ran on the pull request"
+              exit 0
+            fi
+            echo "::warning::could not re-read the labels of PR #$PR_NUMBER (${cause:-gh reported no error}); falling back to the verdict check-labels validated"
+          fi
+          HAS_LABEL="${HAS_NO_RELEASE_LABEL:-}"
+          if [ -n "${DISPATCHED_NO_RELEASE:-}" ]; then
+            HAS_LABEL="$DISPATCHED_NO_RELEASE"
+          fi
+          echo "has_label=$HAS_LABEL" >> "$GITHUB_OUTPUT"
           if [ "$HAS_LABEL" = "true" ]; then
             echo "✅ 'no-release' label found. Skipping version sync check."
           fi
@@ -87,6 +402,15 @@ jobs:
         if: steps.bypass.outputs.has_label != 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # '' on pull_request/merge_group: actions/checkout uses the event ref,
+          # as it always did. Not inputs.ref — that context is merely empty for
+          # those triggers today, and a workflow_call trigger (unit-tests.yml has
+          # one) would hand a caller's ref to every PR run. On a dispatch the
+          # branch is named in the input, but the nightly force-moves that branch,
+          # and the status this run produces lands on the commit the run was
+          # created for — so check out that commit, not the branch name, and the
+          # tested tree is the one the green check describes.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           path: pr
 
       - name: Validate Versions
