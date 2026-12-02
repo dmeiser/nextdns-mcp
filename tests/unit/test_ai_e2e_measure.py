@@ -317,6 +317,33 @@ class TestToolsAbsentRace:
         assert h._transient_actor_failure(run, self.ABSENT.lower()) == ("", "")
 
 
+class TestRateLimitIsNotAVerdict:
+    """A 429 is the server declining to rule on the call, so the attempt is retried."""
+
+    FOUR29 = (
+        '{"error":"HTTP error in DELETE /profiles/27ddc8/allowlist/x.example.com: '
+        "Client error '429 Too Many Requests' for url 'https://api.nextdns.io/profiles/"
+        '27ddc8/allowlist/x.example.com\' | upstream code: rateLimit","code":"http_error"}'
+    )
+
+    def test_a_refused_call_is_retried_with_a_pause(self, h):
+        """Observed: six allowlist/denylist write steps failed this way in one run."""
+        run = h.ActorRun(command=["x"], final_text="The request failed because the rate limit was reached.")
+        run.tool_calls = [h.ToolCall(name="nextdns_call_tool", args={"name": "removeFromAllowlist"}, is_error=True)]
+        run.tool_calls[0].result_text = self.FOUR29
+        assert h._transient_actor_failure(run, self.FOUR29.lower()) == (
+            "rate-limited",
+            "upstream refused the call with 429 (rate limit)",
+        )
+        assert h.TRANSIENT_ATTEMPTS["rate-limited"] >= 1
+
+    def test_a_model_that_only_says_rate_limited_is_still_a_verdict(self, h):
+        """The classification reads the client's tool results, never the model's words."""
+        words = "I could not do it: the API returned 429 Too Many Requests."
+        run = h.ActorRun(command=["x"], final_text=words)
+        assert h._transient_actor_failure(run, words.lower()) == ("", "")
+
+
 class TestStepEndpointExpectations:
     """Each step's expectation is the endpoint of the tool that performs it.
 

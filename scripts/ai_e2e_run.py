@@ -31,6 +31,13 @@ else:
     import ai_e2e_harness as harness
 
 
+# How long to wait after the upstream answers 429 before re-asking. NextDNS
+# meters per minute, so a pause longer than the window is what turns a refused
+# call into a measurable one.
+_RATE_LIMIT_KIND = "rate-limited"
+_RATE_LIMIT_PAUSE_S = 30.0
+
+
 class _RunState:
     """Mutable state of one harness run, shared between the step loop and the teardown."""
 
@@ -528,6 +535,12 @@ async def _attempt_all(
         att = await _attempt_step(state, m, step, prompt, prompt_pid, transients, attempts_by_kind)
         if not att.transient:
             break
+        if transients and transients[-1].startswith(_RATE_LIMIT_KIND):
+            # A 429 is the server's pacing, not its verdict: wait for the window
+            # to clear before asking again, or the retry spends its attempts
+            # hammering the same limit.
+            harness._progress(f"  WAIT    : upstream rate limit; {int(_RATE_LIMIT_PAUSE_S)}s before the retry")
+            await asyncio.sleep(_RATE_LIMIT_PAUSE_S)
     return att, attempt
 
 

@@ -139,6 +139,8 @@ def _match_client_error(client: str) -> tuple[str, str] | None:
     for markers, kind, reason in _CLIENT_ERROR_MODES:
         if any(marker in client for marker in markers):
             return kind, reason
+    if _mode_seen(client, _RATE_LIMIT_MARKERS):
+        return "rate-limited", "upstream refused the call with 429 (rate limit)"
     return None
 
 
@@ -219,6 +221,16 @@ _CLIENT_ERROR_MODES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (_LAZY_REGISTRATION_MARKERS, "unknown-tool", "MCP tool not registered yet"),
 )
 
+# The upstream refusing to answer on pacing. Observed: gemma-4-12b's six
+# allowlist/denylist write steps failed with `429 Too Many Requests |
+# upstream code: rateLimit` after ~40 steps of the same run, while the calls
+# themselves were the right ones. A 429 is the server declining to rule on the
+# call, so the attempt produced no verdict about the model and is retried after
+# a pause. Matched on the client's own tool results only (see
+# _client_reported_errors): a model that merely *says* "rate limited" without a
+# refused call has answered badly, which is a verdict.
+_RATE_LIMIT_MARKERS = ("too many requests", "ratelimit")
+
 
 def _provider_outage(run: ActorRun) -> bool:
     # Distinct from a bad answer: the attempt produced no tool call at all, so
@@ -249,6 +261,7 @@ TRANSIENT_ATTEMPTS = {
     "wrong-tool-path": 2,
     "provider-unavailable": 2,
     "tools-absent": 2,
+    "rate-limited": 3,
 }
 
 
