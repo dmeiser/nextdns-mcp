@@ -606,10 +606,11 @@ jobs:
               'Opened with the workflow token, so the workflows a PR would normally',
               'run itself (CodeQL, Dependency Audit, OpenAPI Lint, Pre-merge',
               'Container Build, and the PR copies of Unit Tests, E2E Container and',
-              'Version Guard) are created held at `action_required`: a maintainer',
-              'has to approve them on the Checks page before the merge box clears.',
-              'The five required contexts are already green from the dispatches this',
-              'job filed.',
+              'Version Guard) are created and held at `action_required` until someone',
+              'with write access approves one; until those are approved or finish, the',
+              'merge box stays blocked. The checks `main` requires are filed by this',
+              'job as separate dispatches, so they turn green as those runs complete —',
+              'this body is written before they do.',
             ].join('\n');
 
             const { data: open } = await github.rest.pulls.list({
@@ -637,12 +638,21 @@ jobs:
             }
 
             const { data: pr } = await github.rest.pulls.create({
-              owner, repo, base: 'main', head: branch, title: prTitle, body: prBody
+              owner, repo, base: 'main', head: branch, title: prTitle, body: prBody,
+              // Labels at creation, not after it. POST /pulls takes a labels array,
+              // and it has to: the `pull_request` event fires the PR's own workflows
+              // the moment the PR exists, and rehearsal #918 showed that PR-path
+              // `Verify Release Labels` reading `PR_LABELS: []` and failing with
+              // "No release label found!" because the addLabels call below landed
+              // milliseconds later. A failed check run for a required context name
+              // is what the merge box judges, newest run wins.
+              labels: LABELS_PIN_PR,
             });
-            // Labels live on the Issues API. PATCH /pulls/{n} accepts only
-            // title, body, base, state and maintainer_can_modify, so an update
-            // call would open the PR unlabeled — and its own dispatched
-            // Verify Release Labels check would fail with "No release label found!".
+            // Labels live on the Issues API for the *update* path: PATCH /pulls/{n}
+            // accepts only title, body, base, state and maintainer_can_modify. This
+            // call is additive and idempotent, and it is what re-labels an existing
+            // pin PR that lost one — for a fresh PR it only confirms what creation
+            // already set.
             await github.rest.issues.addLabels({
               owner, repo, issue_number: pr.number, labels: LABELS_PIN_PR
             });

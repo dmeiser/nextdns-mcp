@@ -1088,6 +1088,9 @@ def test_the_pin_pr_names_the_approvals_a_human_still_owes_it(tmp_path: Path) ->
     body = next(c for c in result["calls"] if c["group"] == "pulls" and c["method"] == "create")["params"]["body"]
     assert "action_required" in body and "approve" in body, "the PR has to name the click a human still owes it"
     assert "CodeQL" in body, "the held suite that satisfies main's code-scanning rule"
+    assert "already green" not in body, (
+        "the body is written before the dispatched runs finish, so it cannot report them as done"
+    )
 
 
 def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path) -> None:
@@ -1100,6 +1103,11 @@ def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path)
     pulls_create = next(c for c in calls if c["group"] == "pulls" and c["method"] == "create")["params"]
     assert pulls_create["base"] == "main" and pulls_create["head"] == BRANCH
     assert "no-release" in pulls_create["body"]
+    assert pulls_create.get("labels") == ["dependencies", "no-release"], (
+        "the PR's own pull_request workflows start the moment it exists: rehearsal #918's PR-path "
+        "Verify Release Labels read PR_LABELS: [] and failed with 'No release label found!' because "
+        "the labels were added a call later, and that failed run is the one the merge box judged"
+    )
     update = next(c for c in calls if c["group"] == "issues" and c["method"] == "addLabels")["params"]
     assert update["issue_number"] == 123
     assert update["labels"] == ["dependencies", "no-release"]
