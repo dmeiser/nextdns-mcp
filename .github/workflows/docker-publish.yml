@@ -17,7 +17,8 @@ on:
   # Allow manual rebuild
   workflow_dispatch:
 
-  # Nightly build for base image security updates
+  # Nightly float of the base image on the unstable rolling channel, plus a
+  # check for a drifted stable pin (docker-publish.yml:pin-drift).
   schedule:
     - cron: '0 3 * * *'
 
@@ -85,17 +86,612 @@ jobs:
             console.log(`Is release merge: ${isRelease}`);
             core.setOutput('is_release', isRelease.toString());
 
+  # The stable channel's base pin is here to stay. When the floating tag moves
+  # past it, tell the repository with a no-release PR: a human merges the pin,
+  # and the next release merge builds X.Y.Z from those CI-verified bytes. The
+  # nightly itself never edits the pin and never publishes a version tag.
+  #
+  # A GITHUB_TOKEN-opened PR runs no pull_request workflows (PR #900), and main
+  # requires Unit Tests, both E2E Container jobs and both Version Guard checks.
+  # So this job deliberately dispatches those checks on the pin branch itself:
+  # an App/PAT secret is not configured in this repository.
+  # Matrix job outputs are last-leg-wins, so the per-variant digests reach
+  # pin-drift through artifacts, folded into one JSON mapping here.
+  nightly-bases:
+    name: Collect the base digests the nightly resolved
+    if: |
+      github.event_name == 'schedule' &&
+      always() &&
+      needs.docker-publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [docker-publish]
+    permissions:
+      actions: read  # the per-variant base records
+    outputs:
+      bases: ${{ steps.fold.outputs.bases }}
+    steps:
+      - name: Download the base records
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: nightly-base-*
+          path: base-records
+          merge-multiple: true
+      - name: Fold the legs into one mapping
+        id: fold
+        run: |
+          set -euo pipefail
+          bases=$(python3 <<'PY'
+          import glob, json, sys
+          out = {}
+          for path in sorted(glob.glob("base-records/*.json")):
+              record = json.load(open(path))
+              if record.get("reference"):
+                  out[record["reference"]] = record.get("digest") or ""
+          if not out:
+              sys.exit("no base records among the downloaded artifacts")
+          print(json.dumps(out))
+          PY
+          )
+          echo "bases=$bases" >> "$GITHUB_OUTPUT"
+          echo "the nightly resolved: $bases"
+
+  pin-drift:
+    name: Notify base-image pin drift
+    # Runs after the nightly build, so a pin PR is only opened for base bytes the
+    # unstable channel actually published. On any other trigger docker-publish is
+    # skipped, so this job never runs either.
+    if: |
+      github.event_name == 'schedule' &&
+      always() &&
+      needs.quality.result == 'success' &&
+      needs.docker-publish.result == 'success'
+    runs-on: ubuntu-latest
+    # Registry reads plus a short chain of API writes; nothing here needs the
+    # 360-minute hosted-runner default.
+    timeout-minutes: 10
+    needs: [quality, docker-publish, nightly-bases]
+    permissions:
+      contents: write       # push the pin branch
+      pull-requests: write  # open the pin PR
+      issues: write         # labels are an Issues-API field; pulls.update has none
+      actions: write        # dispatch the checks the token-opened PR cannot trigger
+    steps:
+      - name: Compare floating base digests with the pins
+        env:
+          # What the build legs resolved for the tag they built from (reference ->
+          # digest), so drift is only ever reported for the bytes this run built
+          # against.
+          BUILT_BASES: ${{ needs.nightly-bases.outputs.bases }}
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const branch = 'deps/docker-base-pin';
+            // The label set the pin PR must carry: no-release is what keeps a
+            // pin merge from publishing an image, dependencies marks it as
+            // generated. Re-applied on every path that touches the PR.
+            const LABELS_PIN_PR = ['dependencies', 'no-release'];
+
+            // The floating reference comes out of the Dockerfile itself: the
+            // ARG default with its digest stripped is the tag that pin claims
+            // to track. A tag bump in a Dockerfile needs no mirror here, and the
+            // comparison is always this pin against the tag this pin names.
+            // Second edit site for the variant list: the docker-publish matrix
+            // carries the same pairs (as dockerfile/base_arg) for the build.
+            // Adding a row there without one here would float the new variant in
+            // the nightly while its pin was never compared or reported, so the
+            // suite asserts the two lists agree.
+            const variants = [
+              { dockerfile: 'Dockerfile', arg: 'SLIM_BASE' },
+              { dockerfile: 'Dockerfile.alpine', arg: 'ALPINE_BASE' },
+            ];
+
+            // Read main once, and read the pins out of that exact commit: a
+            // push landing between a "main as it is right now" fetch and the
+            // commit built below would leave the new commit carrying the older
+            // content for these paths.
+            const { data: mainRef } = await github.rest.git.getRef({ owner, repo, ref: 'heads/main' });
+            const baseSha = mainRef.object.sha;
+            const { data: baseCommit } = await github.rest.git.getCommit({
+              owner, repo, commit_sha: baseSha
+            });
+
+            // A pin this job cannot parse is a repository defect, not registry
+            // weather: it must fail loudly rather than report "no drift".
+            const pins = [];
+            for (const variant of variants) {
+              const { data: file } = await github.rest.repos.getContent({
+                owner, repo, path: variant.dockerfile, ref: baseSha
+              });
+              const original = Buffer.from(file.content, 'base64').toString('utf8');
+              const declared = new RegExp(`^ARG ${variant.arg}=(\\S+)$`, 'm').exec(original);
+              if (!declared) throw new Error(`${variant.dockerfile} has no global ARG ${variant.arg}`);
+              const pinned = /@sha256:([0-9a-f]{64})/.exec(declared[1]);
+              if (!pinned) throw new Error(`${variant.arg} default is not digest-pinned`);
+              const reference = declared[1].slice(0, declared[1].indexOf('@sha256:'));
+              // Anchored, not a split on the last colon: a digest-only default
+              // (`python@sha256:…`) has no tag at all, and slicing at -1 would
+              // send this job to the registry for "pytho" and report the
+              // resulting 404 as if the registry were at fault.
+              const addressed = /^(.+):([^:/]+)$/.exec(reference);
+              if (!addressed) {
+                throw new Error(`${variant.arg} default is not a name:tag reference: ${reference}`);
+              }
+              const [, rawName, tag] = addressed;
+              // Only a *host*-qualified reference belongs to another registry,
+              // and the host is the first path segment: a repository name may
+              // legally contain a dot, and `docker.io/library/<name>:<tag>`
+              // is Docker Hub's own canonical spelling of the image the build
+              // step resolves. Refusing every dot would fail this job nightly on
+              // a Dockerfile the nightly builds and publishes normally.
+              const host = rawName.includes('/') ? rawName.split('/')[0] : '';
+              const DOCKER_HUB_HOSTS = ['docker.io', 'index.docker.io', 'registry-1.docker.io'];
+              if (host.includes(':') || (host.includes('.') && !DOCKER_HUB_HOSTS.includes(host))) {
+                throw new Error(`${variant.arg} default names another registry (${rawName}); this job reads Docker Hub only`);
+              }
+              let name = DOCKER_HUB_HOSTS.includes(host) ? rawName.slice(host.length + 1) : rawName;
+              // `library/` is Docker Hub's namespace for the unnamespaced images,
+              // so `library/python` and `python` are one image. Without this the
+              // build leg and the notifier would key the same base under two
+              // references and the drift report would go quiet.
+              if (name.startsWith('library/') && name.split('/').length === 2) name = name.slice('library/'.length);
+              if (!name) {
+                throw new Error(`${variant.arg} default has no repository after its host: ${reference}`);
+              }
+              pins.push({
+                dockerfile: variant.dockerfile,
+                arg: variant.arg,
+                declared,
+                original,
+                // The key the nightly's build legs use for the digest they built.
+                reference: `${name}:${tag}`,
+                // Docker Hub serves unnamespaced images under `library/`.
+                scope: name.includes('/') ? name : `library/${name}`,
+                tag,
+                oldDigest: `sha256:${pinned[1]}`,
+              });
+            }
+
+            const changes = [];
+            const details = [];
+            const unavailable = [];
+            const unavailablePins = [];
+
+            // The build legs record the digest BuildKit named in its own
+            // provenance, folded into one mapping by the nightly-bases job. Drift
+            // is only reported when this read equals that record: the tag can be
+            // re-pushed between the build and this comparison, and a pin PR must
+            // never advertise bytes this run did not build against. An empty
+            // mapping means the link between build and notifier is broken, which
+            // is a defect: a notifier that quietly reports nothing is
+            // indistinguishable from one that is not needed.
+            let builtBases = null;
+            try {
+              const parsed = JSON.parse(process.env.BUILT_BASES || '');
+              // An array is an object with keys, so a bare typeof check would
+              // accept it and then find nothing under any reference — the quiet
+              // version of a broken fan-in job. The record is a mapping from the
+              // reference the nightly built to the digest it read.
+              const isMapping =
+                parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0;
+              if (isMapping) builtBases = parsed;
+            } catch (error) {
+              // Fall through to the named failure below.
+            }
+            if (!builtBases) {
+              throw new Error(
+                'the nightly recorded no base digests for this run, so drift cannot be tied to bytes ' +
+                  'the unstable channel published; the record step, the artifact or the fan-in job is broken'
+              );
+            }
+            const registryLabel = (pin) => `${pin.scope}:${pin.tag}`;
+            // Registry weather is decided where the call is made, not inferred
+            // from a missing status: an auth reply with no token and a manifest
+            // with no usable digest also carry no status, and those are defects,
+            // not weather.
+            const registryCall = async (url, options, what) => {
+              let response;
+              try {
+                response = await fetch(url, options);
+              } catch (error) {
+                const weatherFailure = new Error(`${what} — ${error.message}`);
+                weatherFailure.registryWeather = true;
+                throw weatherFailure;
+              }
+              if (!response.ok) {
+                const rejection = new Error(`${what}: ${response.status}`);
+                rejection.status = response.status;
+                throw rejection;
+              }
+              return response;
+            };
+            for (const pin of pins) {
+              try {
+                // Anonymous Docker Hub pull token scoped to this repository;
+                // no secret needed.
+                const auth = await registryCall(
+                  `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${pin.scope}:pull`,
+                  { signal: AbortSignal.timeout(30000) },
+                  `Docker Hub authentication for ${pin.scope} failed`
+                );
+                const { token } = await auth.json();
+                if (!token) throw new Error(`Docker Hub authentication for ${pin.scope} returned no token`);
+
+                // The manifest endpoint takes the repository in the path and
+                // only the TAG as the reference: "manifests/<image>:<tag>" is
+                // 404 (a tag cannot contain ':'), "manifests/<tag>" is 200.
+                const manifest = await registryCall(
+                  `https://registry-1.docker.io/v2/${pin.scope}/manifests/${pin.tag}`,
+                  {
+                    headers: {
+                      Accept: 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    signal: AbortSignal.timeout(30000),
+                  },
+                  `resolving ${pin.scope}:${pin.tag} failed`
+                );
+                const floating = manifest.headers.get('docker-content-digest');
+                if (!floating || !/^sha256:[0-9a-f]{64}$/.test(floating)) {
+                  throw new Error(`${pin.scope}:${pin.tag} resolved without a sha256 content digest`);
+                }
+                // The digest must be the index's. A reply that is a plain
+                // manifest carries one platform's bytes, and this repository
+                // publishes linux/amd64 and linux/arm64: pinning that digest
+                // would break the release build rather than delay it, so it is
+                // reported as the defect it is instead of becoming a pin.
+                const media = manifest.headers.get('content-type') || '';
+                if (!/^application\/vnd\.(docker\.distribution\.manifest\.list|oci\.image\.index)\.v\d\+json/.test(media)) {
+                  throw new Error(
+                    `${pin.scope}:${pin.tag} served ${media || 'no media type'} instead of a multi-arch index`
+                  );
+                }
+                const built = builtBases[pin.reference];
+                if (!built) {
+                  // The leg fell back to the bare tag, so its published bytes are
+                  // not addressed by a digest at all. Nothing can be claimed for
+                  // this pin tonight; the next nightly tries again.
+                  core.warning(
+                    `${registryLabel(pin)}: the nightly resolved no digest for it, so drift ` +
+                      'cannot be tied to the bytes this run built against; nothing reported tonight.'
+                  );
+                  unavailable.push(registryLabel(pin));
+                  unavailablePins.push(pin);
+                  continue;
+                }
+                if (built !== floating) {
+                  core.warning(
+                    `${registryLabel(pin)}: the float moved between the build (${built}) and this ` +
+                      `comparison (${floating}); not reporting drift for it tonight.`
+                  );
+                  unavailable.push(registryLabel(pin));
+                  unavailablePins.push(pin);
+                  continue;
+                }
+                if (floating === pin.oldDigest) {
+                  core.info(`${pin.scope}:${pin.tag} still resolves to the pinned ${pin.oldDigest}`);
+                  continue;
+                }
+                // Rewrite only the matched ARG assignment: split/join across
+                // the whole file would also rewrite that digest anywhere else
+                // it appears. Both FROM stages resolve the ARG, so one edit
+                // moves both stages together.
+                const rewritten = pin.declared[1].replace(pin.oldDigest, floating);
+                changes.push({
+                  path: pin.dockerfile,
+                  content: pin.original.replace(pin.declared[0], `ARG ${pin.arg}=${rewritten}`),
+                });
+                details.push(`- \`${pin.dockerfile}\`: \`${pin.oldDigest}\` -> \`${floating}\``);
+              } catch (error) {
+                // Each pin is resolved on its own so one variant's failure
+                // cannot discard the other's drift. ADR-0006 accepts registry
+                // weather — the request never completed, a timeout, a rate
+                // limit, a 5xx — as a no-op for that pin: the previous pin
+                // stays and the next nightly retries. A 4xx that is not a rate
+                // limit, or a reply with no usable digest, is a defect in this
+                // call and will not fix itself, so it fails loudly instead of
+                // disabling the notifier behind an annotation that looks like a
+                // bad night.
+                const transient =
+                  error.registryWeather === true ||
+                  error.status === 408 ||
+                  error.status === 429 ||
+                  error.status >= 500;
+                if (!transient) throw error;
+                core.warning(`Docker Hub resolution failed for ${pin.scope}:${pin.tag}; that pin stays as it is: ${error.message}`);
+                unavailable.push(registryLabel(pin));
+                unavailablePins.push(pin);
+              }
+            }
+            if (unavailable.length === pins.length) {
+              core.warning('Docker Hub resolution failed for every pin; the pins stay as they are.');
+              return { opened: false, registryUnavailable: true };
+            }
+            if (unavailable.length > 0) {
+              core.warning(
+                `Reporting drift only for the pins whose current digest matches what the nightly resolved; unresolved: ${unavailable.join(', ')}.`,
+              );
+            }
+
+            // Whether the nightly owns a pin branch already decides what an
+            // unresolved pin is worth: with a branch open, the bump it already
+            // reported has to survive tonight's unreadable tag.
+            let branchSha = null;
+            try {
+              const { data: existing } = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+              branchSha = existing.object.sha;
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
+            if (changes.length === 0) {
+              if (unavailable.length > 0) {
+                // An incomplete comparison is not evidence of "no drift": the
+                // pin a PR was opened for may be exactly the one that did not
+                // resolve tonight. Closing it here would be a verdict on data
+                // that was never read.
+                core.warning(`No drift among the pins that resolved, but ${unavailable.join(', ')} did not resolve; nothing opened or closed.`);
+                return { opened: false, comparisonIncomplete: true };
+              }
+              // The float can move back onto the pinned digest (a re-pushed or
+              // rolled-back base tag). A pin PR opened on an earlier night then
+              // still cites the superseded digest, and merging it would move
+              // the pin to bytes the float no longer serves — so it must not
+              // outlive the drift it reported. base is pinned to main: this
+              // repository can hold two open PRs on one head branch, and the
+              // other one is nobody this job may touch.
+              const { data: open } = await github.rest.pulls.list({
+                owner, repo, state: 'open', base: 'main', head: `${owner}:${branch}`, per_page: 5
+              });
+              if (open.length > 0) {
+                await github.rest.pulls.update({
+                  owner, repo, pull_number: open[0].number, state: 'closed'
+                });
+                // The ref goes with the PR. The carry path below copies whatever
+                // this branch holds for a pin the registry will not serve, so a
+                // branch left at a superseded digest would be offered again as a
+                // "kept" bump — pinning bytes the float no longer serves, which is
+                // exactly what closing the PR was meant to prevent. The next
+                // drift recreates the branch from main.
+                try {
+                  await github.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` });
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+                core.info(`Float matches the pins again; closed stale pin PR #${open[0].number} and removed ${branch}.`);
+                return { opened: false, closedStalePr: open[0].number };
+              }
+              core.info('Both base pins match their floating tags; no PR needed.');
+              return { opened: false };
+            }
+
+            // A GITHUB_TOKEN PR runs no pull_request workflows (PR #900), so the
+            // checks main requires are dispatched onto the pin branch, and they
+            // are re-dispatched while a pin PR is open so a dispatch that failed
+            // once is retried instead of leaving the PR uncheckable forever.
+            const workflowIsGreenAt = async (workflowId, sha) => {
+              if (!sha) return false;
+              const { data } = await github.rest.actions.listWorkflowRuns({
+                owner, repo, workflow_id: workflowId, branch, event: 'workflow_dispatch', per_page: 20
+              });
+              return (data.workflow_runs || []).some(
+                (run) => run.head_sha === sha && run.status === 'completed' && run.conclusion === 'success'
+              );
+            };
+            // A dispatch creates a fresh check run on the same head, and branch
+            // protection judges the latest one — so re-dispatching a check that
+            // already passed on this commit lets one flaky night (a rate-limited
+            // dependency install, a network-dependent test) turn a green required
+            // check red, and the pin PR stays unmergeable until the next nightly
+            // happens to succeed. "Retry a dispatch that failed" is served by
+            // dispatching only where no successful run exists for this commit; the
+            // live suite carries the same predicate plus the cost of its writes.
+            const dispatchUnlessGreen = async (workflowId, sha, extra) => {
+              if (await workflowIsGreenAt(workflowId, sha)) {
+                core.info(`${workflowId} already passed on this commit; it is not re-dispatched.`);
+                return;
+              }
+              await github.rest.actions.createWorkflowDispatch({
+                owner, repo, workflow_id: workflowId, ref: branch, ...(extra || {})
+              });
+            };
+            const dispatchRequiredChecks = async (sha) => {
+              await dispatchUnlessGreen('unit-tests.yml', sha);
+              await dispatchUnlessGreen('e2e-container.yml', sha, { inputs: { allow_live_writes: 'true' } });
+              await dispatchUnlessGreen('version-guard.yml', sha, { inputs: { ref: branch } });
+            };
+
+            const entries = [];
+            for (const change of changes) {
+              const { data: blob } = await github.rest.git.createBlob({
+                owner, repo, content: change.content, encoding: 'utf-8'
+              });
+              entries.push({ path: change.path, mode: '100644', type: 'blob', sha: blob.sha });
+            }
+            // A tag the registry would not serve tonight keeps the bump this
+            // branch already reported. Rebuilding the tree from main alone would
+            // drop it from the branch, the body and the diff, and move the ref to
+            // do that — the churn the no-churn rule below exists to prevent, and
+            // the opposite of "one variant's failure cannot discard another's pin".
+            // Only the ARG assignment is carried, applied to main's text: the
+            // branch was cut from an older main, so lifting the whole file would
+            // silently revert every main-side edit made since.
+            const carried = [];
+            for (const pin of unavailablePins) {
+              if (!branchSha) continue;
+              const { data: file } = await github.rest.repos.getContent({
+                owner, repo, path: pin.dockerfile, ref: branchSha
+              });
+              const branchText = Buffer.from(file.content, 'base64').toString('utf8');
+              const branchDeclared = new RegExp(`^ARG ${pin.arg}=(\\S+)$`, 'm').exec(branchText);
+              if (!branchDeclared) continue;
+              const branchRef = branchDeclared[1];
+              const branchAt = /^(.+):([^:/]+)@sha256:([0-9a-f]{64})$/.exec(branchRef);
+              // The bump only belongs to this comparison while the branch names
+              // the tag the pin tracks. Carrying a 3.15 digest under a 3.16 ARG
+              // line would pin bytes the current float never served.
+              if (!branchAt || `${branchAt[1]}:${branchAt[2]}` !== pin.reference) continue;
+              const branchDigest = `sha256:${branchAt[3]}`;
+              if (branchDigest === pin.oldDigest) continue;  // the branch carries no bump
+              const { data: blob } = await github.rest.git.createBlob({
+                owner, repo, content: pin.original.replace(pin.declared[0], `ARG ${pin.arg}=${branchRef}`),
+                encoding: 'utf-8'
+              });
+              entries.push({ path: pin.dockerfile, mode: '100644', type: 'blob', sha: blob.sha });
+              carried.push(
+                `- \`${pin.dockerfile}\`: kept at \`${branchDigest}\` from the previous report; ` +
+                  `the registry did not answer for ${registryLabel(pin)} tonight`
+              );
+            }
+            const { data: tree } = await github.rest.git.createTree({
+              owner, repo, base_tree: baseCommit.tree.sha, tree: entries
+            });
+            // The nightly owns this branch outright — it is created here and
+            // nowhere else — so the ref can be moved whenever the float moves.
+            // A pin PR waiting on a human keeps the same tree night after night
+            // while the float sits still, and a fresh commit every night churns
+            // its timeline, can dismiss approvals, and re-runs the live E2E
+            // suite against bytes it already carries. The ref is only written
+            // when the tree actually changed.
+            let headTree = null;
+            if (branchSha) {
+              const { data: headCommit } = await github.rest.git.getCommit({
+                owner, repo, commit_sha: branchSha
+              });
+              headTree = headCommit.tree.sha;
+            }
+            let branchMoved = headTree !== tree.sha;
+            let commitSha = branchSha;
+            if (branchMoved) {
+              const { data: commit } = await github.rest.git.createCommit({
+                owner, repo,
+                message: 'deps(docker): bump pinned python base images',
+                tree: tree.sha,
+                parents: [baseSha],
+              });
+              commitSha = commit.sha;
+              // A leftover branch from a closed pin PR is reused rather than
+              // left behind: createRef would fail with "Reference already
+              // exists", and every later nightly would find no open PR to
+              // report against.
+              if (branchSha) {
+                await github.rest.git.updateRef({
+                  owner, repo, ref: `heads/${branch}`, sha: commit.sha, force: true
+                });
+              } else {
+                await github.rest.git.createRef({
+                  owner, repo, ref: `refs/heads/${branch}`, sha: commit.sha
+                });
+              }
+            } else {
+              core.info(`${branch} already carries this tree; the branch is not rewritten.`);
+            }
+
+            const prTitle = 'deps(docker): bump pinned python base images';
+            const prBody = [
+              'The nightly float resolved a different digest than the stable pin.',
+              'The nightly build resolves the floating tag to a digest before it',
+              'builds and publishes the rolling channel from those bytes; this job',
+              'resolves the same tag again afterwards, so a tag re-pushed between',
+              'the two shows up here as drift instead of being claimed as built.',
+              '',
+              ...details,
+              ...(carried.length ? ['', 'Already reported, carried forward unchanged:', ...carried] : []),
+              '',
+              'Merge publishes no image (`no-release`); the next release merge builds',
+              'the version tags from this pin.',
+              '',
+              'Opened with the workflow token, so the workflows a PR would normally',
+              'run itself (CodeQL, Dependency Audit, OpenAPI Lint, Pre-merge',
+              'Container Build, and the PR copies of Unit Tests, E2E Container and',
+              'Version Guard) are created and held at `action_required` until someone',
+              'with write access approves one; until those are approved or finish, the',
+              'merge box stays blocked. The checks `main` requires are filed by this',
+              'job as separate dispatches, so they turn green as those runs complete —',
+              'this body is written before they do.',
+            ].join('\n');
+
+            const { data: open } = await github.rest.pulls.list({
+              owner, repo, state: 'open', base: 'main', head: `${owner}:${branch}`, per_page: 5
+            });
+            if (open.length > 0) {
+              // An open pin PR must not keep citing the digest from the night it
+              // opened: if the float moved again, merging would pin bytes the
+              // nightly has already replaced. Rewrite the body to the current
+              // diff, re-apply the labels, and re-dispatch the required checks —
+              // a dispatch that failed once is otherwise never retried.
+              await github.rest.pulls.update({
+                owner, repo, pull_number: open[0].number, title: prTitle, body: prBody
+              });
+              // addLabels is additive and idempotent. Without it a PR that lost
+              // a label — addLabels failing once after pulls.create, or a human
+              // stripping no-release — stays unlabelled forever, and its own
+              // dispatched Verify Release Labels check fails on every nightly.
+              await github.rest.issues.addLabels({
+                owner, repo, issue_number: open[0].number, labels: LABELS_PIN_PR
+              });
+              await dispatchRequiredChecks(commitSha);
+              core.info(`Pin PR #${open[0].number} is open; ${branchMoved ? `${branch} moved to the current pin and` : 'the branch already matched the current pin and'} its checks were re-dispatched.`);
+              return { opened: false, existing: open[0].number, refreshed: true, branchMoved };
+            }
+
+            const { data: pr } = await github.rest.pulls.create({
+              owner, repo, base: 'main', head: branch, title: prTitle, body: prBody
+            });
+            // Labelling goes through the Issues API: POST /pulls documents title,
+            // head, base, body, draft and issue — no labels field — so passing one
+            // there is an unsupported request, not a labelling path. The follow-up
+            // addLabels is the documented call, and it lands a beat after the PR
+            // exists, which is the window the guard's own Verify Release Labels
+            // check waits out when it reads an empty label list (see
+            // version-guard.yml). PATCH /pulls/{n} accepts no labels either, which
+            // is why re-labelling an existing pin PR also comes from here.
+            await github.rest.issues.addLabels({
+              owner, repo, issue_number: pr.number, labels: LABELS_PIN_PR
+            });
+            await dispatchRequiredChecks(commitSha);
+
+            core.info(`Opened pin PR #${pr.number}; dispatched required checks on ${branch}.`);
+            return { opened: true, pr: pr.number, branch };
+
   docker-publish:
     name: Build and Push Docker Image (${{ matrix.variant }})
-    permissions:
-      contents: read
-      packages: write  # Required to push to ghcr.io
     runs-on: ubuntu-latest
+    # A job-level permissions block replaces the workflow-level one for this job,
+    # so it repeats what the build already needs and adds the artifact write.
+    permissions:
+      contents: read      # checkout the tested commit
+      packages: write     # push to ghcr.io
+      actions: write      # publish the base record this run resolved
+
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        variant: [slim, alpine]
+        # One row per variant carries the file and the ARG name, so adding or
+        # renaming a variant is one row here: a step that read the wrong pair
+        # would build one image while floating another variant's ARG. pin-drift
+        # keeps its own copy of these pairs (it is one script, outside this
+        # matrix), so a new variant has to be added there too or it floats in
+        # the nightly while its pin is never compared or reported.
+        # tests/unit/test_docker_base_channels.py fails when the two lists
+        # disagree.
+        include:
+          - variant: slim
+            dockerfile: Dockerfile
+            base_arg: SLIM_BASE
+          - variant: alpine
+            dockerfile: Dockerfile.alpine
+            base_arg: ALPINE_BASE
+    env:
+      # The scheduled run is the one that floats the base, per issue #903: "on
+      # schedule only, pass the floating overrides via build-args". A manual
+      # rebuild — any workflow_dispatch — keeps the Dockerfile's digest pin, the
+      # same bytes a release merge ships. Anything wider has to supersede that
+      # decision in writing, not in a workflow condition.
+      FLOATING_CHANNEL: ${{ github.event_name == 'schedule' }}
     needs: [quality, gate]
     if: |
       always() &&
@@ -193,6 +789,9 @@ jobs:
             ghcr.io/${{ github.repository }}
           tags: |
             # Floating tag for release merges on main, scheduled, and manual rebuilds.
+            # A release merge repoints it at the release built from the stable pin,
+            # and the next nightly re-floats it; see the FLOATING_CHANNEL env.
+
             # A no-release merge publishes no tags at all.
             type=raw,value=${{ env.FLOATING_TAG }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
             # Nightly tag for scheduled base-image rebuilds
@@ -205,11 +804,158 @@ jobs:
             type=raw,value=${{ steps.version.outputs.major }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
             type=raw,value=${{ steps.version.outputs.major_minor }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
+      # The floating reference has exactly one home: the ARG default in the
+      # variant's Dockerfile, which is also what the pin-drift job reads. A
+      # tag-line bump (python:3.15-slim -> 3.16-slim) is therefore a one-line
+      # edit, and the rolling channel can never keep building the old tag while
+      # the notifier tracks the new one.
+      #
+      # This step resolves the tag; it does not pin the build. The nightly hands
+      # BuildKit the bare floating reference, which is the observable proof that
+      # the base floats: issue #903 names `load metadata for
+      # docker.io/library/python:3.15-slim` — with no `@sha256` — as the oracle,
+      # and a build-arg that carried a digest would put one on that line. What
+      # this step resolves is recorded instead, so the pin PR can name the bytes
+      # this run built against.
+      - name: Record the floating base for this variant (${{ matrix.variant }})
+        if: env.FLOATING_CHANNEL == 'true'
+        id: base
+        env:
+          BASE_ARG: ${{ matrix.base_arg }}
+          DOCKERFILE: ${{ matrix.dockerfile }}
+        run: |
+          set -euo pipefail
+          declared=$(grep -m1 "^ARG ${BASE_ARG}=" "$DOCKERFILE" | cut -d= -f2- || true)
+          if [ -z "$declared" ]; then
+            echo "::error::${DOCKERFILE} declares no global ARG ${BASE_ARG}"
+            exit 1
+          fi
+          floating=${declared%@sha256:*}
+          if [ "$floating" = "$declared" ]; then
+            echo "::error::${DOCKERFILE} ARG ${BASE_ARG} is not a digest-pinned reference: ${declared}"
+            exit 1
+          fi
+          # The same anchored read the pin-drift job applies, made before
+          # anything is pushed: a digest-only default (`python@sha256:…`) names
+          # no tag, and the registry answers library/python:latest for it, so the
+          # rolling channel would be published from bytes nobody chose.
+          name=${floating%:*}
+          tag=${floating##*:}
+          # Checked in this order on purpose: a host-qualified reference also
+          # fails the tag pattern (the port is a colon), and "names no tag" would
+          # send someone to the wrong line of the Dockerfile. One host rule, shared
+          # with pin-drift: a reference names another registry only when it carries
+          # a path separator, and then the host is its first segment. Without a
+          # separator the whole string is a Docker Hub repository name, which may
+          # legally contain a dot (`my.image:3.15` is `docker.io/library/my.image`,
+          # exactly what Docker itself would pull); `docker.io/library/<name>:<tag>`
+          # is Hub's own canonical spelling of the image already being built.
+          # Diverging here would publish the rolling channel from bytes the
+          # notifier refuses to name, or refuse a Dockerfile the notifier is happy
+          # to report on, and the two sides disagreeing is the only way this
+          # pipeline can be wrong about a base.
+          if printf '%s' "$name" | grep -q '/'; then
+            first=${name%%/*}
+            case "$first" in
+              docker.io | index.docker.io | registry-1.docker.io) name=${name#*/} ;;
+              *)
+                if printf '%s' "$first" | grep -q '[:.]'; then
+                  echo "::error::${DOCKERFILE} ARG ${BASE_ARG} default names another registry (${name}); this step reads Docker Hub only"
+                  exit 1
+                fi ;;
+            esac
+          fi
+          case "$name" in
+            library/*/*) : ;;  # not Hub's two-segment official namespace; leave it alone
+            library/*) name=${name#library/} ;;
+          esac
+          if [ -z "$name" ]; then
+            echo "::error::${DOCKERFILE} ARG ${BASE_ARG} default has no repository after its host: ${floating}"
+            exit 1
+          fi
+          if ! printf '%s' "$floating" | grep -Eq '^[^:/]+(/[^:/]+)*:[^:/]+$'; then
+            echo "::error::${DOCKERFILE} ARG ${BASE_ARG} default names no tag: ${floating}"
+            exit 1
+          fi
+          scope=$name
+          case "$scope" in
+            */*) : ;;
+            *) scope="library/$scope" ;;  # Docker Hub serves unnamespaced images under library/
+          esac
+          # What this leg is about, spelled the way pin-drift compares it: the
+          # reference with any Docker Hub host stripped, plus the digest of the
+          # multi-arch index when the registry answered. The pair is uploaded as an
+          # artifact and folded into the nightly-bases mapping. The digest stays
+          # empty on every fallback path, so the notifier can tell "this run read
+          # nothing for the tag it built from" from "this run read those bytes".
+          echo "reference=${name}:${tag}" >> "$GITHUB_OUTPUT"
+          # The build always gets the bare tag; what is recorded here is the
+          # digest this run read for it. A registry that will not answer keeps the
+          # nightly alive and leaves the record empty: the notifier then reports
+          # nothing for that variant instead of guessing what was published.
+          # A failed resolution is reported with its cause: a mistyped tag is
+          # permanent and needs a Dockerfile fix, while a rate limit or an
+          # outage is tonight's weather, and the warning has to tell them apart.
+          #
+          # The digest is read from the registry header rather than from buildx:
+          # these bases are multi-arch OCI indexes, and buildx leaves .Manifest
+          # nil for an index, so `{{.Manifest.Digest}}` prints nothing for them
+          # and the nightly would fall back to the bare tag every night while
+          # looking green. Docker-Content-Digest on the manifest request is the
+          # digest of the index itself, and it is the same read the pin-drift job
+          # makes, so the bytes this build pins and the bytes the notifier
+          # compares are one value by construction. Anonymous pull token, as in
+          # that job: no secret needed here either.
+          registry_error=$(mktemp)
+          token=$(curl -fsS --max-time 30 \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${scope}:pull" \
+            2>"$registry_error" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token", ""))' 2>>"$registry_error" || true)
+          if [ -z "$token" ]; then
+            echo "::warning::Docker Hub authentication failed while resolving ${floating}; building the bare tag: $(tr '\n' ' ' < "$registry_error")"
+            echo "digest=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          headers=$(curl -fsS --max-time 30 -D - -o /dev/null \
+            -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
+            -H "Authorization: Bearer $token" \
+            "https://registry-1.docker.io/v2/${scope}/manifests/${tag}" 2>"$registry_error" | tr -d '\r' || true)
+          digest=$(printf '%s\n' "$headers" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' | head -1)
+          media=$(printf '%s\n' "$headers" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | head -1)
+          if [ -z "$digest" ] || ! printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::warning::could not resolve ${floating} to a digest; the pin stays as it is: $(tr '\n' ' ' < "$registry_error")"
+            echo "digest=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Both channels build linux/amd64 and linux/arm64, so the digest has to
+          # name the multi-arch index. A single-platform manifest would pin bytes
+          # the other leg cannot build.
+          case "$media" in
+            application/vnd.docker.distribution.manifest.list.v2+json | application/vnd.oci.image.index.v1+json) ;;
+            *)
+              echo "::warning::${scope}:${tag} served ${media:-no media type} instead of a multi-arch index; the pin stays as it is"
+              echo "digest=" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+          esac
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${floating} to the multi-arch index ${digest}; that is the digest the pin PR will name."
+
       - name: Build and push Docker image (${{ matrix.variant }})
+        id: build
+        env:
+          # Only the scheduled rolling channel floats. A manual rebuild keeps the
+          # Dockerfile's digest-pinned ARG defaults, the bytes a release ships.
+          #
+          # The override below passes the bare reference, never tag@digest: the
+          # scheduled build log has to show BuildKit resolving the tag
+          # (`load metadata for docker.io/library/python:3.15-slim`, no @sha256),
+          # which is issue #903's oracle that the base actually floats. The FROM
+          # line is not an oracle — BuildKit prints the resolved digest there even
+          # when the reference floats.
+          BASE_ARG: ${{ matrix.base_arg }}
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          file: ./Dockerfile${{ matrix.variant == 'alpine' && '.alpine' || '' }}
+          file: ${{ matrix.dockerfile }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -220,6 +966,113 @@ jobs:
             BUILDTIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
             REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
+            ${{ env.FLOATING_CHANNEL == 'true' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.reference) || '' }}
+
+      # What BuildKit actually used is in the build's own provenance:
+      # `buildx.build.provenance.materials` names every image the build pulled,
+      # with the digest it resolved and the platform it resolved it for. A registry
+      # read taken before the build and another taken after it can agree with each
+      # other while the tag was re-pushed underneath BuildKit in between, so this
+      # leg records the digest BuildKit itself named — and only once every platform
+      # the matrix built names that same one. When the pre-build read disagrees,
+      # the leg fails: the nightly must not publish a record the build never
+      # earned, and a pin PR must never name bytes this run did not build against.
+      - name: Record the base digest BuildKit used (${{ matrix.variant }})
+        if: env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''
+        env:
+          METADATA: ${{ steps.build.outputs.metadata }}
+          REFERENCE: ${{ steps.base.outputs.reference }}
+          RESOLVED: ${{ steps.base.outputs.digest }}
+          # The same list the build step passes as `platforms:`. Both platforms
+          # have to name one digest before the leg can record anything, and an
+          # index that serves only one is not what the pin would name.
+          PLATFORMS: linux/amd64,linux/arm64
+          RECORD_PATH: base-record/${{ matrix.variant }}.json
+        run: |
+          set -euo pipefail
+          mkdir -p base-record
+          python3 <<'RECORD'
+          import json, os, sys, urllib.parse
+
+          reference = os.environ["REFERENCE"]
+          resolved = os.environ.get("RESOLVED") or ""
+          wanted = [p.strip() for p in os.environ["PLATFORMS"].split(",") if p.strip()]
+          name, _, tag = reference.partition(":")
+          metadata = json.loads(os.environ.get("METADATA") or "{}")
+          # A build for one platform writes `buildx.build.provenance`; a build for
+          # several writes one provenance per platform, keyed
+          # `buildx.build.provenance/<platform>`, and no bare key at all — which is
+          # the shape of every nightly leg here. Reading only the bare key would
+          # find nothing on a two-platform build, every night.
+          provenances = {
+              key: blob
+              for key, blob in metadata.items()
+              if key == "buildx.build.provenance" or key.startswith("buildx.build.provenance/")
+          }
+          if not provenances:
+              sys.exit(
+                  "the build recorded no provenance at all, so nothing proves which base bytes it built "
+                  f"against (metadata keys: {', '.join(sorted(metadata)) or 'none'})"
+              )
+          observed = {}
+          for blob in provenances.values():
+              for material in (blob or {}).get("materials") or []:
+                  uri = material.get("uri") or ""
+                  if not uri.startswith("pkg:docker/"):
+                      continue
+                  subject, _, query = uri[len("pkg:docker/"):].partition("?")
+                  subject_name, at, subject_version = subject.rpartition("@")
+                  if not at or subject_name != name or subject_version != tag:
+                      continue
+                  platform = (urllib.parse.parse_qs(query).get("platform") or [""])[0]
+                  digest = (material.get("digest") or {}).get("sha256")
+                  if not digest:
+                      continue
+                  value = "sha256:" + digest
+                  if platform in observed and observed[platform] != value:
+                      sys.exit(
+                          f"the build provenance names two digests for {reference} on {platform}: "
+                          f"{observed[platform]} and {value}"
+                      )
+                  observed[platform] = value
+          missing = [p for p in wanted if p not in observed]
+          if missing:
+              sys.exit(
+                  f"the build recorded no base digest for {reference} on {', '.join(missing)}; "
+                  f"it named one for {', '.join(sorted(observed)) or 'no platform'}"
+              )
+          if len({observed[p] for p in wanted}) != 1:
+              sys.exit(
+                  f"the build resolved {reference} to a different digest per platform: "
+                  + ", ".join(f"{p}={observed[p]}" for p in wanted)
+              )
+          used = observed[wanted[0]]
+          if resolved and resolved != used:
+              sys.exit(
+                  f"the registry served {resolved} for {reference} before the build, but BuildKit built "
+                  f"against {used}: the float moved underneath this run, so no pin may be claimed from it"
+              )
+          if not resolved:
+              print("::warning::the pre-build registry read failed; the record is BuildKit's own observation alone")
+          with open(os.environ["RECORD_PATH"], "w") as handle:
+              json.dump(
+                  {
+                      "reference": reference,
+                      "digest": used,
+                      "platforms": wanted,
+                      "source": "buildx.build.provenance.materials",
+                  },
+                  handle,
+              )
+          print(f"BuildKit built {reference} against {used}; that is the digest a pin PR may name.")
+          RECORD
+      - name: Publish the base record (${{ matrix.variant }})
+        if: env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-base-${{ matrix.variant }}
+          path: base-record/${{ matrix.variant }}.json
+          retention-days: 1
 
       - name: Determine published platforms
         if: always()
