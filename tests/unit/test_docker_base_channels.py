@@ -207,7 +207,11 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     # verdict through the job's own outputs.
     assert guard["jobs"]["check-labels"]["outputs"]["no_release"] == "${{ steps.dispatched.outputs.no_release }}"
     assert guard["jobs"]["check-labels"]["outputs"]["pr_number"] == "${{ steps.source.outputs.pr_number }}"
+    assert guard["jobs"]["check-labels"]["outputs"]["labels"] == "${{ steps.validate.outputs.labels }}", (
+        "the set this job accepted is the set the sync job judges"
+    )
     bypass = _step(_job(guard, "check-sync"), "Check the no-release label at decision time")
+    assert bypass["env"]["RESOLVED_LABELS"] == "${{ needs.check-labels.outputs.labels }}"
     assert bypass["env"]["PR_NUMBER"] == "${{ needs.check-labels.outputs.pr_number }}"
     assert bypass["env"]["DISPATCHED_NO_RELEASE"] == "${{ needs.check-labels.outputs.no_release }}"
     assert "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" in bypass["run"], (
@@ -393,7 +397,7 @@ def test_the_version_guard_jobs_cannot_hold_a_required_check_for_hours(tmp_path:
     guard = _yaml(GUARD)
     for job_id in ("check-labels", "check-sync"):
         assert guard["jobs"][job_id]["timeout-minutes"] > 0, f"{job_id} can hang a required check"
-    assert "check-sync re-reads them at decision time" in GUARD.read_text(), (
+    assert "check-sync re-reads only for the" in GUARD.read_text(), (
         "the permission comment must name both jobs that query the pull-request API"
     )
 
@@ -1061,13 +1065,15 @@ def test_the_pull_request_path_still_decides_from_its_own_payload(tmp_path: Path
     assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
 
 
-def test_an_empty_opening_payload_is_re_read_before_the_version_check_runs(tmp_path: Path) -> None:
-    """Rehearsal #921: a payload with no labels ran the version check on a no-release PR.
+def test_the_sync_job_decides_from_the_set_the_label_job_accepted(tmp_path: Path) -> None:
+    """Rehearsal #921: an empty opening payload ran the version check on a no-release PR.
 
     GitHub snapshots the PR when it creates the run, and a workflow-opened PR is
     labelled in a later call, so the first pull_request run can hold an empty
-    label list for a PR that carries `no-release`. An empty list is not a label
-    choice, so re-reading it keeps the freshness guarantee of the test above.
+    label list for a PR that carries `no-release`. The set to decide from is the
+    one Verify Release Labels settled on after its bounded wait — not a second
+    read at a second moment, which is how round 16's run validated a bump label
+    and waived the version check in one breath.
     """
     out = _run_bash_step(
         tmp_path,
@@ -1078,16 +1084,36 @@ def test_an_empty_opening_payload_is_re_read_before_the_version_check_runs(tmp_p
             "PR_NUMBER": "921",
             "HAS_NO_RELEASE_LABEL": "false",
             "PAYLOAD_LABELS": "[]",
+            "RESOLVED_LABELS": '["dependencies", "no-release"]',
         },
-        gh_stdout="dependencies\nno-release",
     )
     assert out.returncode == 0, out.stdout + out.stderr
     assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
-    assert "repos/dmeiser/nextdns-mcp/pulls/921" in (tmp_path / "gh_args").read_text()
+    assert not (tmp_path / "gh_args").exists(), "one run, one label set: no second read here"
 
 
-def test_a_pr_that_is_still_unlabelled_gets_the_version_check(tmp_path: Path) -> None:
-    """Re-reading must not become a bypass: with nothing on the PR, the check runs."""
+def test_a_bump_label_accepted_upstream_keeps_the_version_check(tmp_path: Path) -> None:
+    """The label job accepting `bump-*` means the version check applies, always."""
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {
+            "EVENT_NAME": "pull_request",
+            "PR_NUMBER": "921",
+            "HAS_NO_RELEASE_LABEL": "true",
+            "PAYLOAD_LABELS": "[]",
+            "RESOLVED_LABELS": '["bump-minor"]',
+        },
+        gh_stdout='["no-release"]',
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "has_label=false" in (tmp_path / "github_output").read_text(), out.stdout
+    assert not (tmp_path / "gh_args").exists(), out.stdout
+
+
+def test_a_missing_label_set_falls_back_to_a_live_read(tmp_path: Path) -> None:
+    """If the upstream set did not arrive, the defensive live read still decides."""
     out = _run_bash_step(
         tmp_path,
         "check-sync",
@@ -1097,11 +1123,13 @@ def test_a_pr_that_is_still_unlabelled_gets_the_version_check(tmp_path: Path) ->
             "PR_NUMBER": "921",
             "HAS_NO_RELEASE_LABEL": "false",
             "PAYLOAD_LABELS": "[]",
+            "RESOLVED_LABELS": "",
         },
-        gh_stdout="",
+        gh_stdout="dependencies\nno-release",
     )
     assert out.returncode == 0, out.stdout + out.stderr
-    assert "has_label=false" in (tmp_path / "github_output").read_text(), out.stdout
+    assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
+    assert "repos/dmeiser/nextdns-mcp/pulls/921" in (tmp_path / "gh_args").read_text()
 
 
 def test_an_unreadable_label_set_does_not_eject_a_merge_queue_entry(tmp_path: Path) -> None:
@@ -1174,7 +1202,7 @@ def test_a_pr_that_stays_unlabelled_still_fails_after_the_window(tmp_path: Path)
 
 
 def test_a_failed_label_read_is_weather_not_a_red_required_check(tmp_path: Path) -> None:
-    """An empty reply from gh means the call failed; the PR is not empty."""
+    """A payload that carries labels decides on its own; no live read is attempted."""
     weather = _run_bash_step(
         tmp_path,
         "check-labels",
@@ -1192,6 +1220,56 @@ def test_a_failed_label_read_is_weather_not_a_red_required_check(tmp_path: Path)
     )
     assert weather.returncode == 0, weather.stdout + weather.stderr
     assert 'Current labels: ["no-release"]' in weather.stdout, weather.stdout
+    assert not (tmp_path / "gh_args").exists(), "the payload is the label state; nothing to re-read"
+
+
+def test_a_label_edit_while_the_job_is_queued_cannot_split_the_two_verdicts(tmp_path: Path) -> None:
+    """Round 16: a live read over a populated payload validated a bump and waived the bump.
+
+    The event carried `no-release` + `bump-patch` — mutually exclusive, rejected
+    before this change — and the live API answer carried only `bump-patch`. The
+    label job accepted that set, and the sync job, still reading the payload,
+    found `no-release` and skipped version validation. One run ruled on the same
+    PR by two label sets.
+    """
+    conflict = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Validate Labels",
+        {
+            "PR_LABELS": '["no-release", "bump-patch"]',
+            "DISPATCHED_LABELS": "",
+            "PR_NUMBER": "918",
+            "LABEL_READ_ATTEMPTS": "1",
+            "LABEL_READ_INTERVAL": "0",
+        },
+        gh_stdout='["bump-patch"]',
+        workflow=GUARD,
+    )
+    assert conflict.returncode != 0, conflict.stdout
+    assert "mutually exclusive" in conflict.stdout, conflict.stdout
+    assert not (tmp_path / "gh_args").exists(), "a payload that carries labels is the state this run was created for"
+
+
+def test_the_label_set_the_job_accepted_reaches_the_sync_job(tmp_path: Path) -> None:
+    """The set survives the step boundary so the sync job judges the same labels."""
+    ok = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Validate Labels",
+        {
+            "PR_LABELS": "[]",
+            "DISPATCHED_LABELS": "",
+            "PR_NUMBER": "922",
+            "LABEL_READ_ATTEMPTS": "1",
+            "LABEL_READ_INTERVAL": "0",
+        },
+        gh_stdout='["dependencies", "no-release"]',
+        workflow=GUARD,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    out = (tmp_path / "github_output").read_text()
+    assert 'labels=["dependencies", "no-release"]' in out, out
 
 
 def test_the_pin_pr_names_the_approvals_a_human_still_owes_it(tmp_path: Path) -> None:

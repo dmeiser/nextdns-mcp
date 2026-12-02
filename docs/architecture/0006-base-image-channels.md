@@ -136,21 +136,24 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    is attached to some other commit and the pin PR stays unchecked — the
    resolved PR's head must equal the commit the run reports on, an ambiguous
    head (two open PRs on one branch) is refused rather than guessed, and it
-   fails with a named cause when the ref has no open pull request. Both label
-   decisions read the PR's labels at decision time through
-   `GET /repos/{owner}/{repo}/pulls/{number}`, whose response carries them, but
-   only where the payload is known-stale: the version-check bypass re-reads when
-   its payload carries no labels at all — rehearsal #921's first head ran the
-   version check on a `no-release` PR for exactly that reason — and otherwise
-   decides from the payload that triggered the run, so an edit made while a job
-   sat queued cannot flip a verdict; the release-label check re-reads and waits
-   out the window in which a PR that a workflow just opened is still being
-   labelled — `POST /pulls` documents no labels field, so labelling is a second
-   call, and rehearsal #918's opening run failed on a snapshot taken before it
-   landed. A PR that stays unlabelled still fails that check. A merge-queue entry
-   resolves its pull request from the queue ref because that payload carries no
-   `pull_request` object. No release gate is widened and no new secret is
-   required.
+   fails with a named cause when the ref has no open pull request. A run judges
+   its PR by one label set. `Verify Release Labels` uses the event payload while
+   that payload carries labels, because `labeled` and `unlabeled` are trigger
+   types and an edit made while a job sat queued must not rewrite the verdict of
+   the run that was created for the old state; it reaches for
+   `GET /repos/{owner}/{repo}/pulls/{number}` — the endpoint `pull-requests: read`
+   already covers, whose response carries the labels — only when the payload is
+   empty, which is the creation-to-labelling window rather than a label choice
+   (`POST /pulls` documents no labels field, so labelling is a second call,
+   rehearsal #918's opening run failed on that snapshot, and rehearsal #921's did
+   the same one job later). It then publishes the set it accepted, and
+   `Verify Version Sync` decides its bypass from that same set. Round 16 showed
+   what two reads at two moments cost: a payload of `no-release` + `bump-patch`
+   against a live answer of `bump-patch` let one run validate a bump label and
+   skip the version check that label owes. A PR that stays unlabelled still fails
+   the label check, and a merge-queue entry resolves its pull request from the
+   queue ref because that payload carries no `pull_request` object. No release
+   gate is widened and no new secret is required.
 4. **The `docker` ecosystem leaves `.github/dependabot.yml`.** `uv` stays. A
    weekly updater with a seven-day cooldown cannot serve a nightly refresh
    cadence, and once (3) exists it only duplicates the PR.
