@@ -232,6 +232,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             leading=catalog.leading,
             generic=catalog.generic_verbs,
         )
+        ranked = prefer_intent(ranked, stripped, self._endpoints)
         begin_fallback_answer(fell_back)
         return ranked if fell_back else ranked[: self._max_results]
 
@@ -370,6 +371,38 @@ def _tool_fingerprint(tool: Tool) -> tuple[Any, ...]:
         tuple(sorted(tool.tags)),
         _meta_key(tool.meta),
     )
+
+
+# The verbs that say what the caller wants DONE, split by whether the doing
+# writes. The ranker scores names against the query's objects; it has no notion of
+# direction, so "read the current parental_services" ranked updateParentalControl,
+# removeFromParentalControlServices and addToParentalControlServices above
+# getParentalControlServices - three writes ahead of the read that was asked for.
+# A small model takes the first plausible entry, which is how gemma-4-12b ended up
+# nowhere near the read tool it needed.
+_READ_VERBS = frozenset({"read", "show", "get", "list", "fetch", "view", "retrieve", "inspect", "check", "current"})
+_WRITE_VERBS = frozenset(
+    {"add", "remove", "delete", "replace", "update", "set", "create", "rename", "clear", "change", "put", "insert"}
+)
+
+
+def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tuple[str, str]] | None) -> list[Tool]:
+    """Order reads before writes (or the reverse) when the query states which it wants.
+
+    A stable partition, not a re-score: tools keep the order the name-overlap
+    ranker gave them inside their own direction, so this only settles the case
+    the ranker cannot see - a query whose verb names one direction while several
+    tools of the other direction carry the same nouns. A query with no verb of
+    either kind, or with both, is left exactly as ranked.
+    """
+    words = comparable_words(query)
+    wants_read = bool(words & _READ_VERBS)
+    wants_write = bool(words & _WRITE_VERBS)
+    if wants_read == wants_write:
+        return list(ranked)
+    reads = [tool for tool in ranked if not is_write_tool(tool.name, endpoints, tool)]
+    writes = [tool for tool in ranked if is_write_tool(tool.name, endpoints, tool)]
+    return [*reads, *writes] if wants_read else [*writes, *reads]
 
 
 def _partition_named(results: Sequence[Tool], named: set[str]) -> tuple[list[Tool], list[Tool]]:

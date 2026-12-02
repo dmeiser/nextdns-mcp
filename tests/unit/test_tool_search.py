@@ -852,3 +852,47 @@ class TestAcronymPluralWords:
             Tool.from_function(lambda: None, name="plotAnalytics"),
         ]
         assert rank_by_name_overlap(tools, "plot analytics chart")[0].name == "plotAnalytics"
+
+
+class TestQueryIntentOrdering:
+    """A query that says "read" must not answer with writes first.
+
+    Measured: "read the current parental_services" ranked
+    updateParentalControlServiceEntry, removeFromParentalControlServices and
+    addToParentalControlServices above getParentalControlServices. gemma-4-12b
+    stopped at the wrong tool, which is what a small model does with a list whose
+    first three entries are the wrong direction.
+    """
+
+    QUERIES = (
+        ("read the current parental_services for profile X", "getParentalControlServices", False),
+        ("remove 'zip' from the security tlds for profile X", "removeSecurityTLD", True),
+    )
+
+    @pytest.mark.parametrize(("query", "expected_first", "is_write"), QUERIES)
+    def test_the_named_direction_leads(self, query, expected_first, is_write):
+        from nextdns_mcp import spec_tools as spec
+        from nextdns_mcp.tool_search import prefer_intent
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        tools = [spec.SpecApiTool(route) for route in spec.spec_routes(spec.load_spec()) if route.operation_id]
+        endpoints = {
+            route.operation_id: (str(route.method).upper(), route.path)
+            for route in spec.spec_routes(spec.load_spec())
+            if route.operation_id
+        }
+        ranked = rank_by_name_overlap(tools, query)
+        ordered = prefer_intent(ranked, query, endpoints)
+        assert ordered[0].name == expected_first
+        assert ordered[0].annotations.read_only_hint is (not is_write)
+
+    def test_a_query_without_a_direction_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_intent
+
+        class T:
+            def __init__(self, name):
+                self.name = name
+                self.annotations = None
+
+        ranked = [T("a"), T("b"), T("c")]
+        assert [t.name for t in prefer_intent(ranked, "parental services", {})] == ["a", "b", "c"]
