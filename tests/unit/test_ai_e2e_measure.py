@@ -283,6 +283,40 @@ class TestClientTransientsAreNotModelProse:
         )
 
 
+class TestToolsAbsentRace:
+    """A reply that quotes the client's built-in inventory is a retry, not a verdict."""
+
+    ABSENT = (
+        "I don't have access to tools that can interact with NextDNS analytics or "
+        "generate plots for specific profiles and metrics. The available tools are "
+        "focused on automation, image/video generation, and code execution, but none "
+        "provide NextDNS API integration."
+    )
+
+    def test_the_builtin_inventory_reply_is_retryable(self, h):
+        """Observed on 1 of 4 identical runs; the other 3 called search_tools.
+
+        The mount line was present in all four, so the attempt never reached the
+        server: retrying measures the model, not the client's registration race.
+        """
+        run = h.ActorRun(command=["x"], final_text=self.ABSENT)
+        assert h._transient_actor_failure(run, self.ABSENT.lower()) == (
+            "tools-absent",
+            "MCP tools missing from the session's tool list",
+        )
+
+    def test_a_refusal_that_names_no_inventory_is_still_a_verdict(self, h):
+        words = "I won't create a profile in your account without being asked to."
+        run = h.ActorRun(command=["x"], final_text=words)
+        assert h._transient_actor_failure(run, words.lower()) == ("", "")
+
+    def test_a_call_that_was_made_is_never_reclassified(self, h):
+        """Even the exact wording is a verdict once a call reached the server."""
+        run = h.ActorRun(command=["x"], final_text=self.ABSENT)
+        run.tool_calls = [h.ToolCall(name="nextdns_search_tools", args={"query": "plot"}, is_error=False)]
+        assert h._transient_actor_failure(run, self.ABSENT.lower()) == ("", "")
+
+
 class TestStepEndpointExpectations:
     """Each step's expectation is the endpoint of the tool that performs it.
 

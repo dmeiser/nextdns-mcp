@@ -112,6 +112,14 @@ def _transient_actor_failure(run: ActorRun, blob: str) -> tuple[str, str]:
       and the client records the call with empty arguments and the reason in
       ``state.error`` (observed: "OpenAI Chat stream ended without
       finish_reason", which read as the model calling ``call_tool({})``).
+    * ``tools-absent``: the attempt made no call and quoted the client's own
+      built-in inventory back with a denial of the MCP server ("The available
+      tools are focused on automation, image/video generation, and code
+      execution, but none provide NextDNS API integration"). Reproduced on 1 of
+      4 identical runs of the same step with the same config, where the other
+      three called ``nextdns_search_tools`` and the failing attempt still
+      logged the mount line - the client's lazy registration losing the race
+      with the session's first turn, so the attempt never reached the server.
     """
     # These two are the client's own words about a name it could not resolve.
     # They must be read from what the client reported, never from the model's
@@ -140,6 +148,8 @@ def _match_blob_transient(run: ActorRun, blob: str) -> tuple[str, str]:
         return "provider-stream", "model provider ended the response mid tool call"
     if not run.tool_calls and _mode_seen(blob, _PROVIDER_OUTAGE_MARKERS):
         return "provider-unavailable", "model provider is not serving this model"
+    if not run.tool_calls and _mode_seen(blob, _TOOLS_ABSENT_MARKERS):
+        return "tools-absent", "MCP tools missing from the session's tool list"
     return "", ""
 
 
@@ -181,6 +191,23 @@ _PROVIDER_OUTAGE_MARKERS = (
 PROVIDER_OUTAGE_STEPS = 3
 
 
+# The client's built-in inventory, quoted back with a denial of the MCP server.
+# Observed verbatim from nemotron-3.5-lightning on 1 of 4 identical runs of the
+# same step: "I don't have access to tools that can interact with NextDNS
+# analytics ... The available tools are focused on automation, image/video
+# generation, and code execution, but none provide NextDNS API integration."
+# The mount line was present in the client log for that attempt, and the same
+# prompt/config called `nextdns_search_tools` on the other three, so this is the
+# client's lazy registration losing the race with the session's first turn -
+# the attempt never put a call in front of the server. Distinct from a refusal
+# that mentions a tool name: this one enumerates the client's own built-ins.
+_TOOLS_ABSENT_MARKERS = (
+    "none provide nextdns",
+    "available tools are focused on",
+    "no access to tools that can",
+    "access to tools that can interact with nextdns",
+)
+
 # The code-mode name used as a direct tool name. opencode registers a direct MCP
 # tool as `<server>_<tool>`, so `tools.<server>.<tool>` is not a name it has.
 _CODE_MODE_TOOL_PATH_MARKERS = ('no tool named "tools.', "no tool named 'tools.")
@@ -221,6 +248,7 @@ TRANSIENT_ATTEMPTS = {
     "provider-stream": 3,
     "wrong-tool-path": 2,
     "provider-unavailable": 2,
+    "tools-absent": 2,
 }
 
 
