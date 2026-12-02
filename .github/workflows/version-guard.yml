@@ -1,61 +1,126 @@
-# Probe-only copy for the throwaway branch ci/probe-buildkit-materials (never merged).
-name: Probe BuildKit materials and the token-opened pin PR
-'on': workflow_dispatch
+name: Version Guard
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'probe input (unused)'
+        required: false
+        type: string
+
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
+  actions: write
+
 jobs:
-  materials:
-    name: Two-platform build against the bare tag (no push)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-    - name: Checkout the probe branch
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
-    - name: Write the two-line probe Dockerfile
-      run: 'printf ''ARG SLIM_BASE\nFROM ${SLIM_BASE}\nRUN true\n'' > probe.Dockerfile
-
-        '
-    - name: Record the floating base (step copied verbatim from the PR head)
-      id: base
-      env:
-        BASE_ARG: SLIM_BASE
-        DOCKERFILE: Dockerfile
-      run: "set -euo pipefail\ndeclared=$(grep -m1 \"^ARG ${BASE_ARG}=\" \"$DOCKERFILE\" | cut -d= -f2- || true)\nif [ -z \"$declared\" ]; then\n  echo \"::error::${DOCKERFILE} declares no global ARG ${BASE_ARG}\"\n  exit 1\nfi\nfloating=${declared%@sha256:*}\nif [ \"$floating\" = \"$declared\" ]; then\n  echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} is not a digest-pinned reference: ${declared}\"\n  exit 1\nfi\n# The same anchored read the pin-drift job applies, made before\n# anything is pushed: a digest-only default (`python@sha256:\u2026`) names\n# no tag, and the registry answers library/python:latest for it, so the\n# rolling channel would be published from bytes nobody chose.\nname=${floating%:*}\ntag=${floating##*:}\n# Checked in this order on purpose: a host-qualified reference also\n# fails the tag pattern (the port is a colon), and \"names no tag\" would\n# send someone to the wrong line of the Dockerfile. One host rule, shared\n# with pin-drift: a reference names another registry only when it carries\n# a path separator, and then the host is its first segment. Without a\n# separator the whole string is a Docker Hub repository name, which may\n# legally contain a dot (`my.image:3.15` is `docker.io/library/my.image`,\n# exactly what Docker itself would pull); `docker.io/library/<name>:<tag>`\n# is Hub's own canonical spelling of the image already being built.\n# Diverging here would publish the rolling channel from bytes the\n# notifier refuses to name, or refuse a Dockerfile the notifier is happy\n# to report on, and the two sides disagreeing is the only way this\n# pipeline can be wrong about a base.\nif printf '%s' \"$name\" | grep -q '/'; then\n  first=${name%%/*}\n  case \"$first\" in\n    docker.io | index.docker.io | registry-1.docker.io) name=${name#*/} ;;\n    *)\n      if printf '%s' \"$first\" | grep -q '[:.]'; then\n        echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} default names another registry (${name}); this step reads Docker Hub only\"\n        exit 1\n      fi ;;\n  esac\nfi\ncase \"$name\" in\n  library/*/*) : ;;  # not Hub's two-segment official namespace; leave it alone\n  library/*) name=${name#library/} ;;\nesac\nif [ -z \"$name\" ]; then\n  echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} default has no repository after its host: ${floating}\"\n  exit 1\nfi\nif ! printf '%s' \"$floating\" | grep -Eq '^[^:/]+(/[^:/]+)*:[^:/]+$'; then\n  echo \"::error::${DOCKERFILE} ARG ${BASE_ARG} default names no tag: ${floating}\"\n  exit 1\nfi\nscope=$name\ncase \"$scope\" in\n  */*) : ;;\n  *) scope=\"library/$scope\" ;;  # Docker Hub serves unnamespaced images under library/\nesac\n# What this leg is about, spelled the way pin-drift compares it: the\n# reference with any Docker Hub host stripped, plus the digest of the\n# multi-arch index when the registry answered. The pair is uploaded as an\n# artifact and folded into the nightly-bases mapping. The digest stays\n# empty on every fallback path, so the notifier can tell \"this run read\n# nothing for the tag it built from\" from \"this run read those bytes\".\necho \"reference=${name}:${tag}\" >> \"$GITHUB_OUTPUT\"\n# The build always gets the bare tag; what is recorded here is the\n# digest this run read for it. A registry that will not answer keeps the\n# nightly alive and leaves the record empty: the notifier then reports\n# nothing for that variant instead of guessing what was published.\n# A failed resolution is reported with its cause: a mistyped tag is\n# permanent and needs a Dockerfile fix, while a rate limit or an\n# outage is tonight's weather, and the warning has to tell them apart.\n#\n# The digest is read from the registry header rather than from buildx:\n# these bases are multi-arch OCI indexes, and buildx leaves .Manifest\n# nil for an index, so `{{.Manifest.Digest}}` prints nothing for them\n# and the nightly would fall back to the bare tag every night while\n# looking green. Docker-Content-Digest on the manifest request is the\n# digest of the index itself, and it is the same read the pin-drift job\n# makes, so the bytes this build pins and the bytes the notifier\n# compares are one value by construction. Anonymous pull token, as in\n# that job: no secret needed here either.\nregistry_error=$(mktemp)\ntoken=$(curl -fsS --max-time 30 \\\n  \"https://auth.docker.io/token?service=registry.docker.io&scope=repository:${scope}:pull\" \\\n  2>\"$registry_error\" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"token\", \"\"))' 2>>\"$registry_error\" || true)\nif [ -z \"$token\" ]; then\n  echo \"::warning::Docker Hub authentication failed while resolving ${floating}; building the bare tag: $(tr '\\n' ' ' < \"$registry_error\")\"\n  echo \"digest=\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nheaders=$(curl -fsS --max-time 30 -D - -o /dev/null \\\n  -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \\\n  -H \"Authorization: Bearer $token\" \\\n  \"https://registry-1.docker.io/v2/${scope}/manifests/${tag}\" 2>\"$registry_error\" | tr -d '\\r' || true)\ndigest=$(printf '%s\\n' \"$headers\" | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' | head -1)\nmedia=$(printf '%s\\n' \"$headers\" | sed -n 's/^[Cc]ontent-[Tt]ype: *//p' | head -1)\nif [ -z \"$digest\" ] || ! printf '%s' \"$digest\" | grep -Eq '^sha256:[0-9a-f]{64}$'; then\n  echo \"::warning::could not resolve ${floating} to a digest; the pin stays as it is: $(tr '\\n' ' ' < \"$registry_error\")\"\n  echo \"digest=\" >> \"$GITHUB_OUTPUT\"\n  exit 0\nfi\n# Both channels build linux/amd64 and linux/arm64, so the digest has to\n# name the multi-arch index. A single-platform manifest would pin bytes\n# the other leg cannot build.\ncase \"$media\" in\n  application/vnd.docker.distribution.manifest.list.v2+json | application/vnd.oci.image.index.v1+json) ;;\n  *)\n    echo \"::warning::${scope}:${tag} served ${media:-no media type} instead of a multi-arch index; the pin stays as it is\"\n    echo \"digest=\" >> \"$GITHUB_OUTPUT\"\n    exit 0 ;;\nesac\necho \"digest=${digest}\" >> \"$GITHUB_OUTPUT\"\necho \"Resolved ${floating} to the multi-arch index ${digest}; that is the digest the pin PR will name.\"\n"
-    - name: Build both platforms against the bare tag (no push)
-      id: build
-      uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
-      with:
-        context: .
-        file: probe.Dockerfile
-        push: false
-        platforms: linux/amd64,linux/arm64
-        sbom: false
-        build-args: 'SLIM_BASE=${{ steps.base.outputs.reference }}
-
-          '
-    - name: What BuildKit recorded
-      env:
-        METADATA: ${{ steps.build.outputs.metadata }}
-        RECORDED: ${{ steps.base.outputs.digest }}
-        REFERENCE: ${{ steps.base.outputs.reference }}
-      run: "set -euo pipefail\necho \"=== what the build's metadata output recorded ===\"\npython3 <<'DUMP'\nimport json, os\nmeta = json.loads(os.environ[\"METADATA\"])\nprint(\"metadata keys:\", sorted(meta))\nfor key in sorted(meta):\n    if not key.startswith(\"buildx.build.provenance\"):\n        continue\n    provenance = meta[key] or {}\n    print(\"==\", key, \"| provenance keys:\", sorted(provenance))\n    for material in provenance.get(\"materials\") or []:\n        uri = material.get(\"uri\") or \"\"\n        if \"pkg:docker/python@\" in uri:\n            print(\"   material:\", uri, \"->\", material.get(\"digest\"))\nprint(\"record step read:\", os.environ[\"RECORDED\"])\nDUMP\necho \"=== what the registry's index lists for the same tag ===\"\npython3 <<'INDEX'\nimport json, subprocess\nbody = subprocess.run([\"docker\", \"manifest\", \"inspect\", \"python:3.15-slim\"], capture_output=True, text=True, check=True).stdout\nindex = json.loads(body)\nprint(\"index mediaType:\", index.get(\"mediaType\"))\nfor entry in index.get(\"manifests\") or []:\n    print(\"   member:\", entry.get(\"digest\"), entry.get(\"platform\"), entry.get(\"size\"))\nINDEX\n"
-  token_pr:
-    name: Open a pin PR with GITHUB_TOKEN and report its gate
+  fresh_pr:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-      actions: write
+    env:
+      PR_HEAD: aa095d815f28603f5e675fb737d7ac71060a44fe
+      REHEARSAL_BRANCH: deps/docker-base-pin-fresh
     steps:
-    - name: Checkout the probe branch
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-    - name: Open the PR the way the pin-drift job does, and report its gate
-      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
-      with:
-        script: "\nconst OWNER = context.repo.owner, REPO = context.repo.repo;\nconst BRANCH = 'deps/docker-base-pin-token-rehearsal';\nconst VARIANTS = [\n  { dockerfile: 'Dockerfile', arg: 'SLIM_BASE', tag: 'python:3.15-slim' },\n  { dockerfile: 'Dockerfile.alpine', arg: 'ALPINE_BASE', tag: 'python:3.15-alpine' },\n];\nconst LABELS = ['dependencies', 'no-release'];\n\n// The pin read comes from main's head, exactly as the job does it.\n// The ARG defaults this card introduces only exist on the card's branch, so the\n// rehearsal commit is cut from that head while the PR still targets main.\nconst sha = (await github.rest.repos.getCommit({ owner: OWNER, repo: REPO, ref: 'agent/dev/9bd7a2dd9aca' })).data.sha;\nconst live = {};\nfor (const variant of VARIANTS) {\n  const file = await github.rest.repos.getContent({ owner: OWNER, repo: REPO, path: variant.dockerfile, ref: sha });\n  const text = Buffer.from(file.data.content, file.data.encoding).toString('utf8');\n  const line = text.split('\\n').find((l) => l.startsWith('ARG ' + variant.arg + '='));\n  if (!line) throw new Error(`${variant.dockerfile} on the base commit has no ARG ${variant.arg}= line`);\n  const ref = line.slice(line.indexOf('=') + 1).split('@')[0];\n  const name = ref.split(':')[0];\n  const repoPath = name.includes('/') ? name : `library/${name}`;\n  const auth = await fetch(`https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repoPath}:pull`);\n  const token = (await auth.json()).token;\n  const head = await fetch(`https://registry-1.docker.io/v2/${repoPath}/manifests/${ref.split(':')[1]}`, {\n    headers: {\n      Authorization: `Bearer ${token}`,\n      Accept: 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json',\n    },\n  });\n  live[variant.tag] = head.headers.get('docker-content-digest');\n  if (!live[variant.tag]) throw new Error(`${repoPath} served no Docker-Content-Digest (HTTP ${head.status}); a rehearsal that writes @null proves nothing`);\n  console.log(`${variant.tag} -> ${live[variant.tag]}`);\n}\n\n// Build the pin commit: one line per variant that differs from the live digest.\nconst entries = [];\nfor (const variant of VARIANTS) {\n  const file = await github.rest.repos.getContent({ owner: OWNER, repo: REPO, path: variant.dockerfile, ref: sha });\n  const text = Buffer.from(file.data.content, file.data.encoding).toString('utf8');\n  const line = text.split('\\n').find((l) => l.startsWith('ARG ' + variant.arg + '='));\n  if (!line) throw new Error(`${variant.dockerfile} on the base commit has no ARG ${variant.arg}= line`);\n  const ref = line.slice(line.indexOf('=') + 1).split('@')[0];\n  const bumped = `ARG ${variant.arg}=${ref}@${live[variant.tag]}`;\n  if (bumped === line) {\n    console.log(`${variant.dockerfile} is already at the live digest; nothing to change there`);\n    continue;\n  }\n  const next = text.split('\\n').map((l) => (l === line ? bumped : l)).join('\\n');\n  entries.push({ path: variant.dockerfile, mode: '100644', type: 'blob', content: next });\n}\nif (!entries.length) throw new Error('no variant differs from the live digests, so there is no pin diff to rehearse');\nconst tree = await github.rest.git.createTree({ owner: OWNER, repo: REPO, base_tree: sha, tree: entries });\nconst commit = await github.rest.git.createCommit({\n  owner: OWNER, repo: REPO,\n  message: `deps(docker): point the base ARG defaults at the digests the nightly built\\n\\nRehearsal only \u2014 the card that owns this never merges a PR.`,\n  tree: tree.data.sha, parents: [sha],\n});\n\n// Move the branch the way the job does, then open or reuse the open PR.\nconst parents = await github.rest.git.getRef({ owner: OWNER, repo: REPO, ref: `heads/${BRANCH}` }).catch(() => null);\nif (parents) {\n  await github.rest.git.updateRef({ owner: OWNER, repo: REPO, ref: `heads/${BRANCH}`, sha: commit.data.sha, force: true });\n} else {\n  await github.rest.git.createRef({ owner: OWNER, repo: REPO, ref: `refs/heads/${BRANCH}`, sha: commit.data.sha });\n}\n\nconst openPrs = (await github.rest.pulls.list({ owner: OWNER, repo: REPO, state: 'open', head: `${OWNER}:${BRANCH}` })).data;\nlet pr;\nif (openPrs.length) {\n  pr = (await github.rest.pulls.update({\n    owner: OWNER, repo: REPO, pull_number: openPrs[0].number,\n    body: 'Rehearsal for WORK-387 finding 2, re-run with the label-at-creation fix: a pin PR opened with the workflow `GITHUB_TOKEN`, labelled in the same call that creates it. **Do not merge.**',\n  })).data;\n  await github.rest.issues.addLabels({ owner: OWNER, repo: REPO, issue_number: pr.number, labels: LABELS });\n} else {\n  pr = (await github.rest.pulls.create({\n    owner: OWNER, repo: REPO, base: 'main', head: BRANCH,\n    title: '[REHEARSAL \u2014 do not merge] deps(docker): move base ARG defaults to the digests the nightly built',\n    body: 'Rehearsal for WORK-387 finding 2, re-run with the label-at-creation fix: a pin PR opened with the workflow `GITHUB_TOKEN`, labelled in the same call that creates it. **Do not merge.**',\n    labels: LABELS,\n  })).data;\n}\nconsole.log(`PR #${pr.number} author=${pr.user.login} head=${pr.head.sha} labels_at_creation=${JSON.stringify(pr.labels.map((l) => l.name))}`);\n\n// The same three dispatches the job makes, then read the gate back.\nconst WORKFLOWS = ['unit-tests.yml', 'e2e-container.yml', 'version-guard.yml'];\nfor (const workflow of WORKFLOWS) {\n  await github.rest.actions.createWorkflowDispatch({\n    owner: OWNER, repo: REPO, workflow_id: workflow, ref: BRANCH,\n    inputs: workflow === 'version-guard.yml' ? { ref: BRANCH } : workflow === 'e2e-container.yml' ? { allow_live_writes: 'true' } : {},\n  });\n}\nconst first = (await github.rest.actions.listWorkflowRunsForRepo({ owner: OWNER, repo: REPO, head_sha: commit.data.sha, per_page: 100 })).data.workflow_runs;\nconsole.log('dispatched runs:', first.map((r) => `${r.name}=${r.status}`).join(', '));\n\nlet mergeState = 'unknown', rollup = [];\nfor (let attempt = 0; attempt < 10; attempt++) {\n  await new Promise((resolve) => setTimeout(resolve, 60_000));\n  const fresh = await github.rest.pulls.get({ owner: OWNER, repo: REPO, pull_number: pr.number });\n  mergeState = fresh.data.mergeable_state;\n  const checks = await github.rest.checks.listForRef({ owner: OWNER, repo: REPO, ref: commit.data.sha, per_page: 100 });\n  rollup = checks.data.check_runs.map((c) => `${c.name}=${c.status}/${c.conclusion}`).sort();\n  const pending = rollup.filter((row) => row.includes('in_progress') || row.includes('queued')).length;\n  console.log(`attempt ${attempt + 1}: mergeable=${fresh.data.mergeable} state=${mergeState} pending=${pending}`);\n  if (pending === 0 && fresh.data.mergeable === true) break;\n}\nconsole.log('final mergeable_state:', mergeState);\nconsole.log('final rollup:', rollup.join('\\n'));\ntry {\n  const required = (await github.rest.repos.getRuleset({ owner: OWNER, repo: REPO, ruleset_id: 9280548 })).data.rules\n    .find((r) => r.type === 'required_status_checks');\n  console.log('ruleset required contexts:', JSON.stringify(required.parameters.required_status_checks.map((c) => c.context)));\n} catch (error) {\n  console.log('ruleset read failed from the job token:', error.message);\n}\n"
+      - name: Open a fresh token-created pin PR
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+
+const owner = 'dmeiser', repo = 'nextdns-mcp';
+const prHead = process.env.PR_HEAD;
+const branch = process.env.REHEARSAL_BRANCH;
+
+async function resolveDigest(reference) {
+  // Same read the pin-drift job makes: Docker-Content-Digest for the tag,
+  // with the repository scope the registry actually serves the image under.
+  const slash = reference.indexOf(':');
+  const name = reference.slice(0, slash);
+  const tag = reference.slice(slash + 1);
+  const scope = name.includes('/') ? name : `library/${name}`;
+  const auth = await (await fetch(
+    `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${scope}:pull`
+  )).json();
+  const res = await fetch(`https://registry-1.docker.io/v2/${scope}/manifests/${tag}`, {
+    headers: {
+      Authorization: `Bearer ${auth.token}`,
+      Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+    }
+  });
+  const digest = res.headers.get('docker-content-digest');
+  if (!res.ok || !digest) throw new Error(`registry read for ${reference}: status ${res.status}`);
+  return digest;
+}
+
+async function blobText(path) {
+  const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: prHead });
+  return Buffer.from(data.content, data.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8');
+}
+
+function repin(text, argName, reference, digest) {
+  // One line, the same targeted replace the drift job applies.
+  const line = text.split('\n').find((l) => l.startsWith(`ARG ${argName}=`));
+  if (!line) throw new Error(`no ARG ${argName} line found`);
+  const declared = line.slice(`ARG ${argName}=`.length).split('@')[0];
+  if (declared !== reference) throw new Error(`${argName} declares ${declared}, expected ${reference}`);
+  return text.replace(line, `ARG ${argName}=${reference}@${digest}`);
+}
+
+const main = (await github.rest.repos.getBranch({ owner, repo, branch: 'main' })).data.commit.sha;
+core.info(`main is ${main}`);
+
+const existing = await github.rest.pulls.list({ owner, repo, state: 'open', base: 'main', per_page: 100 });
+if (existing.data.some((p) => p.head.ref === branch)) {
+  core.setFailed(`${branch} already carries an open PR — this rehearsal has to create one`);
+  return;
+}
+const refExists = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` }).catch(() => null);
+if (refExists) {
+  core.setFailed(`branch ${branch} already exists — delete it first so the opening event is real`);
+  return;
+}
+
+const slimRef = (await blobText('Dockerfile')).match(/^ARG SLIM_BASE=(\S+)$/m)[1].split('@')[0];
+const alpineRef = (await blobText('Dockerfile.alpine')).match(/^ARG ALPINE_BASE=(\S+)$/m)[1].split('@')[0];
+const slimDigest = await resolveDigest(slimRef);
+const alpineDigest = await resolveDigest(alpineRef);
+core.info(`resolved ${slimRef} -> ${slimDigest}`);
+core.info(`resolved ${alpineRef} -> ${alpineDigest}`);
+
+const dockerfile = repin(await blobText('Dockerfile'), 'SLIM_BASE', slimRef, slimDigest);
+const alpinefile = repin(await blobText('Dockerfile.alpine'), 'ALPINE_BASE', alpineRef, alpineDigest);
+
+const tree = await github.rest.git.createTree({
+  owner, repo, base_tree: prHead,
+  tree: [
+    { path: 'Dockerfile', mode: '100644', type: 'blob', content: dockerfile },
+    { path: 'Dockerfile.alpine', mode: '100644', type: 'blob', content: alpinefile }
+  ]
+});
+const commit = await github.rest.git.createCommit({
+  owner, repo,
+  message: 'chore(deps): pin the nightly base images to the digests they resolved\n\nProbe for WORK-387 round 15. Do not merge.',
+  tree_sha: tree.data.sha,
+  parents: [main]
+});
+await github.rest.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.data.sha });
+core.info(`head commit ${commit.data.sha}`);
+
+// POST /pulls documents title, head, base, body, draft and issue — no labels
+// field. Labelling is the Issues API call, which lands after the PR exists.
+const { data: pr } = await github.rest.pulls.create({
+  owner, repo, base: 'main', head: branch,
+  title: 'chore(deps): pin the nightly base images to the digests they resolved',
+  body: 'Probe for WORK-387 round 15: a fresh PR opened by this same data-API path, used to watch the label checks on its first head. Do not merge.'
+});
+core.info(`opened PR #${pr.number} authored by ${pr.user.login} at head ${pr.head.sha}`);
+core.info(`labels in the creation response: ${JSON.stringify((pr.labels || []).map((l) => l.name))}`);
+
+await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: ['dependencies', 'no-release'] });
+const after = (await github.rest.pulls.get({ owner, repo, pull_number: pr.number })).data;
+core.info(`labels read from GET /pulls after addLabels: ${JSON.stringify((after.labels || []).map((l) => l.name))}`);
+
+await github.rest.actions.createWorkflowDispatch({
+  owner, repo, workflow_id: 'version-guard.yml', ref: branch
+});
+core.info('dispatched version-guard.yml at the head commit');
+
