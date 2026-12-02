@@ -424,6 +424,112 @@ class TestStepEndpointExpectations:
     def test_a_step_with_no_expectation_still_passes(self, h):
         assert h._expected_call_ok([], {}, "abc123") == (True, "")
 
+    def test_the_parent_read_answers_when_it_carries_the_child_value(self, h):
+        """gemma-4-12b read /parentalControl and answered 'services: []' — correct.
+
+        The parent resource returns the collection inline, so either endpoint is
+        that step's answer - provided the parent's field equals what the child
+        endpoint returns, which the harness reads itself.
+        """
+        expect = {
+            "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
+            "equivalent": {"endpoint": "GET /profiles/{profile_id}/parentalControl", "field": "services"},
+            "args": [],
+            "data": True,
+        }
+        records = [
+            {
+                "tool": "getParentalControlSettings",
+                "endpoint": "GET /profiles/{profile_id}/parentalControl",
+                "profile_id": "abc123",
+                "ok": True,
+                "args": "{}",
+                "result": '{"data": {"services": [], "categories": ["x"]}}',
+            }
+        ]
+        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=[])
+        assert ok, why
+
+    def test_the_parent_read_is_refused_when_its_field_disagrees(self, h):
+        expect = {
+            "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
+            "equivalent": {"endpoint": "GET /profiles/{profile_id}/parentalControl", "field": "services"},
+            "args": [],
+            "data": True,
+        }
+        records = [
+            {
+                "tool": "getParentalControlSettings",
+                "endpoint": "GET /profiles/{profile_id}/parentalControl",
+                "profile_id": "abc123",
+                "ok": True,
+                "args": "{}",
+                "result": '{"data": {"services": ["tiktok"]}}',
+            }
+        ]
+        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=["youtube"])
+        assert not ok
+        assert "is not what GET /profiles/{profile_id}/parentalControl/services returns" in why
+
+    def test_the_parent_read_is_refused_when_the_child_could_not_be_read(self, h):
+        """No proof of equivalence means no substitution."""
+        expect = {
+            "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
+            "equivalent": {"endpoint": "GET /profiles/{profile_id}/parentalControl", "field": "services"},
+            "args": [],
+            "data": True,
+        }
+        records = [
+            {
+                "tool": "getParentalControlSettings",
+                "endpoint": "GET /profiles/{profile_id}/parentalControl",
+                "profile_id": "abc123",
+                "ok": True,
+                "args": "{}",
+                "result": '{"data": {"services": []}}',
+            }
+        ]
+        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=None)
+        assert not ok
+        assert "could not read the child endpoint" in why
+
+    def test_a_parent_read_without_the_field_is_refused(self, h):
+        expect = {
+            "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
+            "equivalent": {"endpoint": "GET /profiles/{profile_id}/parentalControl", "field": "services"},
+            "args": [],
+            "data": True,
+        }
+        records = [
+            {
+                "tool": "getParentalControlSettings",
+                "endpoint": "GET /profiles/{profile_id}/parentalControl",
+                "profile_id": "abc123",
+                "ok": True,
+                "args": "{}",
+                "result": '{"data": {"categories": []}}',
+            }
+        ]
+        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=[])
+        assert not ok
+        assert "answered without the 'services'" in why
+
+    def test_every_equivalent_parent_read_is_configured_and_resolves(self, h):
+        """Each declared substitution names a real operation and a real field."""
+        assert h._PARENT_READ["getParentalControlServices"] == ("getParentalControlSettings", "services")
+        for child_tool, (parent_tool, _field) in h._PARENT_READ.items():
+            assert h._endpoint(child_tool) and h._endpoint(parent_tool)
+
+    def test_the_list_read_steps_carry_their_parent_endpoint(self, h):
+        expect = self._steps(h)["lists.parental_services.read"].expect
+        assert expect["endpoints"] == ["GET /profiles/{profile_id}/parentalControl/services"]
+        assert expect["equivalent"]["field"] == "services"
+        # The parent endpoint becomes acceptable at check time, not at build time.
+        assert h._wanted_calls(expect, "abc123", "")["endpoints"] == [
+            "GET /profiles/{profile_id}/parentalControl/services",
+            "GET /profiles/{profile_id}/parentalControl",
+        ]
+
     def test_the_endpoint_record_satisfies_the_step(self, h):
         records = [
             {

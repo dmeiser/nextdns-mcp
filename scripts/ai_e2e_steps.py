@@ -94,7 +94,7 @@ def _settings_steps(targets: harness.TaskTargets) -> list[harness.Step]:
                 ),
                 verify="settings_read",
                 vdata={"cat": cat, "spec": spec},
-                expect=harness._expect(harness._endpoint(read_tool)),
+                expect=harness._expect(harness._endpoint(read_tool), equivalent=harness._PARENT_READ.get(read_tool)),
             )
         )
         steps.append(
@@ -134,7 +134,9 @@ def _list_steps(targets: harness.TaskTargets) -> list[harness.Step]:
                 prompt=harness._step_prompt(f"Read the current {name} for profile '{{profile_id}}'."),
                 verify="list_read",
                 vdata={"name": name, "spec": lt},
-                expect=harness._expect(harness._endpoint(tools["get"])),
+                expect=harness._expect(
+                    harness._endpoint(tools["get"]), equivalent=harness._PARENT_READ.get(tools["get"])
+                ),
             )
         )
         steps.append(

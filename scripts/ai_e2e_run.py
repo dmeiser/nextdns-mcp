@@ -314,6 +314,26 @@ def _transient_decision(kind: str, why: str, attempts_by_kind: dict[str, int], t
     return True
 
 
+async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str) -> Any:
+    """What the child endpoint returns, so a parent read can be checked against it.
+
+    A step that also accepts its parent resource (`expect["equivalent"]`) is only
+    equivalent when the parent's embedded field matches what the child endpoint
+    returns. The harness reads the child itself rather than trusting the actor's
+    copy: an unreadable child leaves ``None``, which refuses the substitution.
+    """
+    equivalent = expect.get("equivalent") or {}
+    if not equivalent:
+        return None
+    child = str((expect.get("endpoints") or [""])[0]).replace("{profile_id}", pid)
+    path = child.split(" ", 1)[1] if " " in child else child
+    rest = await m.rest_get(path)
+    body = rest.get("body") if isinstance(rest, dict) else None
+    if not (isinstance(rest, dict) and rest.get("ok") and isinstance(body, dict)):
+        return None
+    return body.get("data")
+
+
 async def _attempt_step(
     state: _RunState,
     m: Any,
@@ -342,7 +362,13 @@ async def _attempt_step(
     # decides the transcript half of the verdict: the exact expected
     # call succeeded, on the profile the step targets, and nothing
     # wrote over it afterwards.
-    call_ok, call_why = harness._expected_call_ok(server_calls, step.expect, state.pid, alt_pid=prompt_pid)
+    call_ok, call_why = harness._expected_call_ok(
+        server_calls,
+        step.expect,
+        state.pid,
+        alt_pid=prompt_pid,
+        equivalent_truth=await _equivalent_truth(m, step.expect, state.pid),
+    )
     if status == "passed" and not call_ok:
         status = "failed"
         error = call_why

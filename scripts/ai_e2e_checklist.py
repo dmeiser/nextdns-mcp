@@ -46,6 +46,7 @@ def _expect(
     result: tuple[str, ...] = (),
     data: bool = True,
     profile: str = "",
+    equivalent: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """The endpoint call this step must produce (see Step.expect).
 
@@ -56,11 +57,42 @@ def _expect(
     log-download profile) still matches its endpoint. ``profile`` scopes which
     profile the call's recorded ``profile_id`` must name (see ANY_PROFILE and
     PLOT_PROFILE); unset means the test profile under test.
+
+    ``equivalent`` names a broader read that answers the same question, as
+    ``(tool, field)``: the parent resource returns the child value inline, so
+    reading the parent is the same answer. It is accepted only when the parent's
+    payload carries that field and the value equals what the child endpoint
+    returns (see ``_equivalent_rejection``) - a parent read that returns
+    something else is not this step's answer.
     """
     expect = {"endpoints": [endpoint], "args": list(args), "result": list(result), "data": data}
     if profile:
         expect["profile"] = profile
+    if equivalent:
+        parent_tool, field = equivalent
+        expect["equivalent"] = {"endpoint": _endpoint(parent_tool), "field": field}
     return expect
+
+
+# Reads whose parent resource returns the child collection or object inline, so
+# the parent endpoint answers the same question: `GET /profiles/{id}/parentalControl`
+# carries `services` and `categories`, `/privacy` carries `blocklists` and
+# `natives`, `/security` carries `tlds`, `/settings` carries `logs`, `blockPage`
+# and `performance`. Verified against the live API for a profile with every list
+# populated: each parent field was byte-equal to the child endpoint's own body.
+# Live origin: gemma-4-12b answered "read the current parental_services" by
+# calling `GET /parentalControl` and reporting `services: []` - correct, from the
+# parent - and the step failed because it demanded the child endpoint.
+_PARENT_READ: dict[str, tuple[str, str]] = {
+    "getParentalControlServices": ("getParentalControlSettings", "services"),
+    "getParentalControlCategories": ("getParentalControlSettings", "categories"),
+    "getPrivacyBlocklists": ("getPrivacySettings", "blocklists"),
+    "getPrivacyNatives": ("getPrivacySettings", "natives"),
+    "getSecurityTLDs": ("getSecuritySettings", "tlds"),
+    "getLogsSettings": ("getSettings", "logs"),
+    "getBlockPageSettings": ("getSettings", "blockPage"),
+    "getPerformanceSettings": ("getSettings", "performance"),
+}
 
 
 def _expect_local(
@@ -365,10 +397,16 @@ def _wanted_calls(expect: dict[str, Any], pid: str, alt_pid: str) -> dict[str, A
     # `{profile_id}` stays literal and a step whose call targets another
     # profile (plots, log download) still matches.
     endpoints = [str(item) for item in expect.get("endpoints", [])]
+    equivalent = expect.get("equivalent") or {}
+    if equivalent.get("endpoint"):
+        # The parent read answers the same question (see _equivalent_rejection
+        # for the value check that keeps it honest).
+        endpoints = [*endpoints, str(equivalent["endpoint"])]
     tool = str(expect.get("tool", ""))
     return {
         "tool": tool,
         "endpoints": endpoints,
+        "equivalent": equivalent,
         "label": " or ".join(endpoints) if endpoints else tool,
         "args": [s.replace("{profile_id}", pid) for s in expect.get("args", [])],
         "result": [s.replace("{profile_id}", pid) for s in expect.get("result", [])],
@@ -437,13 +475,69 @@ def _answer_rejection(record: dict[str, Any], wanted: dict[str, Any]) -> str:
     return ""
 
 
-def _record_rejection(record: dict[str, Any], wanted: dict[str, Any], ids_by_name: dict[str, list[str]]) -> str:
+def _record_rejection(
+    record: dict[str, Any], wanted: dict[str, Any], ids_by_name: dict[str, list[str]], equivalent_truth: Any = None
+) -> str:
     """'' when this record satisfies every transcript condition; else why it does not."""
     return (
         _profile_rejection(record, wanted)
         or _args_rejection(record, wanted, ids_by_name)
         or _answer_rejection(record, wanted)
+        or _equivalent_rejection(record, wanted, equivalent_truth)
     )
+
+
+# A field the parent resource does not carry. Distinct from None, which is a
+# value the API can return.
+_MISSING = object()
+
+
+def _embedded_field(record: dict[str, Any], field: str) -> Any:
+    """The named field inside a call's recorded answer, or ``_MISSING``.
+
+    The answer envelope is ``{"data": ...}`` on both sides of the comparison -
+    the record's own payload and the child endpoint the harness reads - so the
+    field is resolved inside ``data`` when that is the envelope.
+    """
+    raw = record.get("result")
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return _MISSING
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        payload = payload["data"]
+    for part in field.split("."):
+        if not isinstance(payload, dict) or part not in payload:
+            return _MISSING
+        payload = payload[part]
+    return payload
+
+
+def _equivalent_rejection(record: dict[str, Any], wanted: dict[str, Any], truth: Any) -> str:
+    """Reject a parent-resource read unless it carries the child's own answer.
+
+    A step whose child collection is embedded in its parent accepts either
+    endpoint, but only when the two say the same thing: the parent's payload must
+    contain the field, and that field must equal what the child endpoint returned
+    to the harness's own REST read. ``truth`` is that value, or ``None`` when the
+    harness could not read it - unproven equivalence is not accepted.
+    """
+    equivalent = wanted.get("equivalent") or {}
+    endpoint = str(equivalent.get("endpoint") or "")
+    if not endpoint or str(record.get("endpoint", "")) != endpoint:
+        return ""
+    field = str(equivalent.get("field") or "")
+    value = _embedded_field(record, field)
+    if value is _MISSING:
+        return f"{endpoint} answered without the {field!r} the child endpoint returns"
+    if truth is None:
+        return f"{endpoint} cannot stand in for {wanted['endpoints'][0]}: the harness could not read the child endpoint"
+    if value != truth:
+        return (
+            f"{endpoint} returned {json.dumps(value)[:80]} for {field!r}, "
+            f"which is not what {wanted['endpoints'][0]} returns"
+        )
+    return ""
 
 
 def _later_successful_write(records: list[dict[str, Any]], index: int) -> dict[str, Any] | None:
@@ -459,6 +553,7 @@ def _expected_call_ok(
     expect: dict[str, Any],
     pid: str,
     alt_pid: str = "",
+    equivalent_truth: Any = None,
 ) -> tuple[bool, str]:
     """The two transcript conditions of the pass rule.
 
@@ -491,7 +586,7 @@ def _expected_call_ok(
     ids_by_name = _identifiers_from_answers(records)
     why = _no_match_reason(records, wanted)
     for index, record in reversed(_candidates(records, wanted)):
-        rejection = _record_rejection(record, wanted, ids_by_name)
+        rejection = _record_rejection(record, wanted, ids_by_name, equivalent_truth)
         if rejection:
             why = rejection
             continue
