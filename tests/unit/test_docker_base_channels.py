@@ -1073,6 +1073,78 @@ def test_an_unreadable_label_set_does_not_eject_a_merge_queue_entry(tmp_path: Pa
 
 
 @requires_node
+def test_the_label_check_rereads_labels_when_the_opening_snapshot_is_empty(tmp_path: Path) -> None:
+    """A workflow-opened PR is labelled a call after it exists.
+
+    POST /pulls has no labels field, so the pin job labels through the Issues
+    API; the `pull_request` payload that fires at opening is a snapshot taken
+    before that call. Rehearsal #918 at `eb19dc8` printed `Current labels: []`
+    and failed with "No release label found!" on a PR that did carry
+    `dependencies` and `no-release`. The step re-reads the PR's labels at
+    decision time instead of deciding from that snapshot.
+    """
+    ok = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Validate Labels",
+        {
+            "PR_LABELS": "[]",
+            "DISPATCHED_LABELS": "",
+            "PR_NUMBER": "918",
+            "LABEL_READ_ATTEMPTS": "3",
+            "LABEL_READ_INTERVAL": "0",
+        },
+        gh_stdout='["dependencies", "no-release"]',
+        workflow=GUARD,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    args = (tmp_path / "gh_args").read_text()
+    assert "repos/dmeiser/nextdns-mcp/pulls/918" in args, args
+
+
+def test_a_pr_that_stays_unlabelled_still_fails_after_the_window(tmp_path: Path) -> None:
+    """Waiting out the labelling call must not become a free pass."""
+    empty = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Validate Labels",
+        {
+            "PR_LABELS": "[]",
+            "DISPATCHED_LABELS": "",
+            "PR_NUMBER": "918",
+            "LABEL_READ_ATTEMPTS": "3",
+            "LABEL_READ_INTERVAL": "0",
+        },
+        gh_stdout="[]",
+        workflow=GUARD,
+    )
+    assert empty.returncode != 0
+    assert "No release label found!" in empty.stdout, empty.stdout
+    reads = (tmp_path / "gh_args").read_text().count("repos/dmeiser/nextdns-mcp/pulls/918")
+    assert reads == 3, f"the window is three reads, saw {reads}"
+
+
+def test_a_failed_label_read_is_weather_not_a_red_required_check(tmp_path: Path) -> None:
+    """An empty reply from gh means the call failed; the PR is not empty."""
+    weather = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Validate Labels",
+        {
+            "PR_LABELS": '["no-release"]',
+            "DISPATCHED_LABELS": "",
+            "PR_NUMBER": "918",
+            "LABEL_READ_ATTEMPTS": "2",
+            "LABEL_READ_INTERVAL": "0",
+        },
+        gh_stderr="gh: HTTP 502 https://api.github.com/...: bad gateway",
+        gh_fails=True,
+        workflow=GUARD,
+    )
+    assert weather.returncode == 0, weather.stdout + weather.stderr
+    assert 'Current labels: ["no-release"]' in weather.stdout, weather.stdout
+
+
 def test_the_pin_pr_names_the_approvals_a_human_still_owes_it(tmp_path: Path) -> None:
     """A token-opened PR cannot run its own workflows; the hold has to be stated.
 
@@ -1103,10 +1175,10 @@ def test_drift_opens_one_no_release_pr_and_dispatches_its_checks(tmp_path: Path)
     pulls_create = next(c for c in calls if c["group"] == "pulls" and c["method"] == "create")["params"]
     assert pulls_create["base"] == "main" and pulls_create["head"] == BRANCH
     assert "no-release" in pulls_create["body"]
-    assert pulls_create.get("labels") == ["dependencies", "no-release"], (
-        "the PR's own pull_request workflows start the moment it exists: rehearsal #918's PR-path "
-        "Verify Release Labels read PR_LABELS: [] and failed with 'No release label found!' because "
-        "the labels were added a call later, and that failed run is the one the merge box judged"
+    assert "labels" not in pulls_create, (
+        "POST /pulls documents title, head, base, body, draft and issue — no labels field. Passing one "
+        "is an unsupported request, and round 14 read its echoed value off an already-labelled PR "
+        "(#918 at eb19dc8), which proved nothing about the first open."
     )
     update = next(c for c in calls if c["group"] == "issues" and c["method"] == "addLabels")["params"]
     assert update["issue_number"] == 123

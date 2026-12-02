@@ -131,18 +131,22 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    green at `eb19dc8` — while an unapproved held suite keeps the merge box
    blocked. The body the job writes names that hold and says the required checks
    are filed as separate dispatches, because the body exists before any of them
-   finish. and
-   Version Guard accepts a `ref` input so its two checks can run there. A
+   finish. Version Guard accepts a `ref` input so its two checks can run there. A
    dispatch must run on the same ref its input names — otherwise the green run
    is attached to some other commit and the pin PR stays unchecked — the
    resolved PR's head must equal the commit the run reports on, an ambiguous
    head (two open PRs on one branch) is refused rather than guessed, and it
-   fails with a named cause when the ref has no open pull request. Version Guard
-   reads the labels again at the moment it decides whether the version check
-   applies, so a label swapped after the run started cannot keep a bypass
-   alive, and a merge-queue entry resolves its pull request from the queue ref
-   because that payload carries no `pull_request` object. No release gate is
-   widened and no new secret is required.
+   fails with a named cause when the ref has no open pull request. Both label
+   decisions read the PR's labels at decision time through
+   `GET /repos/{owner}/{repo}/pulls/{number}`, whose response carries them: the
+   version-check bypass re-reads so a label swapped after the run started cannot
+   keep a bypass alive, and the release-label check re-reads and waits out the
+   window in which a PR that a workflow just opened is still being labelled —
+   `POST /pulls` documents no labels field, so labelling is a second call, and
+   rehearsal #918's opening run failed on a snapshot taken before it landed. A PR
+   that stays unlabelled still fails that check. A merge-queue entry resolves its
+   pull request from the queue ref because that payload carries no `pull_request`
+   object. No release gate is widened and no new secret is required.
 4. **The `docker` ecosystem leaves `.github/dependabot.yml`.** `uv` stays. A
    weekly updater with a seven-day cooldown cannot serve a nightly refresh
    cadence, and once (3) exists it only duplicates the PR.

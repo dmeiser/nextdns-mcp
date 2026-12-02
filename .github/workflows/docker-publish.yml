@@ -638,21 +638,16 @@ jobs:
             }
 
             const { data: pr } = await github.rest.pulls.create({
-              owner, repo, base: 'main', head: branch, title: prTitle, body: prBody,
-              // Labels at creation, not after it. POST /pulls takes a labels array,
-              // and it has to: the `pull_request` event fires the PR's own workflows
-              // the moment the PR exists, and rehearsal #918 showed that PR-path
-              // `Verify Release Labels` reading `PR_LABELS: []` and failing with
-              // "No release label found!" because the addLabels call below landed
-              // milliseconds later. A failed check run for a required context name
-              // is what the merge box judges, newest run wins.
-              labels: LABELS_PIN_PR,
+              owner, repo, base: 'main', head: branch, title: prTitle, body: prBody
             });
-            // Labels live on the Issues API for the *update* path: PATCH /pulls/{n}
-            // accepts only title, body, base, state and maintainer_can_modify. This
-            // call is additive and idempotent, and it is what re-labels an existing
-            // pin PR that lost one — for a fresh PR it only confirms what creation
-            // already set.
+            // Labelling goes through the Issues API: POST /pulls documents title,
+            // head, base, body, draft and issue — no labels field — so passing one
+            // there is an unsupported request, not a labelling path. The follow-up
+            // addLabels is the documented call, and it lands a beat after the PR
+            // exists, which is the window the guard's own Verify Release Labels
+            // check waits out when it reads an empty label list (see
+            // version-guard.yml). PATCH /pulls/{n} accepts no labels either, which
+            // is why re-labelling an existing pin PR also comes from here.
             await github.rest.issues.addLabels({
               owner, repo, issue_number: pr.number, labels: LABELS_PIN_PR
             });

@@ -155,8 +155,15 @@ jobs:
       - name: Validate Labels
         if: github.event_name != 'merge_group'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
           DISPATCHED_LABELS: ${{ steps.dispatched.outputs.labels }}
+          PR_NUMBER: ${{ steps.source.outputs.pr_number }}
+          # How long to wait out the window in which a PR that was just opened
+          # is still being labelled. A real run gets two minutes; the suite
+          # shortens both numbers so the empty case is still exercised.
+          LABEL_READ_ATTEMPTS: 12
+          LABEL_READ_INTERVAL: 10
         run: |
           # Use exact matching against the labels array. A workflow_dispatch
           # has no pull_request payload, so use the labels of the open PR
@@ -165,7 +172,39 @@ jobs:
           if [ -n "$DISPATCHED_LABELS" ] && [ "$DISPATCHED_LABELS" != '[]' ]; then
             LABELS="$DISPATCHED_LABELS"
           fi
-          echo "Current labels: $LABELS"
+          # A pull_request payload is a snapshot of the labels at the moment the
+          # event fired. A PR that a workflow opens gets its labels in a later
+          # call — POST /pulls documents no labels field at all, labelling is an
+          # Issues API operation — so the opening run can be holding an empty
+          # list for a PR that is labelled seconds later. Rehearsal #918 at
+          # eb19dc8 is that case: `Current labels: []` and "No release label
+          # found!" on a PR that carried `dependencies` and `no-release`.
+          # Re-read the labels at decision time from GET /repos/{owner}/{repo}
+          # /pulls/{number}, whose response carries them and which this job's
+          # pull-requests: read already covers, and while the answer is empty
+          # wait for the labelling call to land. Waiting on an empty list is not
+          # excusing a missing label: when the window closes and the PR still has
+          # nothing, the check below fails it exactly as before.
+          attempts=0
+          if [ -n "$PR_NUMBER" ]; then
+            while [ "$attempts" -lt "$LABEL_READ_ATTEMPTS" ]; do
+              attempts=$((attempts + 1))
+              live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels | map(.name) | tojson' 2>/dev/null || true)
+              if [ -n "$live" ]; then
+                # An empty string here means the call failed, not that the PR is
+                # empty: keep the previous answer rather than turning API weather
+                # into a failed required check.
+                LABELS="$live"
+              fi
+              if [ "$LABELS" != '[]' ]; then
+                break
+              fi
+              if [ "$attempts" -lt "$LABEL_READ_ATTEMPTS" ]; then
+                sleep "$LABEL_READ_INTERVAL"
+              fi
+            done
+          fi
+          echo "Current labels: $LABELS (label reads this step made: $attempts)"
           
           # Check for mutual exclusivity and existence
           HAS_BUMP_PATCH=$(echo "$LABELS" | grep -q '"bump-patch"' && echo true || echo false)
