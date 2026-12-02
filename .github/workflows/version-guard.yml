@@ -25,102 +25,100 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
+            const owner = 'dmeiser', repo = 'nextdns-mcp';
+            const prHead = process.env.PR_HEAD;
+            const branch = process.env.REHEARSAL_BRANCH;
 
-const owner = 'dmeiser', repo = 'nextdns-mcp';
-const prHead = process.env.PR_HEAD;
-const branch = process.env.REHEARSAL_BRANCH;
+            async function resolveDigest(reference) {
+              // Same read the pin-drift job makes: Docker-Content-Digest for the tag,
+              // with the repository scope the registry actually serves the image under.
+              const slash = reference.indexOf(':');
+              const name = reference.slice(0, slash);
+              const tag = reference.slice(slash + 1);
+              const scope = name.includes('/') ? name : `library/${name}`;
+              const auth = await (await fetch(
+                `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${scope}:pull`
+              )).json();
+              const res = await fetch(`https://registry-1.docker.io/v2/${scope}/manifests/${tag}`, {
+                headers: {
+                  Authorization: `Bearer ${auth.token}`,
+                  Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+                }
+              });
+              const digest = res.headers.get('docker-content-digest');
+              if (!res.ok || !digest) throw new Error(`registry read for ${reference}: status ${res.status}`);
+              return digest;
+            }
 
-async function resolveDigest(reference) {
-  // Same read the pin-drift job makes: Docker-Content-Digest for the tag,
-  // with the repository scope the registry actually serves the image under.
-  const slash = reference.indexOf(':');
-  const name = reference.slice(0, slash);
-  const tag = reference.slice(slash + 1);
-  const scope = name.includes('/') ? name : `library/${name}`;
-  const auth = await (await fetch(
-    `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${scope}:pull`
-  )).json();
-  const res = await fetch(`https://registry-1.docker.io/v2/${scope}/manifests/${tag}`, {
-    headers: {
-      Authorization: `Bearer ${auth.token}`,
-      Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-    }
-  });
-  const digest = res.headers.get('docker-content-digest');
-  if (!res.ok || !digest) throw new Error(`registry read for ${reference}: status ${res.status}`);
-  return digest;
-}
+            async function blobText(path) {
+              const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: prHead });
+              return Buffer.from(data.content, data.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8');
+            }
 
-async function blobText(path) {
-  const { data } = await github.rest.repos.getContent({ owner, repo, path, ref: prHead });
-  return Buffer.from(data.content, data.encoding === 'base64' ? 'base64' : 'utf8').toString('utf8');
-}
+            function repin(text, argName, reference, digest) {
+              // One line, the same targeted replace the drift job applies.
+              const line = text.split('\n').find((l) => l.startsWith(`ARG ${argName}=`));
+              if (!line) throw new Error(`no ARG ${argName} line found`);
+              const declared = line.slice(`ARG ${argName}=`.length).split('@')[0];
+              if (declared !== reference) throw new Error(`${argName} declares ${declared}, expected ${reference}`);
+              return text.replace(line, `ARG ${argName}=${reference}@${digest}`);
+            }
 
-function repin(text, argName, reference, digest) {
-  // One line, the same targeted replace the drift job applies.
-  const line = text.split('\n').find((l) => l.startsWith(`ARG ${argName}=`));
-  if (!line) throw new Error(`no ARG ${argName} line found`);
-  const declared = line.slice(`ARG ${argName}=`.length).split('@')[0];
-  if (declared !== reference) throw new Error(`${argName} declares ${declared}, expected ${reference}`);
-  return text.replace(line, `ARG ${argName}=${reference}@${digest}`);
-}
+            const main = (await github.rest.repos.getBranch({ owner, repo, branch: 'main' })).data.commit.sha;
+            core.info(`main is ${main}`);
 
-const main = (await github.rest.repos.getBranch({ owner, repo, branch: 'main' })).data.commit.sha;
-core.info(`main is ${main}`);
+            const existing = await github.rest.pulls.list({ owner, repo, state: 'open', base: 'main', per_page: 100 });
+            if (existing.data.some((p) => p.head.ref === branch)) {
+              core.setFailed(`${branch} already carries an open PR — this rehearsal has to create one`);
+              return;
+            }
+            const refExists = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` }).catch(() => null);
+            if (refExists) {
+              core.setFailed(`branch ${branch} already exists — delete it first so the opening event is real`);
+              return;
+            }
 
-const existing = await github.rest.pulls.list({ owner, repo, state: 'open', base: 'main', per_page: 100 });
-if (existing.data.some((p) => p.head.ref === branch)) {
-  core.setFailed(`${branch} already carries an open PR — this rehearsal has to create one`);
-  return;
-}
-const refExists = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` }).catch(() => null);
-if (refExists) {
-  core.setFailed(`branch ${branch} already exists — delete it first so the opening event is real`);
-  return;
-}
+            const slimRef = (await blobText('Dockerfile')).match(/^ARG SLIM_BASE=(\S+)$/m)[1].split('@')[0];
+            const alpineRef = (await blobText('Dockerfile.alpine')).match(/^ARG ALPINE_BASE=(\S+)$/m)[1].split('@')[0];
+            const slimDigest = await resolveDigest(slimRef);
+            const alpineDigest = await resolveDigest(alpineRef);
+            core.info(`resolved ${slimRef} -> ${slimDigest}`);
+            core.info(`resolved ${alpineRef} -> ${alpineDigest}`);
 
-const slimRef = (await blobText('Dockerfile')).match(/^ARG SLIM_BASE=(\S+)$/m)[1].split('@')[0];
-const alpineRef = (await blobText('Dockerfile.alpine')).match(/^ARG ALPINE_BASE=(\S+)$/m)[1].split('@')[0];
-const slimDigest = await resolveDigest(slimRef);
-const alpineDigest = await resolveDigest(alpineRef);
-core.info(`resolved ${slimRef} -> ${slimDigest}`);
-core.info(`resolved ${alpineRef} -> ${alpineDigest}`);
+            const dockerfile = repin(await blobText('Dockerfile'), 'SLIM_BASE', slimRef, slimDigest);
+            const alpinefile = repin(await blobText('Dockerfile.alpine'), 'ALPINE_BASE', alpineRef, alpineDigest);
 
-const dockerfile = repin(await blobText('Dockerfile'), 'SLIM_BASE', slimRef, slimDigest);
-const alpinefile = repin(await blobText('Dockerfile.alpine'), 'ALPINE_BASE', alpineRef, alpineDigest);
+            const tree = await github.rest.git.createTree({
+              owner, repo, base_tree: prHead,
+              tree: [
+                { path: 'Dockerfile', mode: '100644', type: 'blob', content: dockerfile },
+                { path: 'Dockerfile.alpine', mode: '100644', type: 'blob', content: alpinefile }
+              ]
+            });
+            const commit = await github.rest.git.createCommit({
+              owner, repo,
+              message: 'chore(deps): pin the nightly base images to the digests they resolved\n\nProbe for WORK-387 round 15. Do not merge.',
+              tree_sha: tree.data.sha,
+              parents: [main]
+            });
+            await github.rest.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.data.sha });
+            core.info(`head commit ${commit.data.sha}`);
 
-const tree = await github.rest.git.createTree({
-  owner, repo, base_tree: prHead,
-  tree: [
-    { path: 'Dockerfile', mode: '100644', type: 'blob', content: dockerfile },
-    { path: 'Dockerfile.alpine', mode: '100644', type: 'blob', content: alpinefile }
-  ]
-});
-const commit = await github.rest.git.createCommit({
-  owner, repo,
-  message: 'chore(deps): pin the nightly base images to the digests they resolved\n\nProbe for WORK-387 round 15. Do not merge.',
-  tree_sha: tree.data.sha,
-  parents: [main]
-});
-await github.rest.git.createRef({ owner, repo, ref: `refs/heads/${branch}`, sha: commit.data.sha });
-core.info(`head commit ${commit.data.sha}`);
+            // POST /pulls documents title, head, base, body, draft and issue — no labels
+            // field. Labelling is the Issues API call, which lands after the PR exists.
+            const { data: pr } = await github.rest.pulls.create({
+              owner, repo, base: 'main', head: branch,
+              title: 'chore(deps): pin the nightly base images to the digests they resolved',
+              body: 'Probe for WORK-387 round 15: a fresh PR opened by this same data-API path, used to watch the label checks on its first head. Do not merge.'
+            });
+            core.info(`opened PR #${pr.number} authored by ${pr.user.login} at head ${pr.head.sha}`);
+            core.info(`labels in the creation response: ${JSON.stringify((pr.labels || []).map((l) => l.name))}`);
 
-// POST /pulls documents title, head, base, body, draft and issue — no labels
-// field. Labelling is the Issues API call, which lands after the PR exists.
-const { data: pr } = await github.rest.pulls.create({
-  owner, repo, base: 'main', head: branch,
-  title: 'chore(deps): pin the nightly base images to the digests they resolved',
-  body: 'Probe for WORK-387 round 15: a fresh PR opened by this same data-API path, used to watch the label checks on its first head. Do not merge.'
-});
-core.info(`opened PR #${pr.number} authored by ${pr.user.login} at head ${pr.head.sha}`);
-core.info(`labels in the creation response: ${JSON.stringify((pr.labels || []).map((l) => l.name))}`);
+            await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: ['dependencies', 'no-release'] });
+            const after = (await github.rest.pulls.get({ owner, repo, pull_number: pr.number })).data;
+            core.info(`labels read from GET /pulls after addLabels: ${JSON.stringify((after.labels || []).map((l) => l.name))}`);
 
-await github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: ['dependencies', 'no-release'] });
-const after = (await github.rest.pulls.get({ owner, repo, pull_number: pr.number })).data;
-core.info(`labels read from GET /pulls after addLabels: ${JSON.stringify((after.labels || []).map((l) => l.name))}`);
-
-await github.rest.actions.createWorkflowDispatch({
-  owner, repo, workflow_id: 'version-guard.yml', ref: branch
-});
-core.info('dispatched version-guard.yml at the head commit');
-
+            await github.rest.actions.createWorkflowDispatch({
+              owner, repo, workflow_id: 'version-guard.yml', ref: branch
+            });
+            core.info('dispatched version-guard.yml at the head commit');
