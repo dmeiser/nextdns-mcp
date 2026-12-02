@@ -1044,15 +1044,64 @@ def test_the_pull_request_path_still_decides_from_its_own_payload(tmp_path: Path
     """Labels are trigger types: the payload belongs to this run, and reading live would not."""
     step = _step(_job(_yaml(GUARD), "check-sync"), "Check the no-release label at decision time")
     assert step["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+    assert step["env"]["PAYLOAD_LABELS"] == "${{ toJson(github.event.pull_request.labels.*.name) }}"
     out = _run_bash_step(
         tmp_path,
         "check-sync",
         "Check the no-release label at decision time",
-        {"EVENT_NAME": "pull_request", "PR_NUMBER": "904", "HAS_NO_RELEASE_LABEL": "true"},
+        {
+            "EVENT_NAME": "pull_request",
+            "PR_NUMBER": "904",
+            "HAS_NO_RELEASE_LABEL": "true",
+            "PAYLOAD_LABELS": '["no-release"]',
+        },
     )
     assert out.returncode == 0, out.stderr
     assert not (tmp_path / "gh_args").exists(), "no live read on the path that already carries a payload"
     assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
+
+
+def test_an_empty_opening_payload_is_re_read_before_the_version_check_runs(tmp_path: Path) -> None:
+    """Rehearsal #921: a payload with no labels ran the version check on a no-release PR.
+
+    GitHub snapshots the PR when it creates the run, and a workflow-opened PR is
+    labelled in a later call, so the first pull_request run can hold an empty
+    label list for a PR that carries `no-release`. An empty list is not a label
+    choice, so re-reading it keeps the freshness guarantee of the test above.
+    """
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {
+            "EVENT_NAME": "pull_request",
+            "PR_NUMBER": "921",
+            "HAS_NO_RELEASE_LABEL": "false",
+            "PAYLOAD_LABELS": "[]",
+        },
+        gh_stdout="dependencies\nno-release",
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
+    assert "repos/dmeiser/nextdns-mcp/pulls/921" in (tmp_path / "gh_args").read_text()
+
+
+def test_a_pr_that_is_still_unlabelled_gets_the_version_check(tmp_path: Path) -> None:
+    """Re-reading must not become a bypass: with nothing on the PR, the check runs."""
+    out = _run_bash_step(
+        tmp_path,
+        "check-sync",
+        "Check the no-release label at decision time",
+        {
+            "EVENT_NAME": "pull_request",
+            "PR_NUMBER": "921",
+            "HAS_NO_RELEASE_LABEL": "false",
+            "PAYLOAD_LABELS": "[]",
+        },
+        gh_stdout="",
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "has_label=false" in (tmp_path / "github_output").read_text(), out.stdout
 
 
 def test_an_unreadable_label_set_does_not_eject_a_merge_queue_entry(tmp_path: Path) -> None:

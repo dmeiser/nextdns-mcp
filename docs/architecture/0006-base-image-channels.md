@@ -138,15 +138,19 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    head (two open PRs on one branch) is refused rather than guessed, and it
    fails with a named cause when the ref has no open pull request. Both label
    decisions read the PR's labels at decision time through
-   `GET /repos/{owner}/{repo}/pulls/{number}`, whose response carries them: the
-   version-check bypass re-reads so a label swapped after the run started cannot
-   keep a bypass alive, and the release-label check re-reads and waits out the
-   window in which a PR that a workflow just opened is still being labelled —
-   `POST /pulls` documents no labels field, so labelling is a second call, and
-   rehearsal #918's opening run failed on a snapshot taken before it landed. A PR
-   that stays unlabelled still fails that check. A merge-queue entry resolves its
-   pull request from the queue ref because that payload carries no `pull_request`
-   object. No release gate is widened and no new secret is required.
+   `GET /repos/{owner}/{repo}/pulls/{number}`, whose response carries them, but
+   only where the payload is known-stale: the version-check bypass re-reads when
+   its payload carries no labels at all — rehearsal #921's first head ran the
+   version check on a `no-release` PR for exactly that reason — and otherwise
+   decides from the payload that triggered the run, so an edit made while a job
+   sat queued cannot flip a verdict; the release-label check re-reads and waits
+   out the window in which a PR that a workflow just opened is still being
+   labelled — `POST /pulls` documents no labels field, so labelling is a second
+   call, and rehearsal #918's opening run failed on a snapshot taken before it
+   landed. A PR that stays unlabelled still fails that check. A merge-queue entry
+   resolves its pull request from the queue ref because that payload carries no
+   `pull_request` object. No release gate is widened and no new secret is
+   required.
 4. **The `docker` ecosystem leaves `.github/dependabot.yml`.** `uv` stays. A
    weekly updater with a seven-day cooldown cannot serve a nightly refresh
    cadence, and once (3) exists it only duplicates the PR.

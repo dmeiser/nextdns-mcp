@@ -258,6 +258,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ needs.check-labels.outputs.pr_number }}
           HAS_NO_RELEASE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'no-release') }}
+          PAYLOAD_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
           DISPATCHED_NO_RELEASE: ${{ needs.check-labels.outputs.no_release }}
         run: |
           set -euo pipefail
@@ -278,7 +279,23 @@ jobs:
           # required check that quietly stops performing its comparison is a
           # defect, not a bad night. Same split the pin-drift job applies to
           # registry reads, and the cause is kept in the message either way.
-          if [ -n "$PR_NUMBER" ] && [ "${EVENT_NAME:-}" != 'pull_request' ]; then
+          # One pull_request case is not weather: a payload carrying no labels at
+          # all. GitHub snapshots the PR when it creates the run, and a PR that a
+          # workflow opens is labelled in a later call — POST /pulls documents no
+          # labels field — so the opening run can hold an empty list for a PR that
+          # does carry `no-release`, and deciding from that snapshot runs the
+          # version check on a PR that must skip it. Rehearsal #921's first head
+          # failed exactly that way. An empty list is not a label choice anyone
+          # can edit into place, so re-reading it costs the freshness guarantee
+          # above nothing. check-labels has already waited out the labelling
+          # window before this job starts, so one live read is enough here; if it
+          # still comes back empty, the PR really is unlabelled and check-labels
+          # has already failed it.
+          payload_has_label=1
+          if [ -z "${PAYLOAD_LABELS:-}" ] || [ "${PAYLOAD_LABELS:-}" = '[]' ]; then
+            payload_has_label=0
+          fi
+          if [ -n "$PR_NUMBER" ] && { [ "${EVENT_NAME:-}" != 'pull_request' ] || [ "$payload_has_label" = '0' ]; }; then
             label_error=$(mktemp)
             if LIVE=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name' 2>"$label_error" | sort); then
               if printf '%s\n' "$LIVE" | grep -qx 'no-release'; then
