@@ -1294,3 +1294,52 @@ class TestPlotProfileFallback:
         note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "data-starved" in note
+
+
+class TestDashboardSectionAnsweredByItsOwnEndpoint:
+    """nemotron answered dashboard.devices with the endpoint the card is built from.
+
+    ``overviewDashboard(section="devices")`` fetches GET /analytics/devices and
+    draws a card; the actor fetched that endpoint and reported the same table. The
+    step failed for the absence of the composite call, not for the answer.
+    """
+
+    DEVICES_CALL: ClassVar[dict] = {
+        "tool": "getAnalyticsDevices",
+        "endpoint": "GET /profiles/{profile_id}/analytics/devices",
+        "profile_id": "23228d",
+        "ok": True,
+        "args": "{}",
+        "result": '{"data": [{"id": "dev1", "queries": 12}]}',
+    }
+
+    def _expect(self, h):
+        return self._steps(h)["dashboard.devices"].expect
+
+    def _steps(self, h):
+        return {step.id: step for step in h.build_steps(h.TaskTargets(profile_name="PN", tag="tg"))}
+
+    def test_the_section_endpoint_is_accepted(self, h):
+        ok, why = h._expected_call_ok([self.DEVICES_CALL], self._expect(h), "23228d", alt_pid="23228d")
+        assert ok, why
+
+    def test_a_failed_section_call_is_not_an_answer(self, h):
+        broken = {**self.DEVICES_CALL, "ok": False, "result": '{"error": "HTTP 500"}'}
+        ok, _why = h._expected_call_ok([broken], self._expect(h), "23228d", alt_pid="23228d")
+        assert not ok
+
+    def test_the_section_call_must_name_the_step_profile(self, h):
+        other = {**self.DEVICES_CALL, "profile_id": "aaaaaa"}
+        ok, _why = h._expected_call_ok([other], self._expect(h), "23228d", alt_pid="23228d")
+        assert not ok
+
+    def test_an_unrelated_endpoint_is_still_not_an_answer(self, h):
+        other = {**self.DEVICES_CALL, "endpoint": "GET /profiles/{profile_id}/analytics/domains"}
+        ok, _why = h._expected_call_ok([other], self._expect(h), "23228d", alt_pid="23228d")
+        assert not ok
+
+    def test_the_alternative_is_the_endpoint_the_card_fetches(self, h):
+        """Derived from the dashboard dispatch table, not hand-listed."""
+        assert self._expect(h)["same_answer"] == ["GET /profiles/{profile_id}/analytics/devices"]
+        # kpi aggregates several endpoints, so no single one is that answer.
+        assert self._steps(h)["dashboard.kpi"].expect.get("same_answer", []) == []

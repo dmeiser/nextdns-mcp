@@ -449,6 +449,35 @@ def _assert_dashboard_table_complete() -> None:
     )
 
 
+def _dashboard_answer(section: str) -> tuple[str, ...]:
+    """The endpoint(s) that answer a dashboard section with the data it renders.
+
+    ``overviewDashboard`` is a composition: each widget section fetches one
+    analytics endpoint and draws a card from it (see ``_WIDGET_DISPATCH`` and
+    ``_CardSpec.endpoint``). So a caller that fetched that endpoint itself has
+    answered the same question - observed: nemotron-3.5-lightning answered
+    dashboard.devices with ``getAnalyticsDevices`` - and the harness accepts it.
+
+    Derived from the dispatch table, never hand-listed: a section whose handler is
+    not a card recipe (kpi, gafam, security - they aggregate several endpoints)
+    gets no alternative, because no single endpoint is that answer.
+    """
+    from nextdns_mcp.spec_tools import load_spec, spec_routes
+    from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+
+    handler = _WIDGET_DISPATCH.get(section)
+    bound = getattr(handler, "args", ())
+    endpoint = getattr(bound[0], "endpoint", "") if bound else ""
+    if not endpoint:
+        return ()
+    wanted = f"/profiles/{{profile_id}}/analytics/{endpoint}"
+    return tuple(
+        f"{str(route.method).upper()} {route.path}"
+        for route in spec_routes(load_spec())
+        if route.path == wanted and str(route.method).upper() == "GET"
+    )
+
+
 def _dashboard_steps() -> list[harness.Step]:
     """dashboard: overview and specialized widgets."""
     _assert_dashboard_table_complete()
@@ -468,6 +497,7 @@ def _dashboard_steps() -> list[harness.Step]:
                     args=expect_args,
                     result=("$prefab",),
                     profile=harness.PLOT_PROFILE,
+                    same_answer=_dashboard_answer(section),
                 ),
             )
         )

@@ -101,16 +101,24 @@ def _expect_local(
     result: tuple[str, ...] = (),
     data: bool = True,
     profile: str = "",
+    same_answer: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """A call to an operation the server performs itself: no endpoint, its own record.
 
     ``plotAnalytics``, ``dohLookup``, and ``overviewDashboard`` answer with what no
     endpoint returns - a Prefab chart or dashboard, a DNS answer - so they are recorded by tool name, and the
     payload they answered with is the proof the operation ran.
+
+    ``same_answer`` names endpoint(s) that answer the same question with the data
+    this operation renders, so calling one instead is a correct answer rather than
+    a missed tool. It is a fact of the implementation, not a guess: the composite
+    fetches exactly those endpoints to build its card (see ``_dashboard_answer``).
     """
     expect = {"tool": tool, "args": list(args), "result": list(result), "data": data}
     if profile:
         expect["profile"] = profile
+    if same_answer:
+        expect["same_answer"] = list(same_answer)
     return expect
 
 
@@ -406,6 +414,7 @@ def _wanted_calls(expect: dict[str, Any], pid: str, alt_pid: str) -> dict[str, A
     return {
         "tool": tool,
         "endpoints": endpoints,
+        "same_answer": [str(item) for item in expect.get("same_answer", [])],
         "equivalent": equivalent,
         "label": " or ".join(endpoints) if endpoints else tool,
         "args": [s.replace("{profile_id}", pid) for s in expect.get("args", [])],
@@ -540,6 +549,36 @@ def _equivalent_rejection(record: dict[str, Any], wanted: dict[str, Any], truth:
     return ""
 
 
+def _same_answer_ok(records: list[dict[str, Any]], wanted: dict[str, Any]) -> tuple[bool, str]:
+    """A call that answered the same question with the same data, instead of the composite.
+
+    Observed: nemotron-3.5-lightning answered "dashboard.devices" with
+    ``getAnalyticsDevices`` and ``getAnalyticsDomains`` and reported the device
+    table - the very data ``overviewDashboard(section="devices")`` fetches to draw
+    its card. The step failed for the absence of the composite call, not for the
+    answer.
+
+    The endpoints here are the ones the composite itself fetches (derived from the
+    dashboard dispatch table, not hand-listed), so this is the same data by
+    construction. Accepted only when the call succeeded, named the step's profile,
+    and carried data.
+    """
+    allowed = wanted.get("same_answer") or []
+    if not allowed:
+        return False, ""
+    for record in records:
+        if str(record.get("endpoint", "")) not in allowed:
+            continue
+        if not record.get("ok"):
+            continue
+        if _profile_rejection(record, wanted):
+            continue
+        if wanted["data"] and not _answered(str(record.get("result", ""))):
+            continue
+        return True, ""
+    return False, ""
+
+
 def _later_successful_write(records: list[dict[str, Any]], index: int) -> dict[str, Any] | None:
     # Only a write that SUCCEEDED can undo the step. A failed duplicate
     # (observed: addRewrite of an existing record, rejected upstream)
@@ -595,6 +634,8 @@ def _expected_call_ok(
             return False, f"{wanted['label']} succeeded but was followed by the write {_call_label(undo)}"
         return True, ""
 
+    if _same_answer_ok(records, wanted)[0]:
+        return True, ""
     return False, why
 
 
