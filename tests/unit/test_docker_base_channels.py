@@ -1252,7 +1252,29 @@ def test_a_label_edit_while_the_job_is_queued_cannot_split_the_two_verdicts(tmp_
 
 
 def test_the_label_set_the_job_accepted_reaches_the_sync_job(tmp_path: Path) -> None:
-    """The set survives the step boundary so the sync job judges the same labels."""
+    """The set survives the step boundary so the sync job judges the same labels.
+
+    On one line: `toJson` hands the payload over pretty-printed, and a workflow
+    output value cannot span lines. PR #904 at afa3262 failed `Verify Release
+    Labels` with "Unable to process file command 'output'" the moment the set was
+    published verbatim.
+    """
+    pretty = _run_bash_step(
+        tmp_path,
+        "check-labels",
+        "Validate Labels",
+        {
+            "PR_LABELS": '[\n  "no-release"\n]',
+            "DISPATCHED_LABELS": "",
+            "PR_NUMBER": "904",
+            "LABEL_READ_ATTEMPTS": "1",
+            "LABEL_READ_INTERVAL": "0",
+        },
+        workflow=GUARD,
+    )
+    assert pretty.returncode == 0, pretty.stdout + pretty.stderr
+    assert 'labels=["no-release"]' in (tmp_path / "github_output").read_text(), pretty.stdout
+
     ok = _run_bash_step(
         tmp_path,
         "check-labels",
@@ -1269,7 +1291,8 @@ def test_the_label_set_the_job_accepted_reaches_the_sync_job(tmp_path: Path) -> 
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
     out = (tmp_path / "github_output").read_text()
-    assert 'labels=["dependencies", "no-release"]' in out, out
+    # jq compacts it, which is also what makes the value legal in the output file.
+    assert 'labels=["dependencies","no-release"]' in out, out
 
 
 def test_the_pin_pr_names_the_approvals_a_human_still_owes_it(tmp_path: Path) -> None:

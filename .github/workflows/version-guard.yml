@@ -221,6 +221,15 @@ jobs:
               fi
             done
           fi
+          # The payload arrives pretty-printed across lines, and a workflow output
+          # value must be a single line — PR #904's run at afa3262 failed with
+          # "Unable to process file command 'output'" and "Invalid format '"no-release'""
+          # the moment this step published the set verbatim. Compact it first; a
+          # value jq cannot read is left alone rather than losing the check.
+          compact=$(printf '%s' "$LABELS" | jq -c . 2>/dev/null || true)
+          if [ -n "$compact" ]; then
+            LABELS="$compact"
+          fi
           echo "Current labels: $LABELS (label reads this step made: $attempts)"
           
           # Check for mutual exclusivity and existence
