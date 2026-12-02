@@ -801,3 +801,54 @@ class TestFallbackAnswerModeTokens:
         with pytest.raises(RuntimeError, match="render failed"):
             await transform._render_results(ranked)
         assert ts.fallback_answer.get() is False
+
+
+class TestAcronymPluralWords:
+    """A plural acronym in a tool name keeps the word the caller actually types.
+
+    `getAnalyticsIPsSeries` is the tool for the metric 'ips', but the camel
+    splitter has to choose between "IP"+"s" and "I"+"Ps" and picks the second:
+    the catalog held {'i', 'ps'} and never 'ips', so the metric the caller named
+    matched nothing. Measured on "analytics ips series": plotAnalytics scored 1
+    and getAnalyticsIPsSeries 0, which is how a live sweep asking for a time
+    series was handed the plotting tool first.
+    """
+
+    def test_the_splitter_loses_the_acronym(self):
+        from nextdns_mcp.tool_search_rank import _words
+
+        assert _words("getAnalyticsIPsSeries") == {"get", "analytic", "i", "ps", "sery"}
+        assert "ips" not in _words("getAnalyticsIPsSeries")
+
+    def test_the_acronym_plural_is_recovered(self):
+        from nextdns_mcp.tool_search_rank import _acronym_words
+
+        assert _acronym_words("getAnalyticsIPsSeries") == {"ips"}
+        assert _acronym_words("replaceSecurityTLDs") == {"tld"}
+        assert _acronym_words("getAnalyticsDNSSECSeries") == set()
+        assert _acronym_words("listProfiles") == set()
+
+    def test_a_named_metric_finds_the_tool_named_for_it(self):
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        tools = [
+            Tool.from_function(lambda: None, name="plotAnalytics"),
+            Tool.from_function(lambda: None, name="overviewDashboard"),
+            Tool.from_function(lambda: None, name="getAnalyticsIPsSeries"),
+            Tool.from_function(lambda: None, name="getAnalyticsStatusSeries"),
+        ]
+        ranked = [t.name for t in rank_by_name_overlap(tools, "analytics ips series")]
+        assert ranked[0] == "getAnalyticsIPsSeries"
+
+    def test_a_plot_query_still_reaches_the_plot_tool(self):
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        tools = [
+            Tool.from_function(lambda: None, name="getAnalyticsIPsSeries"),
+            Tool.from_function(lambda: None, name="plotAnalytics"),
+        ]
+        assert rank_by_name_overlap(tools, "plot analytics chart")[0].name == "plotAnalytics"

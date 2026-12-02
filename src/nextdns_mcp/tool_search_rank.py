@@ -34,6 +34,21 @@ def _fold_word(word: str) -> str:
     return word
 
 
+# An all-caps acronym carrying a plural 's': the metric in `getAnalyticsIPsSeries`
+# and `replaceSecurityTLDs`. The camel splitter has to choose between "IP"+"s" and
+# "I"+"Ps", and it picks the latter, so the word the caller names ('ips') never
+# reached the catalog and `plotAnalytics` - whose prose mentions every metric -
+# outranked the tool whose name is the requested one. Measured on
+# "analytics ips series": plotAnalytics 1, getAnalyticsIPsSeries 0, so a live run
+# asked for a time series and was handed the plot tool first.
+_ACRONYM_PLURAL = re.compile(r"[A-Z]{2,}s(?![a-z])")
+
+
+def _acronym_words(name: str) -> set[str]:
+    """The folded plural acronyms in a tool name ('IPs' -> 'ips', 'TLDs' -> 'tld')."""
+    return {_fold_word(match.casefold()) for match in _ACRONYM_PLURAL.findall(name)}
+
+
 def _flat_key(name: str) -> str:
     """A name with separators and case removed — the flat-equal comparison key."""
     return _WORD_SPLIT.sub("", name.casefold())
@@ -184,8 +199,8 @@ def _leading_word(name: str) -> str:
 
 
 def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
-    """The words of each tool's name."""
-    return {tool.name: set(comparable_words(tool.name)) for tool in tools}
+    """The words of each tool's name, plus the acronyms the splitter breaks up."""
+    return {tool.name: set(comparable_words(tool.name)) | _acronym_words(tool.name) for tool in tools}
 
 
 def _accepted_value_words(schema: Any) -> set[str]:
