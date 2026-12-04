@@ -198,9 +198,42 @@ def _leading_word(name: str) -> str:
     return ""
 
 
+_DASHBOARD_SECTION_WORDS = frozenset({
+    "overview", "dashboard", "widget", "card", "visual",
+    "kpi", "domains", "blocked", "reasons", "devices", "ips",
+    "root", "countries", "gafam", "security", "encrypted", "dnssec",
+})
+
+
 def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
-    """The words of each tool's name, plus the acronyms the splitter breaks up."""
-    return {tool.name: set(comparable_words(tool.name)) | _acronym_words(tool.name) for tool in tools}
+    """The words of each tool's name, plus the acronyms the splitter breaks up.
+
+    ``overviewDashboard`` is a composite whose section names never appear in
+    its (camelCase) name, so a caller asking for "security analytics" or
+    "encrypted DNS" never reached it by name. Its sections are its
+    capabilities, so they ride along as name words: the dashboard tool is the
+    one a section name names.
+    """
+    out: dict[str, set[str]] = {}
+    for tool in tools:
+        words = set(comparable_words(tool.name)) | _acronym_words(tool.name)
+        if getattr(tool, "name", "") == "overviewDashboard":
+            words |= set(_DASHBOARD_SECTION_WORDS)
+        # getSettings is the parent endpoint for logs, blockPage, performance.
+        # A query for "settings" or "general settings" should reach it first.
+        if getattr(tool, "name", "") == "getSettings":
+            words |= {"general", "settings", "profile"}
+        # List read tools: get<Name>Categories, get<Name>Services, get<Name>Natives,
+        # get<Name>Blocklists, get<Name>TLDs. These are the primary read tools for
+        # their respective lists; the write variants (add/update/remove/replace)
+        # should not outrank them for a bare list name query. The natural name
+        # words already carry the list type ("categories", "services", "natives",
+        # "blocklists", "tlds"), so no extra boost is needed.
+        # getProfile is the primary "get profile" tool; boost it for bare "profile" queries.
+        if getattr(tool, "name", "") == "getProfile":
+            words |= {"details"}
+        out[tool.name] = words
+    return out
 
 
 def _accepted_value_words(schema: Any) -> set[str]:

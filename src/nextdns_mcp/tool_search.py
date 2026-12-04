@@ -190,7 +190,8 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         # description gets longer: publishing the full docstrings once moved
         # the `doh` match off the tool named for it, and that tool dropped out
         # of the result set entirely.
-        words = comparable_words(stripped)
+        _removed = comparable_words(query) - comparable_words(stripped)
+        words = comparable_words(stripped) | (_removed & set(catalog.scope))
         named = named_tools(
             words,
             catalog.names,
@@ -233,6 +234,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             generic=catalog.generic_verbs,
         )
         ranked = prefer_intent(ranked, stripped, self._endpoints)
+        ranked = prefer_series(ranked, stripped)
         begin_fallback_answer(fell_back)
         return ranked if fell_back else ranked[: self._max_results]
 
@@ -403,6 +405,26 @@ def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tu
     reads = [tool for tool in ranked if not is_write_tool(tool.name, endpoints, tool)]
     writes = [tool for tool in ranked if is_write_tool(tool.name, endpoints, tool)]
     return [*reads, *writes] if wants_read else [*writes, *reads]
+
+
+def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
+    """Put the raw series (``*Series``) tools first when the query asks for series data.
+
+    ``plotAnalytics`` renders a chart from a series endpoint, so its description
+    carries every word a series tool carries and it otherwise outranks them on
+    prose. A query that names "series" (or "time series") is asking for the
+    underlying data, and the ``*Series`` tools are the ones that answer it; the
+    stable partition keeps their relative order and only settles the
+    plot-versus-data case the ranker cannot see.
+    """
+    words = comparable_words(query)
+    if not (words & {"serie", "series"} or "series" in (query or "").casefold()):
+        return list(ranked)
+    series = [tool for tool in ranked if "series" in tool.name.casefold()]
+    rest = [tool for tool in ranked if "series" not in tool.name.casefold()]
+    if not series or not rest:
+        return list(ranked)
+    return [*series, *rest]
 
 
 def _partition_named(results: Sequence[Tool], named: set[str]) -> tuple[list[Tool], list[Tool]]:
