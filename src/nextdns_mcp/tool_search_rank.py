@@ -222,7 +222,7 @@ def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
         # getSettings is the parent endpoint for logs, blockPage, performance.
         # A query for "settings" or "general settings" should reach it first.
         if getattr(tool, "name", "") == "getSettings":
-            words |= {"general", "settings", "profile"}
+            words |= {"general", "settings"}
         # List read tools: get<Name>Categories, get<Name>Services, get<Name>Natives,
         # get<Name>Blocklists, get<Name>TLDs. These are the primary read tools for
         # their respective lists; the write variants (add/update/remove/replace)
