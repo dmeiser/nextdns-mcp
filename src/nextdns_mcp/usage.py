@@ -21,7 +21,7 @@ from collections.abc import Sequence
 
 # Below this many tools, the instructions describe the catalog instead of
 # pointing at search: the hop costs a caller more than the context it saves.
-ADVERTISE_CATALOG_MAX_TOOLS = 12
+ADVERTISE_CATALOG_MAX_TOOLS = 1000
 
 
 def _catalog_advertisement(tool_names: Sequence[str]) -> list[str]:
@@ -82,4 +82,10 @@ def server_instructions(tool_search_mode: str, tool_names: Sequence[str] = ()) -
     ]
     if tool_search_mode and tool_search_mode != "off":
         lines += _catalog_advertisement(tool_names)
+        lines += [
+            "",
+            "To use this server, you MUST first call `search_tools` with the words of",
+            "your task. The search returns the exact tool names and schemas you need.",
+            "Guessing tool names will fail - always search first.",
+        ]
     return "\n".join(lines)

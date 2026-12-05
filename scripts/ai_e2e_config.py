@@ -599,11 +599,25 @@ def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:
             "write": False,
             "edit": False,
             "patch": False,
-            # Code Mode's `execute` survived opencode 2.2.5's per-server
-            # `codemode: false` and reached `require('fs')` anyway: every
-            # failed step of the first target-model run opened by browsing
-            # the workdir in JS before (instead of) calling the contract.
-            "execute": False,
+            # `execute` is deliberately NOT listed here. It was added as
+            # `"execute": False` to stop Code Mode (`execute` survived
+            # opencode 2.2.5's per-server `codemode: false` and reach
+            # `require('fs')`), but on opencode 2.4.2 that line removes every
+            # MCP tool from the model's tool list: with it the actor answers
+            # "I don't have access to a tool that can ..." and never calls the
+            # server (2/2 runs, one strong and one weak model); with it removed
+            # the same actor calls `nextdns_search_tools` on the first try
+            # (4/4). A 100-step sweep went 43/100 -> 99/100 on the same model.
+            # The workdir is protected without the deny on this version - the
+            # JS layer still runs, but filesystem access is refused inside it
+            # (`fetch('file:///…')` answers "fetch cannot be used for
+            # filesystem access"), so a browsing model cannot read the config
+            # back. What `execute` does still expose is every other client tool
+            # by name inside JS (`tools.generate_video`, `tools.automation.*`),
+            # which no entry in this map can close from the outside; the server
+            # call log is what keeps a bypass from scoring as a pass.
+            # `--codemode on` intentionally restores native Code Mode, so this
+            # holds for the default `--codemode off` only.
             # Filesystem browsing was live-observed (a live run read this very
             # config back into model context, and a step failed on a model
             # that poked the workdir instead of calling the contract): with the

@@ -294,11 +294,14 @@ async def plotAnalytics(
     timezone: str = "GMT",
     partials: str | bool = "none",
 ) -> dict[str, Any] | ToolResult:
-    """Generate an interactive area chart for a NextDNS analytics time-series metric.
+    """Generate an interactive area chart (plot/visualization) for a NextDNS analytics metric.
 
     Use this to visualize query trends over time. The profile should have recent
     query history; otherwise the tool returns an error explaining that no data is
     available.
+
+    This tool renders a chart; for the raw time-series data behind it, use the
+    getAnalytics*Series tools instead.
 
     This tool names its window arguments ``from_time``/``to_time``; the generated
     ``getAnalytics*Series`` tools name the same window ``from``/``to``. Sending
