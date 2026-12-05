@@ -296,7 +296,7 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
         # writer's lock that the in-flight write is holding; taken on the loop,
         # that wait is the same stall, bounded by one chunk instead of the whole
         # download. The size is read after this, so the flush still lands first.
-        await asyncio.to_thread(out.close)
+        await _close_offloaded(out.close)
     extra_rows, preview_bytes = _preview._flush_tail(
         preview_lines, preview_bytes, preview_carry, open_line, dropping_record
     )
@@ -318,3 +318,20 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
             "truncated": preview_bytes < size,
         },
     }
+
+
+async def _close_offloaded(close: Callable[[], None]) -> None:
+    """Close on the worker pool; a cancellation cannot skip it.
+
+    A second ``cancel()`` arriving while ``await``-ing the offloaded close would
+    otherwise interrupt the await: the close still runs on the worker thread,
+    but the caller can finish before it does. The close is shielded and, if a
+    cancellation arrives, awaited to completion before it is re-raised, so a
+    second cancellation never skips the abandoned handle's close.
+    """
+    close_task = asyncio.ensure_future(asyncio.to_thread(close))
+    try:
+        await asyncio.shield(close_task)
+    except asyncio.CancelledError:
+        await close_task
+        raise

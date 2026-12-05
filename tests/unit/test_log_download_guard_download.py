@@ -1477,6 +1477,25 @@ class TestSettlingThroughCancellation:
             await download
         assert closed, "a second cancellation skipped the abandoned handle's close"
 
+    async def test_close_offloaded_awaits_close_before_reraising_cancellation(self):
+        from nextdns_mcp.tools.logs import stream
+
+        release = threading.Event()
+        closed: list[bool] = []
+
+        def parked_close() -> None:
+            release.wait(_RELEASE_SECONDS)
+            closed.append(True)
+
+        closing_task = asyncio.create_task(stream._close_offloaded(parked_close))
+        # Let _close_offloaded reach `await asyncio.shield(close_task)`.
+        await asyncio.sleep(0.01)
+        closing_task.cancel()  # lands while the close worker is parked
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing_task
+        assert closed, "a cancellation skipped the abandoned handle's close"
+
     async def test_a_failing_close_does_not_mask_the_cancellation(self, tmp_path, monkeypatch):
         path = str(tmp_path / "download.csv")
         entered = threading.Event()
@@ -1890,6 +1909,25 @@ class TestFinalCleanupAwaits:
         with pytest.raises(asyncio.CancelledError):
             await download
         assert closed, "a second cancellation skipped the abandoned handle's close"
+
+    async def test_close_offloaded_awaits_close_before_reraising_cancellation(self):
+        from nextdns_mcp.tools.logs import stream
+
+        release = threading.Event()
+        closed: list[bool] = []
+
+        def parked_close() -> None:
+            release.wait(_RELEASE_SECONDS)
+            closed.append(True)
+
+        closing_task = asyncio.create_task(stream._close_offloaded(parked_close))
+        # Let _close_offloaded reach `await asyncio.shield(close_task)`.
+        await asyncio.sleep(0.01)
+        closing_task.cancel()  # lands while the close worker is parked
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing_task
+        assert closed, "a cancellation skipped the abandoned handle's close"
 
 
 class TestPlainShutdownCancellation:

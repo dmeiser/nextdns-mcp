@@ -801,3 +801,139 @@ class TestFallbackAnswerModeTokens:
         with pytest.raises(RuntimeError, match="render failed"):
             await transform._render_results(ranked)
         assert ts.fallback_answer.get() is False
+
+
+class TestAcronymPluralWords:
+    """A plural acronym in a tool name keeps the word the caller actually types.
+
+    `getAnalyticsIPsSeries` is the tool for the metric 'ips', but the camel
+    splitter has to choose between "IP"+"s" and "I"+"Ps" and picks the second:
+    the catalog held {'i', 'ps'} and never 'ips', so the metric the caller named
+    matched nothing. Measured on "analytics ips series": plotAnalytics scored 1
+    and getAnalyticsIPsSeries 0, which is how a live sweep asking for a time
+    series was handed the plotting tool first.
+    """
+
+    def test_the_splitter_loses_the_acronym(self):
+        from nextdns_mcp.tool_search_rank import _words
+
+        assert _words("getAnalyticsIPsSeries") == {"get", "analytic", "i", "ps", "sery"}
+        assert "ips" not in _words("getAnalyticsIPsSeries")
+
+    def test_the_acronym_plural_is_recovered(self):
+        from nextdns_mcp.tool_search_rank import _acronym_words
+
+        assert _acronym_words("getAnalyticsIPsSeries") == {"ips"}
+        assert _acronym_words("replaceSecurityTLDs") == {"tld"}
+        assert _acronym_words("getAnalyticsDNSSECSeries") == set()
+        assert _acronym_words("listProfiles") == set()
+
+    def test_a_named_metric_finds_the_tool_named_for_it(self):
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        tools = [
+            Tool.from_function(lambda: None, name="plotAnalytics"),
+            Tool.from_function(lambda: None, name="overviewDashboard"),
+            Tool.from_function(lambda: None, name="getAnalyticsIPsSeries"),
+            Tool.from_function(lambda: None, name="getAnalyticsStatusSeries"),
+        ]
+        ranked = [t.name for t in rank_by_name_overlap(tools, "analytics ips series")]
+        assert ranked[0] == "getAnalyticsIPsSeries"
+
+    def test_a_plot_query_still_reaches_the_plot_tool(self):
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        tools = [
+            Tool.from_function(lambda: None, name="getAnalyticsIPsSeries"),
+            Tool.from_function(lambda: None, name="plotAnalytics"),
+        ]
+        assert rank_by_name_overlap(tools, "plot analytics chart")[0].name == "plotAnalytics"
+
+
+class TestQueryIntentOrdering:
+    """A query that says "read" must not answer with writes first.
+
+    Measured: "read the current parental_services" ranked
+    updateParentalControlServiceEntry, removeFromParentalControlServices and
+    addToParentalControlServices above getParentalControlServices. gemma-4-12b
+    stopped at the wrong tool, which is what a small model does with a list whose
+    first three entries are the wrong direction.
+    """
+
+    QUERIES = (
+        ("read the current parental_services for profile X", "getParentalControlServices", False),
+        ("remove 'zip' from the security tlds for profile X", "removeSecurityTLD", True),
+    )
+
+    @pytest.mark.parametrize(("query", "expected_first", "is_write"), QUERIES)
+    def test_the_named_direction_leads(self, query, expected_first, is_write):
+        from nextdns_mcp import spec_tools as spec
+        from nextdns_mcp.tool_search import prefer_intent
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        tools = [spec.SpecApiTool(route) for route in spec.spec_routes(spec.load_spec()) if route.operation_id]
+        endpoints = {
+            route.operation_id: (str(route.method).upper(), route.path)
+            for route in spec.spec_routes(spec.load_spec())
+            if route.operation_id
+        }
+        ranked = rank_by_name_overlap(tools, query)
+        ordered = prefer_intent(ranked, query, endpoints)
+        assert ordered[0].name == expected_first
+        assert ordered[0].annotations.read_only_hint is (not is_write)
+
+    def test_a_query_without_a_direction_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_intent
+
+        class T:
+            def __init__(self, name):
+                self.name = name
+                self.annotations = None
+
+        ranked = [T("a"), T("b"), T("c")]
+        assert [t.name for t in prefer_intent(ranked, "parental services", {})] == ["a", "b", "c"]
+
+
+class TestPreferSeries:
+    """A query naming series data puts the raw ``*Series`` tools first."""
+
+    @staticmethod
+    def _tools(*names):
+        from fastmcp.tools.base import Tool
+
+        return [Tool.from_function(lambda: None, name=name) for name in names]
+
+    def test_a_series_query_reorders_series_first(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("plotAnalytics", "getAnalyticsIPsSeries", "overviewDashboard", "getAnalyticsStatusSeries")
+        ordered = [t.name for t in prefer_series(ranked, "time series")]
+        assert ordered == ["getAnalyticsIPsSeries", "getAnalyticsStatusSeries", "plotAnalytics", "overviewDashboard"]
+
+    def test_a_query_without_series_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("plotAnalytics", "getAnalyticsIPsSeries")
+        assert [t.name for t in prefer_series(ranked, "plot analytics chart")] == [
+            "plotAnalytics",
+            "getAnalyticsIPsSeries",
+        ]
+
+    def test_a_series_query_with_no_series_tools_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("plotAnalytics", "overviewDashboard")
+        assert [t.name for t in prefer_series(ranked, "time series")] == ["plotAnalytics", "overviewDashboard"]
+
+    def test_a_series_query_with_only_series_tools_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("getAnalyticsIPsSeries", "getAnalyticsStatusSeries")
+        assert [t.name for t in prefer_series(ranked, "series")] == [
+            "getAnalyticsIPsSeries",
+            "getAnalyticsStatusSeries",
+        ]
