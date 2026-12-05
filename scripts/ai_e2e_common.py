@@ -196,8 +196,9 @@ def _random_tag(n: int = 6) -> str:
 
 
 # One run suffix per process: two resolutions of the name inside one run must
-# agree, while two runs on the same day must not.
-_RUN_SUFFIX = f"{random.randrange(0x10000):04x}"
+# agree, while two runs on the same day must not. 32 bits keeps two
+# independently started processes from drawing the same suffix.
+_RUN_SUFFIX = f"{random.randrange(0x100000000):08x}"
 
 
 def _resolve_profile_name(template: str | None = None) -> str:

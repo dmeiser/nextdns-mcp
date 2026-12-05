@@ -282,7 +282,7 @@ class TestRestHelpers:
         name = h.make_profile_name()
         assert name.startswith("TEST_PROFILE_")
 
-        assert re.fullmatch(r"TEST_PROFILE_\d{8}_[0-9a-f]{4}", name) is not None
+        assert re.fullmatch(r"TEST_PROFILE_\d{8}_[0-9a-f]{8}", name) is not None
         # The name is run-unique WITHIN a process (two resolutions must agree)
         # and differs BETWEEN processes: that is what scopes destructive
         # harness cleanup to what the run proved it created.
