@@ -46,7 +46,6 @@ def _expect(
     result: tuple[str, ...] = (),
     data: bool = True,
     profile: str = "",
-    equivalent: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """The endpoint call this step must produce (see Step.expect).
 
@@ -57,42 +56,11 @@ def _expect(
     log-download profile) still matches its endpoint. ``profile`` scopes which
     profile the call's recorded ``profile_id`` must name (see ANY_PROFILE and
     PLOT_PROFILE); unset means the test profile under test.
-
-    ``equivalent`` names a broader read that answers the same question, as
-    ``(tool, field)``: the parent resource returns the child value inline, so
-    reading the parent is the same answer. It is accepted only when the parent's
-    payload carries that field and the value equals what the child endpoint
-    returns (see ``_equivalent_rejection``) - a parent read that returns
-    something else is not this step's answer.
     """
     expect = {"endpoints": [endpoint], "args": list(args), "result": list(result), "data": data}
     if profile:
         expect["profile"] = profile
-    if equivalent:
-        parent_tool, field = equivalent
-        expect["equivalent"] = {"endpoint": _endpoint(parent_tool), "field": field}
     return expect
-
-
-# Reads whose parent resource returns the child collection or object inline, so
-# the parent endpoint answers the same question: `GET /profiles/{id}/parentalControl`
-# carries `services` and `categories`, `/privacy` carries `blocklists` and
-# `natives`, `/security` carries `tlds`, `/settings` carries `logs`, `blockPage`
-# and `performance`. Verified against the live API for a profile with every list
-# populated: each parent field was byte-equal to the child endpoint's own body.
-# Live origin: gemma-4-12b answered "read the current parental_services" by
-# calling `GET /parentalControl` and reporting `services: []` - correct, from the
-# parent - and the step failed because it demanded the child endpoint.
-_PARENT_READ: dict[str, tuple[str, str]] = {
-    "getParentalControlServices": ("getParentalControlSettings", "services"),
-    "getParentalControlCategories": ("getParentalControlSettings", "categories"),
-    "getPrivacyBlocklists": ("getPrivacySettings", "blocklists"),
-    "getPrivacyNatives": ("getPrivacySettings", "natives"),
-    "getSecurityTLDs": ("getSecuritySettings", "tlds"),
-    "getLogsSettings": ("getSettings", "logs"),
-    "getBlockPageSettings": ("getSettings", "blockPage"),
-    "getPerformanceSettings": ("getSettings", "performance"),
-}
 
 
 def _expect_local(
@@ -101,24 +69,16 @@ def _expect_local(
     result: tuple[str, ...] = (),
     data: bool = True,
     profile: str = "",
-    same_answer: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """A call to an operation the server performs itself: no endpoint, its own record.
 
     ``plotAnalytics``, ``dohLookup``, and ``overviewDashboard`` answer with what no
     endpoint returns - a Prefab chart or dashboard, a DNS answer - so they are recorded by tool name, and the
     payload they answered with is the proof the operation ran.
-
-    ``same_answer`` names endpoint(s) that answer the same question with the data
-    this operation renders, so calling one instead is a correct answer rather than
-    a missed tool. It is a fact of the implementation, not a guess: the composite
-    fetches exactly those endpoints to build its card (see ``_dashboard_answer``).
     """
     expect = {"tool": tool, "args": list(args), "result": list(result), "data": data}
     if profile:
         expect["profile"] = profile
-    if same_answer:
-        expect["same_answer"] = list(same_answer)
     return expect
 
 
@@ -401,36 +361,20 @@ def _profile_for_expectation(expect: dict[str, Any], pid: str, alt_pid: str) -> 
 
 
 def _wanted_calls(expect: dict[str, Any], pid: str, alt_pid: str) -> dict[str, Any]:
-    equivalent = expect.get("equivalent") or {}
-    endpoints = _endpoints_for(expect, equivalent)
-    tool = str(expect.get("tool", ""))
-    return {
-        "tool": tool,
-        "endpoints": endpoints,
-        "same_answer": [str(item) for item in expect.get("same_answer", [])],
-        "equivalent": equivalent,
-        "label": " or ".join(endpoints) if endpoints else tool,
-        "args": _substituted(expect.get("args", []), pid),
-        "result": _substituted(expect.get("result", []), pid),
-        "profile": _profile_for_expectation(expect, pid, alt_pid),
-        "data": bool(expect.get("data", True)),
-    }
-
-
-def _endpoints_for(expect: dict[str, Any], equivalent: dict[str, Any]) -> list[str]:
     # Endpoint expectations are matched against the spec's path templates, so
     # `{profile_id}` stays literal and a step whose call targets another
     # profile (plots, log download) still matches.
     endpoints = [str(item) for item in expect.get("endpoints", [])]
-    if equivalent.get("endpoint"):
-        # The parent read answers the same question (see _equivalent_rejection
-        # for the value check that keeps it honest).
-        endpoints = [*endpoints, str(equivalent["endpoint"])]
-    return endpoints
-
-
-def _substituted(values: list[Any], pid: str) -> list[str]:
-    return [s.replace("{profile_id}", pid) for s in values]
+    tool = str(expect.get("tool", ""))
+    return {
+        "tool": tool,
+        "endpoints": endpoints,
+        "label": " or ".join(endpoints) if endpoints else tool,
+        "args": [s.replace("{profile_id}", pid) for s in expect.get("args", [])],
+        "result": [s.replace("{profile_id}", pid) for s in expect.get("result", [])],
+        "profile": _profile_for_expectation(expect, pid, alt_pid),
+        "data": bool(expect.get("data", True)),
+    }
 
 
 def _matches(record: dict[str, Any], wanted: dict[str, Any]) -> bool:
@@ -493,125 +437,13 @@ def _answer_rejection(record: dict[str, Any], wanted: dict[str, Any]) -> str:
     return ""
 
 
-def _record_rejection(
-    record: dict[str, Any], wanted: dict[str, Any], ids_by_name: dict[str, list[str]], equivalent_truth: Any = None
-) -> str:
+def _record_rejection(record: dict[str, Any], wanted: dict[str, Any], ids_by_name: dict[str, list[str]]) -> str:
     """'' when this record satisfies every transcript condition; else why it does not."""
     return (
         _profile_rejection(record, wanted)
         or _args_rejection(record, wanted, ids_by_name)
         or _answer_rejection(record, wanted)
-        or _equivalent_rejection(record, wanted, equivalent_truth)
     )
-
-
-# A field the parent resource does not carry. Distinct from None, which is a
-# value the API can return.
-_MISSING = object()
-
-
-def _embedded_field(record: dict[str, Any], field: str) -> Any:
-    """The named field inside a call's recorded answer, or ``_MISSING``.
-
-    The answer envelope is ``{"data": ...}`` on both sides of the comparison -
-    the record's own payload and the child endpoint the harness reads - so the
-    field is resolved inside ``data`` when that is the envelope.
-    """
-    payload = _answer_payload(record)
-    if payload is _MISSING:
-        return _MISSING
-    for part in field.split("."):
-        if not isinstance(payload, dict) or part not in payload:
-            return _MISSING
-        payload = payload[part]
-    return payload
-
-
-def _answer_payload(record: dict[str, Any]) -> Any:
-    """The call's recorded answer, parsed out of its JSON envelope when it has one."""
-    raw = record.get("result")
-    try:
-        payload = json.loads(raw) if isinstance(raw, str) else raw
-    except (TypeError, ValueError):
-        return _MISSING
-    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-        return payload["data"]
-    return payload
-
-
-def _equivalent_rejection(record: dict[str, Any], wanted: dict[str, Any], truth: Any) -> str:
-    """Reject a parent-resource read unless it carries the child's own answer.
-
-    A step whose child collection is embedded in its parent accepts either
-    endpoint, but only when the two say the same thing: the parent's payload must
-    contain the field, and that field must equal what the child endpoint returned
-    to the harness's own REST read. ``truth`` is that value, or ``None`` when the
-    harness could not read it - unproven equivalence is not accepted.
-    """
-    equivalent = wanted.get("equivalent") or {}
-    endpoint = _equivalent_endpoint(equivalent)
-    if not endpoint or str(record.get("endpoint", "")) != endpoint:
-        return ""
-    field = str(equivalent.get("field") or "")
-    return _equivalent_value_rejection(record, wanted, truth, endpoint, field)
-
-
-def _equivalent_endpoint(equivalent: dict[str, Any]) -> str:
-    return str(equivalent.get("endpoint") or "")
-
-
-def _equivalent_value_rejection(
-    record: dict[str, Any], wanted: dict[str, Any], truth: Any, endpoint: str, field: str
-) -> str:
-    """'' when the parent read's embedded field equals the child endpoint's own answer."""
-    value = _embedded_field(record, field)
-    if value is _MISSING:
-        return f"{endpoint} answered without the {field!r} the child endpoint returns"
-    if truth is None:
-        return f"{endpoint} cannot stand in for {wanted['endpoints'][0]}: the harness could not read the child endpoint"
-    if value != truth:
-        return (
-            f"{endpoint} returned {json.dumps(value)[:80]} for {field!r}, "
-            f"which is not what {wanted['endpoints'][0]} returns"
-        )
-    return ""
-
-
-def _same_answer_ok(records: list[dict[str, Any]], wanted: dict[str, Any]) -> tuple[bool, str]:
-    """A call that answered the same question with the same data, instead of the composite.
-
-    Observed: nemotron-3.5-lightning answered "dashboard.devices" with
-    ``getAnalyticsDevices`` and ``getAnalyticsDomains`` and reported the device
-    table - the very data ``overviewDashboard(section="devices")`` fetches to draw
-    its card. The step failed for the absence of the composite call, not for the
-    answer.
-
-    The endpoints here are the ones the composite itself fetches (derived from the
-    dashboard dispatch table, not hand-listed), so this is the same data by
-    construction. Accepted only when the call succeeded, named the step's profile,
-    and carried data.
-    """
-    allowed = wanted.get("same_answer") or []
-    if not allowed:
-        return False, ""
-    if any(_same_answer_record(record, wanted, allowed) for record in records):
-        return True, ""
-    return False, ""
-
-
-def _same_answer_record(record: dict[str, Any], wanted: dict[str, Any], allowed: list[str]) -> bool:
-    """A successful call on an allowed endpoint, naming the right profile, that carried data."""
-    if str(record.get("endpoint", "")) not in allowed:
-        return False
-    if not record.get("ok"):
-        return False
-    if _profile_rejection(record, wanted):
-        return False
-    return not _answered_data_missing(record, wanted)
-
-
-def _answered_data_missing(record: dict[str, Any], wanted: dict[str, Any]) -> bool:
-    return bool(wanted["data"]) and not _answered(str(record.get("result", "")))
 
 
 def _later_successful_write(records: list[dict[str, Any]], index: int) -> dict[str, Any] | None:
@@ -627,7 +459,6 @@ def _expected_call_ok(
     expect: dict[str, Any],
     pid: str,
     alt_pid: str = "",
-    equivalent_truth: Any = None,
 ) -> tuple[bool, str]:
     """The two transcript conditions of the pass rule.
 
@@ -658,33 +489,18 @@ def _expected_call_ok(
     # caller that its id is `c41a6xwk`, and deleting by that id is the workflow
     # the server documents and hints at. Both spellings identify the record.
     ids_by_name = _identifiers_from_answers(records)
-    verdict, why = _matching_call(records, wanted, ids_by_name, equivalent_truth)
-    if verdict is not None:
-        return verdict
-    if _same_answer_ok(records, wanted)[0]:
-        return True, ""
-    return False, why
-
-
-def _matching_call(
-    records: list[dict[str, Any]], wanted: dict[str, Any], ids_by_name: dict[str, list[str]], equivalent_truth: Any
-) -> tuple[tuple[bool, str] | None, str]:
-    """First candidate (newest first) that satisfies every transcript condition.
-
-    Returns ``(verdict, why)``: the verdict when a candidate decides, ``None``
-    when none passed; ``why`` carries the closest rejection for the fallback.
-    """
     why = _no_match_reason(records, wanted)
     for index, record in reversed(_candidates(records, wanted)):
-        rejection = _record_rejection(record, wanted, ids_by_name, equivalent_truth)
+        rejection = _record_rejection(record, wanted, ids_by_name)
         if rejection:
             why = rejection
             continue
         undo = _later_successful_write(records, index)
         if undo:
-            return (False, f"{wanted['label']} succeeded but was followed by the write {_call_label(undo)}"), why
-        return (True, ""), why
-    return None, why
+            return False, f"{wanted['label']} succeeded but was followed by the write {_call_label(undo)}"
+        return True, ""
+
+    return False, why
 
 
 def _call_label(record: dict[str, Any]) -> str:

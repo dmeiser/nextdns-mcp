@@ -871,6 +871,7 @@ class TestMcpConfigGeneration:
             "grep",
             "list",
             "webfetch",
+            "execute",
             "shell",
             "bash",
             "write",
@@ -885,26 +886,6 @@ class TestMcpConfigGeneration:
             "experimental_*",
         ):
             assert tools[name] is False
-
-    def test_execute_is_not_disabled(self, h, tmp_path):
-        """`execute` must not be denied: on opencode 2.4.2 that hides the MCP tools.
-
-        It was denied to stop Code Mode from reaching the workdir in JS, but
-        the deny is what removed every MCP tool from the model's tool list: the
-        actor then answers "I don't have access to a tool that can ..." and no
-        call ever reaches the server. Measured on opencode 2.4.2 with the same
-        generated config, one strong and one weak model: denied -> no tool call
-        in 2/2 runs; not denied -> `nextdns_search_tools` called in 4/4, and a
-        full sweep went 43/100 -> 99/100.
-
-        The workdir stays out of reach without the deny: the JS layer still
-        runs, but `fetch('file:///…')` inside it answers "fetch cannot be used
-        for filesystem access". The deny is therefore not the guard it was
-        added as, and on this client version it costs the whole MCP surface.
-        """
-        cfg = h.HarnessConfig.load(None)
-        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
-        assert "execute" not in doc["tools"]
 
     def test_codemode_off_registers_the_tools_natively(self, h, tmp_path):
         """`codemode: false` is opencode's per-server opt-out of Code Mode.
