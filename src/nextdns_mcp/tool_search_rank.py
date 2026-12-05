@@ -198,11 +198,27 @@ def _leading_word(name: str) -> str:
     return ""
 
 
-_DASHBOARD_SECTION_WORDS = frozenset({
-    "overview", "dashboard", "widget", "card", "visual",
-    "kpi", "domains", "blocked", "reasons", "devices", "ips",
-    "root", "countries", "gafam", "security", "encrypted", "dnssec",
-})
+_DASHBOARD_SECTION_WORDS = frozenset(
+    {
+        "overview",
+        "dashboard",
+        "widget",
+        "card",
+        "visual",
+        "kpi",
+        "domains",
+        "blocked",
+        "reasons",
+        "devices",
+        "ips",
+        "root",
+        "countries",
+        "gafam",
+        "security",
+        "encrypted",
+        "dnssec",
+    }
+)
 
 
 def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:

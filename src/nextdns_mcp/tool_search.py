@@ -402,9 +402,17 @@ def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tu
     wants_write = bool(words & _WRITE_VERBS)
     if wants_read == wants_write:
         return list(ranked)
+    reads, writes = _split_reads_writes(ranked, endpoints)
+    return [*reads, *writes] if wants_read else [*writes, *reads]
+
+
+def _split_reads_writes(
+    ranked: Sequence[Tool], endpoints: Mapping[str, tuple[str, str]] | None
+) -> tuple[list[Tool], list[Tool]]:
+    """Stable partition of ranked tools into reads and writes, order kept inside each."""
     reads = [tool for tool in ranked if not is_write_tool(tool.name, endpoints, tool)]
     writes = [tool for tool in ranked if is_write_tool(tool.name, endpoints, tool)]
-    return [*reads, *writes] if wants_read else [*writes, *reads]
+    return reads, writes
 
 
 def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
@@ -417,14 +425,28 @@ def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
     stable partition keeps their relative order and only settles the
     plot-versus-data case the ranker cannot see.
     """
-    words = comparable_words(query)
-    if not (words & {"serie", "series"} or "series" in (query or "").casefold()):
+    if not _wants_series(query):
         return list(ranked)
-    series = [tool for tool in ranked if "series" in tool.name.casefold()]
-    rest = [tool for tool in ranked if "series" not in tool.name.casefold()]
+    series, rest = _split_series(ranked)
     if not series or not rest:
         return list(ranked)
     return [*series, *rest]
+
+
+_SERIES_WORDS = frozenset({"serie", "series"})
+
+
+def _wants_series(query: str) -> bool:
+    """The query names series data ("series" or its stem)."""
+    words = comparable_words(query)
+    return bool(words & _SERIES_WORDS or "series" in (query or "").casefold())
+
+
+def _split_series(ranked: Sequence[Tool]) -> tuple[list[Tool], list[Tool]]:
+    """Stable partition of ranked tools into series tools and the rest, order kept inside each."""
+    series = [tool for tool in ranked if "series" in tool.name.casefold()]
+    rest = [tool for tool in ranked if "series" not in tool.name.casefold()]
+    return series, rest
 
 
 def _partition_named(results: Sequence[Tool], named: set[str]) -> tuple[list[Tool], list[Tool]]:

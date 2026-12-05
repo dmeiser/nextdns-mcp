@@ -332,11 +332,20 @@ async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str) -> Any:
     equivalent = expect.get("equivalent") or {}
     if not equivalent:
         return None
+    return await _read_child_truth(m, _child_path(expect, pid))
+
+
+def _child_path(expect: dict[str, Any], pid: str) -> str:
     child = str((expect.get("endpoints") or [""])[0]).replace("{profile_id}", pid)
-    path = child.split(" ", 1)[1] if " " in child else child
+    return child.split(" ", 1)[1] if " " in child else child
+
+
+async def _read_child_truth(m: Any, path: str) -> Any:
     rest = await m.rest_get(path)
-    body = rest.get("body") if isinstance(rest, dict) else None
-    if not (isinstance(rest, dict) and rest.get("ok") and isinstance(body, dict)):
+    if not isinstance(rest, dict) or not rest.get("ok"):
+        return None
+    body = rest.get("body")
+    if not isinstance(body, dict):
         return None
     return body.get("data")
 
@@ -531,7 +540,7 @@ async def _attempt_all(
     att: _Attempt
     while True:
         attempt += 1
-        harness._progress(f"[{i}/{state.total}] {step.id}" + (f" (retry {attempt - 1})" if attempt > 1 else ""))
+        harness._progress(f"[{i}/{state.total}] {step.id}" + _attempt_label(attempt))
         att = await _attempt_step(state, m, step, prompt, prompt_pid, transients, attempts_by_kind)
         if not att.transient:
             break
@@ -542,6 +551,10 @@ async def _attempt_all(
             harness._progress(f"  WAIT    : upstream rate limit; {int(_RATE_LIMIT_PAUSE_S)}s before the retry")
             await asyncio.sleep(_RATE_LIMIT_PAUSE_S)
     return att, attempt
+
+
+def _attempt_label(attempt: int) -> str:
+    return f" (retry {attempt - 1})" if attempt > 1 else ""
 
 
 def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attempt: int, transients: list[str]) -> None:

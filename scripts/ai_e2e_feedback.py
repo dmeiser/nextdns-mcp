@@ -148,9 +148,16 @@ def _match_blob_transient(run: ActorRun, blob: str) -> tuple[str, str]:
     """The provider-drop classification visible in the whole attempt's text."""
     if _mode_seen(blob, _PROVIDER_STREAM_MARKERS):
         return "provider-stream", "model provider ended the response mid tool call"
-    if not run.tool_calls and _mode_seen(blob, _PROVIDER_OUTAGE_MARKERS):
+    return _match_no_call_transient(run, blob)
+
+
+def _match_no_call_transient(run: ActorRun, blob: str) -> tuple[str, str]:
+    """A provider failure is transient only when nothing reached the server in this attempt."""
+    if run.tool_calls:
+        return "", ""
+    if _mode_seen(blob, _PROVIDER_OUTAGE_MARKERS):
         return "provider-unavailable", "model provider is not serving this model"
-    if not run.tool_calls and _mode_seen(blob, _TOOLS_ABSENT_MARKERS):
+    if _mode_seen(blob, _TOOLS_ABSENT_MARKERS):
         return "tools-absent", "MCP tools missing from the session's tool list"
     return "", ""
 

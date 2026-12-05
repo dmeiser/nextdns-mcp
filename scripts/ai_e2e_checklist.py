@@ -401,15 +401,8 @@ def _profile_for_expectation(expect: dict[str, Any], pid: str, alt_pid: str) -> 
 
 
 def _wanted_calls(expect: dict[str, Any], pid: str, alt_pid: str) -> dict[str, Any]:
-    # Endpoint expectations are matched against the spec's path templates, so
-    # `{profile_id}` stays literal and a step whose call targets another
-    # profile (plots, log download) still matches.
-    endpoints = [str(item) for item in expect.get("endpoints", [])]
     equivalent = expect.get("equivalent") or {}
-    if equivalent.get("endpoint"):
-        # The parent read answers the same question (see _equivalent_rejection
-        # for the value check that keeps it honest).
-        endpoints = [*endpoints, str(equivalent["endpoint"])]
+    endpoints = _endpoints_for(expect, equivalent)
     tool = str(expect.get("tool", ""))
     return {
         "tool": tool,
@@ -417,11 +410,27 @@ def _wanted_calls(expect: dict[str, Any], pid: str, alt_pid: str) -> dict[str, A
         "same_answer": [str(item) for item in expect.get("same_answer", [])],
         "equivalent": equivalent,
         "label": " or ".join(endpoints) if endpoints else tool,
-        "args": [s.replace("{profile_id}", pid) for s in expect.get("args", [])],
-        "result": [s.replace("{profile_id}", pid) for s in expect.get("result", [])],
+        "args": _substituted(expect.get("args", []), pid),
+        "result": _substituted(expect.get("result", []), pid),
         "profile": _profile_for_expectation(expect, pid, alt_pid),
         "data": bool(expect.get("data", True)),
     }
+
+
+def _endpoints_for(expect: dict[str, Any], equivalent: dict[str, Any]) -> list[str]:
+    # Endpoint expectations are matched against the spec's path templates, so
+    # `{profile_id}` stays literal and a step whose call targets another
+    # profile (plots, log download) still matches.
+    endpoints = [str(item) for item in expect.get("endpoints", [])]
+    if equivalent.get("endpoint"):
+        # The parent read answers the same question (see _equivalent_rejection
+        # for the value check that keeps it honest).
+        endpoints = [*endpoints, str(equivalent["endpoint"])]
+    return endpoints
+
+
+def _substituted(values: list[Any], pid: str) -> list[str]:
+    return [s.replace("{profile_id}", pid) for s in values]
 
 
 def _matches(record: dict[str, Any], wanted: dict[str, Any]) -> bool:
@@ -508,17 +517,25 @@ def _embedded_field(record: dict[str, Any], field: str) -> Any:
     the record's own payload and the child endpoint the harness reads - so the
     field is resolved inside ``data`` when that is the envelope.
     """
+    payload = _answer_payload(record)
+    if payload is _MISSING:
+        return _MISSING
+    for part in field.split("."):
+        if not isinstance(payload, dict) or part not in payload:
+            return _MISSING
+        payload = payload[part]
+    return payload
+
+
+def _answer_payload(record: dict[str, Any]) -> Any:
+    """The call's recorded answer, parsed out of its JSON envelope when it has one."""
     raw = record.get("result")
     try:
         payload = json.loads(raw) if isinstance(raw, str) else raw
     except (TypeError, ValueError):
         return _MISSING
     if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
-        payload = payload["data"]
-    for part in field.split("."):
-        if not isinstance(payload, dict) or part not in payload:
-            return _MISSING
-        payload = payload[part]
+        return payload["data"]
     return payload
 
 
@@ -532,10 +549,21 @@ def _equivalent_rejection(record: dict[str, Any], wanted: dict[str, Any], truth:
     harness could not read it - unproven equivalence is not accepted.
     """
     equivalent = wanted.get("equivalent") or {}
-    endpoint = str(equivalent.get("endpoint") or "")
+    endpoint = _equivalent_endpoint(equivalent)
     if not endpoint or str(record.get("endpoint", "")) != endpoint:
         return ""
     field = str(equivalent.get("field") or "")
+    return _equivalent_value_rejection(record, wanted, truth, endpoint, field)
+
+
+def _equivalent_endpoint(equivalent: dict[str, Any]) -> str:
+    return str(equivalent.get("endpoint") or "")
+
+
+def _equivalent_value_rejection(
+    record: dict[str, Any], wanted: dict[str, Any], truth: Any, endpoint: str, field: str
+) -> str:
+    """'' when the parent read's embedded field equals the child endpoint's own answer."""
     value = _embedded_field(record, field)
     if value is _MISSING:
         return f"{endpoint} answered without the {field!r} the child endpoint returns"
@@ -566,17 +594,24 @@ def _same_answer_ok(records: list[dict[str, Any]], wanted: dict[str, Any]) -> tu
     allowed = wanted.get("same_answer") or []
     if not allowed:
         return False, ""
-    for record in records:
-        if str(record.get("endpoint", "")) not in allowed:
-            continue
-        if not record.get("ok"):
-            continue
-        if _profile_rejection(record, wanted):
-            continue
-        if wanted["data"] and not _answered(str(record.get("result", ""))):
-            continue
+    if any(_same_answer_record(record, wanted, allowed) for record in records):
         return True, ""
     return False, ""
+
+
+def _same_answer_record(record: dict[str, Any], wanted: dict[str, Any], allowed: list[str]) -> bool:
+    """A successful call on an allowed endpoint, naming the right profile, that carried data."""
+    if str(record.get("endpoint", "")) not in allowed:
+        return False
+    if not record.get("ok"):
+        return False
+    if _profile_rejection(record, wanted):
+        return False
+    return not _answered_data_missing(record, wanted)
+
+
+def _answered_data_missing(record: dict[str, Any], wanted: dict[str, Any]) -> bool:
+    return bool(wanted["data"]) and not _answered(str(record.get("result", "")))
 
 
 def _later_successful_write(records: list[dict[str, Any]], index: int) -> dict[str, Any] | None:
@@ -623,6 +658,22 @@ def _expected_call_ok(
     # caller that its id is `c41a6xwk`, and deleting by that id is the workflow
     # the server documents and hints at. Both spellings identify the record.
     ids_by_name = _identifiers_from_answers(records)
+    verdict, why = _matching_call(records, wanted, ids_by_name, equivalent_truth)
+    if verdict is not None:
+        return verdict
+    if _same_answer_ok(records, wanted)[0]:
+        return True, ""
+    return False, why
+
+
+def _matching_call(
+    records: list[dict[str, Any]], wanted: dict[str, Any], ids_by_name: dict[str, list[str]], equivalent_truth: Any
+) -> tuple[tuple[bool, str] | None, str]:
+    """First candidate (newest first) that satisfies every transcript condition.
+
+    Returns ``(verdict, why)``: the verdict when a candidate decides, ``None``
+    when none passed; ``why`` carries the closest rejection for the fallback.
+    """
     why = _no_match_reason(records, wanted)
     for index, record in reversed(_candidates(records, wanted)):
         rejection = _record_rejection(record, wanted, ids_by_name, equivalent_truth)
@@ -631,12 +682,9 @@ def _expected_call_ok(
             continue
         undo = _later_successful_write(records, index)
         if undo:
-            return False, f"{wanted['label']} succeeded but was followed by the write {_call_label(undo)}"
-        return True, ""
-
-    if _same_answer_ok(records, wanted)[0]:
-        return True, ""
-    return False, why
+            return (False, f"{wanted['label']} succeeded but was followed by the write {_call_label(undo)}"), why
+        return (True, ""), why
+    return None, why
 
 
 def _call_label(record: dict[str, Any]) -> str:

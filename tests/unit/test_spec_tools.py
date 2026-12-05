@@ -524,6 +524,11 @@ class TestPublishedTitles:
 
         assert title_of(operation_id) == expected
 
+    def test_an_id_with_no_word_characters_falls_back_to_the_id_itself(self):
+        from nextdns_mcp.spec_tools import title_of
+
+        assert title_of("") == ""
+
     def test_every_published_tool_carries_a_segmented_title(self):
         from nextdns_mcp import spec_tools as spec
 

@@ -466,14 +466,23 @@ def _dashboard_answer(section: str) -> tuple[str, ...]:
     from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
 
     handler = _WIDGET_DISPATCH.get(section)
-    bound = getattr(handler, "args", ())
-    endpoint = getattr(bound[0], "endpoint", "") if bound else ""
+    endpoint = _widget_endpoint(handler)
     if not endpoint:
         return ()
     wanted = f"/profiles/{{profile_id}}/analytics/{endpoint}"
+    return _answer_routes(wanted, spec_routes(load_spec()))
+
+
+def _widget_endpoint(handler: Any) -> str:
+    """The single analytics endpoint a card-recipe handler renders from, or ''."""
+    bound = getattr(handler, "args", ())
+    return getattr(bound[0], "endpoint", "") if bound else ""
+
+
+def _answer_routes(wanted: str, routes: Any) -> tuple[str, ...]:
     return tuple(
         f"{str(route.method).upper()} {route.path}"
-        for route in spec_routes(load_spec())
+        for route in routes
         if route.path == wanted and str(route.method).upper() == "GET"
     )
 

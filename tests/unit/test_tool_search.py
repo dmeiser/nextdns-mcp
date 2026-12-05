@@ -896,3 +896,44 @@ class TestQueryIntentOrdering:
 
         ranked = [T("a"), T("b"), T("c")]
         assert [t.name for t in prefer_intent(ranked, "parental services", {})] == ["a", "b", "c"]
+
+
+class TestPreferSeries:
+    """A query naming series data puts the raw ``*Series`` tools first."""
+
+    @staticmethod
+    def _tools(*names):
+        from fastmcp.tools.base import Tool
+
+        return [Tool.from_function(lambda: None, name=name) for name in names]
+
+    def test_a_series_query_reorders_series_first(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("plotAnalytics", "getAnalyticsIPsSeries", "overviewDashboard", "getAnalyticsStatusSeries")
+        ordered = [t.name for t in prefer_series(ranked, "time series")]
+        assert ordered == ["getAnalyticsIPsSeries", "getAnalyticsStatusSeries", "plotAnalytics", "overviewDashboard"]
+
+    def test_a_query_without_series_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("plotAnalytics", "getAnalyticsIPsSeries")
+        assert [t.name for t in prefer_series(ranked, "plot analytics chart")] == [
+            "plotAnalytics",
+            "getAnalyticsIPsSeries",
+        ]
+
+    def test_a_series_query_with_no_series_tools_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("plotAnalytics", "overviewDashboard")
+        assert [t.name for t in prefer_series(ranked, "time series")] == ["plotAnalytics", "overviewDashboard"]
+
+    def test_a_series_query_with_only_series_tools_keeps_the_ranking(self):
+        from nextdns_mcp.tool_search import prefer_series
+
+        ranked = self._tools("getAnalyticsIPsSeries", "getAnalyticsStatusSeries")
+        assert [t.name for t in prefer_series(ranked, "series")] == [
+            "getAnalyticsIPsSeries",
+            "getAnalyticsStatusSeries",
+        ]
