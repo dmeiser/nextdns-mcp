@@ -34,21 +34,6 @@ def _fold_word(word: str) -> str:
     return word
 
 
-# An all-caps acronym carrying a plural 's': the metric in `getAnalyticsIPsSeries`
-# and `replaceSecurityTLDs`. The camel splitter has to choose between "IP"+"s" and
-# "I"+"Ps", and it picks the latter, so the word the caller names ('ips') never
-# reached the catalog and `plotAnalytics` - whose prose mentions every metric -
-# outranked the tool whose name is the requested one. Measured on
-# "analytics ips series": plotAnalytics 1, getAnalyticsIPsSeries 0, so a live run
-# asked for a time series and was handed the plot tool first.
-_ACRONYM_PLURAL = re.compile(r"[A-Z]{2,}s(?![a-z])")
-
-
-def _acronym_words(name: str) -> set[str]:
-    """The folded plural acronyms in a tool name ('IPs' -> 'ips', 'TLDs' -> 'tld')."""
-    return {_fold_word(match.casefold()) for match in _ACRONYM_PLURAL.findall(name)}
-
-
 def _flat_key(name: str) -> str:
     """A name with separators and case removed — the flat-equal comparison key."""
     return _WORD_SPLIT.sub("", name.casefold())
@@ -198,58 +183,9 @@ def _leading_word(name: str) -> str:
     return ""
 
 
-_DASHBOARD_SECTION_WORDS = frozenset(
-    {
-        "overview",
-        "dashboard",
-        "widget",
-        "card",
-        "visual",
-        "kpi",
-        "domains",
-        "blocked",
-        "reasons",
-        "devices",
-        "ips",
-        "root",
-        "countries",
-        "gafam",
-        "security",
-        "encrypted",
-        "dnssec",
-    }
-)
-
-
 def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
-    """The words of each tool's name, plus the acronyms the splitter breaks up.
-
-    ``overviewDashboard`` is a composite whose section names never appear in
-    its (camelCase) name, so a caller asking for "security analytics" or
-    "encrypted DNS" never reached it by name. Its sections are its
-    capabilities, so they ride along as name words: the dashboard tool is the
-    one a section name names.
-    """
-    out: dict[str, set[str]] = {}
-    for tool in tools:
-        words = set(comparable_words(tool.name)) | _acronym_words(tool.name)
-        if getattr(tool, "name", "") == "overviewDashboard":
-            words |= set(_DASHBOARD_SECTION_WORDS)
-        # getSettings is the parent endpoint for logs, blockPage, performance.
-        # A query for "settings" or "general settings" should reach it first.
-        if getattr(tool, "name", "") == "getSettings":
-            words |= {"general", "settings"}
-        # List read tools: get<Name>Categories, get<Name>Services, get<Name>Natives,
-        # get<Name>Blocklists, get<Name>TLDs. These are the primary read tools for
-        # their respective lists; the write variants (add/update/remove/replace)
-        # should not outrank them for a bare list name query. The natural name
-        # words already carry the list type ("categories", "services", "natives",
-        # "blocklists", "tlds"), so no extra boost is needed.
-        # getProfile is the primary "get profile" tool; boost it for bare "profile" queries.
-        if getattr(tool, "name", "") == "getProfile":
-            words |= {"details"}
-        out[tool.name] = words
-    return out
+    """The words of each tool's name."""
+    return {tool.name: set(comparable_words(tool.name)) for tool in tools}
 
 
 def _accepted_value_words(schema: Any) -> set[str]:

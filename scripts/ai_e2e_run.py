@@ -31,13 +31,6 @@ else:
     import ai_e2e_harness as harness
 
 
-# How long to wait after the upstream answers 429 before re-asking. NextDNS
-# meters per minute, so a pause longer than the window is what turns a refused
-# call into a measurable one.
-_RATE_LIMIT_KIND = "rate-limited"
-_RATE_LIMIT_PAUSE_S = 30.0
-
-
 class _RunState:
     """Mutable state of one harness run, shared between the step loop and the teardown."""
 
@@ -321,35 +314,6 @@ def _transient_decision(kind: str, why: str, attempts_by_kind: dict[str, int], t
     return True
 
 
-async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str) -> Any:
-    """What the child endpoint returns, so a parent read can be checked against it.
-
-    A step that also accepts its parent resource (`expect["equivalent"]`) is only
-    equivalent when the parent's embedded field matches what the child endpoint
-    returns. The harness reads the child itself rather than trusting the actor's
-    copy: an unreadable child leaves ``None``, which refuses the substitution.
-    """
-    equivalent = expect.get("equivalent") or {}
-    if not equivalent:
-        return None
-    return await _read_child_truth(m, _child_path(expect, pid))
-
-
-def _child_path(expect: dict[str, Any], pid: str) -> str:
-    child = str((expect.get("endpoints") or [""])[0]).replace("{profile_id}", pid)
-    return child.split(" ", 1)[1] if " " in child else child
-
-
-async def _read_child_truth(m: Any, path: str) -> Any:
-    rest = await m.rest_get(path)
-    if not isinstance(rest, dict) or not rest.get("ok"):
-        return None
-    body = rest.get("body")
-    if not isinstance(body, dict):
-        return None
-    return body.get("data")
-
-
 async def _attempt_step(
     state: _RunState,
     m: Any,
@@ -378,13 +342,7 @@ async def _attempt_step(
     # decides the transcript half of the verdict: the exact expected
     # call succeeded, on the profile the step targets, and nothing
     # wrote over it afterwards.
-    call_ok, call_why = harness._expected_call_ok(
-        server_calls,
-        step.expect,
-        state.pid,
-        alt_pid=prompt_pid,
-        equivalent_truth=await _equivalent_truth(m, step.expect, state.pid),
-    )
+    call_ok, call_why = harness._expected_call_ok(server_calls, step.expect, state.pid, alt_pid=prompt_pid)
     if status == "passed" and not call_ok:
         status = "failed"
         error = call_why
@@ -540,21 +498,11 @@ async def _attempt_all(
     att: _Attempt
     while True:
         attempt += 1
-        harness._progress(f"[{i}/{state.total}] {step.id}" + _attempt_label(attempt))
+        harness._progress(f"[{i}/{state.total}] {step.id}" + (f" (retry {attempt - 1})" if attempt > 1 else ""))
         att = await _attempt_step(state, m, step, prompt, prompt_pid, transients, attempts_by_kind)
         if not att.transient:
             break
-        if transients and transients[-1].startswith(_RATE_LIMIT_KIND):
-            # A 429 is the server's pacing, not its verdict: wait for the window
-            # to clear before asking again, or the retry spends its attempts
-            # hammering the same limit.
-            harness._progress(f"  WAIT    : upstream rate limit; {int(_RATE_LIMIT_PAUSE_S)}s before the retry")
-            await asyncio.sleep(_RATE_LIMIT_PAUSE_S)
     return att, attempt
-
-
-def _attempt_label(attempt: int) -> str:
-    return f" (retry {attempt - 1})" if attempt > 1 else ""
 
 
 def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attempt: int, transients: list[str]) -> None:

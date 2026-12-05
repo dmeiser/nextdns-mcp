@@ -677,15 +677,7 @@ paths:
   /profiles/{profile_id}:
     get:
       summary: Get profile details
-      description: >-
-        Retrieves detailed information about a specific profile. The response
-        embeds every section of the profile - settings, security, privacy,
-        parentalControl, allowlist, denylist and rewrites - each with the same
-        values its own getter returns. Use this when the whole profile is wanted;
-        for one list or one section, call that section's own getter
-        (getParentalControlServices, getSecurityTLDs, getSettings,
-        getPrivacyBlocklists, ...) instead, which returns the identical value
-        with a smaller payload.
+      description: Retrieves detailed information about a specific profile.
       operationId: getProfile
       security:
         - ApiKeyAuth: []
@@ -1646,7 +1638,7 @@ paths:
     put:
       summary: Replace denylist
       description: |
-        Replaces the entire denylist with the provided list of domains. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire denylist with the provided list of domains. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
         **Warning**: This operation removes all existing entries and replaces them.
         **Safety Note**: Only use with designated test profiles.
@@ -1776,7 +1768,7 @@ paths:
     put:
       summary: Replace allowlist
       description: |
-        Replaces the entire allowlist with the provided list of domains. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire allowlist with the provided list of domains. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
         **Warning**: This operation removes all existing entries and replaces them.
         **Safety Note**: Only use with designated test profiles.
@@ -1883,7 +1875,7 @@ paths:
     put:
       summary: Replace parental control services
       description: |
-        Replaces the entire list of blocked services. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire list of blocked services. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
       operationId: replaceParentalControlServices
       security:
@@ -2015,7 +2007,7 @@ paths:
     put:
       summary: Replace parental control categories
       description: |
-        Replaces the entire list of blocked categories. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire list of blocked categories. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
       operationId: replaceParentalControlCategories
       security:
@@ -2389,7 +2381,7 @@ paths:
     put:
       summary: Replace security TLD blocklist
       description: |
-        Replaces the entire security TLD blocklist with the provided list. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire security TLD blocklist with the provided list. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
         **Warning**: This operation removes all existing entries and replaces them.
         **Safety Note**: Only use with designated test profiles.
@@ -2488,7 +2480,7 @@ paths:
     put:
       summary: Replace privacy blocklists
       description: |
-        Replaces the entire privacy blocklists collection with the provided list. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire privacy blocklists collection with the provided list. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
         **Warning**: This operation removes all existing entries and replaces them.
         **Safety Note**: Only use with designated test profiles.
@@ -2587,7 +2579,7 @@ paths:
     put:
       summary: Replace native tracking protection
       description: |
-        Replaces the entire native tracking protection collection with the provided list. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire native tracking protection collection with the provided list. Use this to update or set the entire collection in one call, instead of adding or removing entries one at a time.
 
         **Warning**: This operation removes all existing entries and replaces them.
         **Safety Note**: Only use with designated test profiles.

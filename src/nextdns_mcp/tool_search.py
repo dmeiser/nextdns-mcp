@@ -190,8 +190,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         # description gets longer: publishing the full docstrings once moved
         # the `doh` match off the tool named for it, and that tool dropped out
         # of the result set entirely.
-        _removed = comparable_words(query) - comparable_words(stripped)
-        words = comparable_words(stripped) | (_removed & set(catalog.scope))
+        words = comparable_words(stripped)
         named = named_tools(
             words,
             catalog.names,
@@ -233,8 +232,6 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             leading=catalog.leading,
             generic=catalog.generic_verbs,
         )
-        ranked = prefer_intent(ranked, stripped, self._endpoints)
-        ranked = prefer_series(ranked, stripped)
         begin_fallback_answer(fell_back)
         return ranked if fell_back else ranked[: self._max_results]
 
@@ -373,80 +370,6 @@ def _tool_fingerprint(tool: Tool) -> tuple[Any, ...]:
         tuple(sorted(tool.tags)),
         _meta_key(tool.meta),
     )
-
-
-# The verbs that say what the caller wants DONE, split by whether the doing
-# writes. The ranker scores names against the query's objects; it has no notion of
-# direction, so "read the current parental_services" ranked updateParentalControl,
-# removeFromParentalControlServices and addToParentalControlServices above
-# getParentalControlServices - three writes ahead of the read that was asked for.
-# A small model takes the first plausible entry, which is how gemma-4-12b ended up
-# nowhere near the read tool it needed.
-_READ_VERBS = frozenset({"read", "show", "get", "list", "fetch", "view", "retrieve", "inspect", "check", "current"})
-_WRITE_VERBS = frozenset(
-    {"add", "remove", "delete", "replace", "update", "set", "create", "rename", "clear", "change", "put", "insert"}
-)
-
-
-def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tuple[str, str]] | None) -> list[Tool]:
-    """Order reads before writes (or the reverse) when the query states which it wants.
-
-    A stable partition, not a re-score: tools keep the order the name-overlap
-    ranker gave them inside their own direction, so this only settles the case
-    the ranker cannot see - a query whose verb names one direction while several
-    tools of the other direction carry the same nouns. A query with no verb of
-    either kind, or with both, is left exactly as ranked.
-    """
-    words = comparable_words(query)
-    wants_read = bool(words & _READ_VERBS)
-    wants_write = bool(words & _WRITE_VERBS)
-    if wants_read == wants_write:
-        return list(ranked)
-    reads, writes = _split_reads_writes(ranked, endpoints)
-    return [*reads, *writes] if wants_read else [*writes, *reads]
-
-
-def _split_reads_writes(
-    ranked: Sequence[Tool], endpoints: Mapping[str, tuple[str, str]] | None
-) -> tuple[list[Tool], list[Tool]]:
-    """Stable partition of ranked tools into reads and writes, order kept inside each."""
-    reads = [tool for tool in ranked if not is_write_tool(tool.name, endpoints, tool)]
-    writes = [tool for tool in ranked if is_write_tool(tool.name, endpoints, tool)]
-    return reads, writes
-
-
-def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
-    """Put the raw series (``*Series``) tools first when the query asks for series data.
-
-    ``plotAnalytics`` renders a chart from a series endpoint, so its description
-    carries every word a series tool carries and it otherwise outranks them on
-    prose. A query that names "series" (or "time series") is asking for the
-    underlying data, and the ``*Series`` tools are the ones that answer it; the
-    stable partition keeps their relative order and only settles the
-    plot-versus-data case the ranker cannot see.
-    """
-    if not _wants_series(query):
-        return list(ranked)
-    series, rest = _split_series(ranked)
-    if not series or not rest:
-        return list(ranked)
-    return [*series, *rest]
-
-
-_SERIES_WORDS = frozenset({"serie", "series"})
-
-
-def _wants_series(query: str) -> bool:
-    """The query names series data ("series" or its stem)."""
-    words = comparable_words(query)
-    return bool(words & _SERIES_WORDS or "series" in (query or "").casefold())
-
-
-def _split_series(ranked: Sequence[Tool]) -> tuple[list[Tool], list[Tool]]:
-    """Stable partition of ranked tools into series tools and the rest, order kept inside each."""
-    series = [tool for tool in ranked if "series" in tool.name.casefold()]
-    rest = [tool for tool in ranked if "series" not in tool.name.casefold()]
-    return series, rest
 
 
 def _partition_named(results: Sequence[Tool], named: set[str]) -> tuple[list[Tool], list[Tool]]:

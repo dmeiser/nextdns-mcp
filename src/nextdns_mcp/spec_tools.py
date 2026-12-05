@@ -34,7 +34,6 @@ globals, which the suite patches.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -94,33 +93,6 @@ def _probe_target(transport: Callable[..., Any] | None) -> Callable[..., Any]:
 # in ``tools``, and nothing in ``SpecApiTool`` changes.
 DelegatedHandler = Callable[[str], Awaitable[dict[str, Any]]]
 
-# Split a camelCase operation id into display words, keeping acronyms whole:
-# "getAnalyticsIPsSeries" -> get, Analytics, IPs, Series; "replaceSecurityTLDs"
-# -> replace, Security, TLDs; "getDoHStatus" -> get, Do, H, Status.
-_WORD_RE = re.compile(r"[A-Z]{2,}s?(?![a-z])|[A-Z]?[a-z]+|[A-Z]|[0-9]+")
-_SIGNAL_WORD = re.compile(r"^[A-Z]{2,}s?$")
-
-
-def title_of(operation_id: str) -> str:
-    """The human-readable title of an operation, from its camelCase id.
-
-    FastMCP derives a title by capitalising the name, which turns camelCase into
-    one run-on word: the published surface read ``Getprofile``,
-    ``Replacesecuritytlds``, ``Getparentalcontrolservices``. A title is the first
-    line a caller reads in a search result, so a small model searching "read the
-    current parental_services" had no word boundary to match on.
-
-    Acronyms stay whole, including a plural ``s``, so the API's own vocabulary
-    survives: ``getAnalyticsIPsSeries`` -> "Get analytics IPs series",
-    ``replaceSecurityTLDs`` -> "Replace security TLDs".
-    """
-    words = _WORD_RE.findall(str(operation_id))
-    if not words:
-        return str(operation_id)
-    kept = [word if _SIGNAL_WORD.match(word) else word.lower() for word in words]
-    kept[0] = kept[0].capitalize() if not _SIGNAL_WORD.match(words[0]) else kept[0]
-    return " ".join(kept)
-
 
 class SpecApiTool(Tool):
     """One NextDNS API endpoint, published from the spec and executed through the ACL client.
@@ -155,7 +127,6 @@ class SpecApiTool(Tool):
         )
         super().__init__(
             name=str(route.operation_id),
-            title=title_of(str(route.operation_id)),
             description=describe(route),
             parameters=route.flat_param_schema,
             tags={"nextdns", "spec"},

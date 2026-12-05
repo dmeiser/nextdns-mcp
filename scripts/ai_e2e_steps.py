@@ -94,7 +94,7 @@ def _settings_steps(targets: harness.TaskTargets) -> list[harness.Step]:
                 ),
                 verify="settings_read",
                 vdata={"cat": cat, "spec": spec},
-                expect=harness._expect(harness._endpoint(read_tool), equivalent=harness._PARENT_READ.get(read_tool)),
+                expect=harness._expect(harness._endpoint(read_tool)),
             )
         )
         steps.append(
@@ -134,9 +134,7 @@ def _list_steps(targets: harness.TaskTargets) -> list[harness.Step]:
                 prompt=harness._step_prompt(f"Read the current {name} for profile '{{profile_id}}'."),
                 verify="list_read",
                 vdata={"name": name, "spec": lt},
-                expect=harness._expect(
-                    harness._endpoint(tools["get"]), equivalent=harness._PARENT_READ.get(tools["get"])
-                ),
+                expect=harness._expect(harness._endpoint(tools["get"])),
             )
         )
         steps.append(
@@ -449,44 +447,6 @@ def _assert_dashboard_table_complete() -> None:
     )
 
 
-def _dashboard_answer(section: str) -> tuple[str, ...]:
-    """The endpoint(s) that answer a dashboard section with the data it renders.
-
-    ``overviewDashboard`` is a composition: each widget section fetches one
-    analytics endpoint and draws a card from it (see ``_WIDGET_DISPATCH`` and
-    ``_CardSpec.endpoint``). So a caller that fetched that endpoint itself has
-    answered the same question - observed: nemotron-3.5-lightning answered
-    dashboard.devices with ``getAnalyticsDevices`` - and the harness accepts it.
-
-    Derived from the dispatch table, never hand-listed: a section whose handler is
-    not a card recipe (kpi, gafam, security - they aggregate several endpoints)
-    gets no alternative, because no single endpoint is that answer.
-    """
-    from nextdns_mcp.spec_tools import load_spec, spec_routes
-    from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
-
-    handler = _WIDGET_DISPATCH.get(section)
-    endpoint = _widget_endpoint(handler)
-    if not endpoint:
-        return ()
-    wanted = f"/profiles/{{profile_id}}/analytics/{endpoint}"
-    return _answer_routes(wanted, spec_routes(load_spec()))
-
-
-def _widget_endpoint(handler: Any) -> str:
-    """The single analytics endpoint a card-recipe handler renders from, or ''."""
-    bound = getattr(handler, "args", ())
-    return getattr(bound[0], "endpoint", "") if bound else ""
-
-
-def _answer_routes(wanted: str, routes: Any) -> tuple[str, ...]:
-    return tuple(
-        f"{str(route.method).upper()} {route.path}"
-        for route in routes
-        if route.path == wanted and str(route.method).upper() == "GET"
-    )
-
-
 def _dashboard_steps() -> list[harness.Step]:
     """dashboard: overview and specialized widgets."""
     _assert_dashboard_table_complete()
@@ -506,7 +466,6 @@ def _dashboard_steps() -> list[harness.Step]:
                     args=expect_args,
                     result=("$prefab",),
                     profile=harness.PLOT_PROFILE,
-                    same_answer=_dashboard_answer(section),
                 ),
             )
         )
