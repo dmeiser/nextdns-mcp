@@ -35,8 +35,8 @@ class VersionFile:
     """One tracked file carrying the release version."""
 
     path: str
-    pattern: re.Pattern[str]  # capture group 1 is the version
-    template: str  # replacement text; {version} is substituted
+    pattern: re.Pattern[str]
+    template: str
 
 
 VERSION_FILES: tuple[VersionFile, ...] = (
@@ -169,7 +169,7 @@ def cmd_bump(args: argparse.Namespace) -> int:
     next_version = bump_version(current, args.label)
     print(f"Bumping {current} -> {next_version} (due to {args.label})", file=sys.stderr)
     apply_version(root, next_version)
-    print(next_version)  # sole stdout line, for shell capture
+    print(next_version)
     return 0
 
 
@@ -187,7 +187,6 @@ def _collect_version_errors(project_version: str, baseline_version: str, version
 def _extract_check_versions(root: Path, baseline: Path) -> tuple[str, str, dict[str, str | None]]:
     """Read baseline/PR versions, raising ``VersionError`` on failure."""
     baseline_version = read_pyproject_version(baseline)
-    # tomllib, not the regex, so `check` reads the same [project] version `get` does.
     project_version = read_pyproject_version(root)
     versions = {
         version_file.path: read_file_version(root, version_file)

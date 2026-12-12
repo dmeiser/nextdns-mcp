@@ -6,10 +6,6 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   merge_group:
 
-  # A pin PR opened by docker-publish.yml's GITHUB_TOKEN gets no pull_request
-  # events (PR #900). The same two checks are runnable on that PR's branch by
-  # dispatching this workflow with its branch as `ref`; the pull_request path
-  # below is unchanged.
   workflow_dispatch:
     inputs:
       ref:
@@ -24,19 +20,12 @@ jobs:
   check-labels:
     name: Verify Release Labels
     runs-on: ubuntu-latest
-    # Both jobs query the pull-request API: this one resolves the dispatched PR's
-    # labels and publishes the set it validated; check-sync re-reads only for the
-    # triggers that carry no label state of their own. Neither needs more than
-    # contents: read and pull-requests: read.
     timeout-minutes: 10
+    # Both jobs query the pull-request API: check-labels resolves the dispatched
+    # PR's labels; check-sync re-reads only for the triggers without label state.
     permissions:
       contents: read
       pull-requests: read
-    # Step outputs are job-scoped, so check-sync — the job that decides whether
-    # the version check applies — reads the dispatched verdict through needs.
-    # pr_number names the pull request this run answers for, whatever the trigger,
-    # so check-sync can name the PR its decision belongs to; labels is the set this
-    # job accepted, which is the set check-sync judges too.
     outputs:
       no_release: ${{ steps.dispatched.outputs.no_release }}
       labels: ${{ steps.validate.outputs.labels }}
@@ -163,9 +152,6 @@ jobs:
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
           DISPATCHED_LABELS: ${{ steps.dispatched.outputs.labels }}
           PR_NUMBER: ${{ steps.source.outputs.pr_number }}
-          # How long to wait out the window in which a PR that was just opened
-          # is still being labelled. A real run gets two minutes; the suite
-          # shortens both numbers so the empty case is still exercised.
           LABEL_READ_ATTEMPTS: 12
           LABEL_READ_INTERVAL: 10
         run: |
@@ -273,11 +259,6 @@ jobs:
     runs-on: ubuntu-latest
     needs: check-labels
     timeout-minutes: 15
-    # Every trigger except a merge-queue entry carries a label set: the payload
-    # when the event is a pull_request, the resolved open PR for a dispatch, and
-    # the set check-labels settled on when the payload arrived empty. This job
-    # still needs the pull-request API because a dispatch and a merge_group carry
-    # no payload of their own.
     permissions:
       contents: read
       pull-requests: read
@@ -402,14 +383,9 @@ jobs:
         if: steps.bypass.outputs.has_label != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # '' on pull_request/merge_group: actions/checkout uses the event ref,
-          # as it always did. Not inputs.ref — that context is merely empty for
-          # those triggers today, and a workflow_call trigger (unit-tests.yml has
-          # one) would hand a caller's ref to every PR run. On a dispatch the
-          # branch is named in the input, but the nightly force-moves that branch,
-          # and the status this run produces lands on the commit the run was
-          # created for — so check out that commit, not the branch name, and the
-          # tested tree is the one the green check describes.
+          # On dispatch, use github.sha rather than the mutable input branch so
+          # the tested tree matches the reported check; other triggers use their
+          # event ref. Do not substitute inputs.ref for every trigger.
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           path: pr
 

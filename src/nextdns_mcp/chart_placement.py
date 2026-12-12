@@ -13,9 +13,6 @@ from bisect import bisect_left
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-#: The chart components the sandbox offers. The one source for both this module's
-#: tab-placement validation and the chart lists ``generative`` writes into its tool
-#: guidance, so the two cannot drift apart (WORK-369 / DRY-4).
 CHART_COMPONENT_NAMES = (
     "AreaChart",
     "BarChart",
@@ -31,8 +28,8 @@ _CHART_NAMES = frozenset(CHART_COMPONENT_NAMES)
 _TAB_NAMES = {"Tab", "TabsTrigger"}
 
 _Position = tuple[int, int]
-_BindingEvent = tuple[_Position, bool]  # (where the name is bound, whether it receives a Tab call)
-_Bindings = dict[ast.AST, dict[str, list[_BindingEvent]]]  # scope -> name -> events
+_BindingEvent = tuple[_Position, bool]
+_Bindings = dict[ast.AST, dict[str, list[_BindingEvent]]]
 _SCOPE_NODES = (
     ast.Module,
     ast.FunctionDef,
@@ -50,8 +47,8 @@ _SCOPE_NODES = (
 class _PlacementContext:
     """Name bindings grouped by lexical scope, with each scope's enclosing scope."""
 
-    scopes: dict[ast.AST, ast.AST]  # node -> innermost scope that owns it
-    enclosing: dict[ast.AST, ast.AST | None]  # scope -> enclosing scope
+    scopes: dict[ast.AST, ast.AST]
+    enclosing: dict[ast.AST, ast.AST | None]
     bindings: _Bindings
 
 
@@ -278,8 +275,6 @@ def validate_chart_placement(code: str) -> None:
     except SyntaxError:
         return
     if _chart_in_tab(tree):
-        # Both rejected tab forms are named, derived from the same set the walk matches on
-        # (WORK-386).
         tab_names = " or ".join(sorted(_TAB_NAMES))
         raise ValueError(
             f"Recharts chart components ({', '.join(CHART_COMPONENT_NAMES)}) cannot be placed "
@@ -288,5 +283,5 @@ def validate_chart_placement(code: str) -> None:
         )
 
 
-# Back-compat alias for the pre-promotion private name (WORK-349).
+# Keep this alias for callers of the pre-promotion private name (WORK-349).
 _validate_chart_placement = validate_chart_placement

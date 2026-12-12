@@ -55,11 +55,9 @@ def test_readable_includes_writable(monkeypatch):
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile2,profile3")
 
-    # get_readable_profiles returns only READABLE list
     readable = get_readable_profiles()
     assert readable == {"profile1", "profile2"}
 
-    # get_readable_profiles_set combines readable and writable
     readable_set = get_readable_profiles_set()
     assert readable_set == {"profile1", "profile2", "profile3"}
     assert can_read_profile("profile1") is True
@@ -205,7 +203,6 @@ class TestProtectedProfiles:
         access = load_profile_access_control()
         assert access.can_write("ab12xyz0") is False
         assert access.can_write("zyuxyw") is True
-        # Reads are deliberately unaffected (writes-only by design, docs/safety.md).
         assert access.can_read("ab12xyz0") is True
 
     def test_a_malformed_entry_is_a_configuration_error(self, monkeypatch):
@@ -221,7 +218,7 @@ class TestProtectedProfiles:
     def test_a_wrong_length_entry_is_a_configuration_error(self, monkeypatch):
         from nextdns_mcp.config import ConfigurationError, get_protected_profiles
 
-        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "abcde")  # 5 chars
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "abcde")
         with pytest.raises(ConfigurationError):
             get_protected_profiles()
 

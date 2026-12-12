@@ -178,7 +178,7 @@ Because there is no authentication, the default bind is **loopback-only** (`127.
 
 FastMCP's Host/Origin header validation (`FASTMCP_HTTP_HOST_ORIGIN_PROTECTION`, which mitigates DNS rebinding against that unauthenticated endpoint) is **not** enabled by default for application runs, because on a loopback bind it also enforces a Host allowlist and would reject the name your proxy or clients present. Behind a TLS-terminating proxy, enabling it takes three steps: make the server trust that proxy's forwarded headers (the `FORWARDED_ALLOW_IPS` environment variable, which defaults to `127.0.0.1` and so already covers a same-host proxy — set it to the proxy's address otherwise, and never to `*`), then set the public host in `FASTMCP_HTTP_ALLOWED_HOSTS='["mcp.example.com"]'` (a JSON array, not a bare hostname), and only then set `FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto`. Skipping the allowlist answers `421 Misdirected Request`; skipping the trusted forwarded headers makes the server compare an `http` origin against the browser's `https` `Origin` and answer `403`. See [configuration](docs/configuration.md).
 
-In HTTP mode the server also serves `GET /health`, a readiness check that probes the NextDNS API with the configured key: it returns 200 only when the credentials work, and 503 with exactly `{"status": "error"}` when they do not. The failure class and reason are kept out of that body — the route is unauthenticated — and go to the server log instead. See the [FAQ](docs/faq.md).
+In HTTP mode the server also serves `GET /health`, a readiness check that probes the NextDNS API with the configured key: it returns 200 only when the credentials work, and 503 with exactly `{"status": "error"}` when they do not. Read the server log for the failure class and reason. See the [FAQ](docs/faq.md) and [ADR 0009](docs/architecture/0009-readiness-probe-disclosure.md).
 
 ### Binding to a non-loopback interface (explicit opt-in)
 
@@ -200,23 +200,18 @@ MCP_TRANSPORT=http MCP_HOST=0.0.0.0 uv run python -m nextdns_mcp.server
 
 ## Architecture
 
-This server uses a modern, declarative approach:
-
-1. **OpenAPI Specification** ([nextdns-openapi.yaml](src/nextdns_mcp/nextdns-openapi.yaml)): The tool contract — every published tool is generated from it
-2. **FastMCP Foundation**: `spec_tools` generates one tool per spec operation with FastMCP's OpenAPI parser; requests run through the server's own access-controlled HTTP client rather than `FastMCP.from_openapi()`'s transport (issues #141/#146)
-3. **HTTP Client**: Authenticated `httpx.AsyncClient` with profile-level access control for NextDNS API calls
-4. **MCP Protocol**: Tools, resources, and prompts exposed via Model Context Protocol
+The bundled OpenAPI document defines the generated tools and their validation. Requests run through the server's access-controlled HTTP client. See [ADR 0001](docs/architecture/0001-openapi-spec-generated-tools.md) for the generation decision, transport ownership, and exceptions.
 
 ### Key Components
 
-- `src/nextdns_mcp/nextdns-openapi.yaml`: OpenAPI 3.0 specification for the NextDNS API — the document every published tool is generated from; a Spectral lint workflow ([openapi-lint.yml](.github/workflows/openapi-lint.yml)) enforces explicit per-operation security declarations via [spectral.yaml](spectral.yaml), runnable locally with `npm ci && npm run lint:openapi`
+- `src/nextdns_mcp/nextdns-openapi.yaml`: OpenAPI 3.0 specification for the NextDNS API; a Spectral lint workflow ([openapi-lint.yml](.github/workflows/openapi-lint.yml)) enforces explicit per-operation security declarations via [spectral.yaml](spectral.yaml), runnable locally with `npm ci && npm run lint:openapi`
 - `src/nextdns_mcp/server.py`: FastMCP server implementation
 - `Dockerfile`: Container definition with OCI labels for container metadata
 - `AGENT.md`: Development guidelines and safety rules
 
 ### Docker Tags
 
-This project publishes official Docker images with a standardized tagging policy. The default image is based on `python:3.15-slim`; an Alpine Linux variant is also available and tagged with an `-alpine` suffix.
+This project publishes official Docker images with a standardized tagging policy. The default image is based on `python:3.15-slim`; an Alpine Linux variant is also available and tagged with an `-alpine` suffix. The channel and reproducibility decisions are recorded in [ADR 0006](docs/architecture/0006-base-image-channels.md) and [ADR 0007](docs/architecture/0007-rolling-channel-non-reproducible.md).
 
 A merge to `main` publishes tags only when the merged PR carries a release label (`bump-patch`, `bump-minor`, or `bump-major`). A merge whose PR carries the `no-release` label publishes no tags at all — no `latest`, no `alpine`, no short-SHA tag, and no version tag. Those changes reach `:latest` with the next nightly rebuild or the next release merge.
 
@@ -244,5 +239,5 @@ This project is released under the [MIT License](LICENSE).
 
 ## Contributing
 
-1. See `AGENT.md` for guidelines and architecture
+1. See [AGENT.md](AGENT.md) for contributor guidelines and [the ADRs](docs/architecture/) for architectural decisions.
 2. Note that NextDNS does not provide an OpenAPI specification. This is based on their documentation and may not reflect the current state of the API.

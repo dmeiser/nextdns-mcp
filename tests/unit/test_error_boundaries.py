@@ -22,22 +22,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src" / "nextdns_mcp"
 PACKAGE_DIR = SRC_DIR / "errors"
 
-# One concern per module, the shape the dashboard package already uses.
 PACKAGE_MODULES = ("__init__.py", "codes.py", "body.py", "upstream.py", "rate_limit.py", "http.py", "exceptions.py")
 
-# The modules that own one reading each and need nothing from beside them.
 LEAF_MODULES = ("codes", "body", "upstream", "rate_limit", "exceptions")
 
-# The three independent parsers over the same response: bounding the body,
-# diagnosing the upstream document, and reading the rate-limit headers.
 PARSER_MODULES = ("body", "upstream", "rate_limit")
 
-# Every module that can hold a definition, i.e. everything but the package root.
 DEFINING_MODULES = (*LEAF_MODULES, "http")
 
-# The surface callers import from ``nextdns_mcp.errors``, unchanged by the split.
-# ``cap_with_marker`` is on it because ``utils.sanitize_label`` borrows the shared
-# cap from the package root: a name that crosses out of the package is public.
 PUBLISHED_SURFACE = (
     "BODY_SLICE_BYTES",
     "ErrorCode",
@@ -56,8 +48,6 @@ PUBLISHED_SURFACE = (
     "upstream_error_details",
 )
 
-# The private helpers that lived at the module root before the split. Each is now
-# reachable only in the module that owns it.
 MODULE_INTERNAL_HELPERS = (
     "_BODY_BOUNDS",
     "_add_upstream_diagnosis",
@@ -118,8 +108,6 @@ def _imported_modules(module_file: Path) -> set[str]:
         if isinstance(node, ast.Import):
             reached.update(alias.name for alias in node.names)
         elif node.module is None:
-            # ``from . import body``: the names are modules or attributes of the
-            # package, and reaching either counts here.
             source = _resolved_source(node, module_file)
             reached.add(source)
             reached.update(f"{source}.{alias.name}" for alias in node.names)

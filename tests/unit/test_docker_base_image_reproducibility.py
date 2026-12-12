@@ -22,8 +22,6 @@ _FROM = re.compile(r"\AFROM\s+(?P<image>\S+)(?:\s+AS\s+\w+)?\Z", re.IGNORECASE)
 _ARG = re.compile(r"\AARG\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S+)\Z")
 _ARGUMENT = re.compile(r"\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)")
 _UPGRADE = re.compile(r"\b(?:apt-get|apk)\s+upgrade\b", re.IGNORECASE)
-#: The rolling channel's unconstrained Alpine install: ``deno`` standing alone,
-#: never the pinned ``deno=${…}`` form.
 _FLOATING_DENO = re.compile(r"\bapk\s+add\s+--no-cache\s+deno(?![=\$])")
 
 
@@ -125,8 +123,6 @@ FROM python:3.15-alpine
 RUN apk upgrade --no-cache
 """
 
-#: The nightly's build-arg override must be unable to remove the pin from the
-#: release path: a global ARG default without a digest fails the guard.
 UNPINNED_ARG_DOCKERFILE = """
 ARG SLIM_BASE=python:3.15-slim
 FROM ${SLIM_BASE} AS builder
@@ -150,8 +146,6 @@ def test_both_stages_resolve_one_global_pinned_base_arg() -> None:
 
         assert arg_name in args, f"{dockerfile.name} lost its global {arg_name}"
         assert _DIGEST.search(args[arg_name]), f"{arg_name} default is not digest-pinned: {args[arg_name]}"
-        # The uv stage main added resolves its own pinned ARG; this branch's
-        # contract is that both python stages come from one hoisted ARG.
         python_stages = [image for image in from_images(text) if image.startswith("python:")]
         assert python_stages == [args[arg_name], args[arg_name]], (
             f"{dockerfile.name} resolves both python stages from {arg_name}: {from_images(text)}"

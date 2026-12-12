@@ -42,23 +42,10 @@ from scripts.validate_schema import (
     validate_tool_response,
 )
 
-# When upstream answers 429, the call is retried after these delays instead of
-# being recorded FAILED: 15 + 30 + 60 = 105s across 4 total attempts
-# (DEFAULT_MAX_RETRIES), outlasting a 60s rolling/fixed window. The quota is
-# account-level, so a run can lose it to a neighbouring run or to a burst of
-# pushes; the retry is the backoff path, and it is bounded on purpose - the
-# point is to outlast a rate-limit window, not to obey an arbitrary one.
-# Lightweight inter-call pacing plus a brief pre-write cooldown smooth out
-# back-to-back read/dashboard/write bursts that otherwise trigger 429s on
-# mutation endpoints (PATCH privacy/security, DELETE entries) even when only
-# one workflow run is active.
 RATE_LIMIT_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0)
 DEFAULT_MAX_RETRIES: int = len(RATE_LIMIT_BACKOFF) + 1
-# An advertised ``retry_after`` is obeyed but capped: while a retry sleeps, the
-# run holds the repo-wide ``nextdns-live-api`` concurrency lock, so an extreme
-# Retry-After (hours or days) would stall every other suite, not just this
-# one. The cap is twice the largest table entry - enough to outlast any real
-# window, bounded enough to keep the queue moving.
+# This run holds the repo-wide nextdns-live-api concurrency lock while sleeping;
+# an extreme upstream Retry-After would otherwise stall every queued suite.
 MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = RATE_LIMIT_BACKOFF[-1] * 2
 READ_PACE_SECONDS: float = 0.15
 WRITE_PACE_SECONDS: float = 0.35
@@ -66,8 +53,6 @@ PHASE_COOLDOWN_SECONDS: float = 3.0
 ADAPTIVE_PACE_MULTIPLIER: float = 2.0
 ADAPTIVE_PACE_CAP_SECONDS: float = 2.0
 
-# The status and upstream code that mean "you are over quota, try later" rather
-# than "this request is wrong".
 RATE_LIMIT_STATUS = 429
 RATE_LIMIT_UPSTREAM_CODE = "rateLimit"
 
@@ -153,7 +138,6 @@ def _health_expect_unavailable(response: httpx.Response, body: Any, health_url: 
     return _assert_health_failure(body, health_url)
 
 
-# Colors for terminal output
 RED = "\033[0;31m"
 GREEN = "\033[0;32m"
 YELLOW = "\033[1;33m"
@@ -191,22 +175,9 @@ def expected_tools(spec: dict[str, Any]) -> list[str]:
     return sorted(operations | set(validate_schema.local_tool_names()))
 
 
-# Required query arguments a read cannot be called without. The API reads a relative
-# offset, so the window is written as one rather than as an epoch; ``type`` is the
-# destinations endpoint's own required enum, whose documented first value is countries.
 READ_ARGUMENT_DEFAULTS: dict[str, Any] = {"from": "-1d", "to": "now", "limit": 10, "type": "countries"}
 
 
-# Live write cases, in the order to run them: a tool and the arguments it is called
-# with, after ``{profile}`` and ``{ts}`` are substituted. Every entry that adds
-# something is paired with the one that takes it away, so a completed run leaves the
-# profile as it found it.
-#
-# The seven settings writes are derived from the shared SETTINGS_CATEGORIES table
-# (the same payloads the actor harness drives), through the writer each category's
-# endpoint exposes; this script restated those payloads with its own values and had
-# already drifted from the table (retention 86400 vs 604800, blockpage enabled
-# True vs False). The order below is the run order and is pinned by the unit test.
 _SETTINGS_WRITE_TOOLS: dict[str, str] = {
     "general": "updateSettings",
     "logs": "updateLogsSettings",
@@ -237,9 +208,7 @@ def _settings_write_cases() -> list[tuple[str, dict[str, Any]]]:
 
 WRITE_CASES: list[tuple[str, dict[str, Any]]] = [
     ("updateProfile", {"profile_id": "{profile}", "name": "Updated E2E Profile {ts}"}),
-    # One call per settings endpoint the spec describes; the category is the endpoint.
     *_settings_write_cases(),
-    # List entries: add, update where the entry has its own endpoint, remove.
     ("addToDenylist", {"profile_id": "{profile}", "id": "e2e-{ts}-deny.example.com"}),
     ("updateDenylistEntry", {"profile_id": "{profile}", "entry_id": "e2e-{ts}-deny.example.com", "active": True}),
     ("removeFromDenylist", {"profile_id": "{profile}", "entry_id": "e2e-{ts}-deny.example.com"}),
@@ -256,17 +225,8 @@ WRITE_CASES: list[tuple[str, dict[str, Any]]] = [
     ("addToParentalControlServices", {"profile_id": "{profile}", "id": "tiktok"}),
     ("updateParentalControlServiceEntry", {"profile_id": "{profile}", "id": "tiktok", "active": True}),
     ("removeFromParentalControlServices", {"profile_id": "{profile}", "id": "tiktok"}),
-    # Privacy blocklists: add and remove (the account-recommended id, the same
-    # value the actor harness pins).
     ("addPrivacyBlocklist", {"profile_id": "{profile}", "id": "nextdns-recommended"}),
     ("removePrivacyBlocklist", {"profile_id": "{profile}", "entry_id": "nextdns-recommended"}),
-    # Whole-array replacements (mega-review ARCH-3): the endpoints that take
-    # the entire list were the documented coverage hole - add a one-entry list,
-    # then replace with the empty list, so the run still leaves the profile as
-    # it found it. The replace call itself is the distinct generator path the
-    # item asked to be executed live, not just published. Rewrites and
-    # clearLogs stay outside this table: the runner gives them their own
-    # add/id-capture/delete phase because the delete needs the answered id.
     ("replaceDenylist", {"profile_id": "{profile}", "body": [{"id": "e2e-{ts}-replace.example.com"}]}),
     ("replaceDenylist", {"profile_id": "{profile}", "body": []}),
     ("replaceAllowlist", {"profile_id": "{profile}", "body": [{"id": "e2e-{ts}-replace-allow.example.com"}]}),
@@ -283,18 +243,11 @@ WRITE_CASES: list[tuple[str, dict[str, Any]]] = [
     ("replaceParentalControlServices", {"profile_id": "{profile}", "body": []}),
 ]
 
-# Write operations the shipped document publishes that this script does not
-# execute live, each with the reason it is excluded (ARCH-3: an exclusion must
-# say why, and test_run_container_e2e fails the day a new write operation is
-# neither exercised above nor listed here).
 UNEXERCISED_WRITE_OPERATIONS: dict[str, str] = {
     "createProfile": "the profile lifecycle is this script's own setup; it provisions the disposable profile over REST",
     "deleteProfile": "the same lifecycle: deleting the profile is the run's teardown, not a case to verify mid-run",
 }
 
-# The write phase also issues these three outside the table (a rewrite delete
-# needs the id the add returned; clearing logs is the run's last act). They
-# count as exercised for the ARCH-3 gate.
 WRITE_TAIL_OPERATIONS: tuple[str, ...] = ("addRewrite", "deleteRewrite", "clearLogs")
 
 
@@ -323,9 +276,7 @@ def uncovered_write_operations() -> list[str]:
 
 SPEC_PATH = PROJECT_ROOT / "src" / "nextdns_mcp" / "nextdns-openapi.yaml"
 
-# The shipped document was parsed twice per process: once here for the catalog
-# and once per runner for schema validation (~160 ms each). One memo, keyed by
-# path so a monkeypatched SPEC_PATH reparses rather than serving a stale memo.
+# Key the memo by path so a monkeypatched SPEC_PATH cannot reuse a stale document.
 _SPEC_MEMO: tuple[Path, dict[str, Any]] | None = None
 
 
@@ -339,17 +290,8 @@ def _load_spec_once(path: Path) -> dict[str, Any]:
     return spec
 
 
-# The "unwrap `data`, read `id`" idiom a create/add answer needs, shared with
-# the actor harness rather than re-typed per site, and the id-to-string
-# fallback that same unwrap uses.
 _unwrap_id = ai_e2e_common._unwrap_id
 _id_text = ai_e2e_common._id_text
-# The text field of a content block is read by the same implementation the
-# actor harness uses for the payloads its actor prints: a change to how a text
-# block is read then lands once. Which blocks this runner admits is its own
-# boundary and stays here - SDK objects judged by their type, the image flag,
-# and the last-text-block-wins rule in
-# ``ContainerE2ERunner._parse_response_content``.
 _content_blocks = ai_e2e_common._content_blocks
 _content_block_text = ai_e2e_common._content_block_text
 
@@ -364,37 +306,19 @@ SECURITY_TOGGLE_KEYS = [
     "newlyActiveDomains",
 ]
 
-# The catalog expected of a container built from the shipped document. Computed here so
-# the summary and the preflight, and the unit test for this script, all read one list.
 EXPECTED_TOOLS = expected_tools(_load_spec_once(SPEC_PATH)) if SPEC_PATH.exists() else []
 
-# Issue #400: Prefab's sandbox shells out to a Deno subprocess, and neither image
-# shipped one, so the generative-UI tools were published but could never succeed.
-# The names come from the server's single source (nextdns_mcp.server), so this
-# script cannot drift from the catalog the container actually publishes; the
-# content/data split is the server's classification, imported rather than restated.
 GENERATIVE_UI_CONTENT_TOOLS = generative_ui_content_tool_names()
 GENERATIVE_UI_DATA_TOOLS = generative_ui_data_tool_names()
 GENERATIVE_UI_TOOLS = generative_ui_tool_names()
-# The generating tool: the one exercised end to end below. It is the server's
-# only content tool, so the server is the source of this name too.
 PREFAB_UI_TOOL = GENERATIVE_UI_CONTENT_TOOLS[0]
-# The data tool: the other half of the enabled-container pair. FastMCP wraps its
-# markdown answer as {"result": <markdown>} (x-fastmcp-wrap-result), so the check
-# below reads the structured payload itself — the text block alone is the bare
-# markdown the wrap adds a result key to — and validates it against the pin in
-# validate_schema. The server is the source of this name too.
 SEARCH_COMPONENTS_TOOL = GENERATIVE_UI_DATA_TOOLS[0]
 SEARCH_COMPONENTS_QUERY = "Card"
 
-# What the sandbox prints when the image has no runnable Deno (upstream
-# RuntimeError from Prefab's sandbox bootstrap). Its presence in any answer means
-# the image regressed, whatever else the answer carried.
+# Prefab's sandbox bootstrap failure signature (issue #400): its presence in any
+# answer means the image has no runnable Deno, whatever else the answer carried.
 DENO_SANDBOX_ERROR = "Deno is required"
 
-# A program exercising the sandbox end to end: component imports plus a view tree.
-# Prefab UI is the only package the sandbox needs, so this needs no NextDNS
-# credential and cannot be masked by upstream API rate limits.
 PREFAB_VIEW_CODE = 'with Column(gap=4) as view:\n    Text("hello")\napp = PrefabApp(view=view)'
 
 
@@ -565,7 +489,6 @@ class ContainerE2ERunner:
         self.allow_live_writes = allow_live_writes
         self.plot_profile = plot_profile
         self.artifacts_dir = artifacts_dir
-        # /health sits beside the /mcp route on the same server unless overridden.
         self.health_url = health_url or f"{endpoint.rsplit('/', 1)[0]}/health"
         self.api_key = api_key
         self.expect_health_ok = expect_health_ok
@@ -573,8 +496,6 @@ class ContainerE2ERunner:
         self.generative_ui_only = generative_ui_only
         self.report_file = artifacts_dir / f"tools_report_{variant}.jsonl"
 
-        # Bounded 429 retry table and inter-call pacing (injected so unit tests
-        # can zero them out without sleeping against the wall clock).
         self.rate_limit_backoff = rate_limit_backoff
         self.read_delay = read_delay
         self.write_delay = write_delay
@@ -582,9 +503,6 @@ class ContainerE2ERunner:
         self._pace_seconds = read_delay
         self._has_executed_call = False
 
-        # The schemas the served container advertises, kept from the preflight: the
-        # read sweep builds each call from them rather than from an argument list
-        # maintained beside this script.
         self.tool_schemas: dict[str, dict[str, Any]] = {}
 
         self.executed_count = 0
@@ -595,9 +513,6 @@ class ContainerE2ERunner:
         self.spec: dict[str, Any] = {}
         if SPEC_PATH.exists():
             self.spec = _load_spec_once(SPEC_PATH)
-            # Hard-fail on mapping drift: an operationId that resolves to no
-            # schema would otherwise degrade to SKIPPED at validation time,
-            # which the workflow counts as neither pass nor fail.
             assert_operation_coverage(self.spec, EXPECTED_TOOLS)
         else:
             log_warn(f"OpenAPI spec not found at {SPEC_PATH}; schema validation disabled")
@@ -649,13 +564,9 @@ class ContainerE2ERunner:
             if isinstance(content_block, ImageContent) or getattr(content_block, "type", "") == "image":
                 has_image = True
                 continue
-            # The SDK-object boundary is this runner's own: only a TextContent
-            # (or a block whose type says text) is admitted, and the text field
-            # of an admitted block is read by the shared implementation.
             if _is_text_content(content_block):
                 response_text = _content_block_text(content_block)
 
-        # Empty text parses to None on its own; no guard needed.
         parsed_json = _parse_json_text(response_text)
 
         return response_text, has_image, parsed_json
@@ -906,9 +817,6 @@ class ContainerE2ERunner:
             is_error = True
         last_error = payload_error or ""
 
-        # Content rules answer only for an errored result: the Prefab UI tool by its
-        # own rule (an image whose Deno runtime cannot run is named as such), every
-        # other visual tool by the missing-view rule.
         view_failure = _view_rule_failure(tool_name, is_error, result, has_image, response_text)
         if view_failure:
             last_error = view_failure
@@ -1074,8 +982,6 @@ class ContainerE2ERunner:
         for operation_id in reads:
             await self._run_one_read(session, operation_id, profile_id, analytics_profile)
 
-        # A DoH lookup is not an API endpoint: it queries the profile's resolver, so
-        # nothing in the document describes it and it is called here on its own.
         await self.execute_call(
             session,
             "dohLookup",
@@ -1098,8 +1004,6 @@ class ContainerE2ERunner:
 
     async def _run_plot_sweep(self, session: ClientSession, plot_profile_id: str) -> None:
         """Exercise plotAnalytics for each metric, or record skips when no plot profile is set."""
-        # The nine chartable metrics, from the server's own typed literal — the
-        # same table the actor harness walks — not a list retyped here.
         plot_metrics = ai_e2e_common.PLOT_METRICS
         profile = plot_profile_id or self.plot_profile
         if profile:
@@ -1107,7 +1011,6 @@ class ContainerE2ERunner:
                 await self.execute_call(
                     session,
                     "plotAnalytics",
-                    # The API reads a relative offset, and the chart is of the last day.
                     {"metric": metric, "profile_id": profile, "from_time": "-1d"},
                 )
         else:
@@ -1174,8 +1077,6 @@ class ContainerE2ERunner:
         for tool_name, template in WRITE_CASES:
             await self.execute_call(session, tool_name, self._substitute(template, profile_id, ts))
 
-        # A rewrite's id comes back only from the call that adds it, so this pair lives
-        # here rather than in the table: add it, read the id out of the answer, delete it.
         await self._add_and_delete_rewrite(session, profile_id, ts)
 
         await self.execute_call(session, "clearLogs", {"profile_id": profile_id})
@@ -1323,8 +1224,6 @@ class ContainerE2ERunner:
 
     async def _run_health_only(self) -> int:
         """Validate /health alone; returns the process exit code."""
-        # Nothing listens on the /mcp endpoint in this mode, so the health
-        # check is the only thing to run and there is no boot wait for it.
         if not self.check_health():
             return 1
         log_success("/health readiness probe validated over HTTP")
@@ -1498,9 +1397,8 @@ class ContainerE2ERunner:
             log_error("E2E test failed")
             return 1
         if self.skipped_count > 0:
-            # A skipped call verifies nothing: counting it as neither pass nor
-            # fail is how a suite of 100-odd calls "passes" while whole
-            # operations were never executed.
+            # A skipped call verifies nothing; treating it as neither pass nor
+            # fail would let the suite succeed with whole operations unexecuted.
             log_error(f"E2E test failed: {self.skipped_count} call(s) skipped")
             return 1
 
@@ -1518,7 +1416,6 @@ class ContainerE2ERunner:
     async def run(self) -> int:
         """Run the full container E2E suite."""
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        # Clear previous report file
         with ai_e2e_common.private_open(self.report_file, "w"):
             pass
 
@@ -1533,11 +1430,8 @@ class ContainerE2ERunner:
         if mode is not None:
             return await mode()
 
-        # ARCH-3 gate, in the live runner itself and not only in the unit
-        # suite: the WRITE_CASES/UNEXERCISED_WRITE_OPERATIONS bookkeeping must
-        # account for every published write operation, or "Executed calls: N"
-        # quietly stops meaning "every write door was exercised". Fail before
-        # touching the account when it does not.
+        # An unclassified write would otherwise be absent from "Executed calls"
+        # without failing the suite; reject it before touching the account.
         uncovered = uncovered_write_operations()
         if uncovered:
             log_error(f"ARCH-3 gate: published write operations with no coverage decision: {', '.join(uncovered)}")

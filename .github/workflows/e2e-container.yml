@@ -24,39 +24,11 @@ on:
 permissions:
   contents: read
 
-# One live suite at a time per ref; refs never cancel each other.
-#
-# The group is keyed to the ref on purpose. GitHub holds one running and one
-# pending run per concurrency group and supersedes the pending one on each
-# newer arrival. A single constant group (the previous shape) therefore let
-# ANY ref's arrival — a merge to main, another PR's push, another lane's
-# dispatch — supersede a pending run belonging to a different ref. Under the
-# factory's parallel PR load that is what made the required E2E Container
-# contexts unattainable: every pending run was cancelled before its jobs
-# started (conclusion: cancelled, jobs: []), for whichever head was unlucky
-# enough to be pending when the next arrival landed (WORK-381).
-#
-# Keying the group to ${{ github.ref }} makes supersession mean what it
-# should: only a newer run for the SAME ref (a newer push to that branch, a
-# newer merge to main) replaces that ref's pending run — only the latest push
-# of a branch matters. No run is ever cancelled by a run belonging to a
-# different ref, so every PR head's two required contexts eventually complete
-# with no manual dispatch.
-#
-# cancel-in-progress stays false. Killing a suite mid-write is how profiles
-# leak (a cancelled run never reaches its deleteProfile teardown), and a
-# queue that cancels its own members would drop the main-branch run that
-# Auto Release gates on.
-#
-# Serialization across refs is deliberately relaxed to "one pending run per
-# ref": a concurrency group cannot queue more than one pending run, so a
-# repo-wide queue would reintroduce the cross-ref cancellation above. Modest
-# overlap between refs is tolerated instead — the account-level quota is
-# enforced upstream, and the suite treats a 429 as "wait out the window and
-# retry" (bounded backoff in scripts/run_container_e2e.py) rather than
-# failing. Within a run, slim and alpine stay serialized by max-parallel: 1
-# below, so a run never interleaves its own variants, and non-E2E workflows
-# (unit tests, lint, CodeQL) continue running concurrently.
+# WORK-381: a shared concurrency group let one ref supersede another ref's
+# pending required check. Keep groups ref-scoped and cancel-in-progress=false:
+# cancellation can skip deleteProfile teardown and leak profiles, and can remove
+# the main-branch run Auto Release gates on. A group cannot queue multiple
+# pending runs, so a repo-wide queue would reintroduce cross-ref cancellation.
 concurrency:
   group: nextdns-live-api-${{ github.ref }}
   cancel-in-progress: false
@@ -219,11 +191,6 @@ jobs:
         env:
           NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}
           NEXTDNS_PLOT_PROFILE: ${{ secrets.NEXTDNS_PLOT_PROFILE }}
-          # Live writes run whenever the NextDNS credential is available:
-          # on main/tag pushes, on workflow_dispatch per its input, and on PRs
-          # whose head branch lives in this repository (secrets are available).
-          # Fork PRs have no credential, so the live steps skip regardless; this
-          # stays 'false' for them so the run summary stays honest.
           ALLOW_LIVE_WRITES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.allow_live_writes || (github.event.pull_request.head.repo.fork && 'false' || 'true') }}
         run: |
           # No --api-key here: the script already reads NEXTDNS_API_KEY from

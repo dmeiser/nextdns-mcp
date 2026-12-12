@@ -31,61 +31,69 @@ The other side of the ledger is keep-alive: dozens of tools that each open a fre
 connection are slower and noisier than one pooled client. The DoH client states its
 reason for existing at all: persistence for connection reuse, now held by one
 `DohClientOwner` per server and mirroring `ApiClientOwner`
-(`src/nextdns_mcp/tools/doh.py:60-73`).
+(`src/nextdns_mcp/tools/doh.py`).
 
 ## Decision
 
-**Three shared instances per server runtime, each created on first use and held by an
-explicit owner; construction is triggered explicitly, never by import; shutdown has
-exactly one owner — that server's lifespan.**
+**One server and one set of long-lived clients per server runtime, each created on
+first use and held by an explicit owner; construction is triggered explicitly, never by
+import; shutdown has exactly one owner — that server's lifespan.**
 
 - **The server** is held by a `McpServerOwner` whose `_server` starts `None` and is built
   by `get_mcp_server()` on first use; `configure()` publishes the entrypoint's owner into
   its context and defaults `FASTMCP_CHECK_FOR_UPDATES` before returning that server
-  (`src/nextdns_mcp/server.py:109-150`, `:212-252`). Embedded servers call
-  `build_mcp_server()` and hold their own instance. Importing the module builds no server
-  and mutates no environment (issues #177 and #190), and that is pinned by
-  `tests/unit/test_server_dotenv.py` and `tests/unit/test_lazy_factories.py`.
+  (`src/nextdns_mcp/server.py`). Embedded servers call
+  `build_mcp_server()` and hold their own instance. Importing the module builds no server,
+  loads no `.env`, and mutates no environment (issues #177 and #190), and that is pinned
+  by `tests/unit/test_server_dotenv.py` and `tests/unit/test_lazy_factories.py`.
+  FastMCP constructs its settings at import time and reads the update-check variable only
+  then. `python -m nextdns_mcp.server` therefore re-executes through the package
+  entrypoint when the variable was not shell-exported, so `__main__.py` can apply `.env`
+  or the default before FastMCP loads. `configure()` sets the process-environment default
+  but never mutates FastMCP's already-built live settings (issue #643).
 - **The clients** are held by `ApiClientOwner` and `DohClientOwner`, one of each attached
   to every `FastMCP` instance as `ServerResources` by `create_mcp_server()`
-  (`src/nextdns_mcp/openapi.py:91-92`, `src/nextdns_mcp/lifespan.py:32-47`). Each `get()`
+  (`src/nextdns_mcp/openapi.py`, `src/nextdns_mcp/lifespan.py`). Each `get()`
   builds lazily on first use and reuses its client until `aclose()`; the owner clears its
   slot *before* awaiting the close, so a call arriving during teardown builds a fresh
   client rather than joining one that is shutting down
-  (`src/nextdns_mcp/client.py:683-718`, `src/nextdns_mcp/tools/doh.py:64-93`).
+  (`src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`).
   `close_api_client()` and `close_doh_client()` close the current owner's client
-  (`src/nextdns_mcp/client.py:824-839`, `src/nextdns_mcp/tools/doh.py:139-145`). Served
+  (`src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`). Served
   requests resolve the owner from the FastMCP lifespan context; standalone callers
   publish one in the task context, and an absent owner fails loudly instead of silently
-  sharing a process-global client (`src/nextdns_mcp/client.py:721-754`,
-  `src/nextdns_mcp/tools/doh.py:96-125`).
+  sharing a process-global client (`src/nextdns_mcp/client.py`,
+  `src/nextdns_mcp/tools/doh.py`).
 - **Legacy spellings keep working without an import-time object.** `client.api_client` and
   `server.mcp_server`/`server.mcp` are served through module `__getattr__` and resolve
-  through the current context's owner accessors (`src/nextdns_mcp/client.py:842-846`,
-  `src/nextdns_mcp/server.py:255-261`).
-- **One shutdown point per server.** `server_lifespan` resolves the resources attached to
-  that instance and, in `finally`, closes its API client, the raw probe client, its DoH
-  client, cleans up its download registry and redirect client, then resets its context
-  vars (`src/nextdns_mcp/lifespan.py:77-117`). The rule in `AGENT.md` follows from the
-  decision: any new long-lived client must be closed there too. The optional provider's
-  sandbox is stopped by `PrefabGenerativeUI.lifespan()` before this lifespan unwinds, so
-  one server's shutdown does not reach a sibling's subprocess
-  (`src/nextdns_mcp/generative.py:235-248`).
-- **State that belongs to one server runtime is attached to that instance and published
-  per lifespan, not per process.** `create_mcp_server()` attaches `ServerResources` to
-  each `FastMCP` instance (`src/nextdns_mcp/openapi.py:91-92`); `server_lifespan`
-  publishes those owners both into the task context vars and into the FastMCP lifespan
-  context, because the lifespan task's context vars do not propagate into request tasks
-  (`src/nextdns_mcp/lifespan.py:76-98`). Shutdown reclaims only the downloads that server
-  handed out (issue #277), and the generative sandbox is owned by the provider that
-  mounted it, not by a process-global set (issue #542).
+  through the current context's owner accessors (`src/nextdns_mcp/client.py`,
+  `src/nextdns_mcp/server.py`).
+- **One shutdown point per server.** `create_mcp_server()` registers one
+  `ServerResources` for each `FastMCP` instance in a weak-key registry rather than
+  attaching state to the third-party object. It owns the authenticated API client, raw
+  probe transport, DoH client, persistent unauthenticated log-download redirect client,
+  and download registry. `server_lifespan` resolves those resources and, in `finally`,
+  calls `ServerResources.aclose()` before resetting the context vars. `aclose()` attempts
+  every close even when one fails (issue #774). Any new long-lived client must gain the
+  same explicit owner and shutdown path. The redirect client's bounded pool and
+  per-download cookie isolation live in `src/nextdns_mcp/tools/logs/redirects.py`; its
+  close runs under the pinned-resolver fetch lock so shutdown cannot close the client in
+  the middle of a redirect chain. The optional provider's sandbox is stopped by
+  `PrefabGenerativeUI.lifespan()` before this lifespan unwinds, so one server's shutdown
+  does not reach a sibling's subprocess.
+- **State that belongs to one server runtime is published per lifespan, not per process.**
+  `server_lifespan` publishes the registered owners both into the task context vars and
+  into the FastMCP lifespan context, because the lifespan task's context vars do not
+  propagate into request tasks. Shutdown reclaims only the downloads that server handed
+  out (issue #277), and the generative sandbox is owned by the provider that mounted it,
+  not by a process-global set (issue #542).
 
 ## What lazy does *not* freeze
 
 The owner fixes the connection pool, the key-derived headers, and the timeout built at
-construction (`src/nextdns_mcp/client.py:552-596`). The per-request access-control
+construction (`src/nextdns_mcp/client.py`). The per-request access-control
 decision is not frozen: `_authorize()` re-reads the environment and takes one snapshot
-per request (issue #179, `src/nextdns_mcp/client.py:437-453`). So changing a profile
+per request (issue #179, `src/nextdns_mcp/client.py`). So changing a profile
 allowlist takes effect on the next call; changing the key or `NEXTDNS_HTTP_TIMEOUT` does
 not take effect until that owner's client is rebuilt — which shutdown, or an explicit
 close, does.
@@ -109,12 +117,12 @@ close, does.
 - A creation-order dependency on configuration: the first caller in an owner's context
   wins for the key and the timeout until that client is closed (see "What lazy does not
   freeze").
-- The API and DoH clients are per-owner, not process-wide. A standalone caller must
-  publish an owner and an absent one fails loudly rather than silently sharing a client
-  across independent servers; embedding two servers gives each its own pools. The raw
-  probe client remains process-global because the `/health` probe needs an ACL-free
-  transport (`src/nextdns_mcp/client.py:767-789`). The download registry and the sandbox
-  are per-server too, so one shutdown cannot reclaim a sibling's downloads or process.
+- The API, DoH, raw probe, and redirect clients are per-owner, not process-wide. A
+  standalone caller must publish an owner and an absent one fails loudly rather than
+  silently sharing a client across independent servers; embedding two servers gives each
+  its own pools. The raw probe transport is ACL-free but still belongs to its server's
+  `ServerResources`. The download registry and the sandbox are per-server too, so one
+  shutdown cannot reclaim a sibling's downloads or process.
 - A long-lived resource added later has to remember the shutdown rule; forgetting it
   leaks a pool, and no unit test fails on the leak.
 - The compat `__getattr__` shims keep an old spelling of each singleton alive, so code
@@ -122,7 +130,7 @@ close, does.
   that hides which owner accessor it depends on.
 - Each `/health` route owns its TTL cache and single-flight lock through a
   `ReadinessProber` created when the route is registered
-  (`src/nextdns_mcp/health.py:80-100`, `:181-200`), so an embedded pair does not share
+  (`src/nextdns_mcp/health.py`), so an embedded pair does not share
   probe state. The cache is a TTL: the worst case is a stale readiness answer for up to
   `HEALTH_CACHE_TTL` seconds, not a leaked resource.
 
@@ -133,15 +141,15 @@ close, does.
   `tests/unit/test_lazy_factories.py`.
 - Issue #177: `load_dotenv()` at import walked upward and loaded whatever `.env` it
   found; it now runs in the package `__main__` entrypoint before the server is imported
-  (`src/nextdns_mcp/__main__.py:25-31`), and the `python -m nextdns_mcp.server` path
+  (`src/nextdns_mcp/__main__.py`), and the `python -m nextdns_mcp.server` path
   re-execs through it to apply that ordering when the variable was not exported
-  (`src/nextdns_mcp/server.py:274-301`).
+  (`src/nextdns_mcp/server.py`).
 - Issue #190: import-time environment mutation and instance building moved into
   `configure()`.
 - Issue #291: the update-check variable was once read with a bare `os.environ[...]` and
   raised `KeyError` when `configure()` had not set it; it now defaults to `"off"` with
   `setdefault` in `configure()` and in the package entrypoint before FastMCP is imported
-  (`src/nextdns_mcp/server.py:217-252`, `src/nextdns_mcp/__main__.py:25-31`).
+  (`src/nextdns_mcp/server.py`, `src/nextdns_mcp/__main__.py`).
 - Issue #277 (`e808646`, 4.0.0): the download registries stop being one process-global
   set; each server's lifespan owns its own through the context var.
 - Issues #408 and #542 (`712c855` #499, `8ffbdab` #564): the lazily-started sandbox

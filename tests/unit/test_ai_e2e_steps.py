@@ -85,11 +85,6 @@ class _FakeClient:
         return None
 
 
-# ===========================================================================
-# profile-scoped expected calls: a step is judged on the profile it targeted
-# =========================================================================== #
-
-
 class TestProfileScopedCallMatching:
     def _rec(self, profile_id: str) -> dict:
         return {
@@ -122,7 +117,7 @@ class TestProfileScopedCallMatching:
         """createProfile/listProfiles carry no profile_id; they cannot be scoped."""
         expect = self._expect(h.ANY_PROFILE)
         rec = self._rec("someone-else")
-        del rec["profile_id"]  # the row the server really writes for listProfiles
+        del rec["profile_id"]
         assert h._expected_call_ok([rec], expect, "testpid")[0]
 
     def test_plot_token_matches_the_alt_profile(self, h):
@@ -151,11 +146,6 @@ class TestProfileScopedCallMatching:
         assert f"profile={h.PLOT_PROFILE}" in label
 
 
-# ===========================================================================
-# the checklist's expectations: profile scope + the list-update payload pin
-# =========================================================================== #
-
-
 class TestChecklistExpectationShape:
     @pytest.fixture()
     def steps(self, h) -> dict:
@@ -174,7 +164,6 @@ class TestChecklistExpectationShape:
         assert steps["profiles.list"].expect["profile"] == h.ANY_PROFILE
         assert steps["plots.status"].expect["profile"] == h.PLOT_PROFILE
         assert steps["logs.download"].expect["profile"] == h.PLOT_PROFILE
-        # Everything else is scoped to the test profile by default.
         assert "profile" not in steps["lists.denylist.add"].expect
         assert "profile" not in steps["logs.get"].expect
         assert "profile" not in steps["profiles.delete"].expect
@@ -192,11 +181,6 @@ class TestChecklistExpectationShape:
         assert targets.list_entries["denylist"] == "ai-e2e-deny-zz9.example.com"
         assert targets.list_entries["parental_services"] == "tiktok"
         assert set(targets.list_entries) == set(h.LIST_ENTRIES)
-
-
-# ===========================================================================
-# verification verdicts: absence and state need proof, not a failed read
-# =========================================================================== #
 
 
 class TestVerifyStepVerdicts:
@@ -226,7 +210,7 @@ class TestVerifyStepVerdicts:
         assert status == "failed"
         assert "no profile id" in err
         assert rest["verified_gone"] is False and rest["verdict"] == h.INDETERMINATE
-        assert client.got == [] and client.deleted == []  # nothing was read or deleted
+        assert client.got == [] and client.deleted == []
 
     def test_list_update_requires_the_entry_read_back_inactive(self, h):
 
@@ -244,12 +228,10 @@ class TestVerifyStepVerdicts:
             h._verify_step(client([{"id": "x.example.com", "active": False}]), targets, "pid1", step, self._run(h))
         )
         assert status == "passed" and rest["verified_inactive"] is True
-        # active=true is not the outcome the step asked for.
         status, err, _, _ = asyncio.run(
             h._verify_step(client([{"id": "x.example.com", "active": True}]), targets, "pid1", step, self._run(h))
         )
         assert status == "failed" and "active=True" in err
-        # An update that touched a different entry did not do this step's work.
         status, _, _, rest = asyncio.run(
             h._verify_step(client([{"id": "other.example.com", "active": False}]), targets, "pid1", step, self._run(h))
         )
@@ -270,7 +252,6 @@ class TestVerifyStepVerdicts:
         gone = _FakeClient(by_path={"/profiles/pid1/denylist": {"ok": True, "body": {"data": []}}})
         status, _, _, rest = asyncio.run(h._verify_step(gone, targets, "pid1", step, self._run(h)))
         assert status == "passed" and rest["verdict"] == h.ABSENT
-        # A 503 used to count as "gone".
         broken = _FakeClient(by_path={"/profiles/pid1/denylist": {"status": 503, "ok": False, "body": "boom"}})
         status, err, _, rest = asyncio.run(h._verify_step(broken, targets, "pid1", step, self._run(h)))
         assert status == "failed" and h.INDETERMINATE in rest["verdict"]
@@ -409,12 +390,7 @@ class TestMissingProfileIdNeverLaunchesTheActor:
         monkeypatch.setattr(run_mod, "_attempt_step", _sentinel)
         with pytest.raises(_Reached):
             asyncio.run(run_mod._run_one_step(state, None, 1, step))
-        assert state.report.results == []  # not skipped: the attempt was made
-
-
-# =========================================================================== #
-# targeted runs: an inclusive range of the step checklist
-# =========================================================================== #
+        assert state.report.results == []
 
 
 @pytest.fixture(scope="module")
@@ -457,7 +433,6 @@ class TestServerCallEvidence:
             "result": '{"data": []}',
         }
         assert h._expected_call_ok([right], step.expect, "pid")[0]
-        # a different endpoint, the entry missing, and a failed call all miss
         wrong_ep = {**right, "endpoint": "PUT /profiles/{profile_id}/denylist"}
         wrong_arg = {**right, "args": '{"entry_id": "other.example.com"}'}
         failed = {**right, "ok": False}
@@ -683,10 +658,7 @@ class TestServerCallEvidence:
         """A fresh profile really does have an empty allowlist."""
         assert h._answered('{"data": []}')
         assert h._answered('{"content": ["image"]}')
-        # Each published tool answers with its own document shape; the ok flag
-        # on the record already excluded the calls that answered with an error.
         assert h._answered('{"name": "example.com", "addresses": ["93.184.216.34"]}')
-        # Every write tool answers this way (verified against the live API).
         assert h._answered('{"success": true}')
         assert not h._answered("")
         assert not h._answered("{}")
@@ -712,9 +684,6 @@ class TestServerCallEvidence:
         doc = json.loads((tmp_path / "opencode.json").read_text(encoding="utf-8"))
         assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_CALL_LOG"] == str(tmp_path / h.CALL_LOG_NAME)
         assert doc["tools"]["subagent"] is False
-        # The agent CLI's own meta-tools stay available: the point is that the
-        # MCP server works in the client as it is, not that the client is
-        # trimmed until the model cannot go anywhere else.
         assert "opencode*" not in doc["tools"]
 
     def test_feedback_shows_the_servers_own_record(self, h):

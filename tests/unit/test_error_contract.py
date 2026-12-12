@@ -41,8 +41,6 @@ from nextdns_mcp.tools.plots import _plot_analytics_series_impl
 def mock_api_client(monkeypatch, request):
     """Replace the module-level api_client with a mock."""
     client = AsyncMock()
-    # The client lives behind an explicit owner now (issue #642): the mock
-    # becomes the owner's lazy build instead of patching a module attribute.
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
     owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
     owner_cm.__enter__()
@@ -119,12 +117,10 @@ class TestErrorPayloadShape:
         assert ErrorCode.WRITE_ACCESS_DENIED == "write_access_denied"
         assert ErrorCode.HTTP_ERROR == "http_error"
         assert ErrorCode.INTERNAL_ERROR == "internal_error"
-        # The two codes a generated tool can produce before any request is sent.
         assert ErrorCode.INVALID_ENTRY_ID == "invalid_entry_id"
         assert ErrorCode.MISSING_REQUIRED_ARGUMENT == "missing_required_argument"
 
     def test_http_error_payload_surfaces_structured_json_body(self):
-        # An ACL denial body: the typed code and reason must be preserved.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 403
@@ -152,11 +148,7 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is False
 
     def test_http_error_payload_bounds_oversized_structured_fields(self):
-        # Issue #297: the structured-dict branch must not inline an unbounded
-        # upstream document into the tool result the LLM reads. An oversized
-        # string field is cut at MAX_RESPONSE_BODY_CHARS with the shared
-        # truncation marker, and the payload is flagged so a caller can tell a
-        # truncated document from a complete one.
+        # Issue #297: upstream documents are bounded before they enter the model's context.
         details = "d" * (100 * 1024)
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
@@ -192,10 +184,8 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_bounds_containers_under_typed_error_field(self):
-        # The #148 exemption covers a top-level ``error`` *string* message, not a
-        # container: when the upstream document puts a huge blob inside
-        # ``{"error": {...}}``, the exemption must not let the whole 1 MB
-        # document into the tool result. Contents are bounded and flagged.
+        # Issue #148 exempts a top-level error string, not a container; a nested
+        # document must stay bounded.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 400
@@ -210,9 +200,6 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_bounds_nested_structured_values(self):
-        # Issue #297: nested containers are bounded too - a huge list or nested
-        # object of free-form strings is cut just like a top-level field, and
-        # the payload is flagged. Non-string scalars pass through unchanged.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 429
@@ -230,11 +217,7 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_bounds_oversized_structured_field_key(self):
-        # Issue #600: the #297 bound covered values only, so the *name* of a
-        # free-form field could carry a megabyte of text straight into the tool
-        # result the LLM reads. A key of an inlined upstream document costs the
-        # reader exactly what a value costs, so it is cut at the same cap and
-        # flagged. A key within the cap keeps its text and its value.
+        # Issue #600: free-form keys reach the model just as values do, so they need the same bound.
         huge_key = "k" * (100 * 1024)
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
@@ -252,9 +235,6 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_bounds_nested_dict_keys(self):
-        # The key bound reaches every depth: a blob of a key nested inside a
-        # free-form object is cut just like a top-level field, while the short
-        # keys beside it and the strings in their lists are untouched.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 429
@@ -270,10 +250,8 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_truncated_keys_do_not_overwrite_each_other(self):
-        # Cutting a key is not injective: three names sharing their first
-        # MAX_RESPONSE_BODY_CHARS characters all bound to the same string.
-        # Writing one over the next would drop fields the upstream document
-        # carried, so every survivor keeps its own name.
+        # Truncated keys can collide; overwriting them would silently drop
+        # fields from the upstream document.
         prefix = "p" * MAX_RESPONSE_BODY_CHARS
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
@@ -292,9 +270,6 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_non_string_keys_pass_through(self):
-        # ``json`` never decodes a non-string key, but the failure handler must
-        # not turn a document built by something else into a second crash: a key
-        # the string bound cannot be applied to is carried through untouched.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 400
@@ -304,10 +279,8 @@ class TestErrorPayloadShape:
         assert "response_body_truncated" not in payload
 
     def test_http_error_payload_deeply_nested_document_is_bounded_not_a_crash(self):
-        # A structured body nested past the depth cap used to crash the
-        # failure handler with an unhandled RecursionError before the typed
-        # error could be returned (issue #753). The deep tail is now projected
-        # to None, and the cut is flagged.
+        # Issue #753: deep nesting must not turn error handling itself into an
+        # unhandled RecursionError.
         deep: dict[str, Any] = {"leaf": "value"}
         for _ in range(600):
             deep = {"nested": deep}
@@ -327,9 +300,6 @@ class TestErrorPayloadShape:
         assert hops == MAX_BODY_DEPTH
 
     def test_http_error_payload_oversized_list_is_capped_and_names_the_drop(self):
-        # A list field keeps its leading items; the omission marker names how
-        # many the cap dropped, so the reader can tell the document was cut
-        # (issue #753).
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 400
@@ -339,9 +309,8 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_wide_document_caps_free_form_keys_and_keeps_the_typed_ones(self):
-        # The top-level key count is capped like any nested dict's (issue
-        # #753), but the typed fields callers branch on (issue #148) are
-        # exempt from the cap, and the dropped keys flag the cut.
+        # The #753 key-count cap must not remove the typed fields callers
+        # branch on (issue #148).
         wide = {f"field-{index}": index for index in range(MAX_BODY_KEYS + 10)}
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
@@ -356,7 +325,6 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_nested_small_document_is_complete(self):
-        # Nested content within the cap is surfaced whole, with no flag.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 429
@@ -369,8 +337,6 @@ class TestErrorPayloadShape:
         assert "response_body_truncated" not in payload
 
     def test_http_error_payload_structured_small_document_is_complete(self):
-        # A structured document within the cap is surfaced whole (issue #148)
-        # and carries no truncation flag, so callers can tell it is complete.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 403
@@ -388,8 +354,6 @@ class TestErrorPayloadShape:
         assert "response_body_truncated" not in payload
 
     def test_http_error_payload_truncates_oversized_body(self):
-        # A huge non-JSON body (HTML error page, captive portal) must not be
-        # inlined into the tool result the LLM reads.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 502
@@ -404,7 +368,6 @@ class TestErrorPayloadShape:
         assert len(payload["response_body"]) <= MAX_RESPONSE_BODY_CHARS + len("... [truncated]")
 
     def test_http_error_payload_json_without_error_field(self):
-        # A JSON body that is not a structured error falls back to the generic shape.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 400
@@ -482,13 +445,10 @@ class TestAccessControlErrorContract:
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.READ_ACCESS_DENIED
         assert result["status_code"] == 403
-        # The denial reason must survive the typed AccessDeniedError (issue #178).
         assert "Read access denied for profile: abc123" in result["error"]
 
     @pytest.mark.asyncio
     async def test_plot_read_denial_is_typed_with_reason(self, monkeypatch):
-        # The plot fetch must surface the denial payload the ACL layer returns
-        # rather than reading it as an empty time series.
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "xyz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
         result = await server.plotAnalytics("status", "abc123")
@@ -766,7 +726,7 @@ class TestUnreadableAndOversizedBodies:
     def test_a_huge_multibyte_body_is_sliced_not_decoded_whole(self):
         from nextdns_mcp.errors import MAX_RESPONSE_BODY_CHARS, response_body_text
 
-        body = ("データ" * 300_000).encode("utf-8")  # ~2.7 MB, three bytes per char
+        body = ("データ" * 300_000).encode("utf-8")
         stub = SimpleNamespace(content=body)
         text = response_body_text(stub)
         assert text is not None
@@ -827,7 +787,6 @@ class TestRateLimitHeaders:
         assert _parse_retry_after("nan") is None
         assert _parse_retry_after("inf") is None
         assert _parse_retry_after("not-a-date") is None
-        # Naive HTTP-date (no explicit TZ -> assumed UTC, clamped to >= 0).
         assert _parse_retry_after("Wed, 21 Oct 2015 07:28:00") == 0.0
 
     def test_non_429_and_missing_headers_do_not_attach_retry_after(self):
@@ -866,7 +825,6 @@ class TestStructuredErrorBoundingIsPure:
         assert bounded is not original
         assert str(bounded["details"]["blob"]).endswith(TRUNCATION_MARKER)
         assert len(str(bounded["details"]["blob"])) <= MAX_RESPONSE_BODY_CHARS + len(TRUNCATION_MARKER)
-        # The caller's document is untouched: same keys, same value lengths.
         assert original["details"]["blob"] == "y" * (MAX_RESPONSE_BODY_CHARS + 500)
         assert original["details"]["keep"] == "small"
 

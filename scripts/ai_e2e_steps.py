@@ -108,7 +108,6 @@ def _settings_steps(targets: harness.TaskTargets) -> list[harness.Step]:
                 ),
                 verify="settings_update",
                 vdata={"cat": cat, "spec": spec},
-                # Pin the payload, not just the endpoint: the step is about these fields.
                 expect=harness._expect(harness._endpoint(write_tool), args=tuple(spec["set"].keys())),
             )
         )
@@ -179,12 +178,10 @@ def _list_steps(targets: harness.TaskTargets) -> list[harness.Step]:
                     ),
                     verify="list_update",
                     vdata={"name": name, "spec": lt, "values": values},
-                    # Pin the payload, not just the endpoint: the step is about
-                    # this entry going inactive. `entry_id` is only knowable
-                    # from a prior read (and equals the entry value for these
-                    # lists), and the recorded args are the coerced JSON the
-                    # server sent upstream, so the false value is matched in
-                    # its serialized spelling.
+                    # `entry_id` is only knowable from a prior read (and equals
+                    # the entry value for these lists), and the recorded args are
+                    # the coerced JSON the server sent upstream, so the false
+                    # value is matched in its serialized spelling.
                     expect=harness._expect(
                         harness._endpoint(tools["update"]),
                         args=(values[0], '"active": false'),
@@ -339,8 +336,6 @@ def _doh_step() -> list[harness.Step]:
                 "Perform a DNS-over-HTTPS lookup for example.com (A record) through profile '{profile_id}'."
             ),
             verify="tool_ok",
-            # No account state to read back; the server's own record that the
-            # lookup ran and answered with example.com is the whole verdict.
             expect=harness._expect_local("dohLookup", args=("example.com",), result=("example.com",)),
         )
     ]
@@ -362,9 +357,7 @@ def _plot_steps() -> list[harness.Step]:
                 verify="plots",
                 vdata={"metric": m},
                 # The chart is the payload: the record has to say it answered
-                # with chart content, not just that the tool ran. The step runs
-                # against the read-only data profile (falls back to the test
-                # profile when no plot profile is configured).
+                # with chart content, not just that the tool ran.
                 expect=harness._expect_local(
                     "plotAnalytics", args=(m,), result=("AreaChart",), profile=harness.PLOT_PROFILE
                 ),
@@ -373,7 +366,6 @@ def _plot_steps() -> list[harness.Step]:
     return steps
 
 
-# The prompt table for the dashboard steps: (step id, section, task prompt).
 # "all" is an aggregate section exercised via the individual widgets; no
 # dedicated prompt step is required for it.
 _DASHBOARD_SPECS = (
@@ -537,7 +529,6 @@ def _log_steps() -> list[harness.Step]:
             verify="logs_download",
             # The tool saves the CSV and answers with its local path; naming
             # that key proves the download itself ran, not just the redirect.
-            # The step reads the data-bearing profile, same as the plot steps.
             expect=harness._expect(
                 harness._endpoint("downloadLogs"), result=("file_path",), profile=harness.PLOT_PROFILE
             ),

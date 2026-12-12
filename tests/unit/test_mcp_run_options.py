@@ -112,9 +112,7 @@ class TestGetMcpRunOptions:
         """Test that returned dict can be unpacked with **kwargs."""
         with patch.dict(os.environ, {"MCP_TRANSPORT": "http"}, clear=True):
             options = get_mcp_run_options()
-            # Simulate mcp.run(**options) - just verify dict structure
             assert isinstance(options, dict)
-            # Verify all keys are valid Python identifiers (can be used as kwargs)
             for key in options:
                 assert key.isidentifier(), f"Key '{key}' is not a valid identifier"
 
@@ -131,13 +129,13 @@ class TestResolveTransport:
         ("raw", "expected"),
         [
             ("http", "http"),
-            ("HTTP", "http"),  # case-insensitive
+            ("HTTP", "http"),
             ("Http", "http"),
-            (" http", "http"),  # leading whitespace stripped
-            ("http ", "http"),  # trailing whitespace stripped
+            (" http", "http"),
+            ("http ", "http"),
             ("  HTTP  ", "http"),
             ("stdio", "stdio"),
-            (" STDIO ", "stdio"),  # case-insensitive and trimmed
+            (" STDIO ", "stdio"),
         ],
     )
     def test_valid_transports_resolve(self, raw, expected):

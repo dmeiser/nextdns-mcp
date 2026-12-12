@@ -98,14 +98,6 @@ class ReadinessProber:
     def __init__(self, probe_client: ProbeClientOwner | None = None) -> None:
         self._probe_client = probe_client if probe_client is not None else ProbeClientOwner()
         self._cache: tuple[float, _HealthFailure | None] | None = None
-        # Guards probe *construction*, not cache reads: concurrent ``/health``
-        # pollers that all miss an empty (or just-expired) cache used to each
-        # fire their own upstream request - a thundering herd against the
-        # cheapest authenticated endpoint, which is exactly what the TTL cache
-        # exists to prevent (the cache bounds steady-state polling, not the
-        # simultaneous first miss). The lock makes the probe single-flight:
-        # one request goes upstream, everyone else waits on it and reads the
-        # filled cache.
         self._lock = asyncio.Lock()
 
     async def check(self) -> _HealthFailure | None:
@@ -137,8 +129,6 @@ class ReadinessProber:
             failure = await self._probe()
             self._cache = (time.monotonic(), failure)
             if failure is not None:
-                # One record per real probe, not per poll: the detail lives here
-                # because it cannot live in the /health body (see #603).
                 _log_readiness_failure(failure)
             return failure
 

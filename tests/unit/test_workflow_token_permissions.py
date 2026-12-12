@@ -68,20 +68,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml"
 INVALIDATION_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge-invalidation.yml"
 
-# Documented exception to the "no contents:write" rule, keyed by workflow
-# path so it cannot silently widen. GitHub's enablePullRequestAutoMerge
-# mutation requires contents:write on GITHUB_TOKEN: with contents:read the
-# approve step succeeds (pull-requests:write) but `gh pr merge --auto` fails
-# with "Resource not accessible by integration" -- observed on Dependabot
-# PRs #353-#359. This workflow runs on pull_request_target but never checks
-# out or executes PR code, so the write-capable token cannot be driven by
-# PR content. The tests below still assert the workflow never calls a
-# contents endpoint. Any workflow NOT listed here must still fail the guard
-# if it gains contents:write.
 CONTENTS_WRITE_EXCEPTION_PATHS = {WORKFLOW_PATH}
 
-# The pre-fix permissions block from base commit 9218fb2 (issue #188).
-# Used to prove the least-privilege check actually detects the regression.
 PRE_FIX_PERMISSIONS_YAML = """
 name: Dependabot Auto-Merge
 on:
@@ -107,9 +95,6 @@ requires_node = pytest.mark.skipif(
 )
 
 
-# --------------------------------------------------------------------------- #
-# Typed workflow model + GitHub permission resolution
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class Step:
     name: str
@@ -247,10 +232,6 @@ def has_scope(permissions: dict[str, str], scope: str, level: str) -> bool:
     return _LEVELS.get(permissions.get(scope, "none"), 0) >= _LEVELS[level]
 
 
-# --------------------------------------------------------------------------- #
-# Fake GitHub API that enforces the resolved token permissions
-# --------------------------------------------------------------------------- #
-# Every endpoint the workflow can reach, with the token scope GitHub requires.
 ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "pulls.get": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}", "pull-requests:read"),
     "pulls.listFiles": ("GET", "/repos/{owner}/{repo}/pulls/{pull_number}/files", "pull-requests:read"),
@@ -268,7 +249,6 @@ ENDPOINTS: dict[str, tuple[str, str, str]] = {
     "graphql.disablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
     "graphql.enablePullRequestAutoMerge": ("POST", "/graphql", "pull-requests:write"),
     "issues.createComment": ("POST", "/repos/{owner}/{repo}/issues/{issue_number}/comments", "pull-requests:write"),
-    # Write paths a token with ``contents: write`` could use to push code.
     "repos.createOrUpdateFileContents": ("PUT", "/repos/{owner}/{repo}/contents/{path}", "contents:write"),
     "git.createRef": ("POST", "/repos/{owner}/{repo}/git/refs", "contents:write"),
     "git.updateRef": ("PATCH", "/repos/{owner}/{repo}/git/refs/{ref}", "contents:write"),
@@ -289,7 +269,7 @@ SCOPES_GH_CLI: list[tuple[tuple[str, ...], str | None, str | None]] = [
 
 @dataclass
 class ApiCall:
-    source: str  # "github-script" or "gh"
+    source: str
     operation: str
     method: str
     path: str
@@ -308,7 +288,6 @@ def _required_for_gh_call(argv: list[str]) -> tuple[str, str, str, str]:
         if tuple(argv[: len(prefix)]) == prefix:
             operation = "gh " + " ".join(prefix)
             return operation, "POST" if level == "write" else "GET", f"/{operation}", f"{scope}:{level}"
-    # gh api ... -> derive from the requested method and path
     if argv[:1] == ["api"]:
         method = "GET"
         if "-X" in argv:
@@ -782,7 +761,7 @@ def _run_shell_step(
     gh_log.write_text("")
     step_output_file = tmp / f"step-output-{label}.txt"
     step_output_file.write_text("")
-    stub = tmp / "gh"  # the steps invoke `gh` from PATH
+    stub = tmp / "gh"
     stub.write_text(_GH_STUB.replace("@PYTHON@", shutil.which("python3") or "python3"))
     stub.chmod(0o755)
     head_sequence = str(context.get("head_sequence", ""))
@@ -856,7 +835,7 @@ def _resolve(expression: str, context: dict, outputs: dict) -> Any:
         expression = expression.replace(key, json.dumps(value))
     expression = expression.strip()
     if len(expression) >= 2 and expression[0] == expression[-1] and expression[0] in "'\"":
-        return expression[1:-1]  # single-quoted string literal
+        return expression[1:-1]
     return json.loads(expression)
 
 
@@ -1239,9 +1218,6 @@ def run_auto_merge_gate_and_cleanup(workflow: Workflow, **kwargs: Any) -> Workfl
     )
 
 
-# --------------------------------------------------------------------------- #
-# Tests
-# --------------------------------------------------------------------------- #
 @pytest.fixture(scope="module")
 def workflow() -> Workflow:
     return load_workflow(WORKFLOW_PATH)
@@ -1265,9 +1241,6 @@ def test_token_cannot_write_repository_contents(workflow: Workflow) -> None:
     documented ``enablePullRequestAutoMerge`` exception."""
     permissions = effective_permissions(workflow, workflow.job("auto-merge"))
     if WORKFLOW_PATH in CONTENTS_WRITE_EXCEPTION_PATHS:
-        # Documented exception: the enable-auto-merge API call requires it.
-        # The run tests below prove the workflow never uses the grant
-        # against a contents endpoint.
         assert has_scope(permissions, "contents", "write"), (
             f"exception listed but GITHUB_TOKEN lost contents:write "
             f"(enablePullRequestAutoMerge would fail): {permissions}"
@@ -1322,9 +1295,6 @@ def test_auto_merge_succeeds_with_least_privilege_token(workflow: Workflow) -> N
         f"approve/auto-merge not executed: {gh_ops}"
     )
     if WORKFLOW_PATH in CONTENTS_WRITE_EXCEPTION_PATHS:
-        # The documented exception: the token CAN push (probe 200), so the
-        # guard is that the workflow never attempts it -- no contents call
-        # may appear in the run.
         assert run.push_probe_status == 200
         contents_calls = [c for c in run.calls if c.required_scope == "contents" and c.source != "probe"]
         assert contents_calls == [], (
@@ -1418,8 +1388,6 @@ def test_failure_path_comments_without_write_token(workflow: Workflow) -> None:
         c.operation for c in run.calls
     ]
     if WORKFLOW_PATH in CONTENTS_WRITE_EXCEPTION_PATHS:
-        # Same documented exception as the happy path: the grant exists, the
-        # workflow must never use it.
         assert run.push_probe_status == 200
         contents_calls = [c for c in run.calls if c.required_scope == "contents" and c.source != "probe"]
         assert contents_calls == [], (
@@ -2590,12 +2558,8 @@ def test_pre_fix_permissions_are_detected_as_regression(tmp_path: Path) -> None:
         "regression not reproduced: the pre-fix token was still refused a push to main"
     )
     assert has_scope(pre_run.permissions, "contents", "write")
-    # ... and the fixed workflow's own permissions are what the tests above assert.
     fixed = load_workflow(WORKFLOW_PATH)
     if WORKFLOW_PATH not in CONTENTS_WRITE_EXCEPTION_PATHS:
         assert not has_scope(effective_permissions(fixed, fixed.job("auto-merge")), "contents", "write")
     else:
-        # The documented exception holds contents:write by design. The
-        # pre-fix spec above still proves this check detects the grant, and
-        # the run tests keep the exception honest about never using it.
         assert has_scope(effective_permissions(fixed, fixed.job("auto-merge")), "contents", "write")

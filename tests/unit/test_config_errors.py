@@ -40,7 +40,6 @@ def test_log_api_key_error(active_config, mock_logger):
     """Test API key error logging."""
     active_config._log_api_key_error()
 
-    # Check each expected call individually for clarity in errors
     calls = [
         call("NEXTDNS_API_KEY is required"),
         call("Set either:"),

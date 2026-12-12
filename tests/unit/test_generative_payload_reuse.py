@@ -49,9 +49,6 @@ def _resolver_double() -> Callable[..., Any]:
     return resolve
 
 
-# --- Request side: serialize once, splice the measured text into the frame ---
-
-
 def test_guard_object_data_hands_on_the_buffer_it_measured():
     """The measured serialization is the one the request frame needs, not a throwaway."""
     payload = {"k": "v", "nested": {"n": [1, 2]}}
@@ -105,9 +102,6 @@ async def test_run_does_not_serialize_a_guarded_payload_a_second_time(monkeypatc
 
     assert await sandbox.run("print(1)", data=WirePayload({"k": "v"}, '{"k": "v"}')) == {"view": "ok"}
     assert proc.requests[0]["data"] == {"k": "v"}
-
-
-# --- Response side: one serialization shared by cap, validation, conversion ---
 
 
 @pytest.mark.asyncio
@@ -173,8 +167,8 @@ def test_tagged_app_forwards_the_resolver_before_the_cache_exists():
         app.to_json(tool_resolver=resolve)
         app.to_json(tool_resolver=resolve)
         assert seen == [resolve, resolve]
-        app.to_json()  # no resolver: the payload the guard measures is cached
-        app.to_json(tool_resolver=resolve)  # cache hit: no fresh serialization
+        app.to_json()
+        app.to_json(tool_resolver=resolve)
     assert seen == [resolve, resolve, None]
 
 
@@ -197,7 +191,7 @@ def test_rendered_app_tags_the_rendered_app_and_hands_on_anything_else():
 
     tagged = generative_module._rendered_app(app)
 
-    assert tagged is app  # in place: no field, extra or private state can be dropped
+    assert tagged is app
     assert tagged.model_dump(by_alias=True) == before
     assert tagged.model_fields_set == fields_set
     assert tagged.__pydantic_private__ is private

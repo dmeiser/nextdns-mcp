@@ -1,12 +1,5 @@
 name: Pre-merge Container Build
 
-# Architecture validation is intentionally separate from E2E Container. The
-# live E2E workflow gates Auto Release and feeds Revert Watchdog; mixing QEMU
-# builds into it would let an infrastructure-only failure be misread as a
-# regression in the merged change. These images are rebuilt and published by
-# docker-publish.yml after merge, so this check catches each architecture- and
-# release-pinned Deno asset before merge. Dependabot's auto-merge gate includes
-# this workflow by name, making it an enforced pre-merge check for its PRs.
 on:
   pull_request:
     branches: [main, "fm/*"]
@@ -23,10 +16,8 @@ concurrency:
 jobs:
   container-build:
     name: Container build (${{ matrix.arch }} ${{ matrix.variant }})
-    # Cache-cold arm64 builds install the dependency tree under QEMU, while
-    # warm runs reuse the builder-stage layers exported by mode=max. The budget
-    # leaves room inside the Dependabot gate's 90-minute wait for queueing and
-    # the other required workflows.
+    # Leave room for cold QEMU builds and queueing inside the Dependabot gate's
+    # 90-minute wait.
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:

@@ -101,9 +101,6 @@ class ServerResources:
         try:
             async with AsyncExitStack() as stack:
                 stack.push_async_callback(self.redirect_client.aclose)
-                # Reclaiming tracked CSVs unlinks files that can be hundreds of
-                # megabytes; shutdown pushes that work to a worker thread and
-                # settles it even if cancellation lands mid-unwind.
                 stack.push_async_callback(_cleanup_downloads, self.downloads, absorbed)
                 stack.push_async_callback(self.doh_client.aclose)
                 stack.push_async_callback(self.probe_client.aclose)
@@ -111,28 +108,16 @@ class ServerResources:
         except asyncio.CancelledError:
             raise
         except BaseException:
-            # An absorbed cancellation is re-raised below and would reduce a
-            # genuine close failure to __context__, which asyncio suppresses.
-            # Record the failure before that happens (issue #774). BaseException,
-            # not Exception: an interrupt raised by a close callback is also
-            # replaced by the CancelledError below.
+            # Log before deferred cancellation reduces this failure to __context__, which asyncio suppresses
+            # (issue #774). Close callbacks can also raise interrupts, so Exception would be too narrow.
             logger.exception("Releasing server resources failed during shutdown")
             raise
         finally:
-            # Every close has been attempted. Only now deliver the cancellation,
-            # so a later callback's exception cannot replace it, and an
-            # AsyncExitStack re-raise cannot skip this path either.
+            # Deliver cancellation only after every close, so a later callback failure cannot replace it.
             if any(absorbed):
                 raise asyncio.CancelledError()
 
 
-# The state each server this package creates owns, keyed on the server itself.
-# Keyed WEAKLY on purpose: the package keeps no strong handle on a server's
-# resources, so an embedded server that goes out of scope takes its clients and
-# its download registry with it instead of parking them for the life of the
-# process. The alternative - hanging the resources on the ``FastMCP`` object as
-# a private attribute of ours - widened a third-party class, and that is what
-# this registry replaces.
 _server_resources: WeakKeyDictionary[FastMCP, ServerResources] = WeakKeyDictionary()
 
 

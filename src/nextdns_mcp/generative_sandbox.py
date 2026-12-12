@@ -27,80 +27,50 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-# The three paths that make the worker runnable: the runner script, the Prefab
-# source tree it imports, and the lock that pins its dependencies. They are data
-# (module constants), not behaviour, so reading them does not couple this module
-# to any upstream class body.
 from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
 
 logger = logging.getLogger(__name__)
 
 MAX_RESULT_BYTES = 256 * 1024
 EXECUTION_TIMEOUT = 10.0
-# Cold-start (Deno + Pyodide boot) gets its own budget so it never consumes
-# the user-code EXECUTION_TIMEOUT (issue #541).
 SANDBOX_START_TIMEOUT = 60.0
-# The sandbox renders component trees headlessly; 1 GiB is generous for that
-# and bounds a runaway worker. The upstream default grants 4 GiB.
 SANDBOX_V8_HEAP_MB = 1024
 
-# The worker answers each request with a single JSON line on stdout:
-# {"id": "<32-hex>", "result": <wire>} (or {"id": ..., "error": ...}). The
-# wire is serialized with JSON.stringify, so the raw line is the UTF-8 wire
-# plus a small ASCII envelope — no escaping expansion. Bound the line just
-# above MAX_RESULT_BYTES so a runaway generated view is rejected during the
-# stdout read, before the host buffers, JSON-decodes, and validates it.
 WIRE_LINE_SLACK = 4096
 MAX_WIRE_LINE_BYTES = MAX_RESULT_BYTES + WIRE_LINE_SLACK
 _READ_CHUNK_SIZE = 65536
 
-# Startup stderr is diagnostic only. Bound the bytes retained across every line
-# while the worker boots: a noisy Pyodide failure must not grow without limit.
 MAX_STARTUP_STDERR_BYTES = 4096
 _DISCARDED_STDERR_LINE = b"\n"
 _READY_SIGNAL_TEXT = "pyodide:ready"
 _READY_SIGNAL = _READY_SIGNAL_TEXT.encode()
 
-# Exact host environment variables approved for the Deno sandbox subprocess.
-# Generated code executes with Pyodide's full ``os`` module, so anything in the
-# subprocess environment is readable from LLM-generated code. A name-substring
-# blocklist is not sufficient: credential-bearing variables with unmarked
-# names (``DB_DSN``, ``SERVICE_ACCOUNT_JSON``, ``APP_CONFIG_JSON``) would cross
-# the boundary, so the default is to forward nothing not explicitly approved.
-# The ``DENO_`` name space is NOT blanket-approved: it contains credentials
-# (``DENO_AUTH_TOKENS``, ``DENO_KV_ACCESS_TOKEN``), so the runtime variables
-# the worker may honor are listed explicitly instead.
+# Generated code can read this environment through Pyodide's full os module.
+# Forward only explicit names: credential-bearing variables may have unmarked
+# names (DB_DSN, SERVICE_ACCOUNT_JSON), and the DENO_ namespace itself contains
+# credentials (DENO_AUTH_TOKENS, DENO_KV_ACCESS_TOKEN).
 _SANDBOX_ENV_ALLOWLIST = frozenset(
     {
-        # Process discovery and the user's home (Deno's cache dir).
         "PATH",
         "HOME",
-        # Locale, so Pyodide/Deno decode UTF-8 consistently with the host.
         "LANG",
         "LC_ALL",
-        # Temp-dir selection for the worker's scratch files.
         "TMPDIR",
         "TEMP",
         "TMP",
-        # Windows equivalents of HOME/PATH-adjacent state.
         "SYSTEMROOT",
         "WINDIR",
         "USERPROFILE",
-        # Deno runtime knobs the worker may honor. These are named one by one
-        # because the DENO_ namespace also holds credentials, which must not
-        # pass on a prefix: DENO_AUTH_TOKENS is a list of bearer tokens for
-        # private module registries and DENO_KV_ACCESS_TOKEN a Deno KV PAT.
-        # DENO_CERT/DENO_TLS_CA_STORE are certificate paths and stores, not
-        # key material, and a private-CA host needs them to fetch the CDN.
         "DENO_DIR",
         "DENO_NO_UPDATE_CHECK",
         "DENO_V8_FLAGS",
         "DENO_UNSTABLE_DETECT_CJS",
+        # Private-CA hosts need these certificate settings to reach the CDN;
+        # they do not carry key material.
         "DENO_CERT",
         "DENO_TLS_CA_STORE",
     }
 )
-# LC_* covers locale variants (LC_CTYPE, LC_MESSAGES, ...).
 _SANDBOX_ENV_PREFIXES = ("LC_",)
 
 
@@ -123,9 +93,6 @@ def _sandbox_startup_env() -> dict[str, str]:
     env = _sandbox_env()
     env["DENO_V8_FLAGS"] = f"--max-old-space-size={SANDBOX_V8_HEAP_MB}"
     env["DENO_UNSTABLE_DETECT_CJS"] = "1"
-    # Point the Deno cache at the sandbox's dedicated temp directory so the
-    # module/wheel cache (Pyodide's downloaded wheels included) is the only
-    # writable surface the worker can reach.
     env["DENO_DIR"] = str(_sandbox_deno_dir())
     return env
 
@@ -173,12 +140,9 @@ def _deno_command() -> list[str]:
     if deno is None:
         raise RuntimeError("Deno is required for the Prefab sandbox. Install it from https://deno.land")
     sandbox_dir = _sandbox_deno_dir()
-    # Generated code executes in this subprocess with Pyodide's full ``os``
-    # module, so the launch flags are the sandbox's filesystem boundary
-    # (dmeiser/nextdns-mcp#593): reads are confined to the Prefab sandbox
-    # assets plus the sandbox's own cache dir, and the cache dir is the only
-    # writable path — a mounted NEXTDNS_API_KEY_FILE secret or the
-    # application source tree is unreachable.
+    # These flags are the filesystem boundary for generated code: reads are
+    # confined to Prefab assets and the dedicated cache, and only that cache is
+    # writable (dmeiser/nextdns-mcp#593).
     return [
         deno,
         "run",
@@ -546,12 +510,10 @@ class DenoPyodideSandbox:
     def __init__(self) -> None:
         self._process: subprocess.Popen[bytes] | None = None
         self._lock = asyncio.Lock()
-        # ``stop()`` is called from a worker thread (``asyncio.to_thread``) and
-        # synchronously from the bounded-stdout overflow callback inside the
-        # executor thread that reads the answer, so the process slot and the
-        # closed flag are guarded by a threading lock — an ``asyncio.Lock``
-        # cannot be held by those callers, and an unguarded swap let a shutdown
-        # race a cold start (issue #746).
+        # stop() runs in worker threads, including the stdout overflow callback,
+        # so this threading lock guards the process slot and closed flag. An
+        # asyncio.Lock cannot protect those callers; an unguarded swap raced
+        # shutdown with cold start (issue #746).
         self._state_lock = threading.Lock()
         self._closed = False
 
@@ -643,13 +605,10 @@ class DenoPyodideSandbox:
         try:
             await _await_ready(process)
         except (Exception, asyncio.CancelledError):
-            # Reaping blocks for up to ~5s: never do it on the loop.
             await asyncio.to_thread(_reap_process, process)
             raise
         process.stdout = _BoundedStdout(process.stdout, MAX_WIRE_LINE_BYTES, self.stop)  # type: ignore[assignment]
         if not self._register_worker(process):
-            # ``stop()`` landed while this worker was booting: reclaim it rather
-            # than hand back a subprocess no owner will ever terminate.
             await asyncio.to_thread(_reap_process, process)
             raise _WorkerGone("Sandbox is shut down")
         return process

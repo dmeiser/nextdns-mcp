@@ -72,9 +72,6 @@ def recorder(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) ->
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
     rec = _RecordingClient()
-    # The API client lives behind an explicit owner now (issue #642): the
-    # recording client becomes the owner's lazy build instead of patching a
-    # module attribute.
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: rec.client)
     owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
     owner_cm.__enter__()

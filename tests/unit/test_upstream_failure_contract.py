@@ -27,9 +27,6 @@ from nextdns_mcp.server import build_mcp_server
 from nextdns_mcp.tools import plots as plots_module
 from nextdns_mcp.tools.dashboard import data as dashboard_module
 
-# Path served by the stub -> (status, body). The plot series path carries a
-# query string; the stub matches on path only. A bytes body is served with
-# Content-Encoding: gzip (the body must be a real gzip payload).
 _UPSTREAM: dict[str, tuple[int, str | bytes]] = {}
 
 
@@ -51,9 +48,8 @@ class _StubUpstream(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         if isinstance(body, bytes):
-            # A bytes entry is served pre-encoded (gzip): the shape the real
-            # NextDNS edge uses for larger answers, which the capped stream
-            # must decode exactly once.
+            # Bytes fixtures are gzip-encoded; the capped stream must decode
+            # them exactly once.
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -61,7 +57,7 @@ class _StubUpstream(BaseHTTPRequestHandler):
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _serve
 
-    def log_message(self, *args: object) -> None:  # keep test output clean
+    def log_message(self, *args: object) -> None:
         pass
 
 
@@ -93,11 +89,6 @@ async def stub_nextdns_api(monkeypatch, request):
         timeout=5.0,
         follow_redirects=False,
     )
-    # Every production read of the client goes through the current owner's
-    # client: the stub becomes the owner's lazy build (issue #642 replaced the
-    # module-level ``_client`` singleton this fixture used to patch). Tool
-    # calls served by a real session build the client from this same patched
-    # factory inside their own lifespan-published owner.
     client_module.__dict__.pop("api_client", None)
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
     try:
@@ -214,11 +205,8 @@ class TestToolsReportUpstreamFailuresAsPayloads:
         assert denylist.structured_content == {"data": []}
 
 
-# ---------------------------------------------------------------------------
-# Response-cap streaming: the ceiling refuses on the wire, before the body is
-# buffered whole or JSON-decoded (issue #266 review: a post-parse size check
-# bounds only what is returned, not transport memory).
-# ---------------------------------------------------------------------------
+# Issue #266: the cap must fire while streaming; a post-parse check would not
+# bound transport memory.
 
 
 @pytest.mark.asyncio
@@ -381,9 +369,6 @@ class TestSharedBufferedBodyHelpers:
         response = httpx.Response(503, request=request)
         response.aiter_bytes = lambda: _Chunks()  # type: ignore[method-assign]
         body = await transport.read_body_capped(response, 150)
-        # The read stops once the cap is crossed: the crossing chunk rides along,
-        # no further chunk is read. (Same bounded-read semantics the download
-        # guard always had.)
         assert body == b"a" * 100 + b"b" * 100
 
     @pytest.mark.asyncio
@@ -400,8 +385,6 @@ class TestSharedBufferedBodyHelpers:
         assert response.status_code == 503
         assert response.content == b"plain"
         assert "content-encoding" not in response.headers
-        # httpx re-derives content-length from the buffered body; what matters
-        # is that the STALE upstream length is gone.
         assert int(response.headers["content-length"]) == len(b"plain")
         assert response.headers["x-keep"] == "yes"
         assert response.request is request

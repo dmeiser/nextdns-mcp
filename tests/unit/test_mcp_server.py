@@ -46,8 +46,6 @@ class TestCreateMcpServer:
         this function must expose none of them.
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-        # The machinery under test is the bare server; disclosure (the default
-        # now) would list its synthetic pair before any catalog is registered.
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
 
         result = create_mcp_server()
@@ -203,7 +201,6 @@ class TestProductionServerTools:
             assert annotations is not None
             assert annotations.read_only_hint is True
             assert annotations.destructive_hint is False
-        # The generated side still flags writes, so the comparison is meaningful.
         assert tools["deleteProfile"].annotations.destructive_hint is True
 
     @pytest.mark.asyncio
@@ -356,8 +353,6 @@ class TestServerLifespan:
                 api_client = resources.api_client.get()
                 doh_client = resources.doh_client.get()
                 redirect_client = resources.redirect_client.get()
-                # The lifespan published the server's owners into this context;
-                # the resets in its finally must run even though aclose raised.
                 assert client_module.api_client_owner.get() is resources.api_client
                 assert doh_module.doh_client_owner.get() is resources.doh_client
                 assert logs_module._download_registry.get() is resources.downloads
@@ -417,7 +412,6 @@ class TestServerLifespan:
             a_api_client = resources_a.api_client.get()
             a_probe_client = resources_a.probe_client.get()
             a_redirect_client = resources_a.redirect_client.get()
-            # Server B starts and finishes WHILE server A is live:
             async with server_b._lifespan_manager():
                 b_api_client = resources_b.api_client.get()
                 b_probe_client = resources_b.probe_client.get()
@@ -425,7 +419,6 @@ class TestServerLifespan:
                 assert a_api_client is not b_api_client
                 assert a_probe_client is not b_probe_client, "two servers shared one probe transport"
                 assert a_redirect_client is not b_redirect_client, "two servers shared one redirect client"
-            # B's shutdown closed only B's clients:
             assert b_api_client.is_closed
             assert b_probe_client.is_closed
             assert b_redirect_client.is_closed
@@ -472,9 +465,6 @@ class TestCompositeErrorResultsAreFlagged:
 
         server = build_mcp_server()
         async with Client(server) as client:
-            # A partials value the endpoint does not accept is refused by the
-            # tool itself, after the schema check: the refusal is a typed error
-            # payload, not a successful result.
             result = await client.call_tool(
                 "plotAnalytics", {"metric": "status", "partials": "bogus"}, raise_on_error=False
             )
@@ -656,12 +646,9 @@ class TestDownloadOwnershipIsPerServer:
 
         async with server_lifespan(server_a):
             logs_module._note_successful_download(str(server_a_csv), True)
-            # Server B starts and finishes WHILE server A is live:
             async with server_lifespan(server_b):
                 logs_module._note_successful_download(str(server_b_csv), True)
-            # B's shutdown reclaims only B's registry:
             assert not server_b_csv.exists()
             assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
 
-        # A's own shutdown reclaims its own file:
         assert not server_a_csv.exists()

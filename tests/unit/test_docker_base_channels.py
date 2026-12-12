@@ -81,10 +81,6 @@ def test_nightly_floats_both_bases_without_touching_the_pin() -> None:
     for ternary in ("&& 'ALPINE_BASE'", "&& 'SLIM_BASE'", "'Dockerfile.alpine' || 'Dockerfile'"):
         assert ternary not in str(job), f"the matrix row is the only spelling of {ternary}"
 
-    # The reference is read out of the variant's Dockerfile — the same line the
-    # pin-drift job compares — and resolved to a digest, so a tag-line bump
-    # moves the build and the notifier together and the published rolling tag is
-    # built from the bytes the comparison is about.
     resolve = _step(job, "Record the floating base for this variant (${{ matrix.variant }})")
     assert resolve["if"] == "env.FLOATING_CHANNEL == 'true'"
     assert resolve["env"] == {"BASE_ARG": "${{ matrix.base_arg }}", "DOCKERFILE": "${{ matrix.dockerfile }}"}
@@ -144,9 +140,6 @@ def test_pin_drift_job_is_schedule_only_with_scoped_write_permissions() -> None:
 
 def test_docker_dependabot_ecosystem_is_removed_but_uv_stays() -> None:
     ecosystems = [entry["package-ecosystem"] for entry in _yaml(DEPENDABOT)["updates"]]
-    # main added npm and github-actions ecosystems in WORK-334; this branch's
-    # claim is narrower than the file's contents — the docker ecosystem is the
-    # one the nightly pin job replaces.
     assert "docker" not in ecosystems, f"weekly docker updates must be gone: {ecosystems}"
     assert "uv" in ecosystems, f"the uv ecosystem is not this branch's to remove: {ecosystems}"
 
@@ -203,8 +196,6 @@ def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
     assert _job(guard, "check-sync")["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert "no open pull request for branch" in resolve["run"], "a ref with no open PR must say so, not die in jq"
     assert "targeting 'main'" in resolve["run"], "the base filter is part of why a PR can be missing here"
-    # A step output cannot cross a job boundary; check-sync reads the label
-    # verdict through the job's own outputs.
     assert guard["jobs"]["check-labels"]["outputs"]["no_release"] == "${{ steps.dispatched.outputs.no_release }}"
     assert guard["jobs"]["check-labels"]["outputs"]["pr_number"] == "${{ steps.source.outputs.pr_number }}"
     assert guard["jobs"]["check-labels"]["outputs"]["labels"] == "${{ steps.validate.outputs.labels }}", (
@@ -438,8 +429,6 @@ def test_the_version_bypass_reads_the_labels_at_decision_time(tmp_path: Path) ->
     assert "has_label=true" in (tmp_path / "github_output").read_text(), fallback.stdout
 
 
-# Execute the nightly's github-script against a recording octokit. The fake
-# refuses unmocked calls, so a silent switch to a different write path fails.
 _HARNESS = r"""
 const fs = require('fs');
 const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
@@ -626,9 +615,6 @@ def _run_drift_script(
         spec["branch_contents"] = {
             path: base64.b64encode(text.encode()).decode() for path, text in branch_contents.items()
         }
-    # What the nightly's build legs published, keyed the way the script reads it.
-    # Derived from the digests the registry serves unless the test overrides it:
-    # drift is only reportable when the build's record agrees with this read.
     built = (
         built_bases
         if built_bases is not None
@@ -648,10 +634,6 @@ def _run_drift_script(
     return json.loads(proc.stdout.split("__RESULT__", 1)[1].splitlines()[0])
 
 
-# Captured from Docker Hub on 2026-12-01 for the tags both Dockerfiles pin. This
-# is the digest of the multi-arch OCI index — the same value the pin-drift job
-# compares — so a build that pins it and a notifier that reports it name one set
-# of bytes.
 LIVE_SLIM_INDEX = "sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e"
 INDEX_HEADERS = (
     "HTTP/2 200\r\n"
@@ -665,9 +647,6 @@ SINGLE_MANIFEST_HEADERS = (
 )
 PINNED_SLIM = "ARG SLIM_BASE=python:3.15-slim@sha256:" + "a" * 64 + "\n"
 
-# A repository name that holds a dot but no path separator is a Docker Hub
-# image (`docker.io/library/my.image`), not a host-qualified reference. Both
-# sides have to read it that way, so the notifier needs its own mock URLs.
 MY_IMAGE_AUTH = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/my.image:pull"
 MY_IMAGE_URL = "https://registry-1.docker.io/v2/library/my.image/manifests/3.15-slim"
 
@@ -775,9 +754,6 @@ def test_docker_hub_canonical_host_is_the_same_image(tmp_path: Path) -> None:
     out = _run_resolve_step(tmp_path, "ARG SLIM_BASE=docker.io/library/python:3.15-slim@sha256:" + "a" * 64 + "\n")
     assert out.returncode == 0, out.stderr
     written = (tmp_path / "github_output").read_text()
-    # Hub's `library/` namespace is normalized away, so one image keys one
-    # record however the Dockerfile spells it; the registry call still names
-    # the official namespace.
     assert "reference=python:3.15-slim" in written, written
     args = (tmp_path / "curl_args").read_text()
     assert "/v2/library/python/manifests/3.15-slim" in args, args
@@ -1292,7 +1268,6 @@ def test_the_label_set_the_job_accepted_reaches_the_sync_job(tmp_path: Path) -> 
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
     out = (tmp_path / "github_output").read_text()
-    # jq compacts it, which is also what makes the value legal in the output file.
     assert 'labels=["dependencies","no-release"]' in out, out
 
 
@@ -1607,9 +1582,6 @@ def test_the_float_rolling_back_closes_a_stale_pin_pr(tmp_path: Path) -> None:
     )
 
 
-# --- round 10: the reported drift has to be the bytes the build published ---
-
-
 @requires_node
 def test_drift_is_not_reported_for_bytes_the_build_did_not_publish(tmp_path: Path) -> None:
     """The tag can be re-pushed between the build and this comparison."""
@@ -1683,9 +1655,6 @@ def test_a_foreign_host_without_a_port_is_not_a_docker_hub_pin(tmp_path: Path) -
     )
 
 
-# --- round 10: a carried bump moves one line, not a whole file ---
-
-
 @requires_node
 def test_a_carried_bump_does_not_revert_a_change_main_made_since_the_branch_was_cut(tmp_path: Path) -> None:
     """The branch is old; lifting its file would undo main's edit inside the pin PR."""
@@ -1736,9 +1705,6 @@ def test_a_bump_for_a_tag_main_no_longer_names_is_not_carried(tmp_path: Path) ->
     assert "kept at" not in body, body
 
 
-# --- round 10: a required check does not stop comparing on a permanent API failure ---
-
-
 def test_a_permanent_label_api_failure_fails_the_check(tmp_path: Path) -> None:
     """A 403 that is not a rate limit will repeat forever; skipping it would be silent."""
     out = _run_bash_step(
@@ -1767,9 +1733,6 @@ def test_a_merge_queue_entry_falls_back_only_for_weather_and_says_why(tmp_path: 
     assert "already ran on the pull request" in out.stdout, out.stdout
     assert "API rate limit exceeded" in out.stdout, "the warning names the failure it worked around"
     assert "has_label=true" in (tmp_path / "github_output").read_text(), out.stdout
-
-
-# --- round 12: one host rule, and the record has to be a mapping ---
 
 
 @requires_node

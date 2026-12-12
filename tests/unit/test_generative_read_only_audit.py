@@ -100,10 +100,7 @@ class TestReadOnlyWithholdsTheGenerator:
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"):
             refusal = await generate.fn(code=CODE)
 
-        # The whole tool answers in the typed contract, including an ACL denial.
         assert refusal.is_error
-        # The shared denial contract, not a bespoke shape: typed code, reason,
-        # nominal 403, and the (empty) profile field every other denial carries.
         assert refusal.structured_content["code"] == ErrorCode.WRITE_ACCESS_DENIED
         assert refusal.structured_content["status_code"] == 403
         assert refusal.structured_content["profile_id"] == ""
@@ -305,7 +302,6 @@ class TestCallLogRecordsTheGenerator:
         context.fastmcp_context.fastmcp.get_tool = counted
         await middleware.on_call_tool(context, call_next)
         await middleware.on_call_tool(context, call_next)
-        # A read is resolved once, like a write, instead of on every call.
         assert calls == ["plotAnalytics"]
         assert [row["write"] for row in _rows(path)] == [False, False]
 
@@ -348,8 +344,8 @@ class TestArgumentColumnStaysParseable:
         assert len(row_args) <= ARGS_CHARS
         parsed = json.loads(row_args)
         assert parsed["truncated"] is True
-        assert digest in parsed["head"]  # the digest leads, so the cut keeps it
-        assert "aaaa" not in row_args  # the code is represented by the digest alone
+        assert digest in parsed["head"]
+        assert "aaaa" not in row_args
 
     def test_the_submitted_code_is_not_carried_in_the_args_column(self):
         arguments = {"code": "secret-source-line", "filter": "public"}

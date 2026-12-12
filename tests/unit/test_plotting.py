@@ -30,8 +30,6 @@ class TestNoMatplotlibDependency:
     """Regression tests (issue #165): matplotlib is replaced by Prefab and not imported."""
 
     def test_importing_server_does_not_import_matplotlib(self):
-        # Importing the server (and thus every tool module, including the plot
-        # tool module) in a fresh interpreter must not pull matplotlib in.
         import subprocess
         import sys
 
@@ -165,8 +163,6 @@ class TestParseSeriesTimestamp:
         assert ts.utcoffset() == timedelta(0)
 
     def test_parses_colonless_offset(self):
-        # Previously covered by the ``%z`` strptime pattern; now handled by
-        # ``datetime.fromisoformat`` on Python >=3.12 (issue #450).
         ts = charts_module._parse_series_timestamp("2024-01-15T10:30:00+0000")
         assert (ts.hour, ts.minute) == (10, 30)
         assert ts.utcoffset() == timedelta(0)
@@ -194,7 +190,6 @@ class TestBuildSeriesChart:
         point0 = charts_module._build_chart_point("2024-01-15T10:00:00Z", 0, query_lists, series_keys)
         assert point0 == {"time": "2024-01-15T10:00:00Z", "series_0": 10, "series_1": 5}
 
-        # Index beyond series_1 length defaults to 0
         point1 = charts_module._build_chart_point("2024-01-15T11:00:00Z", 1, query_lists, series_keys)
         assert point1 == {"time": "2024-01-15T11:00:00Z", "series_0": 20, "series_1": 0}
 
@@ -203,8 +198,6 @@ class TestBuildSeriesChart:
             charts_module._build_chart_point("bad-timestamp", 0, [[1]], ["series_0"])
 
     def test_extract_series_queries_coalesces_missing_queries(self):
-        # A series with no ``queries``, a null ``queries`` and a short list all
-        # keep the same shape the per-point build produced before (issue #434).
         lists = charts_module._extract_series_queries(
             [{"name": "a"}, {"name": "b", "queries": None}, {"name": "c", "queries": [7]}]
         )
@@ -300,8 +293,6 @@ class TestTimeseriesAreaChartFactory:
         assert config["showGrid"] is True
 
     def test_plot_call_site_renders_the_factory_chart(self):
-        # The extraction is mechanical if the rendered node is unchanged: the
-        # plot tool's chart is exactly what the factory builds from the same rows.
         times = ["2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z"]
         series_data = [
             {"name": "blocked", "queries": [10, 20]},
@@ -328,7 +319,6 @@ class TestChartSeriesDownsampling:
         assert out_times == times
         assert out_series == series_data
 
-        # Exact boundary at 250 points
         times_250 = [f"2024-01-01T{i:05d}" for i in range(250)]
         series_250 = [{"name": "example.com", "queries": [1] * 250}]
         out_times_250, out_series_250 = charts_module.downsample_chart_series(times_250, series_250)
@@ -338,7 +328,6 @@ class TestChartSeriesDownsampling:
 
     def test_downsample_above_budget_bounds_points_and_preserves_totals(self):
         """Above PLOT_CHART_MAX_POINTS, series is downsampled into <= 250 buckets with sums."""
-        # 251 points -> ceil(251/250) = 2 -> ceil(251/2) = 126 buckets
         times_251 = [f"2024-01-01T{i:05d}" for i in range(251)]
         series_251 = [{"name": "s1", "queries": [3] * 251}]
         out_times_251, out_series_251 = charts_module.downsample_chart_series(times_251, series_251)
@@ -346,7 +335,6 @@ class TestChartSeriesDownsampling:
         assert len(out_times_251) <= charts_module.PLOT_CHART_MAX_POINTS
         assert sum(out_series_251[0]["queries"]) == 251 * 3
 
-        # 2000 points -> ceil(2000/250) = 8 -> 250 buckets
         times_2000 = [f"2024-01-01T{i:05d}" for i in range(2000)]
         series_2000 = [
             {"name": "s1", "queries": [2] * 2000},
@@ -357,14 +345,12 @@ class TestChartSeriesDownsampling:
         assert sum(out_series_2000[0]["queries"]) == 2000 * 2
         assert sum(out_series_2000[1]["queries"]) == 2000 * 5
 
-        # 2001 points -> ceil(2001/250) = 9 -> ceil(2001/9) = 223 buckets
         times_2001 = [f"2024-01-01T{i:05d}" for i in range(2001)]
         series_2001 = [{"name": "s1", "queries": [3] * 2001}]
         out_times_2001, out_series_2001 = charts_module.downsample_chart_series(times_2001, series_2001)
         assert len(out_times_2001) == 223
         assert sum(out_series_2001[0]["queries"]) == 2001 * 3
 
-        # 5000 points with 4 series -> ceil(5000/250) = 20 -> 250 buckets
         times_5000 = [f"2024-01-01T{i:05d}" for i in range(5000)]
         series_5000 = [{"name": f"s{i}", "queries": [i + 1] * 5000} for i in range(4)]
         out_times_5000, out_series_5000 = charts_module.downsample_chart_series(times_5000, series_5000)
@@ -432,7 +418,6 @@ class TestChartSeriesRenderCap:
         assert [series["name"] for series in capped[:3]] == ["s99", "s98", "s97"]
         rollup = capped[-1]
         assert rollup["name"] == charts_module.CHART_ROLLUP_LABEL
-        # The 76 omitted series are summed interval by interval, not dropped.
         assert rollup["queries"] == [sum(range(76)), 76]
         assert sum(sum(series["queries"]) for series in capped) == sum(sum(s["queries"]) for s in series_data)
 
@@ -442,7 +427,6 @@ class TestChartSeriesRenderCap:
             {"name": "none", "queries": None},
         ]
         rollup = charts_module.cap_chart_series(series_data)[-1]
-        # One kept-budget series, the short one and the null one are the omitted set.
         assert rollup["queries"] == [11, 2]
 
     def test_rollup_zeroes_the_whole_interval_after_overflow(self):
@@ -480,7 +464,6 @@ class TestChartSeriesRenderCap:
         assert len(series_keys) == charts_module.CHART_MAX_SERIES
         assert len(chart["series"]) == charts_module.CHART_MAX_SERIES
         assert chart["series"][-1]["label"] == charts_module.CHART_ROLLUP_LABEL
-        # Every query the answer carried is still in the chart, rollup included.
         assert sum(sum(row[key] for key in series_keys) for row in chart["data"]) == sum(range(1, 101)) * 250
 
         metrics = {
@@ -489,7 +472,6 @@ class TestChartSeriesRenderCap:
             if c.get("type") == "Metric"
         }
         assert metrics["Series Count"] == str(charts_module.CHART_MAX_SERIES)
-        # The rollup does not touch the summary: it reports what upstream answered.
         assert f"{sum(range(1, 101)) * 250:,} total queries" in result.content[0].text
 
     def test_build_series_chart_over_the_result_ceiling_is_refused(self, monkeypatch):
@@ -558,8 +540,6 @@ def mock_api_client(monkeypatch, request):
         return _StreamedResponse(200, client.stream_state["body"], httpx.Request(method, url))
 
     client.stream = _stream
-    # The client lives behind an explicit owner now (issue #642): the mock
-    # becomes the owner's lazy build instead of patching a module attribute.
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
     owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
     owner_cm.__enter__()
@@ -609,7 +589,6 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        # -1d at a 1-hour interval is 24 points, well inside the budget.
         await plots_module._plot_analytics_series_impl("status", from_time="-1d", interval=3600)
         params = mock_api_client.stream_calls[-1]["params"]
         assert params["interval"] == 3600
@@ -631,7 +610,6 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
         window = {
-            # Absolute timestamps, so the request is deterministic without a clock patch.
             # `partials` is `all`, not `both`: the endpoint answers 400 for `both`,
             # and the tool now rejects that value by name instead of forwarding it.
             "from": 1_700_000_000 - 86_400,
@@ -656,7 +634,6 @@ class TestPlotAnalyticsSeriesImpl:
 
         route = next(r for r in spec_tools.spec_routes() if r.operation_id == "getAnalyticsStatusSeries")
         await spec_tools.SpecApiTool(route).run({"profile_id": "abc123", **window})
-        # The generated call is capped, so it arrives on the STREAM path, not request.
         assert mock_api_client.stream_calls, "the capped series call must stream, not buffer"
         series_call = mock_api_client.stream_calls[-1]
 
@@ -714,7 +691,6 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        # -1y at the 86400s ceiling is 365 points, inside the budget.
         await plots_module._plot_analytics_series_impl("status", from_time="-1y", interval=86400)
         assert mock_api_client.stream_calls[-1]["params"]["interval"] == 86400
 
@@ -722,7 +698,7 @@ class TestPlotAnalyticsSeriesImpl:
         ("from_time", "to_time", "interval", "over_budget"),
         [
             ("-1y", "now", 60, True),
-            ("-10y", "now", 2592000, False),  # 121 points: fits, and not a valid interval anyway
+            ("-10y", "now", 2592000, False),
             ("-1d", "now", 3600, False),
             ("-1y", "now", 86400, False),
         ],
@@ -919,8 +895,6 @@ class TestPlotAnalyticsSeriesImpl:
 
     @pytest.mark.asyncio
     async def test_unexpected_payload_shape_returns_internal_error(self, clean_env, mock_api_client, monkeypatch):
-        # A future upstream schema change must degrade to the same typed error
-        # payload rather than escaping as a raw exception (issue #286).
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps(
             {
@@ -1037,9 +1011,6 @@ class TestPlotAnalyticsEndToEndRendering:
 
     @pytest.mark.asyncio
     async def test_unparseable_timestamp_returns_error_not_exception(self, clean_env, mock_api_client, monkeypatch):
-        # A genuinely malformed stamp must not escape as an unhandled
-        # ValueError from deep inside the tool: the user gets a structured
-        # error payload back.
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps(
             {
@@ -1079,7 +1050,6 @@ class TestPlotFetchUsesSharedWrapper:
         wrapped.assert_awaited_once_with(
             "GET", "/profiles/abc123/analytics/status;series", params=params, max_response_bytes=512000
         )
-        # Routing moved off the raw client: the underlying transport must not be hit.
         mock_api_client.request.assert_not_awaited()
         assert error is None
         assert payload is sample_series_payload
@@ -1099,13 +1069,9 @@ class TestPlotFetchUsesSharedWrapper:
     @pytest.mark.asyncio
     async def test_plot_analytics_series_impl_uses_api_request(self, clean_env, monkeypatch):
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
-        # Empty series so the impl returns before rendering; the fetch has already
-        # run, which is what we are asserting on.
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
 
-        # Drive the impl end-to-end; the fetch must go through the shared
-        # wrapper rather than the raw client.
         result = await plots_module._plot_analytics_series_impl("status")
 
         assert result["code"] == "no_data"
@@ -1161,7 +1127,6 @@ class TestReporterIsTotal:
         value must appear in the string exactly as the caller sent it.
         """
         assert charts_module._format_resolved(1e30) == "out of range (1e+30)"
-        # The negative side overflows too on this platform.
         assert charts_module._format_resolved(-1e30).startswith("out of range (")
 
     @pytest.mark.asyncio

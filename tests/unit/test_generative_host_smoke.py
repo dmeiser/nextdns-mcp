@@ -113,7 +113,6 @@ async def test_host_smoke_rejects_active_generated_trees() -> None:
     with pytest.raises(ValueError, match="Generated UI rejected"):
         await gen_tool.fn(code=stylesheet_code)
 
-    # A passive tree through the same path still renders.
     app = await gen_tool.fn(code=SMOKE_CODE)
     assert app.model_dump(by_alias=True)["title"] == "Prefab"
 
@@ -157,8 +156,6 @@ async def test_host_smoke_rejects_oversized_result_during_read(monkeypatch) -> N
         validated_wire_sizes.append(len(real_json.dumps(wire)))
         return real_from_json(wire)
 
-    # The worker protocol is owned by generative_sandbox since WORK-283, so the
-    # decode that must stay bounded happens in that module's namespace.
     monkeypatch.setattr(sandbox_module, "json", _RecordingJson)
     monkeypatch.setattr(prefab_app.PrefabApp, "from_json", _recording_from_json)
 
@@ -172,13 +169,9 @@ async def test_host_smoke_rejects_oversized_result_during_read(monkeypatch) -> N
     assert result.structured_content["code"] == "response_too_large"
     assert "result exceeds maximum size" in result.structured_content["error"]
 
-    # The oversized wire must never have been decoded or validated — on pre-fix
-    # code both lists carry a ~MAX_WIRE_LINE_BYTES+ entry and these assertions fail.
     assert all(size <= MAX_WIRE_LINE_BYTES for size in decoded_line_sizes)
     assert all(size <= MAX_WIRE_LINE_BYTES for size in validated_wire_sizes)
 
-    # The oversized response stopped the worker mid-stream; the next call must
-    # recover on a fresh worker and render a normal view.
     app = await gen_tool.fn(code=SMOKE_CODE)
     assert app.model_dump(by_alias=True)["title"] == "Prefab"
 

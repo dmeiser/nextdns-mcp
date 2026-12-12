@@ -43,7 +43,6 @@ from ...errors import StateOwnershipError
 from ...state import current_server_config, request_resources
 from . import guard, stream
 
-# Maximum number of redirects followed when downloading logs.
 _MAX_DOWNLOAD_REDIRECTS = 5
 
 
@@ -112,12 +111,6 @@ class RedirectClientOwner:
                 await owned.aclose()
 
 
-# The owner whose redirect client the current context uses; published by a
-# server lifespan or by standalone callers for same-task work, and resolved
-# from the FastMCP request's lifespan context for served requests (see
-# nextdns_mcp.state). No module-level default: an absent owner fails loudly
-# instead of silently sharing one process-global client between independent
-# servers.
 _redirect_client_owner: contextvars.ContextVar[RedirectClientOwner | None] = contextvars.ContextVar(
     "nextdns_redirect_client_owner", default=None
 )
@@ -201,25 +194,17 @@ async def _follow_redirects_to_tempfile(next_url: httpx.URL, path: str) -> dict[
     async with asyncio.timeout(timeout * (_MAX_DOWNLOAD_REDIRECTS + 1)):
         async with guard._PIN_FETCH_LOCK:
             unauthenticated = _get_redirect_client()
-            # A fresh client per download used to give every chain its own
-            # empty cookie jar; the shared jar is cleared on entry and on exit
-            # so a cookie a redirect target set cannot reach the next download
-            # or linger in process memory between downloads.
+            # Clear the shared cookie jar on entry and exit so one download's
+            # redirect cookies cannot leak into another.
             unauthenticated.cookies.clear()
             try:
                 while True:
-                    # Checked before every fetch, so the first ``Location`` is covered
-                    # by the same rule as the rest of the chain; the fetch then dials
-                    # the vetted addresses rather than re-resolving the name.
                     infos = await guard._check_download_redirect_target(next_url)
                     with guard._pinned_dns(next_url.host, infos):
                         async with unauthenticated.stream(
                             "GET",
                             next_url,
                             headers={"Accept-Encoding": "identity"},
-                            # The serving server's creation-time timeout: the
-                            # shared client's constructor value is only a fallback,
-                            # so this is the value each request actually uses.
                             timeout=timeout,
                         ) as response:
                             if response.has_redirect_location:
@@ -240,9 +225,6 @@ async def _stream_download_to_path(profile_id: str, path: str) -> dict[str, Any]
     async with client.get_api_client().stream(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:
-        # A non-redirect response is written straight to disk;
-        # _write_stream_to_tempfile surfaces any HTTP error via
-        # raise_for_status.
         if not initial.has_redirect_location or initial.is_error:
             return await stream._write_stream_to_tempfile(initial, path)
         redirect_url = initial.request.url.join(initial.headers["location"])

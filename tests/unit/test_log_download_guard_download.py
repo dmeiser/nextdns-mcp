@@ -129,13 +129,8 @@ class _FakeUnauthenticatedClient:
         self.responses = responses
         self.calls: list[tuple[str, str]] = []
         self.closed = False
-        # The shared client's cookie jar is cleared around every chain; a plain
-        # dict answers .clear() the way the real jar does.
         self.cookies: dict[str, str] = {}
-        # What the jar held at each request, so a leak between downloads is visible.
         self.jars: list[dict[str, str]] = []
-        # The timeout each request was sent with, so a config change mid-process
-        # either reaches the next download or visibly does not.
         self.timeouts: list[Any] = []
         self.constructions = 0
 
@@ -292,7 +287,7 @@ class TestDownloadTool:
         logs_module.cleanup_successful_downloads()
         assert not os.path.exists(payload["file_path"])
         assert not os.path.exists(os.path.dirname(payload["file_path"]))
-        owned_registry.cleanup()  # idempotent: nothing registered, nothing to do
+        owned_registry.cleanup()
 
     async def test_a_successful_download_without_a_lifespan_is_rejected_and_cleaned_up(
         self, monkeypatch, unauthenticated, owned_api_client
@@ -442,8 +437,6 @@ class TestDownloadTool:
         with owned_api_client(
             _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
         ):
-            # Holding the lock in this task makes the chain's acquisition wait,
-            # which is where the zero deadline expires.
             async with pin_lock:
                 payload = await logs_module._download_logs_to_tempfile("abc123")
         assert payload == {"error": "Timed out while downloading logs", "code": ErrorCode.HTTP_ERROR}
@@ -526,7 +519,7 @@ class TestStreamedFailureIsTyped:
 
         monkeypatch.setattr(stream, "read_body_capped", watch_body)
         response = _FakeResponse("https://x/f.csv", status_code=502, chunks=["bad gateway"])
-        async for _ in response.aiter_bytes():  # consume it, exactly as a completed download would
+        async for _ in response.aiter_bytes():
             pass
 
         with pytest.raises(httpx.HTTPStatusError):
@@ -547,9 +540,7 @@ class TestStreamedFailureIsTyped:
             payload = await logs_module._download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload.get("response_body_truncated") is True
-        assert len(payload.get("response_body", "")) <= logs_module.BODY_SLICE_BYTES + len(
-            " [truncated]"  # the marker the payload adds
-        )
+        assert len(payload.get("response_body", "")) <= logs_module.BODY_SLICE_BYTES + len(" [truncated]")
 
 
 class TestByteAccountingAndPartialCodepoints:
@@ -564,7 +555,6 @@ class TestByteAccountingAndPartialCodepoints:
 
     async def test_a_split_codepoint_decodes_across_chunks(self, tmp_path):
         pieces = ["名前,値\n".encode(), b"ok", "é行".encode()]
-        # Split the last chunk so a codepoint straddles the boundary.
         tail = "é行".encode()
         payload = await logs_module._write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[pieces[0], pieces[1], tail[:1], tail[1:]]), str(tmp_path / "d.csv")
@@ -574,18 +564,18 @@ class TestByteAccountingAndPartialCodepoints:
 
     async def test_a_truncated_codepoint_is_replaced_not_a_crash(self, tmp_path):
         payload = await logs_module._write_stream_to_tempfile(
-            _FakeResponse("https://x/f.csv", chunks=[b"row\n", b"\xc3"]),  # lead byte with no trailer
+            _FakeResponse("https://x/f.csv", chunks=[b"row\n", b"\xc3"]),
             str(tmp_path / "d.csv"),
         )
-        assert Path(payload["file_path"]).read_bytes() == b"row\n\xc3"  # raw bytes written verbatim
-        assert payload["preview"]["text"].startswith("row")  # the decoder's replacement lands in the preview
+        assert Path(payload["file_path"]).read_bytes() == b"row\n\xc3"
+        assert payload["preview"]["text"].startswith("row")
 
     async def test_the_cap_measures_raw_bytes_not_reencoded_text(self, tmp_path, monkeypatch):
         """The limit applies to the bytes read, so accounting cannot drift from the file."""
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "6")
         with pytest.raises(logs_module.DownloadTooLargeError):
             await logs_module._write_stream_to_tempfile(
-                _FakeResponse("https://x/f.csv", chunks=["一二三".encode()]),  # 9 bytes, 3 "characters"
+                _FakeResponse("https://x/f.csv", chunks=["一二三".encode()]),
                 str(tmp_path / "d.csv"),
             )
 
@@ -784,8 +774,6 @@ class TestPinnedWindowsSerialiseAcrossDownloads:
 
             def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
                 if str(url) == b_url:
-                    # The flip arms when B dials: from here the real resolver
-                    # betrays b.example, and B outlives A's window either way.
                     state["flipped"] = True
                 return responses[str(url)]
 
@@ -795,15 +783,13 @@ class TestPinnedWindowsSerialiseAcrossDownloads:
         monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _UrlClient())
 
         async def start_b() -> dict[str, Any]:
-            # B enters the function while A is inside its window: overlap is
-            # proven at entry, whether the lock defers its fetch or not.
             seen["overlap"] = "a" not in finished
             return await logs_module._follow_redirects_to_tempfile(httpx.URL(b_url), str(tmp_path / "b.csv"))
 
         task_a = asyncio.create_task(
             logs_module._follow_redirects_to_tempfile(httpx.URL(a_url), str(tmp_path / "a.csv"))
         )
-        await asyncio.sleep(0.01)  # A is inside its pinned fetch window when B starts
+        await asyncio.sleep(0.01)
         task_b = asyncio.create_task(start_b())
         result_b = await task_b
         result_a = await task_a
@@ -891,7 +877,6 @@ class TestSuccessfulDownloadLifecycle:
         with logs_module.downloads_owned() as registry:
             cap = logs_module.MAX_RETAINED_DOWNLOADS
             paths = [self._register(tmp_path, f"dl{i}") for i in range(cap + 2)]
-            # The two oldest were evicted and unlinked; the newest `cap` stay.
             assert not (tmp_path / "dl0" / "download.csv").exists()
             assert not (tmp_path / "dl1" / "download.csv").exists()
             for tag in range(2, cap + 2):
@@ -908,7 +893,7 @@ class TestSuccessfulDownloadLifecycle:
         with logs_module.downloads_owned() as registry:
             blocker = tmp_path / "blocker"
             blocker.mkdir()
-            blocked = str(blocker)  # a directory at the registered path: unlink fails with OSError
+            blocked = str(blocker)
             logs_module._note_successful_download(blocked, True)
             gone = self._register(tmp_path, "gone")
 
@@ -916,7 +901,6 @@ class TestSuccessfulDownloadLifecycle:
                 logs_module.cleanup_successful_downloads()
 
             assert "Failed to remove temp log file" in caplog.text
-            # The removable file was unregistered; the failed one is still registered.
             assert blocked in registry
             assert gone not in registry
 
@@ -934,7 +918,7 @@ class TestSuccessfulDownloadLifecycle:
     def test_a_failed_download_is_never_registered(self, tmp_path):
         """``downloaded=False`` records nothing and needs no owning lifespan."""
         path = tmp_path / "nope" / "download.csv"
-        logs_module._note_successful_download(str(path), False)  # no lifespan bound: still a no-op
+        logs_module._note_successful_download(str(path), False)
         assert logs_module._download_registry.get() is None
 
     def test_registration_goes_to_the_owning_registry(self, tmp_path):
@@ -967,7 +951,7 @@ class TestSuccessfulDownloadLifecycle:
         instead of spinning; the overflow stays registered for shutdown reclaim."""
         with logs_module.downloads_owned() as registry:
             blocker = tmp_path / "blocker"
-            blocker.mkdir()  # a directory: unlink fails with OSError, cannot be evicted
+            blocker.mkdir()
             logs_module._note_successful_download(str(blocker), True)
             survivors = [self._register(tmp_path, f"dl{i}") for i in range(logs_module.MAX_RETAINED_DOWNLOADS + 1)]
             assert str(blocker) in registry, "the failed eviction must stay registered"
@@ -975,8 +959,6 @@ class TestSuccessfulDownloadLifecycle:
                 "an unevictable oldest must stop the sweep, not drop the rest"
             )
 
-
-# --- WORK-357: filesystem work off the event loop ---
 
 _REAL_FDOPEN = os.fdopen
 _WRITE_START_SECONDS = 5.0
@@ -1267,8 +1249,8 @@ class TestOffloadedCallsSurviveCancellation:
             other = threading.Thread(target=_register_second, name="second-note")
             other.start()
             other.join(0.3)
-            waited.append(other.is_alive())  # still parked: the sweep holds the lock
-            others.append(other)  # joined after the sweep returns and releases the lock
+            waited.append(other.is_alive())
+            others.append(other)
             return True
 
         monkeypatch.setattr(retention, "_remove_temp_file", probing_remove)
@@ -1338,7 +1320,7 @@ class TestCancelledRegistrationKeepsOwnership:
 
         async def gated_register(path: str, downloaded: bool) -> dict[str, Any] | None:
             started.set()
-            await gate  # the registry call is still queued when the cancel lands
+            await gate
             return await original(path, downloaded)
 
         monkeypatch.setattr(tool, "_register_successful_download", gated_register)
@@ -1365,7 +1347,7 @@ class TestCancelledRegistrationKeepsOwnership:
                 "the download finished writing before registration was cancelled"
             )
             download.cancel()
-            gate.set_result(None)  # let the registry call land after the cancellation
+            gate.set_result(None)
             with pytest.raises(asyncio.CancelledError):
                 await download
 
@@ -1401,7 +1383,7 @@ class TestCancelledRegistrationKeepsOwnership:
         download.cancel()
         release_mkdtemp.set()
         assert await asyncio.to_thread(entered_removal.wait, _WRITE_START_SECONDS)
-        download.cancel()  # the second cancel lands while the reclaim worker is still running
+        download.cancel()
         release_removal.set()
         with pytest.raises(asyncio.CancelledError):
             await download
@@ -1488,9 +1470,8 @@ class TestSettlingThroughCancellation:
             closed.append(True)
 
         closing_task = asyncio.create_task(stream._close_offloaded(parked_close))
-        # Let _close_offloaded reach `await asyncio.shield(close_task)`.
         await asyncio.sleep(0.01)
-        closing_task.cancel()  # lands while the close worker is parked
+        closing_task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await closing_task
@@ -1677,8 +1658,6 @@ class TestCleanupNeverMasksCancellation:
 
     async def test_a_failed_download_does_not_schedule_an_unneeded_unregister(self, monkeypatch):
         async def too_large(profile_id: str, path: str) -> None:
-            # A typed failure returns a payload with downloaded=False; an
-            # unexpected exception would skip registration on both sides.
             raise stream.DownloadTooLargeError("too large")
 
         monkeypatch.setattr(tool.redirects, "_stream_download_to_path", too_large)
@@ -1730,7 +1709,7 @@ class TestCancellationAtRetentionCap:
 
         async def gated_register(path: str, downloaded: bool) -> dict[str, Any] | None:
             started.set()
-            await gate  # the handoff is cancelled while registration is still queued
+            await gate
             return await original(path, downloaded)
 
         monkeypatch.setattr(tool, "_register_successful_download", gated_register)
@@ -1787,7 +1766,7 @@ class TestCancellationDuringCommit:
                 aborts.append(abort)
             entered.set()
             release.wait(_RELEASE_SECONDS)
-            if abort is None:  # pre-fix signature: no abort flag to honour
+            if abort is None:
                 original_commit(path)
                 return True
             return original_commit(path, abort)
@@ -1820,7 +1799,7 @@ class TestCancellationDuringCommit:
             download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
-            if aborts:  # the fixed signature exposes the guard; the old one simply commits
+            if aborts:
                 assert await asyncio.to_thread(aborts[0].wait, _WRITE_START_SECONDS)
             release.set()
             with pytest.raises(asyncio.CancelledError):
@@ -1904,7 +1883,7 @@ class TestFinalCleanupAwaits:
         assert await asyncio.to_thread(opened.wait, _WRITE_START_SECONDS)
         download.cancel()
         assert await asyncio.to_thread(closing.wait, _WRITE_START_SECONDS)
-        download.cancel()  # lands while the close worker is parked
+        download.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await download
@@ -1921,9 +1900,8 @@ class TestFinalCleanupAwaits:
             closed.append(True)
 
         closing_task = asyncio.create_task(stream._close_offloaded(parked_close))
-        # Let _close_offloaded reach `await asyncio.shield(close_task)`.
         await asyncio.sleep(0.01)
-        closing_task.cancel()  # lands while the close worker is parked
+        closing_task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await closing_task
@@ -1980,7 +1958,7 @@ class TestInFlightRegistrationsAreNotRetained:
             assert not returned[0].exists(), "the committing download did not evict exactly one old CSV"
             assert all(csv.exists() for csv in returned[1:]), "an in-flight registration caused a second eviction"
 
-            registry.forget(str(in_flight))  # cancellation reclaims it without another eviction
+            registry.forget(str(in_flight))
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
             assert all(csv.exists() for csv in returned[1:])
             assert in_flight.exists(), "a cancelled in-flight path was evicted instead of reclaimed by its owner"
@@ -2035,7 +2013,7 @@ class TestCancellationBeforeCommitStarts:
                 aborts.append(abort)
             entered.set()
             release.wait(_RELEASE_SECONDS)
-            if abort is None:  # pre-fix signature: no abort flag to honour
+            if abort is None:
                 original_commit(path)
                 return True
             return original_commit(path, abort)
@@ -2068,7 +2046,7 @@ class TestCancellationBeforeCommitStarts:
             download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
-            if aborts:  # the fixed signature exposes the guard; the old one simply commits
+            if aborts:
                 assert await asyncio.to_thread(aborts[0].wait, _WRITE_START_SECONDS)
             release.set()
             with pytest.raises(asyncio.CancelledError):

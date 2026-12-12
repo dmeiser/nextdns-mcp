@@ -39,10 +39,6 @@ from typing import Any, Self
 
 import httpx
 
-# Verified public hosts allowed to serve log downloads even though they do not
-# resolve to a globally routable address. Intentionally empty: the real NextDNS
-# download host is not yet verified, so nothing is pinned here. To pin one, add
-# its hostname to this set with a comment saying why it is trusted.
 ALLOWED_DOWNLOAD_SCHEMES = {"https"}
 
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset()
@@ -91,25 +87,9 @@ async def _resolve_public_addresses(host: str) -> list[Any] | None:
     return list(infos)
 
 
-# The pinned-resolver swap is process-global (httpcore reaches the resolver
-# only through the ``socket`` module attribute), so two downloads running
-# their check/fetch windows at the same moment could restore each other's
-# wrapper out of order and leave a stale pin installed, or continue one hop
-# unpinned. ``_PIN_FETCH_LOCK`` serializes the complete vet-and-fetch
-# critical section across all concurrent downloadLogs calls: for one
-# download at a time, every hop's resolution, connect, header read and body
-# stream run with its own pin installed and nothing else's. A
-# per-connection resolver would avoid the serialization, but httpx/httpcore
-# expose no hook for one short of replacing the transport stack wholesale;
-# serializing is the honest trade, and downloadLogs is a rare call (issue
-# #266 review). httpx ties body streaming to the open stream context, so the
-# body is inside the section rather than re-resolving outside it.
-#
-# The lock is process-global because the pin it guards is, so it must be
-# usable from every event loop that reaches it: an ``asyncio.Lock`` created
-# at import time binds to the first loop that contends it and raises
-# ``RuntimeError: ... is bound to a different event loop`` when a second
-# loop (another embedded server, another thread) contends it later.
+# The process-global resolver pin must cover vetting through body streaming;
+# concurrent swaps could otherwise restore out of order or leave a hop
+# unpinned (issue #266).
 class _Handoff:
     """Who releases a lock whose acquire was abandoned mid-flight.
 
@@ -167,13 +147,10 @@ class _CrossLoopLock:
         try:
             await asyncio.shield(acquiring)
         except BaseException:
-            # Cancelled (by the caller's timeout or by loop teardown) or the
-            # acquire failed before its worker started. Pair the abandonment
-            # with the worker under the handoff's mutex: if the worker already
-            # took the lock it never saw the abandonment, so the waiter
-            # releases it here; otherwise the worker self-releases when its
-            # acquire completes. A waiter whose acquire never ran holds
-            # nothing and releases nothing - including another server's hold.
+            # Pair abandonment with the worker under the handoff mutex: if it
+            # already acquired, release here; otherwise the worker releases
+            # after its acquire. A worker that never ran owns nothing, so this
+            # path must not release another server's hold.
             if handoff.abandon():
                 self._lock.release()
             raise

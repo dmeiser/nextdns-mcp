@@ -59,9 +59,7 @@ def test_expected_tools_match_registered_and_schema_tools():
     spec = load_openapi_spec(str(SPEC_PATH))
 
     assert set(EXPECTED_TOOLS) == set(published_tool_names())
-    # No drift to report, in either direction, against the server's own catalog.
     assert_operation_coverage(spec, published_tool_names())
-    # The withheld operation is the only one the document describes and the server lacks.
     assert set(spec_operations(spec)) - set(EXPECTED_TOOLS) == {"streamLogs"}
 
 
@@ -109,7 +107,6 @@ def test_read_arguments_come_from_the_served_schema(runner: ContainerE2ERunner):
         {"profile_id": "abc123", "from": "-1d", "type": "countries"},
         [],
     )
-    # A collection endpoint takes no profile, so it is called with nothing.
     assert runner._read_arguments("listProfiles", "abc123") == ({}, [])
 
     arguments, unfilled = runner._read_arguments("getAnOperationNobodyPlannedFor", "abc123")
@@ -235,8 +232,6 @@ def _tool_result(payload: dict) -> MagicMock:
     return result
 
 
-# The payload the server returns for an over-quota call: a normal result, not an
-# exception, carrying the status and the upstream code (errors.http_error_payload).
 RATE_LIMITED_PAYLOAD = {
     "error": "HTTP error in POST /profiles: Client error '429 Too Many Requests' for url 'https://api.nextdns.io/profiles'",
     "code": "http_error",
@@ -298,7 +293,6 @@ def test_rate_limit_payload_is_recognised_by_status_or_upstream_code(runner: Con
     assert runner._is_rate_limited(RATE_LIMITED_PAYLOAD) is True
     assert runner._is_rate_limited({"status_code": 429}) is True
     assert runner._is_rate_limited({"upstream_code": "rateLimit"}) is True
-    # Not a rate limit: a real failure, and a payload that is not a mapping at all.
     assert runner._is_rate_limited({"status_code": 400, "upstream_code": "invalid"}) is False
     assert runner._is_rate_limited(None) is False
 
@@ -306,7 +300,6 @@ def test_rate_limit_payload_is_recognised_by_status_or_upstream_code(runner: Con
 def test_rate_limit_delay_honours_an_advertised_retry_after(runner: ContainerE2ERunner):
     """An advertised retry_after wins over the table; the table holds its last entry."""
     assert runner._rate_limit_delay({"retry_after": 7}, attempt=1) == 7.0
-    # Zero or absent advertised delay falls through to the table.
     assert runner._rate_limit_delay({"retry_after": 0}, attempt=1) == 0.0
     assert runner._rate_limit_delay({}, attempt=99) == 0.0
 
@@ -337,7 +330,6 @@ def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: Contain
 
     assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 120.0
     assert runner._rate_limit_delay({"retry_after": 3600}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
-    # A boundary value still wins over the table.
     assert runner._rate_limit_delay({"retry_after": 120}, attempt=1) == 120.0
     assert runner._rate_limit_delay({"retry_after": 120.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
@@ -429,9 +421,6 @@ async def test_run_success_read_only(runner: ContainerE2ERunner):
     mock_session = AsyncMock()
     mock_session.list_tools.return_value = mock_tools_res
 
-    # Each read answers with a document its own schema describes: getProfile is one
-    # profile rather than a list, and downloadLogs answers with the receipt for the file
-    # it streamed rather than with the CSV.
     answers = {
         "getProfile": '{"id":"test-profile-id","name":"E2E"}',
         "downloadLogs": json.dumps(
@@ -488,11 +477,7 @@ async def test_run_success_read_only(runner: ContainerE2ERunner):
         assert runner.executed_count > 0
 
 
-# Independent oracle for the live write phase: the tools the runner must call, in
-# order, each with the argument that names its entry and the value it must carry.
-# (tool, entry-argument name, entry value or a regex for the timestamped ones.) Kept
-# hardcoded rather than derived from WRITE_CASES, so a bad edit to that table fails
-# here instead of agreeing with itself.
+# Hardcoded independently of WRITE_CASES so a bad table edit cannot agree with its own oracle.
 WRITE_ORACLE: list[tuple[str, str | None, str | None]] = [
     ("updateProfile", None, None),
     ("updateSettings", None, None),
@@ -520,7 +505,6 @@ WRITE_ORACLE: list[tuple[str, str | None, str | None]] = [
     ("removeFromParentalControlServices", "id", "tiktok"),
     ("addPrivacyBlocklist", "id", "nextdns-recommended"),
     ("removePrivacyBlocklist", "entry_id", "nextdns-recommended"),
-    # Whole-array replacements, each fill-then-clear (ARCH-3 execution coverage).
     ("replaceDenylist", None, None),
     ("replaceDenylist", None, None),
     ("replaceAllowlist", None, None),
@@ -537,8 +521,7 @@ WRITE_ORACLE: list[tuple[str, str | None, str | None]] = [
     ("replaceParentalControlServices", None, None),
 ]
 
-# The three calls that cannot live in the table: a rewrite's id comes back only from
-# the call that adds it, and clearing the logs is the last thing a write run does.
+# The rewrite id is dynamic, and clearLogs must run last.
 WRITE_TAIL = ["addRewrite", "deleteRewrite", "clearLogs"]
 
 
@@ -567,7 +550,6 @@ class TestE2EWorkflowSecretHandling:
     def test_the_live_run_never_puts_the_real_key_on_the_command_line(self):
         step = next(s for name, s in self._steps().items() if name.startswith("Run E2E validation"))
         assert '--api-key "${NEXTDNS_API_KEY}"' not in step["run"]
-        # The env it needs is still there: the script's --api-key default reads it.
         assert "NEXTDNS_API_KEY" in step["env"]
 
     def test_the_health_run_may_still_pass_its_fake_key(self):
@@ -579,8 +561,6 @@ class TestE2EWorkflowSecretHandling:
     def test_the_live_container_denies_writes_to_the_plot_profile(self):
         step = next(s for name, s in self._steps().items() if name.startswith("Start MCP Server Container"))
         assert "NEXTDNS_PLOT_PROFILE" in step["env"]
-        # Conditional on the secret: an empty denylist would protect nothing but
-        # an id literally named "", so the flag is added only when set.
         assert 'NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}"' in step["run"]
         assert 'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]' in step["run"]
 
@@ -645,9 +625,6 @@ class TestE2EWorkflowLiveSerialization:
     def test_the_workflow_queues_per_ref(self):
         concurrency = self._doc().get("concurrency")
         assert concurrency is not None, "the E2E workflow has no concurrency group; supersession is undefined"
-        # Per-ref: only a newer run for the SAME ref may supersede a pending
-        # run, so no run is ever cancelled by a run belonging to a different
-        # ref. A constant group is the WORK-381 regression.
         assert concurrency["group"] == "nextdns-live-api-${{ github.ref }}"
 
     def test_the_workflow_never_cancels_a_suite_in_progress(self):
@@ -822,9 +799,9 @@ def test_load_spec_once_parses_each_path_once(tmp_path: Path, monkeypatch):
 
     first = rce._load_spec_once(spec_a)
     second = rce._load_spec_once(spec_a)
-    assert first is second  # memo hit, no second parse
+    assert first is second
     other = rce._load_spec_once(spec_b)
-    assert other is not first  # a different path reparses instead of serving a stale memo
+    assert other is not first
     assert calls["n"] == 2
 
 
@@ -855,10 +832,6 @@ async def test_run_write_checks_issues_the_documented_sequence(runner: Container
         value = arguments[entry_name]
         assert re.fullmatch(pattern, value), f"{name}: {value!r} does not match {pattern}"
 
-    # The settings writes carry their own fields rather than a wrapped settings
-    # object. Their payloads come from the shared SETTINGS_CATEGORIES table now —
-    # this pinned the drift the table prevents (retention 86400 here vs 604800
-    # there, blockpage enabled True vs False), so the values are the table's.
     settings = dict(calls[1:8])
     assert settings["updateSettings"] == {"profile_id": "profile-123", "web3": True}
     assert settings["updateLogsSettings"]["retention"] == 604800
@@ -869,8 +842,6 @@ async def test_run_write_checks_issues_the_documented_sequence(runner: Container
         "cacheBoost": True,
     }
 
-    # The rewrite is deleted with the id the add returned, which is why it is not in
-    # the table: no static argument list can name it.
     rewrite_add = next(arguments for name, arguments in calls if name == "addRewrite")
     rewrite_delete = next(arguments for name, arguments in calls if name == "deleteRewrite")
     assert rewrite_delete == {"profile_id": "profile-123", "entry_id": "rewrite-1"}
@@ -903,11 +874,7 @@ async def test_every_write_that_adds_an_entry_also_removes_it(runner: ContainerE
 
     for name, arguments in calls:
         if not name.startswith("add") or name == "addRewrite":
-            # The rewrite pair is asserted separately: its removal names the id the add
-            # returned, which no static argument list can know.
             continue
-        # `addToX` has an endpoint called `removeFromX`; `addSecurityTLD` has
-        # `removeSecurityTLD`. Both spellings exist in this document, so both are tried.
         partner = "removeFrom" + name[len("addTo") :] if name.startswith("addTo") else "remove" + name[len("add") :]
         assert partner in removed, f"{name} has no endpoint that removes its entry"
         assert entry(arguments) in removed[partner], f"{name} adds {entry(arguments)}, {partner} removes none of them"

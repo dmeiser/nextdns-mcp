@@ -1,17 +1,3 @@
-# ---
-# Extra Field Relaxation for MCP Tool Arguments
-#
-# AI clients (like OpenAI) often send extra/unknown fields with tool calls.
-# StripExtraFieldsMiddleware intercepts tool calls and filters arguments to
-# only include fields defined in the tool's schema, operating at the MCP call
-# level so that unknown fields are dropped (not rejected) while required/typed
-# fields are still validated. The prepared arguments go downstream on a copy of
-# the call, so the message the middleware was handed is never rewritten. The dropped names are not lost: the result
-# carries them under ``ignored_arguments`` with a hint naming the tool that
-# actually declares each, so a caller learns its real intent was discarded
-# instead of believing the call applied it.
-#
-# See docs/troubleshooting.md for details.
 """Argument relaxation middleware for the NextDNS MCP server.
 
 ``StripExtraFieldsMiddleware`` drops top-level tool arguments the target
@@ -235,7 +221,7 @@ def _rerender_owner_annotation(
     prior_hint = structured.get("ignored_arguments_hint")
     structured["ignored_arguments_hint"] = owner_text
     base = structured.get("hint", "")
-    if not isinstance(base, str):  # a payload with a non-string hint gets re-set, not crashed on
+    if not isinstance(base, str):
         base = ""
     if isinstance(prior_hint, str) and prior_hint:
         base = base.replace(prior_hint, "").strip(" |")
@@ -383,16 +369,8 @@ class StripExtraFieldsMiddleware(Middleware):
     """
 
     def __init__(self, tool_names: Sequence[str] = ()) -> None:
-        # server -> tool name -> that tool's parameter schema. The weak key is
-        # the server object, not id(server): id() values are reused once an
-        # object is collected, which let a new server read a dead server's
-        # cached schema. Entries vanish with the server they belong to.
         self._schema_cache: weakref.WeakKeyDictionary[FastMCP, dict[str, dict[str, Any]]] = weakref.WeakKeyDictionary()
-        # server -> argument-name owner index, built on first use. Same weak
-        # keying as _schema_cache, for the same id()-reuse reason.
         self._owner_cache: weakref.WeakKeyDictionary[FastMCP, dict[str, tuple[str, ...]]] = weakref.WeakKeyDictionary()
-        # The server's registration list: the only source that enumerates the
-        # real tools under disclosure (see _catalog_argument_index).
         self._tool_names: tuple[str, ...] = tuple(tool_names)
 
     async def _tool_parameters(self, fastmcp_server: FastMCP, tool_name: str) -> dict[str, Any] | None:
@@ -492,20 +470,13 @@ class StripExtraFieldsMiddleware(Middleware):
         try:
             parameters = await self._tool_parameters(fastmcp_server, tool_name)
             if parameters is None:
-                # Deliberate pass-through (covered by test_handles_tool_not_found):
-                # a None tool means FastMCP could not resolve the tool name and
-                # will reject the call immediately after this middleware returns,
-                # so there is no unstripped-argument request to make. The
-                # fail-closed branches below guard real failures; this branch
-                # only avoids masking FastMCP's own unknown-tool error.
+                # Let FastMCP return its unknown-tool error; no request can run without a resolved tool.
                 return arguments, []
 
             return self._filter_and_coerce(tool_name, parameters, arguments)
         except NotFoundError:
             raise
         except Exception as e:
-            # Schema fetch/parse failure: fail closed so callers get a clear error
-            # instead of downstream validation failures from unstripped args.
             logger.exception(
                 "Failed to prepare arguments for tool '%s'; aborting call",
                 escape_control_chars(tool_name),

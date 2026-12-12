@@ -38,8 +38,6 @@ def mock_api_client(monkeypatch, request):
     """Replace the module-level api_client with a mock."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()
-    # The client lives behind an explicit owner now (issue #642): the mock
-    # becomes the owner's lazy build instead of patching a module attribute.
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
     owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
     owner_cm.__enter__()
@@ -47,9 +45,6 @@ def mock_api_client(monkeypatch, request):
     return client
 
 
-# Every tool that resolves a profile id through ``resolve_profile_id``. None is
-# generated from the spec, so each goes through the resolver rather than a path
-# template, and each reports an omitted profile_id as ``missing_profile_id``.
 _PROFILE_ID_SITES = [
     ("doh", lambda pid: dohLookup("example.com", pid, "A")),
     ("plot", lambda pid: plotAnalytics("status", profile_id=pid)),

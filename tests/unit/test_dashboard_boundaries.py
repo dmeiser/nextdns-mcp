@@ -27,18 +27,10 @@ SRC_DIR = REPO_ROOT / "src" / "nextdns_mcp"
 TOOLS_PACKAGE = "nextdns_mcp.tools"
 DASHBOARD_PACKAGE = "nextdns_mcp.tools.dashboard"
 
-# The sibling tool modules the dashboard must never reach into directly.
 SIBLING_TOOL_MODULES = ("plots", "logs", "doh", "metrics")
 
-# One concern per module: fetch/shape, UI, summary text, dispatch + tool wrapper,
-# and the section vocabulary apart from the render path (issue #780).
 PACKAGE_MODULES = ("__init__.py", "constants.py", "data.py", "components.py", "formatters.py", "tool.py")
 
-# The primitives the dashboard and the plotting tool share. The pure series and
-# budget helpers belong to ``nextdns_mcp.charts``; the builders that construct a
-# Prefab component belong to ``nextdns_mcp.chart_ui`` - the split that keeps
-# ``spec_tools``, and every generated tool behind it, from importing
-# ``prefab_ui`` (issue #550). Neither consumer owns either module.
 SHARED_PRIMITIVES = (
     (charts, "analytics_range_error"),
     (charts, "build_chart_data"),

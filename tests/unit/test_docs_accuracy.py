@@ -25,7 +25,6 @@ from nextdns_mcp.server import published_tool_names
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# The files that speak for the product to a human reader.
 DOC_FILES = [
     _REPO_ROOT / "README.md",
     _REPO_ROOT / "AGENT.md",
@@ -35,9 +34,6 @@ DOC_FILES = [
     *sorted((_REPO_ROOT / "docs" / "architecture").glob("*.md")),
 ]
 
-# Names that existed only on the removed surface. Any appearance in the docs -
-# as a tool, an environment value, or an argument form - means the doc is
-# describing the server that was torn out.
 REMOVED_SURFACE = (
     "NEXTDNS_TOOL_SURFACE",
     "--tool-surface",
@@ -50,11 +46,8 @@ REMOVED_SURFACE = (
     'operation="',
 )
 
-# Synthetic discovery tools and the withheld operation appear in the docs as
-# themselves, not as published operation tools.
 DOC_NAMED_EXCUSES = {"search_tools", "call_tool", "streamLogs"}
 
-# A camelCase token starting with one of these verbs reads as a tool name.
 _TOOL_NAME_PREFIXES = (
     "get",
     "add",
@@ -73,10 +66,6 @@ _TOOL_NAME_PREFIXES = (
 
 
 def _strip_migration_table(text: str) -> str:
-    # Narrow exemption: the 4.0.0 migration table is the one place the
-    # removed (old) tool names are allowed to appear, so users can map them
-    # to their replacements. Only the fenced migration-table section is
-    # stripped; the ban still applies everywhere else.
     import re as _re
 
     return _re.sub(r"<!-- migration-table:start -->.*?<!-- migration-table:end -->", "", text, flags=_re.DOTALL)
@@ -109,7 +98,7 @@ class TestDocsNameRealTools:
                     continue
                 if not token.startswith(_TOOL_NAME_PREFIXES):
                     continue
-                if not re.search(r"[a-z][A-Z]", token):  # snake_case and plain words are not tool names
+                if not re.search(r"[a-z][A-Z]", token):
                     continue
                 assert token in published, f"{name} names {token!r}, which the server does not publish"
 
@@ -123,17 +112,12 @@ class TestDocsNameRealTools:
         assert "Tool catalog" in text
 
 
-# A tool-search mode the runtime no longer accepts. `regex` was dropped before this
-# server shipped: it ranks nothing (registration order inside a pattern match) and no
-# live-model validation of the disclosure contract ran under it. A doc that still
-# names it sends an operator to a value that fails startup with ConfigurationError.
 STALE_TOOL_SEARCH_MODES = ("regex",)
 
 PROFILE_ID_LENGTH_CLAIM = re.compile(
     r"(?i)\b6 or 10\b|\b(?:6|six)[ -]?characters?\b|\bsix hexadecimal\b|\bexactly (?:6|six)\b"
 )
 
-# A python file named by path inside a doc, e.g. `tests/unit/test_mcp_server.py`.
 PYTHON_PATH = re.compile(r"(?:src|tests|scripts)/[A-Za-z0-9_./-]*\.py")
 
 _CONFIGURATION_DOC = _REPO_ROOT / "docs" / "configuration.md"
@@ -155,9 +139,6 @@ class TestDocumentedValuesMatchRuntime:
         row = _table_row(_CONFIGURATION_DOC.read_text(encoding="utf-8"), "NEXTDNS_TOOL_SEARCH")
         assert row[1] == f"string ({'/'.join(TOOL_SEARCH_MODES)})", "documented modes are not the accepted ones"
         assert row[2] == DEFAULT_TOOL_SEARCH_MODE, "documented default is not the runtime default"
-        # The row also has to say what the listing looks like in that mode, or the
-        # default reads as a full listing to whoever sets nothing. Columns are
-        # Variable | Type | Default | Required | Description.
         assert "search_tools" in row[4] and "call_tool" in row[4], "the row must name the synthetic disclosure pair"
 
     def test_no_doc_advertises_a_tool_search_mode_the_runtime_rejects(self):

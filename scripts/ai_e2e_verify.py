@@ -32,9 +32,6 @@ else:
     import ai_e2e_common as common
     import ai_e2e_harness as harness
 
-# The only family whose names are not a check table: plots/dashboard share one
-# body of code rather than one check per name, so its names are listed here.
-# Every other family's names are the keys of its ``_*_CHECKS`` table below.
 _PLOT_VERIFIERS = ("plots", "dashboard")
 
 
@@ -372,7 +369,6 @@ async def _verify_plot_step(
             "skipped",
             "",
             "no query history on the fresh profile; plot checks need data",
-            # The path actually read: the data profile, not the test profile.
             {"endpoint": f"GET /profiles/{plot_pid}/analytics/status", "has_data": False},
         )
     return (
@@ -407,7 +403,6 @@ async def _logs_download_check(m: Any, pid: str) -> tuple[str, str, str, dict[st
             "skipped",
             "",
             "no retained logs yet (NextDNS log delay on a fresh profile)",
-            # The path actually read: the data profile, not the test profile.
             {"endpoint": f"GET /profiles/{log_pid}/logs"},
         )
     return (
@@ -450,10 +445,6 @@ async def _verify_log_steps(
     return await check(m, pid)
 
 
-# The verifier families and their handlers, in dispatch order. Each family is
-# the very table its handler looks the name up in, matched exactly, so a typo
-# reaches the unknown-verifier answer instead of a neighbouring branch, and a
-# name cannot join a family in one place only.
 _VERIFIER_FAMILIES = (
     (_PROFILE_CHECKS, _verify_profile_steps),
     (_SETTINGS_CHECKS, _verify_settings_steps),

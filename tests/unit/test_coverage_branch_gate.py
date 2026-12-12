@@ -33,8 +33,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
 
-# A report produced with branch measurement off: no Branch/BrPart columns, and
-# the header row of a real `term-missing` run in that mode.
 STATEMENT_ONLY_REPORT = """\
 Name                    Stmts   Miss  Cover   Missing
 -------------------------------------------------------
@@ -43,7 +41,6 @@ src/nextdns_mcp/client.py     10      0   100%
 TOTAL                        10      0   100%
 """
 
-# The same report with branch measurement on and every branch taken.
 BRANCH_COMPLETE_REPORT = """\
 Name                    Stmts   Miss Branch BrPart  Cover   Missing
 --------------------------------------------------------------------------------
@@ -52,7 +49,6 @@ src/nextdns_mcp/client.py     10      0     48      0   100%
 TOTAL                        10      0     48      0   100%
 """
 
-# Branch measurement on, but the `stream()` bypass branch was never taken.
 BRANCH_PARTIAL_REPORT = """\
 Name                    Stmts   Miss Branch BrPart  Cover   Missing
 --------------------------------------------------------------------------------
@@ -61,10 +57,6 @@ src/nextdns_mcp/client.py     10      0     48      1    98%   249->252
 TOTAL                        10      0     48      1    98%
 """
 
-# The reported failure mode (issue #278): with a repo-sized denominator a
-# handful of untaken branches still round to a displayed "100%", so a gate that
-# only reads the Cover column passes green while a branch is untaken. The exact
-# miss counts are what reveal it.
 BRANCH_PARTIAL_ROUNDS_TO_100_REPORT = """\
 Name                                 Stmts   Miss Branch BrPart  Cover
 --------------------------------------------------------------------

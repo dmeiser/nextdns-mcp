@@ -50,7 +50,6 @@ def _write_report_file(report: Report, path: str, actor_log: str | None) -> None
     common.write_private_text(out, "\n".join(lines) + "\n")
     if not report.actor_raw_lines:
         return
-    # Sidecar: the actor's raw event stream, for debugging model behavior.
     sidecar = Path(actor_log) if actor_log else out.with_name(out.stem + ".actor.jsonl")
     sidecar.parent.mkdir(parents=True, exist_ok=True)
     common.write_private_text(sidecar, "\n".join(report.actor_raw_lines) + "\n")
@@ -71,7 +70,6 @@ def render_text_report(report: Report) -> str:
     lines.append("-" * 72)
     lines.extend(_result_lines(report))
     lines.append("=" * 72)
-    # End-of-run summary: overall + per-section tally + failed steps.
     lines.append("SUMMARY")
     lines.extend(_summary_lines(report))
     lines.append("=" * 72)
@@ -147,9 +145,6 @@ def _failed_step_lines(report: Report) -> list[str]:
     return ["  failed steps:"] + [f"    - {fid}" for fid in failed_ids]
 
 
-# What the server said when it refused a call, as reusable patterns: the schema
-# names the parameter it rejected, and the upstream status code is what a caller
-# can act on.
 _SCHEMA_REJECTION = re.compile(r"validation error for call\[(\w+)\]\s*(\w+)")
 _UPSTREAM_STATUS = re.compile(r"'(\d{3}) ")
 
@@ -174,8 +169,6 @@ def _no_call_modes(response: dict[str, Any], tool: str) -> list[tuple[str, str]]
     return [("no call reached the server", tool)]
 
 
-# The transient kinds the retry loop already named, and how the summary calls
-# them. Ordered: the first present decides the label.
 _TRANSIENT_NO_CALL_MODES = (
     ("stall", "actor stalled without calling"),
     ("wrong-tool-path", "actor called a tool path this client does not expose"),
@@ -269,7 +262,6 @@ def _failure_modes(row: dict[str, Any]) -> list[tuple[str, str]]:
     return list(dict.fromkeys(modes))
 
 
-# Ordered: the first marker present in the verdict text decides the label.
 _EXPECTED_CALL_MODES = (
     ("reached the server but every such call failed", "expected call always failed"),
     ("was called without", "expected call missing an argument"),

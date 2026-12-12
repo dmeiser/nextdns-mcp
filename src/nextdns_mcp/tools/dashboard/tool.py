@@ -172,8 +172,6 @@ _DEVICES_SPEC = _CardSpec(
     build_card=lambda data, items, view_type: build_devices_card(data, items, view_type=view_type),
 )
 
-# IPs have no chart form: `build_ips_card` is fixed-format and ignores view_type,
-# as documented for section="ips". The shared builder signature drops that argument here.
 _IPS_SPEC = _CardSpec(
     endpoint="ips",
     summary_title="IP Analytics",
@@ -259,11 +257,6 @@ async def _kpi_analytics_impl(
     return bounded_app_result(build_kpi_app(kpis), summary, "KPI cards")
 
 
-# The section table the published tool accepts lives in ``constants`` beside
-# the Literal, so the E2E sweep and the actor harness read the same names
-# without importing the render path (#470, issue #780).
-
-
 class _WidgetHandler(Protocol):
     def __call__(
         self,
@@ -275,8 +268,6 @@ class _WidgetHandler(Protocol):
     ) -> Awaitable[dict[str, Any] | ToolResult]: ...
 
 
-# ``functools.partial`` binds a section's recipe and leaves the handler signature the
-# protocol declares, so every entry stays callable with the published arguments.
 _WIDGET_DISPATCH: dict[str, _WidgetHandler] = {
     "kpi": _kpi_analytics_impl,
     "domains": partial(_card_analytics_impl, _RESOLVED_DOMAINS_SPEC),
@@ -290,8 +281,6 @@ _WIDGET_DISPATCH: dict[str, _WidgetHandler] = {
     "security": _security_analytics_impl,
 }
 
-# The two sections that render whole pages rather than one card; every other name in
-# ``DASHBOARD_SECTIONS`` must have a widget handler.
 _PAGE_SECTIONS: tuple[str, ...] = ("overview", "all")
 
 
@@ -465,17 +454,10 @@ async def _overview_dashboard_impl(
     if isinstance(window, _OverviewWindowError):
         return window.error
 
-    # A single widget asks for top-N rows, so its response is bounded by ``limit``;
-    # only the pages that request ``status;series`` can breach the point budget,
-    # and that budget is priced where the series request is built (``data``).
-    # Single-widget sections are not domain-card groups: they keep view_type so
-    # "auto" reaches each card's own default (#547).
     handler = _WIDGET_DISPATCH.get(section)
     if handler is not None:
         return await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
 
-    # Only the page sections reach here: ``section`` is validated against
-    # ``DashboardSection`` and the import-time guard gives every other name a handler.
     return await _render_overview_page(
         window.profile_id, window.from_time, window.to_time, limit, section, domain_view, view_type
     )

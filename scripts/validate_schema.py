@@ -34,9 +34,6 @@ from referencing import Registry, Resource
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
 
-# Same bootstrap the harness uses: the catalog's source of truth lives in the
-# package, so it is importable whether this script is run directly
-# (``python scripts/validate_schema.py``) or imported as ``scripts.validate_schema``.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
@@ -46,37 +43,16 @@ from nextdns_mcp.server import (
     generative_ui_data_tool_names,
     published_tool_names,
 )
-
-# Operations the server does not publish, read from the server itself: the
-# reason is recorded in nextdns_mcp.spec_tools (``streamLogs`` is a Server-Sent
-# Events stream, and an MCP tool call is request/response, so the transport
-# cannot carry it). A second copy here could only drift from the one that
-# decides what is actually registered.
 from nextdns_mcp.spec_tools import SPEC_PATH, WITHHELD_OPERATIONS, load_spec, spec_tool_names
 
 
-# Tools the server performs itself rather than proxying: no endpoint returns
-# their answer, so no operation schema describes them and they are excused from
-# the naming check below. Derived from the server's own catalog — anything it
-# publishes that the document's operations do not name is local by definition —
-# so this cannot drift from the surface it excuses.
 def local_tool_names() -> frozenset[str]:
     """Return the set of tools implemented locally on the server."""
     return frozenset(name for name in published_tool_names() if name not in set(spec_tool_names()))
 
 
-# Of those, the ones that answer with content instead of a JSON document. A chart is an
-# interactive Prefab UI view, so there is no payload for a schema to describe; the runner's assertion for it
-# is that the call came back with chart content, which is what run_container_e2e checks.
-# The generative-UI names are not restated here: they arrive through the server's
-# own content/data partition — ``search_prefab_components`` answers with data, not content —
-# so a rename there moves this set with it, and the split lives only on the server.
 CONTENT_TOOLS = frozenset({"plotAnalytics", "overviewDashboard", *generative_ui_content_tool_names()})
 
-# Response shapes for tools whose answer is not the document their endpoint returns.
-# dohLookup queries dns.nextdns.io directly (outside the NextDNS API spec), so its
-# response shape is pinned here instead: the raw DNS JSON response under ``data`` and
-# lookup context under ``_metadata``.
 TOOL_RESPONSE_SCHEMAS: dict[str, dict[str, Any]] = {
     "dohLookup": {
         "type": "object",
@@ -96,10 +72,6 @@ TOOL_RESPONSE_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
-    # The download endpoint answers with a redirect to a signed CSV, which the
-    # server follows and streams to disk; what the caller gets is the local
-    # receipt, never the CSV itself. The spec describes the CSV, so the shape of
-    # what this tool actually returns has to be stated here.
     "downloadLogs": {
         "type": "object",
         "required": ["file_path", "size", "row_count", "preview"],
@@ -120,11 +92,8 @@ TOOL_RESPONSE_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
     },
-    # The generative-UI data tools answer with data no endpoint returns, so their
-    # shape is pinned here; the names come from the server's content/data partition,
-    # so a rename moves the pin with it and cannot silently orphan it. FastMCP wraps a
-    # scalar tool return as {"result": <value>} (x-fastmcp-wrap-result), so the pin
-    # describes that wrapped object, not the bare markdown the tool produces.
+    # FastMCP wraps scalar returns as {"result": <value>} (x-fastmcp-wrap-result),
+    # so the pin describes that wrapped object rather than the bare markdown.
     **{
         name: {"type": "object", "required": ["result"], "properties": {"result": {"type": "string"}}}
         for name in generative_ui_data_tool_names()
@@ -150,7 +119,6 @@ def _success_response_schema(operation: dict[str, Any]) -> dict[str, Any] | None
     is just as much part of the API contract as a JSON one.
     """
     responses = operation.get("responses", {})
-    # Some operations return 200, others 201 (created)
     for success_code in ("200", "201"):
         content = responses.get(success_code, {}).get("content", {})
         for media_type in ("application/json", "text/csv"):
@@ -188,12 +156,7 @@ def _iter_spec_operations(spec: dict[str, Any]) -> Iterator[tuple[str, dict[str,
                 yield method, operation
 
 
-# operation_id -> 2xx response schema, walked once per spec object. The old
-# per-call search over every path made assert_operation_coverage() quadratic in
-# the document (~70 full walks for the published reads), and every E2E response
-# validation paid a walk too. One entry keyed by object identity: callers pass
-# whatever dict they hold — the shipped spec, or a test fixture — and a swapped
-# spec must not be served a stale index.
+# Key by spec object identity so a replacement fixture cannot reuse a stale index.
 _response_index_memo: tuple[dict[str, Any], dict[str, dict[str, Any]]] | None = None
 
 
@@ -256,9 +219,6 @@ def _titled_non_object_body(spec: dict[str, Any], operation: dict[str, Any]) -> 
     body_schema = _request_body_json_schema(operation)
     if body_schema is None:
         return None
-    # $ref'd bodies resolve to their target; only a non-object effective
-    # type mis-names the argument (an undecidable type is not "object"
-    # either, and FastMCP's namer reads the title from the raw schema).
     resolved = _resolve_body_schema(spec, body_schema)
     if _declared_schema_type(resolved) == "object":
         return None
@@ -361,16 +321,8 @@ def assert_operation_coverage(spec: dict[str, Any], expected_tools: Iterable[str
     _check_titled_bodies(spec)
 
 
-# Canonical address of the OpenAPI document inside the validator registry. A
-# response schema is a subschema of the document: its ``$ref`` pointers are
-# document-local, so the document is registered as a resource and each local
-# pointer is restated to address it (``#/components/schemas/X`` ->
-# ``nextdns-openapi#/components/schemas/X``). Restating a pointer is addressing
-# plumbing, not validation logic — resolution itself is the library's job, and
-# recursive schemas that descend into the instance validate without any guard.
-# A reference that loops back to itself *without* descending (a pure
-# ``{"$ref": ...}`` cycle) would recurse forever; that case is named up front
-# by _non_consuming_ref_cycle() and reported as a violation.
+# Response schemas use document-local refs, so register the document and qualify
+# those refs with this URI before validation.
 _DOC_URI = "nextdns-openapi"
 
 
@@ -418,10 +370,8 @@ def _run_validator(spec: dict[str, Any], schema: dict[str, Any], data: Any) -> l
     except Unresolvable as error:
         return [f"$: unresolvable schema reference: {error}"]
     except RecursionError:
-        # Backstop for a non-consuming reference cycle the walk above did not
-        # name: reported as a violation, never as a permissive pass. A cycle
-        # that descends through ``properties``/``items`` cannot reach this,
-        # because every step consumes instance depth and payloads are finite.
+        # Fail closed if a non-consuming reference cycle escapes the preflight
+        # walk; a pure $ref cycle otherwise recurses forever.
         return ["$: schema reference recurses back to itself without descending into the instance"]
 
 
@@ -454,10 +404,8 @@ def _resolve_schema_ref(spec: dict[str, Any], ref: str) -> Any:
         return None
 
 
-# Keywords whose subschemas apply to the *same* instance location. A reference
-# cycle through only these re-enters the same (instance, schema) pair forever;
-# a cycle that passes through ``properties``/``items`` descends into the
-# instance and terminates on any finite payload.
+# Cycles through only these keywords never consume instance depth; descending
+# through properties/items instead terminates on any finite payload.
 _SAME_INSTANCE_KEYWORDS = ("allOf", "anyOf", "oneOf", "not", "if", "then", "else", "dependentSchemas")
 
 
@@ -571,11 +519,6 @@ def _declared_schema_type(schema: Any) -> str | None:
 
 def _candidate_schemas(tool_name: str, spec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     """The schema(s) an answer for this tool can be checked against."""
-    # A proxied tool answers with its endpoint's body, so the operation is the tool
-    # name. A tool with a pinned shape answers with something the endpoint does not
-    # return — a DoH response, or the receipt for a file the endpoint streams elsewhere
-    # — so only the pinned schema applies; checking it against the endpoint's document
-    # would compare a receipt to a CSV.
     literal_schema = TOOL_RESPONSE_SCHEMAS.get(tool_name)
     if literal_schema is not None:
         return [(tool_name, literal_schema)]
@@ -590,8 +533,6 @@ def _candidate_schemas(tool_name: str, spec: dict[str, Any]) -> list[tuple[str, 
 def _validation_report(
     spec: dict[str, Any], schemas: list[tuple[str, dict[str, Any]]], response_data: Any
 ) -> tuple[str, list[str]]:
-    # One tool, one operation, one schema; the loop is here so an answer with more than
-    # one candidate is reported by which one it failed.
     all_errors: list[str] = []
     for op_id, schema in schemas:
         errors = _validation_errors(spec, schema, response_data)
@@ -616,16 +557,9 @@ def validate_tool_response(
         - "VALID" if matches at least one candidate schema
         - "INVALID" if does not match any candidate schema
     """
-    # A 204-style success has no upstream body to validate: the transport says the
-    # endpoint answered with nothing, and there is nothing to compare a schema to.
     if response_data == {"success": True}:
         return "SKIPPED", []
 
-    # A proxied tool answers with its endpoint's body, so the operation is the tool
-    # name. A tool with a pinned shape answers with something the endpoint does not
-    # return — a DoH response, or the receipt for a file the endpoint streams elsewhere
-    # — so only the pinned schema applies; checking it against the endpoint's document
-    # would compare a receipt to a CSV.
     schemas = _candidate_schemas(tool_name, spec)
     if not schemas:
         return "SKIPPED", [f"No schemas found for tool '{tool_name}'"]
@@ -674,14 +608,12 @@ def main():
     tool_name = sys.argv[1]
     json_response = sys.argv[2]
 
-    # Find OpenAPI spec (the same path the server reads; imported from the package)
     spec_path = SPEC_PATH
 
     if not spec_path.exists():
         print(f"ERROR: OpenAPI spec not found at {spec_path}", file=sys.stderr)
         sys.exit(1)
 
-    # Load spec and response
     spec, response_data = _load_spec_and_response(spec_path, json_response)
 
     status, errors = validate_tool_response(tool_name, response_data, spec)

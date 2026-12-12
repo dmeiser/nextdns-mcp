@@ -19,40 +19,14 @@ from fastmcp.tools.base import Tool
 
 from .utils import _truncate_at_boundary
 
-# Per-result budget for the description in a search answer. Sized so the parts
-# that decide the call - the list types, the operations, the metrics - fit, and
-# the parts that do not (long prose, worked examples) do not ride along on every
-# discovery.
 SEARCH_DESCRIPTION_CHARS = 1400
-
-# Budget for the whole answer. Four fully-described tools still measured ~10 KB,
-# and the run that carried 10-18 KB per discovery stalled 27 times in 29 steps.
 SEARCH_ANSWER_MAX_BYTES = 8000
-
-# Budget for the full-catalog fallback answer (a query that matched nothing).
-# The fallback IS the catalog: the caller found nothing and needs the whole
-# surface, so it must never silently drop an entry the way the ranked-answer
-# budget can. Measured against the real 78-tool catalog with descriptions at
-# the per-result cut, the whole-catalog answer is ~100 KB, so the fallback
-# gets its own ceiling well above that rather than sharing the ranked 8 KB.
-# (FastMCP also sends the answer twice, text + structured, so the wire size is
-# ~2x the content size on every path - see compact_entry.)
 SEARCH_FALLBACK_MAX_BYTES = 131_072
 
-# Whether the search currently being rendered took the full-catalog fallback,
-# which is what chooses between the two budgets above. Set by the transform's
-# _search, consumed by its serializer. It lives beside the budgets it selects;
-# it is a context var, not an instance attribute: concurrent searches in one
-# process must not see each other's mode, and asyncio copies the context per
-# task.
+# Per-task context prevents concurrent searches from selecting each other's answer budget.
 fallback_answer: contextvars.ContextVar[bool] = contextvars.ContextVar("nextdns_fallback_answer", default=False)
 
-# The set-token for the flag above, so the serializer can RESET it to whatever
-# the context held before the search instead of stamping a hardcoded False over
-# it. The reset is what keeps a mode from outliving the answer it belongs to: a
-# search that never reached its render, and any mode an enclosing context had
-# already published, would otherwise decide the budget of the next answer in
-# the same task.
+# Resetting prevents an abandoned search from leaking its budget into the next answer in the same task.
 _fallback_answer_token: contextvars.ContextVar[contextvars.Token[bool] | None] = contextvars.ContextVar(
     "nextdns_fallback_answer_token", default=None
 )

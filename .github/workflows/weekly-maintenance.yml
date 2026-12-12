@@ -1,25 +1,5 @@
 name: Weekly Maintenance
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Automated weekly maintenance: dependency updates, version bump, PR, release.
-#
-# What this automates:
-#   1. Detect unreleased commits OR dependency updates (uv lock --upgrade)
-#   2. Bump the patch version across pyproject.toml / __init__.py / Dockerfile
-#   3. Run formatter (ruff) + unit tests locally
-#   4. Push a release branch and open a PR
-#   5. Wait up to 90 min for all CI checks to pass
-#   6. Scan Copilot review comments for critical keywords; block + open issue if found
-#   7. Auto-merge the PR
-#   8. Create the formal GitHub release (tag + generated notes)
-#
-# What is NOT automated (requires human judgment):
-#   - Evaluating non-critical Copilot review suggestions or acting on them
-#   - Deciding whether a breaking API change from a dependency is acceptable
-#
-# Failures produce a GitHub Actions email automatically.
-# ─────────────────────────────────────────────────────────────────────────────
-
 on:
   schedule:
     - cron: '0 7 * * 0'  # Sunday 07:00 UTC = 02:00 EST / 03:00 EDT
@@ -28,16 +8,12 @@ on:
 permissions:
   contents: read
 
-# Prevent parallel weekly runs from racing each other
 concurrency:
   group: weekly-maintenance
   cancel-in-progress: false
 
 jobs:
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # Job 1 – Detect whether anything needs to be released
-  # ───────────────────────────────────────────────────────────────────────────
   check:
     name: Check for Changes
     runs-on: ubuntu-latest
@@ -109,9 +85,6 @@ jobs:
           echo "Result: has_changes=$HAS_CHANGES ($SUMMARY)"
 
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # Job 2 – Bump version, run quality checks, push branch, open PR
-  # ───────────────────────────────────────────────────────────────────────────
   prepare:
     name: Prepare Release
     needs: check
@@ -139,10 +112,8 @@ jobs:
           python-version: '3.15'
           activate-environment: 'true'
 
-      # The Prefab sandbox shells out to the Deno binary, so the smoke tests in
-      # tests/unit/test_generative_host_smoke.py need it here too. Without it
-      # they skip, and the release gate silently runs fewer tests than the PR
-      # gate (unit-tests.yml installs Deno the same way).
+      # Without Deno, tests/unit/test_generative_host_smoke.py skips and this
+      # release gate silently runs fewer tests than the PR gate.
       - name: Set up Deno
         uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
         with:
@@ -229,9 +200,6 @@ jobs:
           echo "Opened PR #$PR_NUMBER: $PR_URL"
 
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # Job 3 – Poll CI checks on the PR (unit tests + E2E) — up to 90 minutes
-  # ───────────────────────────────────────────────────────────────────────────
   wait-checks:
     name: Wait for PR Checks
     needs: [check, prepare]
@@ -306,13 +274,6 @@ jobs:
           echo "checks_passed=false" >> "$GITHUB_OUTPUT"
 
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # Job 4 – Inspect Copilot review comments for critical keywords
-  #
-  # NOTE: Full AI evaluation of suggestions is not feasible in GitHub Actions.
-  # This job uses keyword matching for security/breaking-change signals.
-  # Non-critical Copilot suggestions (style, refactoring, etc.) are ignored.
-  # ───────────────────────────────────────────────────────────────────────────
   review:
     name: Review Copilot Comments
     needs: [prepare, wait-checks]
@@ -405,9 +366,6 @@ jobs:
           *Opened automatically by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml).*"
 
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # Job 5 – Merge the PR
-  # ───────────────────────────────────────────────────────────────────────────
   merge:
     name: Merge PR
     needs: [prepare, wait-checks, review]
@@ -445,10 +403,6 @@ jobs:
           exit 1
 
 
-  # ───────────────────────────────────────────────────────────────────────────
-  # Job 6 – Create formal GitHub release (creates tag + generates release notes)
-  # docker-publish.yml will automatically pick up the new tag and push images.
-  # ───────────────────────────────────────────────────────────────────────────
   release:
     name: Create GitHub Release
     needs: [prepare, merge]

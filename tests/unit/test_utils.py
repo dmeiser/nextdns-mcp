@@ -52,7 +52,6 @@ def test_truncate_at_boundary_sentence_boundary_keeps_the_period():
     text = "a" * 25 + ". " + "b" * 100
     out = utils_module._truncate_at_boundary(text, 40, sentence=True)
     assert out == "a" * 25 + "."
-    # Without sentence=True the ". " break is not considered.
     out_plain = utils_module._truncate_at_boundary(text, 40)
     assert out_plain == text[:40]
 

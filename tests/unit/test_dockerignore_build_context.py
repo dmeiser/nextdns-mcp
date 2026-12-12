@@ -28,7 +28,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 DOCKERFILES = (REPO_ROOT / "Dockerfile", REPO_ROOT / "Dockerfile.alpine")
 
-# Local dependency and cache directories that must stay out of the build context.
 TOOL_CACHE_DIRS = (
     ".mypy_cache",
     ".ruff_cache",
@@ -52,7 +51,6 @@ LOCAL_NPM_PATHS = (
     "**/npm-debug.log*",
 )
 
-# Representative files a local tool run leaves behind (see the issue).
 TOOL_CACHE_FILES = (
     ".mypy_cache/3.12/nextdns_mcp/server.data.db",
     ".ruff_cache/0.14.0/CACHEDIR.TAG",
@@ -75,8 +73,6 @@ WORKFLOW_REF_PATHS = (
     "workflow-ref/.git/objects/ab/cdef",
 )
 
-# Files the image build genuinely needs; excluding a cache dir must not
-# exclude any of these.
 REQUIRED_CONTEXT_PATHS = (
     "src/nextdns_mcp/server.py",
     "src/nextdns_mcp/nextdns-openapi.yaml",
@@ -94,9 +90,7 @@ class Pattern:
 
     raw: str
     negated: bool
-    #: ``.mypy_cache/`` -- trailing slash restricts the match to a directory.
     dir_only: bool
-    #: ``.mypy_cache`` -- the literal or glob the path is matched against.
     body: str
 
 
@@ -163,7 +157,7 @@ def copied_paths(dockerfile: Path) -> set[str]:
             parts = line.split()[1:]
             if not parts:
                 continue
-            for source in parts[:-1]:  # the last token is the destination
+            for source in parts[:-1]:
                 if not source.startswith("--"):
                     sources.add(source.lstrip("./").rstrip("/"))
     return sources

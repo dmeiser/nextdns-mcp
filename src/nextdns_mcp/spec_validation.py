@@ -19,7 +19,6 @@ from fastmcp.utilities.openapi import HTTPRoute
 from .errors import ErrorCode, error_payload
 from .spec_arguments import _mapped_location, _query_value
 
-# How many schema violations one payload names before saying "and N more".
 _SCHEMA_ERROR_LIMIT = 5
 
 
@@ -31,10 +30,6 @@ _SCHEMA_ERROR_LIMIT = 5
 _SCHEMA_ERROR_MSG_CHARS = 300
 
 
-# Cap on how far past the kept five violations the count runs before the
-# iteration stops and reports the tail as a lower bound ("and at least N
-# more"). An array body crafted to produce one violation per element cannot
-# make this server walk - or remember - a violation per element.
 _SCHEMA_ERROR_COUNT_CAP = 1_000
 
 

@@ -59,9 +59,6 @@ def _counted_getenv(monkeypatch) -> dict[str, int]:
     return counts
 
 
-# --- Snapshot semantics ----------------------------------------------------
-
-
 def test_snapshot_reflects_environment(monkeypatch):
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "def456")
@@ -69,7 +66,6 @@ def test_snapshot_reflects_environment(monkeypatch):
     snapshot = config.load_profile_access_control()
 
     assert snapshot.read_only is False
-    # Write implies read, so both profiles are readable.
     assert snapshot.readable == frozenset({"abc123", "def456"})
     assert snapshot.writable == frozenset({"def456"})
     assert snapshot.can_read("abc123") and snapshot.can_read("def456")
@@ -93,8 +89,8 @@ def test_snapshot_allow_all(monkeypatch):
 
     snapshot = config.load_profile_access_control()
 
-    assert snapshot.readable == frozenset()  # allow all
-    assert snapshot.writable == frozenset()  # allow all
+    assert snapshot.readable == frozenset()
+    assert snapshot.writable == frozenset()
     assert snapshot.can_read("anything")
     assert snapshot.can_write("anything")
 
@@ -122,8 +118,6 @@ def test_snapshot_read_only_drops_writable(monkeypatch):
     assert snapshot.writable is None
     assert snapshot.any_writable is False
     assert not snapshot.can_write("abc123")
-    # Read-only mode does not grant read access on its own; abc123 is readable
-    # because it is listed in NEXTDNS_READABLE_PROFILES.
     assert snapshot.can_read("abc123")
 
 
@@ -142,11 +136,8 @@ def test_writable_all_grants_read_all(monkeypatch):
 
     snapshot = config.load_profile_access_control()
 
-    assert snapshot.readable == frozenset()  # allow all
+    assert snapshot.readable == frozenset()
     assert snapshot.any_readable
-
-
-# --- Per-request contract --------------------------------------------------
 
 
 def test_env_is_read_once_per_request(monkeypatch, acl_client):
@@ -169,7 +160,6 @@ def test_env_is_read_once_per_request(monkeypatch, acl_client):
 
     assert response.status_code == 200
     assert len(snapshot_calls) == 1, "one request must take exactly one ACL snapshot"
-    # Each ACL variable is read exactly once for that snapshot.
     assert counts == {var: 1 for var in ACL_ENV_VARS}
 
 
@@ -208,26 +198,20 @@ def test_mid_request_env_change_cannot_desync(monkeypatch, acl_client):
     env_during_request: dict[str, str | None] = {}
 
     async def env_mutating_super_request(self, method, url, **kwargs):
-        # Env changes mid-flight: revoke everything. monkeypatch tracks these
-        # so the teardown restores the environment for the rest of the suite.
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
         monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
         env_during_request["readable"] = os.environ.get("NEXTDNS_READABLE_PROFILES")
-        # A snapshot taken now reflects the new env...
         env_during_request["fresh_readable"] = config.load_profile_access_control().readable
         return httpx.Response(200, json={"ok": True})
 
     with patch.object(httpx.AsyncClient, "request", new=env_mutating_super_request):
         response = run(acl_client.request("PUT", "/profiles/abc123/settings"))
 
-    # ...but the request that was already in flight was allowed by the
-    # snapshot it started with, so it is neither denied nor silently upgraded.
     assert response.status_code == 200
     assert env_during_request["readable"] == ""
     assert env_during_request["fresh_readable"] is None
 
-    # The next request picks up the new environment: write now denied.
     with (
         patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock) as mock_request,
         pytest.raises(client_module.AccessDeniedError) as exc_info,
@@ -264,7 +248,6 @@ def test_collection_checks_use_one_snapshot(monkeypatch, acl_client):
         assert run(acl_client.request("GET", "/profiles")).status_code == 200
         assert run(acl_client.request("POST", "/profiles")).status_code == 200
 
-    # Two requests, one snapshot each.
     assert counts == {var: 2 for var in ACL_ENV_VARS}
 
 
@@ -326,20 +309,6 @@ def test_convenience_wrappers_match_snapshot(monkeypatch):
     assert config.is_read_only() is snapshot.read_only
 
 
-# --- The collection endpoints need no tool-side snapshot -------------------
-
-# A collection call on the spec surface (`listProfiles`, `createProfile`) is a
-# generated tool: it performs no ACL check of its own, so there is nothing
-# tool-side to snapshot and this file used to assert exactly that for
-# `manageProfiles(list|create)` (issue #257). The guarantee now lives entirely in
-# the access-controlled client, whose one-snapshot-per-request behaviour is what
-# the request tests above cover: a generated tool that consulted the environment a
-# second time would be re-deciding authorization after the client already did.
-
-
-# --- DoH lookups share the request's snapshot ------------------------------
-
-
 class _RecordingDohClient:
     """Stand-in DoH client that records the queries it was asked to send."""
 
@@ -373,16 +342,12 @@ def test_doh_query_is_authorized_by_the_request_snapshot(monkeypatch, request):
 
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")
     allowing = config.load_profile_access_control()
-    # Environment tightened while the request is in flight: the in-flight
-    # request keeps the values it started with, the next one does not.
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "")
     allowed = run(doh_module.doh_lookup(doh_url, "example.com", "A", "abc123", allowing))
     assert "error" not in allowed
     assert doh_client.queries == [doh_url]
 
     denying = config.load_profile_access_control()
-    # Environment reopened after the denying snapshot was taken: a request
-    # holding that snapshot still must not put the query on the wire.
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")
     denied = run(doh_module.doh_lookup(doh_url, "example.com", "A", "abc123", denying))
     assert denied["code"] == "read_access_denied"

@@ -41,15 +41,10 @@ from nextdns_mcp.config import ConfigurationError, get_http_timeout
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# The operator-facing files that document environment variables.
 ENV_EXAMPLE = ".env.example"
 README = "README.md"
-# AGENT.md documents the same environment variables as the operator docs, so it
-# is searched too.
 AGENT_GUIDE = "AGENT.md"
 
-# Every way a documented timeout is written: ``NEXTDNS_HTTP_TIMEOUT=45``,
-# ``# Example: NEXTDNS_HTTP_TIMEOUT=45``, ``NEXTDNS_HTTP_TIMEOUT=45 # seconds``.
 # The value is captured with ``*`` rather than ``+`` so an empty documented value
 # (``# NEXTDNS_HTTP_TIMEOUT=``) is fed to the parser and fails the guard, instead
 # of being skipped - the empty string is a rejected value, not an absent one.

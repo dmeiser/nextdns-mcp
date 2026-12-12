@@ -40,8 +40,6 @@ class CallLogMiddleware(Middleware):
         self._endpoints: dict[str, tuple[str, str]] = {
             name: (method.upper(), template) for name, (method, template) in (endpoints or {}).items()
         }
-        # One resolved `write` answer per tool, reads included: the catalog is
-        # consulted once, not once per call, and rows reuse the same decision.
         self._writes: dict[str, bool] = {}
 
     def _needs_write_lookup(self, name: str) -> bool:
@@ -83,7 +81,7 @@ class CallLogMiddleware(Middleware):
         args = getattr(context.message, "arguments", None) or {}
         try:
             result = await call_next(context)
-        except Exception as exc:  # schema validation, unknown tool, transport faults
+        except Exception as exc:
             await self._record_failure(name, args, exc)
             raise
         error = result_error(result)

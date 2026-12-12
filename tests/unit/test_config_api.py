@@ -8,11 +8,9 @@ import pytest
 @pytest.fixture
 def patch_env(monkeypatch):
     """Fixture to patch environment for each test."""
-    # Clear all environment variables for clean test
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
 
-    # Return monkeypatch.setenv for test use
     return monkeypatch.setenv
 
 

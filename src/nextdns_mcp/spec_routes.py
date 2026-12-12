@@ -25,7 +25,6 @@ from fastmcp.utilities.openapi import HTTPRoute, parse_openapi_to_http_routes
 SPEC_PATH = Path(__file__).with_name("nextdns-openapi.yaml")
 
 
-# See the module docstring.
 WITHHELD_OPERATIONS = frozenset({"streamLogs"})
 
 

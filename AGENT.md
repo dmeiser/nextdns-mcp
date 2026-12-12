@@ -16,9 +16,9 @@ This file contains repository-specific agent rules. Agents should follow these w
 
 - Purpose: implement an MCP server for NextDNS API in Python using the `fastmcp` library, containerized with Docker.
 - Keep changes minimal and self-contained. Prefer adding new files rather than editing many unrelated files.
-- Use the `fastmcp` library to build the MCP server from the tools `spec_tools` generates out of the bundled OpenAPI document with FastMCP's OpenAPI parser. Do NOT use `FastMCP.from_openapi()`: its generated tools issue API calls through their own transport, bypassing our `AccessControlledClient` — the per-profile ACLs, URL redaction, and typed error payloads (issues #141/#146).
+- Generate tools from the bundled OpenAPI document with FastMCP's parser and this server's transport. Do NOT use `FastMCP.from_openapi()` or add a parallel hand-written endpoint surface. Read `docs/architecture/0001-openapi-spec-generated-tools.md` before adding a tool by hand, withholding an operation, changing list-replacement arguments, or normalizing a generator argument.
 - Configuration should be environment-variable first. Example: `NEXTDNS_API_KEY` for API access.
-- Provide a readiness endpoint at `/health`: it probes the NextDNS API with the configured API key and returns `200 OK` with `{ "status": "ok" }` only when that probe succeeds; otherwise it returns `503` with exactly `{ "status": "error" }`. The failure class (`auth` | `unreachable`) and reason never go in the response body — the HTTP transport is unauthenticated, and that pair is a credential-validity oracle (issue #603); they are logged at WARNING instead, once per real probe. The probe uses a 5 second timeout, bypasses profile access control so a local ACL denial cannot mask the upstream auth state, and its result is cached for 30 seconds.
+- Keep `/health` a real NextDNS readiness probe. Return `200 OK` with `{ "status": "ok" }` only on success; otherwise return `503` with exactly `{ "status": "error" }`. Never expose the `auth`/`unreachable` class or reason in the body: log both at WARNING once per real probe. Keep the 5-second timeout, ACL-free raw probe transport, and 30-second result cache. The disclosure decision and per-server ownership are recorded in `docs/architecture/0009-readiness-probe-disclosure.md` and ADR 0004.
 - Tests: add pytest-based unit tests for new functionality and run them with `uv run pytest`.
   - See "Code Quality Standards" section below for coverage requirements and quality metrics
 - Docker: provide a `Dockerfile` (primary, `python:3.15-slim`) and `Dockerfile.alpine` (Alpine variant) that produce small, runnable images.
@@ -26,102 +26,76 @@ This file contains repository-specific agent rules. Agents should follow these w
   - Write scoping is enforced by the environment: `NEXTDNS_WRITABLE_PROFILES` limits writes to the listed profile ids (unset means writes are denied), the special value `ALL` removes per-profile scoping and grants writes to every profile in the account, production ones included, so it belongs only to a dev account, and `NEXTDNS_READ_ONLY=true` denies every write. See `docs/safety.md`.
   - Always verify the target profile ID before any write operation
 - **Development Workflow:**
-  - The server is built by `build_mcp_server()` (src/nextdns_mcp/server.py): `spec_tools` registers one tool per operation of the shipped OpenAPI document, and the three composite operations the document cannot describe (`plotAnalytics`, `dohLookup`, `overviewDashboard`) are registered beside them; `create_mcp_server()` (src/nextdns_mcp/openapi.py) creates the `FastMCP` instance whose lifespan (`server_lifespan` in `src/nextdns_mcp/lifespan.py`) releases the server's owned state on shutdown — the `ServerResources` registered for the instance (in a weak-key registry, so the state is never hung off the FastMCP object) owns every long-lived client — the authenticated API client owner, the raw probe transport owner, the DoH client owner, and the log-download redirect chain's persistent unauthenticated client owner — plus the download registry, and `ServerResources.aclose()` closes them all (attempting every close even when one fails) — so any new long-lived client must be owned there too. The redirect client's bounded pool and per-download cookie isolation live in `src/nextdns_mcp/tools/logs/redirects.py`, and its close runs under the pinned-resolver fetch lock so a shutdown never closes the client mid-chain.
-  - Importing `src/nextdns_mcp/server.py` must stay side-effect free: no `load_dotenv()`, no environment mutation, and no module-level server instance. Call `configure()` (as `python -m nextdns_mcp.server` and the tests do) to build the shared server and default `FASTMCP_CHECK_FOR_UPDATES` in the process environment. FastMCP builds its settings object at import time and reads that variable only then, so the module entrypoint re-executes through the package entrypoint (`src/nextdns_mcp/__main__.py`) whenever the variable was not shell-exported, applying a `.env` or default value before FastMCP loads; `configure()` never writes to FastMCP's live settings object (issue #643). Enforced by `tests/unit/test_server_dotenv.py`.
-  - `src/nextdns_mcp/nextdns-openapi.yaml` is the tool contract: `spec_tools` generates every published tool from it, and `scripts/validate_schema.py` and `scripts/run_container_e2e.py` derive the expected catalog and their verification sweeps from the same document. Why this is the design, and what the exceptions are, is recorded in `docs/architecture/0001-openapi-spec-generated-tools.md` — read it before adding a tool by hand, withholding an operation, or normalizing an argument in the generator.
-  - `assert_operation_coverage()` (`scripts/validate_schema.py`) checks catalog-to-document drift in both directions, and the container E2E run calls it at startup and hard-fails on a mismatch: an operation the document gained without the catalog publishing it, or a catalog entry the document cannot generate, silently skips validation otherwise. `streamLogs` is the one documented operation that is deliberately not published (an SSE stream cannot answer a request/response tool call). See `scripts/README.md`.
-  - The fastmcp library handles MCP protocol implementation, routing, and tool registration
-  - Each hand-written tool in `src/nextdns_mcp/tools/` — `plotAnalytics` and `dohLookup` — keeps a thin wrapper over a private `_impl` so the MCP-facing signature and docstring stay separate from the request logic. The wrapper must re-declare the exact parameter list of its `_impl` and forward every argument **by keyword**; a positional forward can bind to the wrong parameter silently. The `plotAnalytics` and `dohLookup` invariants are exercised by `tests/unit/test_plotting.py` and `tests/unit/test_doh_lookup.py`, so register any new hand-written tool there. The generated tools have no wrapper: the document is their signature.
-  - `overviewDashboard` lives in the `src/nextdns_mcp/tools/dashboard/` package — `data.py` (payload fetching, fan-out, KPI math, row shapers), `components.py` (Prefab UI builders), `formatters.py` (the summary text returned beside each card), `constants.py` (the published section vocabulary, kept free of the component tree so metadata consumers never import the render path), `tool.py` (one implementation per section, the `section` dispatch, and the published wrapper). Names beginning with `_` there are package-internal; import the tool from the package, which resolves it lazily so reading `DASHBOARD_SECTIONS` loads no Prefab UI. The range/series primitives both that package and `plotAnalytics` need live in `src/nextdns_mcp/charts.py` — pure, no UI imports, so `spec_tools` can price a series request without pulling `prefab_ui` into the process — and the Prefab UI chart builders beside them live in `src/nextdns_mcp/chart_ui.py`; neither consumer owns either module, and they are imported there by public name — `tests/unit/test_dashboard_boundaries.py` fails if the package reaches into `tools.plots`, back onto a `_`-prefixed shared-module name, or into its own `AreaChart` construction.
-  - A tool that resolves a profile id with `resolve_profile_id()` and then builds a request URL must fail closed: when resolution returns no id and no error, return an `internal_error` payload instead of narrowing with `assert`, which `python -O` strips and which would let a literal `/profiles/None/...` URL be built. The sites that resolve an id today are `plotAnalytics`, `dohLookup`, and `overviewDashboard`, registered per site in the shared resolver registry `tests/unit/test_profile_resolver.py` (`TestProfileIdCallSites` asserts the absent/malformed answers for each one); the `internal_error` paths are asserted by `tests/unit/test_plotting.py`, `tests/unit/test_doh_lookup.py` and `tests/unit/test_dashboard.py`. Add any new tool that narrows a resolved profile id to that registry and those suites. The neighbouring guards live at the transport and generator: `tests/unit/test_access_controlled_client.py` and `tests/unit/test_access_control.py` (a URL whose profile cannot be classified is denied rather than fetched), and `tests/unit/test_spec_tools.py` and `tests/unit/test_error_contract.py` (a missing or unsafe id on a generated tool is a typed payload, never a request).
+  - Build the server through `build_mcp_server()` and register every long-lived client with that instance's `ServerResources`. `server_lifespan` must close it through `ServerResources.aclose()`, which attempts every close even after a failure. Keep the log-download redirect client's close under the pinned-resolver fetch lock so shutdown cannot close it mid-chain. See `docs/architecture/0004-lazy-singletons-and-server-lifespan.md`.
+  - Importing `src/nextdns_mcp/server.py` must stay side-effect free: no `load_dotenv()`, environment mutation, or module-level server instance. Call `configure()` to build the shared server and default `FASTMCP_CHECK_FOR_UPDATES`. Keep the module-entrypoint re-execution through `src/nextdns_mcp/__main__.py` when that variable was not shell-exported, and never mutate FastMCP's live settings in `configure()`. `tests/unit/test_server_dotenv.py` enforces the boundary; ADR 0004 records the import-order constraint.
+  - `src/nextdns_mcp/nextdns-openapi.yaml` is the tool contract for `spec_tools`, `scripts/validate_schema.py`, and `scripts/run_container_e2e.py`. Keep `assert_operation_coverage()` checking catalog/document drift in both directions at container E2E startup. `streamLogs` is the one documented operation deliberately not published; its SSE constraint and the composite-tool exceptions are in ADR 0001. See `scripts/README.md`.
+  - Each hand-written `plotAnalytics` and `dohLookup` tool keeps a thin MCP-facing wrapper over a private `_impl`. Re-declare the exact `_impl` parameter list and forward every argument **by keyword**; positional forwarding can bind silently to the wrong parameter. Exercise these invariants in `tests/unit/test_plotting.py` and `tests/unit/test_doh_lookup.py`, and register any new hand-written tool there. Generated tools take their signature from the document.
+  - Preserve the `overviewDashboard` package and neutral chart-module boundaries in `docs/architecture/0005-dashboard-package-split.md`. Names beginning with `_` are package-internal; import the published tool from its package and cross into `charts.py`/`chart_ui.py` only by public names. Keep metadata imports free of Prefab UI and `charts.py` pure. `tests/unit/test_dashboard_boundaries.py` enforces these rules.
+  - A tool that resolves a profile id with `resolve_profile_id()` and then builds a request URL must fail closed: when resolution returns no id and no error, return `internal_error` rather than narrowing with `assert`, which `python -O` strips. Register every such site in `tests/unit/test_profile_resolver.py` (`TestProfileIdCallSites`) and cover its `internal_error` path in the tool's suite. Keep the transport and generator guards covered by `tests/unit/test_access_controlled_client.py`, `tests/unit/test_access_control.py`, `tests/unit/test_spec_tools.py`, and `tests/unit/test_error_contract.py`. ADR 0010 records the fail-closed contract.
 - **Tool API error handling (issue #181):**
-  - Tools must call `api_request_payload()` (`src/nextdns_mcp/transport.py`); it awaits `_api_request()` and converts its raised failures — the ACL's `AccessDeniedError` (typed denial code and profile id) and the typed `NextDNSError` hierarchy (auth 401/403, rate limit 429, server 5xx, each carrying `status_code`/`response_body`) — into the standardized error payloads from the `src/nextdns_mcp/errors/` package — `codes.py` (the typed codes and `error_payload`), `body.py` (the response-body cap and bounded read), `upstream.py` (the upstream `errors` document), `rate_limit.py` (429 header metadata), `exceptions.py` (the typed hierarchy), and `http.py`, where `http_error_payload()` composes them. Names beginning with `_` there are package-internal, and a helper that crosses into another module does so under a public name — `tests/unit/test_error_boundaries.py` fails otherwise.
-  - `_api_request()` RAISES for every failure, including an access-control denial (the original `AccessDeniedError`); only `api_request_payload()` returns payloads, so a new call site that awaits `_api_request()` directly would leak an exception instead of the error payload. A caller that needs the raw `(payload, error)` split (e.g. `plots._fetch_series_payload`, `dashboard._fetch_analytics_payload`) awaits `fetch_analytics_payload()` in the same module; it awaits `api_request_payload()` and classifies the result with `is_error_payload()`, the one copy of that predicate: a typed failure carries `code` and `error` and never a `data` key. Never hand-roll a private try/except around `_api_request()`, and never re-write that predicate in a tool: either is a second copy of the wrapper's contract, and a copy that silently loses the 404 profile/entry hint (`_note_404_on_a_profile_path`).
-  - Upstream reports failures as a plural `{"errors": [{"code": ...}]}` document, and returns it behind a 4xx for most endpoints but behind a **2xx** for some (observed: `POST /allowlist` on an existing entry). `_api_request()` normalizes both into the same typed failure, so a 2xx error document can never be returned as if it were a data payload. `http_error_payload()` copies the document's codes into `upstream_code`/`upstream_codes`, so callers branch on those values instead of parsing the inlined body.
-  - `spec_tools` keeps the guardrails whose traps fail silently upstream rather than erroring in a way a caller can correct: time-shaped query arguments are rewritten into the form the API reads (`_QUERY_NORMALIZERS` — `from=-86400` answers 200-empty because it reads as 1969, `now-1d` answers 400), and a blank path value stays the template's placeholder instead of substituting, because an empty `profile_id` mid-URL 404s blaming the wrong thing. Add new silent-trap rewrites to the normalizers, not to tool prose.
-  - `StripExtraFieldsMiddleware` (`src/nextdns_mcp/relaxation.py`) deliberately drops unknown *top-level* tool arguments and coerces string-typed values, but it must never drop silently: the result carries `ignored_arguments` plus a `hint` naming what was not applied. A silent drop is how a model ends up believing a call that carried `privacy={...}` changed privacy settings. Keep any new relaxation reportable.
-- **Replacing list contents:**
-  - Full-list replacement is its own endpoint tool per collection (`replacePrivacyBlocklists` and friends): it takes `profile_id` and the entry array as the one `body` argument the document describes for that endpoint.
-  - Generated tools take typed parameters — the endpoint's path, query and body fields flattened one level — not raw request bodies; an array-shaped body is the document's own one argument, with its schema.
+  - Tools must call `api_request_payload()` (`src/nextdns_mcp/transport.py`), never await `_api_request()` directly or add a private try/except around it. A caller needing the raw `(payload, error)` split must use `fetch_analytics_payload()` and the shared `is_error_payload()` predicate. Keep cross-module helpers in `src/nextdns_mcp/errors/` public; `tests/unit/test_error_boundaries.py` enforces that boundary. See `docs/architecture/0010-fail-closed-transport-and-typed-errors.md` for the exception, upstream-error, and payload contracts.
+  - Add rewrites for silent upstream traps to `spec_tools`' `_QUERY_NORMALIZERS` and path guards, not tool prose. Preserve the existing time-window rewrites and blank-path placeholder behavior described in ADRs 0001 and 0010.
+  - `StripExtraFieldsMiddleware` may drop unknown *top-level* arguments and coerce string-typed values only when the result reports `ignored_arguments` and a `hint` naming what was not applied. Keep every new relaxation reportable.
 - When in doubt, ask the repo owner for permission before making large design changes.
 - API Key: Ensure that a valid API key is not in any files that will be committed to git.
-- Logging: no log record at INFO or above may contain a query string or httpx's merged-URL exception text; use `_redacted()` / `_log_safe_error()` from `src/nextdns_mcp/client.py` at any new log site, and keep the `httpx`/`httpcore` loggers at WARNING. See docs/safety.md.
+- Logging: no log record at INFO or above may contain a query string or httpx's merged-URL exception text; use `_redacted()` / `_log_safe_error()` from `src/nextdns_mcp/client.py` at any new log site, and keep the `httpx`/`httpcore` loggers at WARNING. See `docs/safety.md`.
 
 ## Container channels and base-image pins
 
-This is a rule, not a description of today's pipeline. The decision narrative
-lives in the ADRs, not in code comments. `:latest`, `:alpine`,
-`:nightly`, `:nightly-alpine` and the short-sha tags are the unstable channel:
-the scheduled float at 03:00 UTC republishes them from the floating base, and
-ADR-0007 makes the float total — behind `FLOATING_CHANNEL=true` the rolling
-build also upgrades the OS packages (`apt-get upgrade` / `apk upgrade`) and
-takes the newest Deno. The unstable channel is never meant to be
-reproducible. The version tags (`X.Y.Z`, `X.Y`, `X`) MUST be reproducible:
-digest pin in every `FROM`, no upgrades, `.dvmrc` Deno. When the floating base moves, the nightly opens
-a `no-release` pin PR; the pin reaches users through review and the next
-release merge. A base tag-line bump (`python:3.15` → `python:3.16`) is an
-edit to the Dockerfile's `ARG` default alone: the scheduled build and the
-drift notifier both read that one line, so nothing elsewhere repeats the tag.
+Follow `docs/architecture/0006-base-image-channels.md` and
+`docs/architecture/0007-rolling-channel-non-reproducible.md` for every container-channel
+change. The contributor-facing invariants are:
 
-A security, dependency or Dependabot card may tighten the stable channel, but
-may **not**:
+- `:latest`, `:alpine`, `:nightly`, `:nightly-alpine`, and short-sha tags are the
+  unstable channel, non-reproducible by design. The scheduled float at 03:00 UTC floats
+  the base and, behind `FLOATING_CHANNEL=true`, upgrades OS packages and installs the
+  newest Deno.
+- Version tags (`X.Y.Z`, `X.Y`, `X`) MUST be reproducible: digest-pin every `FROM`, run
+  no package upgrades, and use the `.dvmrc`/`.deno-release.json` Deno pins.
+- When the floating base moves, the nightly opens a `no-release` pin PR. Reviewed pin
+  changes reach version tags through the next release merge.
+- Change a base tag line (`python:3.15` → `python:3.16`) only in the Dockerfile's `ARG`
+  default; the scheduled build and drift notifier both read that single source.
+
+A security, dependency, or Dependabot change may tighten the stable channel, but may
+**not**:
 
 - remove the scheduled float or stop floating `:latest`;
 - re-pin `:latest` or make the nightly build from the digest pin;
 - re-add the `docker` ecosystem to `.github/dependabot.yml`;
 - run `apt-get upgrade` / `apk upgrade` or float the Deno install outside the
   `FLOATING_CHANNEL` gate;
-- pin the rolling channel's Deno back to `.dvmrc` (the December 2026 Alpine
-  3.25 outage: three red nights on a pruned package).
+- pin the rolling channel's Deno back to `.dvmrc`.
 
-Precedent: WORK-248 and WORK-251 were each locally correct supply-chain
-changes, and together they turned the nightly into a byte-identical rebuild
-of a frozen base; SEC-10 (WORK-334, PR #835) extended the freeze to Deno.
-ADR-0007
-(`docs/architecture/0007-*.md`) restores the owner's original nightly semantics
-while keeping releases reproducible. See `docs/architecture/0006-*.md` for the
-two-channel machinery; a change that wants a different shape must supersede
-these ADRs in writing, not as a drive-by cleanup.
+A change seeking different channel semantics must supersede ADRs 0006 and 0007 in writing.
+Those ADRs carry the WORK-248, WORK-251, and SEC-10 precedent and incident rationale.
 
 ## Middleware order invariants
 
-`create_mcp_server()` (`src/nextdns_mcp/openapi.py`) assembles a middleware chain whose order is load-bearing. FastMCP applies the chain so that **the middleware added first runs outermost**; the add order below therefore reads as the execution order, outside in.
+`create_mcp_server()` (`src/nextdns_mcp/openapi.py`) must preserve this add order, which
+is also the outside-in execution order because FastMCP runs the first-added middleware
+outermost:
 
-1. `CallToolShapeMiddleware` (`src/nextdns_mcp/tool_search_shape.py`, added only under disclosure) — repairs the `call_tool` call shape: resolves a name out of a whole search answer, normalizes a mistyped name, and lifts tool parameters that were sent beside `name` back into `arguments`.
-2. `StripExtraFieldsMiddleware` (`src/nextdns_mcp/relaxation.py`) — drops top-level arguments the target tool's published schema does not declare (reporting them as `ignored_arguments`) and coerces obvious string spellings of typed fields.
-3. `CallLogMiddleware` (`src/nextdns_mcp/call_log/middleware.py`, added only when `NEXTDNS_CALL_LOG` is set) — records the call that actually executed. The row it writes is built in `src/nextdns_mcp/call_log/record.py`, bounded by `src/nextdns_mcp/call_log/projection.py` and lifted of identity facts by `src/nextdns_mcp/call_log/evidence.py`, and appended by `src/nextdns_mcp/call_log/store.py`.
+1. `CallToolShapeMiddleware`, only under disclosure;
+2. `StripExtraFieldsMiddleware`;
+3. `CallLogMiddleware`, only when `NEXTDNS_CALL_LOG` is set.
 
-Why exactly that order:
-
-- Shape repair must be added **before** the extra-field filter. The misplaced parameters it exists to rescue are exactly the keys the filter would drop as unknown, so a filter running first would destroy the evidence the repair needs.
-- Shape repair must be added **before** the call log, so the log records the resolved tool name and the repaired arguments rather than the malformed call the caller sent.
-- The synthetic `call_tool` **re-enters the whole chain**: it dispatches through the server's own `call_tool`, which re-applies every middleware to the resolved target tool. That is why `constants.SYNTHETIC_TOOL_NAMES` skips `search_tools`/`call_tool` — without the skip, one disclosed call would be recorded twice — and why the outer relaxation pass must be keyed on the resolved target rather than on the wrapper.
-- The invariant a FastMCP bump must preserve: **exactly one call-log row per executed call**, under the real tool name, carrying the arguments the tool actually received. The disclosure-proxy row test in `tests/unit/test_call_log.py` is what fails first if FastMCP changes how `call_tool` dispatches. Treat that failure as a chain-order question, not a logging bug.
+The synthetic `call_tool` re-enters the whole chain. Keep
+`constants.SYNTHETIC_TOOL_NAMES` excluded from call logging and key the outer relaxation
+pass on the resolved target rather than the wrapper. Every executed call must produce
+**exactly one call-log row**, under the real tool name and with the arguments the tool
+actually received; `tests/unit/test_call_log.py` pins that invariant. The repair/filter
+ordering constraint and dispatch rationale are in
+`docs/architecture/0003-bm25-progressive-tool-disclosure.md`.
 
 ## FastMCP integration surface
 
-These are the FastMCP internals this server leans on. `fastmcp` carries a `>=4.1.8` floor in `pyproject.toml` and is deliberately unpinned — the library is updated regularly, and the weekly Dependabot run bumps the version resolved in `uv.lock` — so every bump should re-check this list; a rename in any of them fails at request time rather than at import, and mypy will not see most of it.
-
-| Borrowed from | What we do with it | Invariant it carries |
-|---|---|---|
-| `BM25SearchTransform._search` | overridden to score the catalog our way (`src/nextdns_mcp/tool_search.py`) | The hook's signature, and that results arrive in the order it returns |
-| `BM25SearchTransform._make_search_tool` / `_make_call_tool` | overridden to re-describe the synthetic pair | The synthetic `search_tools` + `call_tool` pair is still built through these hooks |
-| `BaseSearchTransform._max_results` | read by our `_search` (declared on the subclass, set by the base `__init__`) | The attribute still exists when a search runs |
-| `BaseSearchTransform.get_tool_catalog` | the shape middleware's view of the callable catalog, through `MiddlewareContext.fastmcp_context` | The catalog the proxy dispatches against is the one this returns |
-| `search_result_serializer` | passed through to the base constructor; search answers are rendered by our `_render_results` → `_serialize_results`, using cached compaction and the mode's byte budget (`src/nextdns_mcp/tool_search.py:120-136`, `:251-279`) | The base still accepts the argument, and every answer this transform renders goes through our serialize path |
-| Middleware list | first-added runs outermost; order is fixed in `create_mcp_server` | See "Middleware order invariants" above |
-| `ctx.fastmcp.call_tool` | the synthetic proxy's dispatch, which re-enters the whole chain | One dispatch per executed call, so one call-log row and no double relaxation |
-| `Tool.run` | `SpecApiTool` subclasses `Tool` and overrides `run` entirely (`src/nextdns_mcp/spec_tools.py`) | `run(arguments)` returns a `ToolResult` and never raises for an expected failure |
-| `parse_openapi_to_http_routes`, `route.flat_param_schema`, `route.parameter_map` | the generator's whole view of the document | A flat one-level parameter schema, and a parameter map that reports an unknown argument as absent rather than guessed |
-| `FastMCP(transforms=...)`, `add_middleware` | wiring disclosure, relaxation, and the call log | Transforms still apply to `tools/list`, and middleware still wraps every tool call |
-| `Provider._list_tools`, `_list_resources`, `lifespan` (`fastmcp.server.providers.base`) | `PrefabGenerativeUI` (`src/nextdns_mcp/generative.py`) publishes its tools and the renderer resource through these documented hooks, and reaps its own sandbox worker in `lifespan()`; FastMCP unwinds one provider lifespan per server runtime | They stay the provider override points, and each server still enters exactly one lifespan per provider instance, so a shutdown reclaims only that server's subprocess (issues #408, #542) |
-| `prefab_ui.generative.execute(code, data=, sandbox=)`, `search_components`, `RESOURCE_URI` | the `generate_prefab_ui` tool hands the wire round trip and `PrefabApp` validation to `execute`, passing our own sandbox; `search_prefab_components` is `search_components` | `execute` still accepts any object exposing `run(code, data=...) -> wire dict`, still reports worker failures as `RuntimeError` (which it rewrites into the tool's `ValueError`), and `PrefabApp.from_json` still consumes the wire dict we return |
-| `prefab_ui.sandbox._pyodide` (`RUNNER_JS`, `PREFAB_SRC`, `DENO_LOCK`) | `DenoPyodideSandbox` (`src/nextdns_mcp/generative_sandbox.py`) builds the worker command from these paths and speaks the runner's protocol itself rather than inheriting `PyodideSandbox` | They stay module-level paths, and the wire protocol stays: one JSON request line `{id, code, data}` on stdin, one JSON answer line `{id, result}` or `{id, error}` on stdout, and a `pyodide:ready` stderr line before the first answer |
-| `prefab_ui.renderer.get_generative_renderer_html`, `get_renderer_html` | both renderer resources load Prefab's bundled HTML; the CSP is declared locally because Python executes in the server sandbox | `mode="bundled"` stays explicit and the HTML stays a single self-contained document |
-
-When a bump touches any of these: run the unit suite and the container E2E, and re-read the
-private FastMCP hook overrides in `src/nextdns_mcp/tool_search.py` (`_search`,
-`_make_search_tool`, `_make_call_tool`) — the hooks are private, so a rename upstream is silent.
+For every FastMCP or Prefab UI dependency bump, review the complete compatibility inventory
+in `docs/architecture/0008-upstream-integration-compatibility-surface.md`. The `fastmcp`
+floor is `>=4.1.8`, deliberately unpinned above it so weekly Dependabot runs can advance
+`uv.lock`. Private or dynamically dispatched hooks can fail at request time without an
+import or mypy failure. Re-read the `_search`, `_make_search_tool`, and `_make_call_tool`
+overrides in `src/nextdns_mcp/tool_search.py`, then run the unit suite and container E2E.
 
 ## Testing Strategy
 
@@ -133,9 +107,9 @@ private FastMCP hook overrides in `src/nextdns_mcp/tool_search.py` (`_search`,
    - Must achieve 100% code coverage
 
 2. **Container E2E** (`scripts/run_container_e2e.py`, run in CI by `.github/workflows/e2e-container.yml`)
-   - The integration layer: builds and runs the container and exercises the real MCP endpoint
+   - Builds and runs the container and exercises the real MCP endpoint
    - Verifies tool registration over the wire and the `/health` readiness endpoint
-   - `tests/integration/` holds no tests; server creation and tool registration are covered by the unit suite (`tests/unit/test_mcp_server.py`). Spec-based tool generation is how this server is built, not an experiment: `spec_tools` loads the shipped document (`src/nextdns_mcp/nextdns-openapi.yaml`) at startup and registers one tool per operation from it, and the same document is what `scripts/validate_schema.py` and the container run verify the served catalog against. The decision and its limits are recorded in `docs/architecture/0001-openapi-spec-generated-tools.md`.
+   - `tests/integration/` holds no tests; server creation and tool registration are covered by `tests/unit/test_mcp_server.py`. Keep the container catalog checks aligned with the OpenAPI contract and declared exceptions in `docs/architecture/0001-openapi-spec-generated-tools.md`.
 
 Merging policy: small, incremental PRs. Preserve existing README/CI content; when adding new top-level files, update README to reflect run/test/build instructions.
 
@@ -309,7 +283,7 @@ The test to apply: Delete the comment. Does the next reader now do something wro
 | Kind | Example |
 |---|---|
 | restates what the code says | `# increment the counter` above `count += 1` |
-| narrates a platform or vendor rule | "httpx merges the URL into the exception text" |
+| narrates general platform or vendor documentation | "FastMCP handles MCP routing" |
 | narrates current repo or package state | "not yet verified"; "for now"; "until the next release" |
 | change history | `# added in #181`; `# since 4.1.0` |
 | factory vocabulary | card keys, lane names, agent names, status names |
@@ -326,6 +300,10 @@ The test to apply: Delete the comment. Does the next reader now do something wro
 
 Before writing the why-comment, check whether renaming or restructuring removes the need for it. A comment is the last resort for confusing code, not the first.
 
-Platform and vendor facts belong here rather than in a code comment: this file is the rules `.github/copilot-instructions.md` delegates to, so a fact stated once here reaches every reader, and a fact copied into each call site drifts from the others.
+Architectural decisions and integration rationale belong in the relevant ADR; actionable
+coding and workflow conventions belong here; user behavior belongs in the user docs. A
+code comment must not repeat any of them. For a genuinely confusing local implementation,
+keep only the specific constraint, incident, workaround, or invisible failure mode that
+deletion would lose, with an ADR reference when the longer context is useful.
 
 Whether a surviving comment answers why instead of what cannot be checked by any tool in this repository — no lint rule and no script reads prose to guess at intent. That judgement belongs to review, and the deletion test above is how it is made.

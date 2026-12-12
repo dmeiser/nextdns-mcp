@@ -62,21 +62,9 @@ from .payload import has_error_field
 
 logger = logging.getLogger(__name__)
 
-# Response ceiling for `;series` time-series endpoints, enforced while
-# streaming by `_request_capped`. Lives here - the module that enforces it -
-# rather than in `spec_tools`, because `tools.plots` needs it too and
-# importing it from `spec_tools` kept a plots<->spec_tools import cycle alive
-# (issue review, cycle finding).
 MAX_SERIES_RESPONSE_BYTES = 512_000
 
-# The attribute a transport sets to declare that it enforces a response byte
-# ceiling itself. ``_request_capped`` streams the body and refuses the
-# overshoot, so a payload from this module's request function is a body the
-# wire already held under the ceiling, and the caller does not have to measure
-# it again. The declaration is the transport's claim, not the caller's guess:
-# a callable that merely names ``max_response_bytes`` in its signature says
-# nothing about what it does with it, and gets no credit for a measurement it
-# never made.
+# A max_response_bytes parameter alone does not prove that a transport enforces the cap.
 RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE = "enforces_response_cap"
 
 
@@ -114,9 +102,6 @@ def _handle_api_error(e: NextDNSError) -> dict[str, Any]:
     if cause is not None and isinstance(cause, httpx.HTTPError):
         return http_error_payload(str(e), cause)
     if getattr(e, "response", None) is not None:
-        # Typed error built directly around a response (e.g. an upstream 2xx
-        # that carried an error document); keep its structured body instead of
-        # flattening to an internal error.
         return http_error_payload(str(e), e)
     return error_payload(ErrorCode.INTERNAL_ERROR, str(e))
 
@@ -152,16 +137,10 @@ async def _api_request(
             method, url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
         )
     except AccessDeniedError as e:
-        # Raised by the ACL layer before any network request. Logged redacted
-        # here and re-raised like every other failure; a real upstream 403
-        # (raise_for_status) still takes the httpx.HTTPError branch, and the
-        # payload translation lives in api_request_payload.
         logger.warning(f"Access denied in {method} {redacted(url)}: {log_safe_error(e)}")
         raise
     except NextDNSError:
-        # Already typed (including the 2xx-with-error-document case in
-        # _api_request_json); re-raised so the generic branch cannot strip its
-        # status/response.
+        # Keep the typed status and response out of the generic error wrappers.
         raise
     except httpx.HTTPError as e:
         logger.error(f"HTTP error in {method} {redacted(url)}: {log_safe_error(e)}")
@@ -252,9 +231,6 @@ async def _request_capped(
         body = bytearray()
         async for chunk in streamed.aiter_bytes():
             if len(body) + len(chunk) > max_response_bytes:
-                # Checked *before* the append: a body that would cross the
-                # cap is refused with the overshoot never buffered, so the
-                # buffered amount never exceeds the cap by even one byte.
                 raise NextDNSResponseTooLargeError(
                     f"HTTP response to {method} {url} exceeded the {max_response_bytes}-byte response ceiling",
                     max_response_bytes=max_response_bytes,
@@ -348,9 +324,6 @@ async def api_request_payload(
         return _note_404_on_a_profile_path(_handle_api_error(e), url)
 
 
-# This transport streams under ``max_response_bytes``, so it makes the claim its
-# name declares. Callers read it instead of comparing function objects, which
-# would tie every consumer of the ceiling to this exact callable.
 setattr(api_request_payload, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, True)
 
 
@@ -391,7 +364,6 @@ async def fetch_analytics_payload(
     return payload, None
 
 
-# The first path segment every profile-scoped endpoint shares.
 _PROFILE_PATH_RE = re.compile(r"^/profiles/([^/?#]+)")
 
 

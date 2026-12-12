@@ -31,9 +31,6 @@ else:
     import ai_e2e_harness as harness
 
 
-# How long to wait after the upstream answers 429 before re-asking. NextDNS
-# meters per minute, so a pause longer than the window is what turns a refused
-# call into a measurable one.
 _RATE_LIMIT_KIND = "rate-limited"
 _RATE_LIMIT_PAUSE_S = 30.0
 
@@ -66,8 +63,6 @@ class _RunState:
         self.total_events = 0
         self.tools_used: list[str] = []
         self.last_stderr = ""
-        # Only the last 500 lines are ever reported; a whole 89-step raw event
-        # stream accumulated in a list for nothing.
         self.all_raw: deque[str] = deque(maxlen=500)
         # Profiles this run PROVED it created (successful createProfile receipts in
         # the server's call log, plus harness provisioning and self-heal). The
@@ -145,10 +140,6 @@ async def _delete_via_rest(state: _RunState, m: Any, pid: str) -> bool:
 
 
 async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
-    # Safety net: if the model deleted the profile, verify; if not, the
-    # harness owns cleanup. For a targeted range that excludes
-    # profiles.delete the teardown is harness-owned from the start, so it
-    # goes through the same MCP tool the actor would have used.
     pid = _check_teardown_receipt(state)
     if not pid:
         state.report.cleanup = "skipped (test profile not found on the server)"
@@ -162,10 +153,6 @@ async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
 
 
 async def _sweep_created_extras(state: _RunState, m: Any) -> None:
-    # Remove any extra profiles THIS run created beyond the test profile,
-    # so they do not accumulate in the account between runs. Only ids with
-    # a createProfile receipt are candidates; if the account listing fails
-    # the sweep stands down and says so in the report.
     sweep_note = await harness._sweep_stray_profiles(m, state.created_ids, {state.pid} if state.pid else set())
     if sweep_note:
         harness._progress(f"  NOTE    : {sweep_note}")
@@ -174,8 +161,6 @@ async def _sweep_created_extras(state: _RunState, m: Any) -> None:
 
 async def _teardown_profiles(state: _RunState, m: Any) -> None:
     """Delete the profiles this run proved it created; record the cleanup verdict."""
-    # Runs from a finally, so a mid-run crash or Ctrl-C still deletes the
-    # profiles this run holds a create receipt for.
     crashing = sys.exc_info()[0] is not None
     try:
         await _teardown_owned_profile(state, m)
@@ -193,10 +178,6 @@ async def _teardown_profiles(state: _RunState, m: Any) -> None:
 
 async def _setup_test_profile(state: _RunState, m: Any) -> None:
     """Harness-owned provisioning for targeted runs that skip profiles.create."""
-    # Targeted run: when the range does not include profiles.create the
-    # harness provisions the test profile itself, through the MCP tool so
-    # the server's ACLs apply. Without it every later step has nothing to
-    # act on and the report measures nothing.
     if harness.needs_harness_setup(state.selected):
         pid, note = await harness._harness_provision_profile(state.config, state.targets)
         state.pid = pid
@@ -224,9 +205,6 @@ def _reprotect_plot_profile(state: _RunState) -> None:
 
 async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
-    # Read-only plot/log steps target NEXTDNS_PLOT_PROFILE; when it is unset
-    # they would all read the empty test profile and skip as data-starved,
-    # so resolve a data-bearing one up front and say so in the report.
     if not _needs_plot_profile(state):
         return
     if not (plot_note := await harness._ensure_plot_profile(m, state.pid)):
@@ -238,9 +216,6 @@ async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
 
 async def _heal_profile(state: _RunState, m: Any) -> None:
     """Recreate the test profile if the actor deleted it between steps."""
-    # The actor may delete the test profile mid-run (wrong-tool mistake);
-    # recreate it so the report measures each step, not a 404 cascade.
-    # Harness scheduling only — no env change.
     healed = await harness._self_heal_profile(m, state.pid, state.targets)
     if healed == state.pid:
         return
@@ -281,9 +256,6 @@ def _record_attempt(state: _RunState, run: Any, log_offset: int) -> list[dict[st
         state.last_stderr = run.stderr
     state.all_raw.extend(run.raw_lines)
     server_calls = harness._read_new_calls(state.call_log, log_offset)
-    # A successful createProfile row is this run's receipt that a
-    # profile is its own to clean up (the model sometimes creates
-    # extras beyond the test profile).
     state.created_ids |= harness._created_ids_from_records(server_calls)
     return server_calls
 
@@ -360,8 +332,6 @@ async def _attempt_step(
     attempts_by_kind: dict[str, int],
 ) -> _Attempt:
     """Run one attempt of one step: the actor, then both halves of its verdict."""
-    # Where the server's call log stands before this attempt; the
-    # lines after it are this attempt's authoritative record.
     log_offset = _call_log_offset(state)
     # One subprocess per attempt: run_actor's own internal retry is
     # off here because it would silently double the window this
@@ -373,11 +343,6 @@ async def _attempt_step(
     run = await harness.run_actor(state.step_cfg, prompt, state.workdir, retries=0)
     server_calls = _record_attempt(state, run, log_offset)
     status, error, reason, rest_v = await harness._verify_step(m, state.targets, state.pid, step, run)
-    # REST says what the state is, not who produced it, and for a
-    # read it cannot see the call at all. So the server's own record
-    # decides the transcript half of the verdict: the exact expected
-    # call succeeded, on the profile the step targets, and nothing
-    # wrote over it afterwards.
     call_ok, call_why = harness._expected_call_ok(
         server_calls,
         step.expect,
@@ -389,8 +354,6 @@ async def _attempt_step(
         status = "failed"
         error = call_why
     kind, why = harness._transient_actor_failure(run, _attempt_text(error, reason, run, server_calls))
-    # Attempt loop: infrastructure transients re-run the step (see
-    # _transient_actor_failure), each kind with its own cap.
     transient = status == "failed" and _transient_decision(kind, why, attempts_by_kind, transients)
     return _Attempt(run, status, error, reason, rest_v, call_ok, call_why, server_calls, transient)
 
@@ -456,17 +419,9 @@ def _step_result(
             "final_text": run.final_text[:1000],
             "error_events": harness._extract_error_events(run)[:3],
             "feedback": fb,
-            # Recorded, not just printed: a report that cannot say how
-            # many attempts a step took hides infrastructure noise.
             "transients": transients,
-            # The server's own record of the attempt: what it executed,
-            # with which operation, and whether it succeeded.
             "server_calls": att.server_calls,
-            # How the transcript half of the verdict was decided, so a
-            # failure says which condition it failed.
             "expected_call": {"ok": att.call_ok, "why": att.call_why, "expect": step.expect},
-            # Set on the step where the actor opened the call log; the
-            # run-level note says when, this says which step.
             "instrument_read": state.instrument_read and harness._actor_read_the_instrument(run, state.call_log),
         },
         rest_verification=att.rest_v,
@@ -558,8 +513,6 @@ def _attempt_label(attempt: int) -> str:
 
 
 def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attempt: int, transients: list[str]) -> None:
-    # Verdict comes from the task outcome (REST verification), not from
-    # how many tool calls the model needed to get there.
     fb = harness._feedback_block(
         step,
         att.run,
@@ -666,8 +619,6 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     # exception).
     had_tmpdir = "TMPDIR" in os.environ
     old_tmpdir = os.environ.get("TMPDIR")
-    # Save tempfile's own resolved-dir cache too: restoring it to None on
-    # cleanup lost a pre-existing explicit tempdir an earlier caller had set.
     old_tempfile_tempdir = tempfile.tempdir
     scratch = harness._prepare_scratch_dir()
     try:

@@ -24,31 +24,13 @@ from .constants import PROFILE_ID_HINT
 from .errors import ErrorCode, error_payload
 from .utils import is_safe_profile_id, normalize_partials, normalize_time_value
 
-# The argument FastMCP's parser names for a request body that is a bare JSON array
-# (``PUT /denylist`` takes an array, not an object, so there are no property names
-# to flatten). The spec documents this argument's own description and example, so
-# it reaches the caller described rather than as an opaque "body".
+# FastMCP's parser exposes a bare JSON array request body as this one argument.
 WHOLE_BODY_ARG = "body"
 
 
-# A path parameter the caller did not fill in leaves its placeholder behind.
-# The one pattern for a placeholder: substitution and the leftover check are
-# the same question ("what occupies {name} in this path now").
 PATH_PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
 
-# The analytics/log window arguments are rewritten on the way out rather than sent
-# exactly as given, which is the one place this generator is not a plain proxy.
-#
-# It is not a guardrail: it exists because two spellings callers reach for fail
-# *silently* upstream. `from=-86400` is a bare negative number, which the API reads
-# as an absolute Unix timestamp in 1969 and answers 200 with no rows — across three
-# live runs a model retried that call about 40 times, varying the interval, with no
-# error to act on. `from=now-1d` (the Grafana spelling) answers "must be number",
-# and `partials=false` answers a 400 enum that names no allowed values. Both have an
-# accepted spelling the caller meant (`-1d`, `none`), and the rewrite is exact, not a
-# guess: see utils.normalize_time_value and normalize_partials for what is and is not
-# rewritten. Timestamps, ISO 8601, `now` and `-1d` pass through untouched.
 _QUERY_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "from": normalize_time_value,
     "to": normalize_time_value,
@@ -56,24 +38,8 @@ _QUERY_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
 }
 
 
-# Characters that would turn one path argument into a different endpoint. An id is
-# a single path segment; anything here could escape it — ``/`` to another resource,
-# ``?``/``#`` to change the query or fragment, ``\`` because some URL parsers read it
-# as a separator, whitespace, ``..`` to walk up, or a non-printable character. The
-# value is substituted into the request path, and the access-control layer authorizes
-# the request by reading the profile id back out of that path, so an unvetted value
-# can move the call somewhere the caller was not authorized for. Nothing upstream can
-# be assumed to reject it. ``..`` walks up and a lone dot (or a bare run of
-# dots) is refused outright — no domain is either.
-#
-# ``%`` is refused outright, not just when followed by a recognizable escape: it is
-# the one character whose *meaning* depends on what decodes the URL. ``%2e%2e`` is
-# ``..`` to anything that percent-decodes, and a double-encoded ``%252e%252e`` is
-# invisible to a single decode pass — rejecting the character kills both this and
-# any future encoding variant in one stroke, and no legal NextDNS id contains it.
-# ``{``/``}`` are refused for the same reason in the other direction: they are the
-# shape of a path placeholder, and an id carrying one must not be able to name a
-# different parameter.
+# Reject `%` even when it is not a valid escape: double-encoded traversal such as
+# `%252e%252e` survives one decode pass, and no valid NextDNS id contains `%`.
 _UNSAFE_PATH_VALUE = re.compile(r"[\s/?#\\{}%]|\.\.|^\.{1,}$|[^\x21-\x7e]")
 
 

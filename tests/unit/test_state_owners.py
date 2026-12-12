@@ -367,7 +367,6 @@ class TestServerResources:
             doh_module.doh_client_owned(resources_a.doh_client),
         ):
             a_api_client = resources_a.api_client.get()
-            # Server B starts and finishes WHILE server A is live:
             with (
                 client_module.api_client_owned(resources_b.api_client),
                 doh_module.doh_client_owned(resources_b.doh_client),

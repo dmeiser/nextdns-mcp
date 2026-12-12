@@ -118,7 +118,6 @@ def temp_api_key_file(mock_api_key: str) -> Iterator[Path]:
 
     yield temp_path
 
-    # Cleanup
     temp_path.unlink(missing_ok=True)
 
 

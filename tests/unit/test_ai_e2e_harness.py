@@ -43,11 +43,6 @@ def _stub_probe_httpx(monkeypatch):
     monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
 
 
-# =========================================================================== #
-# result classification
-# =========================================================================== #
-
-
 class TestCheckFromCall:
     def test_passed_on_clean_structured_payload(self, h):
         r = h.check_from_call(
@@ -134,11 +129,6 @@ class TestCheckFromCall:
         assert d["id"] == "c1" and d["status"] == "passed" and d["duration_ms"] == 12
 
 
-# =========================================================================== #
-# detector helpers
-# =========================================================================== #
-
-
 class TestDetectors:
     def test_extract_tool_error(self, h):
         assert h._extract_tool_error({"_tool_error": "x", "_tool_error_type": "E"}) is not None
@@ -188,11 +178,6 @@ class TestDetectors:
     def test_raised_error_text_truncates(self, h):
         assert h._raised_error_text({"text": "x" * 600}) == "x" * 500
         assert h._raised_error_text("not a dict") == ""
-
-
-# =========================================================================== #
-# REST read-back helpers
-# =========================================================================== #
 
 
 class TestRestHelpers:
@@ -278,7 +263,7 @@ class TestRestHelpers:
 
     def test_random_tag_and_profile_name(self, h):
         tag = h._random_tag(5)
-        assert tag.startswith("e2eh") and len(tag) == 9  # "e2eh" + 5
+        assert tag.startswith("e2eh") and len(tag) == 9
         name = h.make_profile_name()
         assert name.startswith("TEST_PROFILE_")
 
@@ -322,11 +307,6 @@ class TestRestHelpers:
         assert "domains" not in h.SERIES_METRICS
         assert len(h.PLOT_METRICS) == 9
         assert set(h.PLOT_METRICS) == set(h.SERIES_METRICS) - {"destinations"}
-
-
-# =========================================================================== #
-# Report aggregation
-# =========================================================================== #
 
 
 class TestReport:
@@ -373,11 +353,6 @@ class TestReport:
             "duration_ms",
         ):
             assert key in d
-
-
-# =========================================================================== #
-# env + report rendering + skip report
-# =========================================================================== #
 
 
 class TestEnvAndRender:
@@ -431,11 +406,6 @@ class TestEnvAndRender:
         assert h.SETTINGS_CATEGORIES["blockpage"]["path"] == "/settings/blockPage"
 
 
-# =========================================================================== #
-# actor event parsing (harness-agnostic, best-effort)
-# =========================================================================== #
-
-
 class TestParseActorEvents:
     def test_opencode_tool_use_events(self, h):
         lines = [
@@ -466,10 +436,8 @@ class TestParseActorEvents:
         ]
         calls, final = h.parse_actor_events(lines)
         assert len(calls) == 2
-        # opencode names MCP tools nextdns_<tool>; the prefix is normalised.
         assert calls[0].name == "getProfile" and calls[0].ok
         assert calls[0].args == {"operation": "list"}
-        # an execute wrapper is attributed to the underlying MCP tool from its code.
         assert calls[1].name == "getAnalyticsStatus"
         assert final == "All done."
 
@@ -490,7 +458,6 @@ class TestParseActorEvents:
             ),
         ]
         calls, _ = h.parse_actor_events(lines)
-        # the dot form tools.nextdns.<tool> is also attributed to the MCP tool
         assert calls[0].name == "getProfile"
 
     def test_execute_wrapper_without_mcp_reference(self, h):
@@ -506,7 +473,7 @@ class TestParseActorEvents:
             ),
         ]
         calls, _ = h.parse_actor_events(lines)
-        assert calls[0].name == "execute"  # falls back to the wrapper name
+        assert calls[0].name == "execute"
 
     def test_error_state_marks_call_failed(self, h):
         lines = [
@@ -579,7 +546,6 @@ class TestParseActorEvents:
         with pytest.raises(AttributeError):
             h.parse_actor_events([error_line, malformed])
 
-        # The outage signal itself is unchanged: the error line still drives it.
         run = h.ActorRun(command=["x"], raw_lines=[error_line], exit_code=1)
         blob = " ".join(h._extract_error_events(run)).lower()
         assert h._transient_actor_failure(run, blob) == (
@@ -591,11 +557,6 @@ class TestParseActorEvents:
     def test_empty_stream(self, h):
         calls, final = h.parse_actor_events([])
         assert calls == [] and final == ""
-
-
-# =========================================================================== #
-# harness config + command template rendering
-# =========================================================================== #
 
 
 class TestHarnessConfig:
@@ -611,7 +572,6 @@ class TestHarnessConfig:
         monkeypatch.delenv("NEXTDNS_E2E_HARNESS_CMD", raising=False)
         monkeypatch.delenv("NEXTDNS_MCP_PYTHON", raising=False)
         cfg = h.HarnessConfig.load(None)
-        # opencode is the documented default harness (MCP-native).
         assert cfg.command[0] == "opencode"
         assert h.PLACEHOLDER_PROMPT in cfg.command
         assert cfg.model == ""
@@ -678,7 +638,7 @@ class TestHarnessConfig:
         assert cfg.timeout_s == 120
         assert cfg.server["command"] == "/bin/x" and cfg.server["args"] == ["-m", "y"]
         assert cfg.server["env"]["FOO"] == "bar"
-        assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY  # merged, not dropped
+        assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
 
     def test_render_argv_substitutes_placeholders(self, h):
         argv = h.render_argv(
@@ -700,7 +660,6 @@ class TestHarnessConfig:
         assert argv == ["harness", "T"]
 
     def test_render_argv_keeps_flag_that_is_not_a_prefix(self, h):
-        # A placeholder rendered empty between two real tokens keeps the rest.
         argv = h.render_argv(
             ["harness", "{p1}", "-x", "y", "{p2}"],
             {"{p1}": "", "{p2}": "Z"},
@@ -798,8 +757,8 @@ class TestFeedbackBlockAttempts:
         step = h.Step("x", "profiles", "getProfile", "d", "p", "profile_exists")
         run = h.ActorRun(command=["x"])
         run.tool_calls = [
-            h.ToolCall(name="session_rename", args={"code": "tools.opencode.session_rename(...)"}),  # ok=True
-            h.ToolCall(name="execute", args={"code": "1+1"}),  # builtin, ok
+            h.ToolCall(name="session_rename", args={"code": "tools.opencode.session_rename(...)"}),
+            h.ToolCall(name="execute", args={"code": "1+1"}),
         ]
         out = h._feedback_block(step, run, "passed", "", "", {}, verbose=True)
         attempts = [ln for ln in out if ln.strip().startswith("ATTEMPT")]
@@ -814,11 +773,6 @@ class TestFeedbackBlockAttempts:
         out = h._feedback_block(step, run, "passed", "", "", {})
         assert any("search_tools" in ln for ln in out)
         assert not any("no MCP operation observed" in ln for ln in out)
-
-
-# =========================================================================== #
-# generated MCP client config (opencode.json)
-# =========================================================================== #
 
 
 class TestMcpConfigGeneration:
@@ -916,7 +870,7 @@ class TestMcpConfigGeneration:
         front of it goes away.
         """
         cfg = h.HarnessConfig.load(None)
-        assert cfg.codemode is False  # off by default; `--codemode on` restores opencode's default
+        assert cfg.codemode is False
         doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
         assert doc["mcp"]["nextdns"]["codemode"] is False
 
@@ -944,7 +898,6 @@ class TestMcpConfigGeneration:
         out = h.write_mcp_config(cfg, tmp_path)
         doc = json.loads(out.read_text(encoding="utf-8"))
         assert "$schema" in doc
-        # The file must parse back cleanly (it is read by opencode at startup).
         assert isinstance(doc["mcp"], dict)
 
     def test_write_mcp_config_injects_nothing_model_facing(self, h, tmp_path):
@@ -960,11 +913,6 @@ class TestMcpConfigGeneration:
         doc = json.loads(out.read_text(encoding="utf-8"))
         assert "instructions" not in doc
         assert not (tmp_path / "actor_contract.md").exists()
-
-
-# =========================================================================== #
-# task targets + prompt
-# =========================================================================== #
 
 
 class TestTaskTargets:

@@ -5,6 +5,8 @@ The server publishes one tool per operation of the bundled OpenAPI document
 composite visual tools (`overviewDashboard`, `plotAnalytics`)
 and DNS lookup (`dohLookup`). A tool is named for the operation it performs
 and takes that endpoint's own arguments, so the name says what the call does.
+The generation decision and its exceptions are recorded in
+[ADR 0001](architecture/0001-openapi-spec-generated-tools.md).
 
 ## Core concepts
 

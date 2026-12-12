@@ -15,9 +15,8 @@ the per-section dispatch with its published wrapper.
 Its time-series primitives lived in the plotting sibling, `tools/plots.py`, imported
 across the module boundary by `_`-prefixed name. That made a rename inside the plotting
 tool a silent break in the dashboard, and it left a thousand-line module reaching into a
-peer for private helpers — the defect this split was filed for, recorded in the boundary
-test's own docstring (`tests/unit/test_dashboard_boundaries.py:1-10`, and the history of
-the primitives in `src/nextdns_mcp/charts.py:1-14`).
+peer for private helpers — the defect this split was filed for. The boundary test now
+prevents that dependency shape (`tests/unit/test_dashboard_boundaries.py`).
 
 A move alone would not hold. The second problem was coupling, not size:
 `spec_tools` — the door every generated tool stands behind — needs the series budgets
@@ -41,14 +40,14 @@ needs a card in a hurry.**
   `tool` (one implementation per section, the `section` dispatch, and the single
   published wrapper). Names beginning with `_` are
   package-internal; the surface is imported from the package
-  (`src/nextdns_mcp/tools/dashboard/__init__.py:27-53`).
+  (`src/nextdns_mcp/tools/dashboard/__init__.py`).
 - **The shared primitives** live outside both analytics surfaces: `src/nextdns_mcp/charts.py`
   is pure — range resolution, payload shape, rows, series budgets — and imports nothing
   from the Prefab UI component library; `src/nextdns_mcp/chart_ui.py` holds the Prefab
   chart builders. Neither the dashboard package nor `tools/plots.py` owns either module,
   and both cross into them under public names only
-  (`src/nextdns_mcp/charts.py:1-14`, `src/nextdns_mcp/chart_ui.py:1-14`,
-  `src/nextdns_mcp/tools/dashboard/__init__.py:20-22`).
+  (`src/nextdns_mcp/charts.py`, `src/nextdns_mcp/chart_ui.py`,
+  `src/nextdns_mcp/tools/dashboard/__init__.py`).
 - **The boundary test** (`tests/unit/test_dashboard_boundaries.py`) pins the layout the
   split chose: the god module stays a package; no dashboard module imports a sibling tool
   module; nothing in the package imports a `_`-prefixed name from the shared modules; the
@@ -91,9 +90,8 @@ needs a card in a hurry.**
   landed while it was open into the modules that now own them, per the merge record.
 - `d503847` (#579): the Prefab chart builders split out of `charts.py` into
   `chart_ui.py` (issue #550), keeping the pure half free of the component library.
-- `tests/unit/test_dashboard_boundaries.py` records the coupling this replaced —
-  private-name imports across the plotting boundary — and is the line the package may
-  not cross back over.
+- `tests/unit/test_dashboard_boundaries.py` enforces the boundary this split introduced:
+  private-name imports across the plotting boundary may not return.
 - Issue #780: the section vocabulary (`DashboardSection`, `DASHBOARD_SECTIONS`) moved
   out of `tool.py` into a fifth module, `constants.py`, and the package `__init__`
   resolves `overviewDashboard` lazily, so metadata consumers (the E2E sweep, the

@@ -24,8 +24,6 @@ WORKFLOWS_UNDER_TEST = (
     "dependabot-auto-merge.yml",
 )
 
-#: The vulnerable shape from each affected workflow, kept as a fixture so the
-#: guard is proven to fail when the fix is removed.
 PRE_FIX_WORKFLOW = """
 name: Pre-fix regression fixture
 jobs:

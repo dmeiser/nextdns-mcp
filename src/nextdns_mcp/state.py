@@ -33,13 +33,8 @@ from fastmcp.server.dependencies import fastmcp_request_ctx, get_context
 
 from .config import ServerConfig
 
-# Key under which the server lifespan yields its ServerResources in the
-# lifespan context FastMCP hands to every served request.
 RESOURCES_LIFESPAN_KEY = "nextdns_resources"
 
-# The snapshot a server was created with, published by its lifespan for
-# same-task callers. Served requests reach the same object through the
-# lifespan context below; no process-global default exists.
 server_config: ContextVar[ServerConfig | None] = ContextVar("nextdns_server_config", default=None)
 
 

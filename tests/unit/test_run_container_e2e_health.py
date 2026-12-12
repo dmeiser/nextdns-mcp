@@ -303,7 +303,6 @@ def test_parse_args_health_overrides(monkeypatch):
         args = parse_args()
         assert args.health_url == "http://env:8000/health"
         assert args.health_only is True
-        # The command line wins over the environment.
         assert args.expect_health == "ok"
 
 

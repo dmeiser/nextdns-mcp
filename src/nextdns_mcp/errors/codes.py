@@ -11,9 +11,6 @@ SPDX-License-Identifier: MIT
 from typing import Any
 
 
-# Typed error codes. These form a stable external contract: consumers branch on
-# the code, never on the free-form message. Add new codes here; do not reuse an
-# existing code for a different failure class.
 class ErrorCode:
     """Typed codes for the standardized error payload contract."""
 

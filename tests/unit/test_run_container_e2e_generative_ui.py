@@ -56,8 +56,6 @@ def _tool_result(payload: dict) -> MagicMock:
     return result
 
 
-# The payload the server returns for an over-quota call: a normal result, not an
-# exception, carrying the status and the upstream code (errors.http_error_payload).
 RATE_LIMITED_PAYLOAD = {
     "error": "HTTP error in POST /profiles: Client error '429 Too Many Requests' for url 'https://api.nextdns.io/profiles'",
     "code": "http_error",
@@ -126,8 +124,6 @@ class TestRateLimitPacingAndFullBackoff:
             _tool_result({"data": []}),
         ]
 
-        # First call has no pre-call delay; second waits read_delay; third waits
-        # read_delay, hits 429 (doubles pace 0.2 -> 0.4), and sleeps 5.0 backoff.
         assert (await r.execute_call(session, "listProfiles", {}))[0] is True
         assert sleep_calls == []
         assert (await r.execute_call(session, "getProfile", {"profile_id": "p1"}))[0] is True
@@ -136,12 +132,10 @@ class TestRateLimitPacingAndFullBackoff:
         assert sleep_calls == [0.2, 0.2, 5.0]
         assert r._pace_seconds == pytest.approx(0.4)
 
-        # Entering write phase raises pace to write_delay and sleeps phase_cooldown.
         await r._enter_write_phase()
         assert sleep_calls[-1] == 2.5
         assert r._pace_seconds == 0.5
 
-        # Repeated bumps cap cleanly at ADAPTIVE_PACE_CAP_SECONDS.
         for _ in range(5):
             r._bump_pace()
         assert r._pace_seconds == ADAPTIVE_PACE_CAP_SECONDS
@@ -173,7 +167,6 @@ async def test_execute_call_plot_prefab_content_rejects_summary_only(runner: Con
 
         assert ok is False
 
-    # $prefab without a view is still rejected.
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -184,9 +177,6 @@ async def test_execute_call_plot_prefab_content_rejects_summary_only(runner: Con
     ok, _ = await runner.execute_call(session, "plotAnalytics", {"metric": "status"})
 
     assert ok is False
-
-
-# --- Issue #400: the enabled-container test for the generative-UI tool ------------
 
 
 def _prefab_result(payload: dict | None = None, *, is_error: bool = False, text: str = "") -> SimpleNamespace:

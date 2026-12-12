@@ -156,14 +156,10 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-# --------------------------------------------------------------------------- #
-# Make the in-tree ``nextdns_mcp`` package importable when running as a script
-# (``uv run python scripts/ai_e2e_harness.py``) without needing an install.
-# --------------------------------------------------------------------------- #
+# Allow direct script execution without installing the in-tree package.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
-# The pure helpers live in a sibling module (shared with the unit tests).
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -172,10 +168,6 @@ if TYPE_CHECKING:
 else:
     import ai_e2e_common as common
 
-# Re-export the pure model, constants, and helpers so existing imports and the
-# README keep working against this module (they now live in ``ai_e2e_common``).
-# ``api_base`` is a function on purpose: the API base has to be read after main()
-# has loaded the dotenv file, not when this module was imported.
 api_base = common.api_base
 SECTIONS = common.SECTIONS
 SETTINGS_CATEGORIES = common.SETTINGS_CATEGORIES
@@ -187,7 +179,6 @@ _LIST_SPECS = common._LIST_SPECS
 CheckResult = common.CheckResult
 Report = common.Report
 check_from_call = common.check_from_call
-# Private helpers (re-exported for the unit tests, which import by file path).
 _extract_tool_error = common._extract_tool_error
 _structured = common._structured
 _is_error_body = common._is_error_body
@@ -203,13 +194,10 @@ _verify_settings_assert = common._verify_settings_assert
 _list_values = common._list_values
 _list_added = common._list_added
 _list_contains = common._list_contains
-_list_absent = common._list_absent  # (absent, verdict) — a failed read is not absence
+_list_absent = common._list_absent
 _rewrites_absent = common._rewrites_absent
 _entry_active = common._entry_active
 _unwrap_id = common._unwrap_id
-# The MCP content-block readers: the harness reads text out of the payloads its
-# actor prints, the container runner reads it out of live tool results, and both
-# go through this one. See ``ai_e2e_common`` for the shape rules.
 _content_texts = common._content_texts
 ABSENT = common.ABSENT
 PRESENT = common.PRESENT
@@ -223,14 +211,6 @@ _random_tag = common._random_tag
 make_profile_name = common.make_profile_name
 
 
-# =========================================================================== #
-# The harness's responsibilities live in focused sibling modules, each importing
-# ai_e2e_common (and its own collaborators) directly. This entry re-exports every
-# name so existing import paths -- and the unit tests, which load this file by
-# path and monkeypatch these names -- keep working unchanged, and so main's
-# ai_e2e_steps / ai_e2e_verify / ai_e2e_run / ai_e2e_cli siblings keep resolving
-# their primitives through ``harness.X``.
-# =========================================================================== #
 if TYPE_CHECKING:
     from scripts.ai_e2e_actor import (
         ActorRun,
@@ -654,15 +634,10 @@ def main(argv: list[str] | None = None) -> int:
     return _cli.main(argv)
 
 
-# The extracted responsibilities of the four long functions (build_steps,
-# _verify_step, _run_harness_scoped, main) live in sibling modules; the harness
-# module keeps the thin delegators above and the shared primitives they name.
-# Importing them here — after the shared names are defined — avoids a circular
-# import: each module imports the harness's primitives from it.
-# Run as a script, this module is `__main__`, so those siblings would import a
-# SECOND copy of this 2,600-line file under its real name — two copies of every
-# constant, table and cache, and monkeypatches aimed at `ai_e2e_harness` that
-# the siblings would never see. Register this copy under its real name first.
+# These siblings import this module's primitives, so they must load after them.
+# Under direct script execution, alias __main__ under the module's real name
+# first; otherwise the siblings load a second copy with independent constants,
+# caches, and monkeypatch targets.
 if __name__ == "__main__":
     sys.modules.setdefault("ai_e2e_harness", sys.modules[__name__])
 if TYPE_CHECKING:

@@ -61,7 +61,6 @@ class TestCreateNextdnsClient:
                 assert str(client_module.get_api_client().base_url) == "https://first.example.invalid"
 
                 monkeypatch.setenv("NEXTDNS_API_BASE", "https://second.example.invalid")
-                # Retained on purpose: the env change reaches this client only when it is rebuilt.
                 assert str(client_module.get_api_client().base_url) == "https://first.example.invalid"
 
                 await client_module.close_api_client()
@@ -86,7 +85,6 @@ class TestCreateNextdnsClient:
 
         import sys
 
-        # Delete both server and config modules to ensure clean reload
         if "nextdns_mcp.server" in sys.modules:
             del sys.modules["nextdns_mcp.server"]
         if "nextdns_mcp.config" in sys.modules:
@@ -96,10 +94,9 @@ class TestCreateNextdnsClient:
 
         client = create_nextdns_client()
 
-        # API key is set at initialization time in static headers
         assert "X-Api-Key" in client.headers
         assert client.headers["X-Api-Key"] == mock_api_key
-        assert not isinstance(client, httpx.AsyncClient)  # composition, not inheritance (issue #639)
+        assert not isinstance(client, httpx.AsyncClient)
 
     def test_create_client_has_correct_headers(self, monkeypatch, mock_api_key):
         """Test that client has all required headers including the API key set during client creation."""
@@ -107,7 +104,6 @@ class TestCreateNextdnsClient:
 
         import sys
 
-        # Delete both server and config modules to ensure clean reload
         if "nextdns_mcp.server" in sys.modules:
             del sys.modules["nextdns_mcp.server"]
         if "nextdns_mcp.config" in sys.modules:
@@ -117,7 +113,6 @@ class TestCreateNextdnsClient:
 
         client = create_nextdns_client()
 
-        # API key is set at initialization in static headers
         assert "X-Api-Key" in client.headers
         assert client.headers["Accept"] == "application/json"
         assert client.headers["Content-Type"] == "application/json"
@@ -136,7 +131,6 @@ class TestCreateNextdnsClient:
 
         client = create_nextdns_client()
 
-        # Check timeout is set (exact type depends on httpx version)
         assert client.timeout is not None
 
     def test_create_client_does_not_follow_redirects(self, monkeypatch, mock_api_key):
@@ -168,8 +162,7 @@ class TestCreateNextdnsClient:
 
         client = create_nextdns_client()
 
-        # Client should be created successfully with custom timeout
-        assert not isinstance(client, httpx.AsyncClient)  # composition, not inheritance (issue #639)
+        assert not isinstance(client, httpx.AsyncClient)
 
     def test_create_client_raises_configuration_error_on_invalid_timeout(self, monkeypatch, mock_api_key):
         """Regression test for #163: invalid NEXTDNS_HTTP_TIMEOUT raises ConfigurationError during client creation."""
@@ -185,7 +178,6 @@ class TestCreateNextdnsClient:
         assert "NEXTDNS_HTTP_TIMEOUT" in str(err)
         assert "'not-a-number'" in str(err)
         assert "Expected a positive number of seconds." in str(err)
-        # Verify no bare ValueError traceback from deep in client construction
         assert err.__cause__ is None
         assert type(err) is ConfigurationError
 
@@ -292,7 +284,7 @@ class TestCreateNextdnsClient:
 
         client = create_nextdns_client()
 
-        assert not isinstance(client, httpx.AsyncClient)  # composition, not inheritance (issue #639)
+        assert not isinstance(client, httpx.AsyncClient)
         assert client.headers["X-Api-Key"] == mock_api_key
 
     def test_get_api_client_raises_configuration_error_on_absent_api_key(self, monkeypatch):

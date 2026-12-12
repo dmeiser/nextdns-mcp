@@ -61,12 +61,10 @@ class TestDashboardHelpers:
         assert column["type"] == "Column"
         (child,) = column["children"]
         assert child["type"] == "Card"
-        # The wrap builds a fresh view around the card; the card itself is untouched.
         assert card.model_dump(exclude={"id"}) == snapshot
 
     def test_wrap_card_result_wire_document_matches_pre_refactor_base(self):
         """The rendered document equals the one captured before the Column refactor."""
-        # Golden captured before the refactor; revalidated after the wrapper moved into tool.py.
         card = Card(
             children=[
                 CardHeader(children=[CardTitle(content="Title"), CardDescription(content="Description")]),
@@ -180,8 +178,6 @@ class TestDashboardHelpers:
         assert card is not None
 
     def test_build_queries_series_card_uses_the_shared_factory(self):
-        # The dashboard's chart is exactly what the shared factory builds from
-        # the same rows, so the two surfaces cannot drift apart (issue #439).
         times = ["2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z"]
         series_data = [
             {"name": "blocked", "queries": [10, 20]},
@@ -210,8 +206,7 @@ class TestDashboardHelpers:
         chart = _find_component(card, "AreaChart")
         assert chart is not None
         assert len(chart.data) <= charts_module.PLOT_CHART_MAX_POINTS
-        assert len(chart.data) == 250  # ceil(1999 / ceil(1999/250)) = 250 buckets
-        # Bucketing sums, so the rendered series still carries the upstream total.
+        assert len(chart.data) == 250
         assert sum(row["series_0"] for row in chart.data) == 2 * n
 
     def test_build_domains_card(self):
@@ -290,8 +285,6 @@ class TestDashboardHelpers:
         assert ui.build_gafam_card(chart_data, table_rows, view_type="table") is not None
 
     def test_gafam_card_pie_view_renders_only_the_chart(self):
-        # view_type="pie" must render only the chart; rendering the table too
-        # was the FUNC-5 defect (WORK-324). "auto" keeps rendering both.
         data = [{"company": "google", "queries": 100}]
         chart_data, table_rows = data_mod.gafam_rows(data)
         pie_card = ui.build_gafam_card(chart_data, table_rows, view_type="pie")
@@ -362,17 +355,12 @@ class TestDashboardHelpers:
         assert ui.build_destinations_card(data, items, view_type="pie") is not None
 
     def test_accumulate_domains_budgeted(self):
-        # In-budget: labels fit exactly
         assert data_mod._accumulate_domains(["a.com", "b.com"], budget=60) == "a.com, b.com"
-        # Overflow: stops before exceeding budget - exact value distinguishes from old join-then-slice
         long_list = ["verylongdomainnamethatisoverlimit.example.com"] * 100
-        # Old implementation would return first 60 chars with partial second label
-        # New implementation stops after first label because second would exceed budget
         assert (
             data_mod.destination_row({"domains": long_list}, "United States")["sample_domains"]
             == "verylongdomainnamethatisoverlimit.example.com"
         )
-        # Exact boundary cases
         assert (
             data_mod.destination_row({"domains": ["a" * 30, "b" * 40]}, "United States")["sample_domains"] == "a" * 30
         )
@@ -380,9 +368,7 @@ class TestDashboardHelpers:
             data_mod.destination_row({"domains": ["a" * 28, "b" * 30]}, "United States")["sample_domains"]
             == "a" * 28 + ", " + "b" * 30
         )
-        # Empty list returns "-"
         assert data_mod.destination_row({"domains": []}, "United States")["sample_domains"] == "-"
-        # Single overlong label gets truncated to budget
         over = "x" * 100
         assert data_mod.destination_row({"domains": [over]}, "United States")["sample_domains"] == over[:60]
 
@@ -441,7 +427,6 @@ class TestDashboardRenderCaps:
         assert len(table.rows) == ui.MAX_TABLE_ROWS
         assert table.paginated is True
         assert table.page_size == ui.TABLE_PAGE_SIZE
-        # The busiest rows are the ones that survive the cap.
         assert table.rows[0]["domain"] == "d000.example.com"
         assert table.rows[-1]["queries"] == 500 - (ui.MAX_TABLE_ROWS - 1)
 
@@ -464,7 +449,6 @@ class TestDashboardRenderCaps:
             assert chart is not None
             assert len(chart.data) == charts_module.CHART_MAX_CATEGORIES
             assert chart.data[-1]["label"] == charts_module.CHART_ROLLUP_LABEL
-            # The rollup carries what the chart no longer draws, so the total holds.
             assert sum(row["queries"] for row in chart.data) == total
 
     def test_categories_within_the_budget_come_back_untouched(self):
@@ -478,7 +462,6 @@ class TestDashboardRenderCaps:
         capped = charts_module.cap_chart_categories(rows)
         assert len(capped) == charts_module.CHART_MAX_CATEGORIES
         assert capped[0]["label"] == "c0"
-        # One kept-budget row and the null row are the omitted set; null adds nothing.
         assert capped[-1] == {"label": charts_module.CHART_ROLLUP_LABEL, "queries": 10}
 
     def test_the_queries_card_caps_its_series(self):
@@ -524,15 +507,12 @@ class TestDashboardFetchAndValidation:
 
     @pytest.mark.asyncio
     async def test_fetch_card_data_error_paths(self, clean_env, monkeypatch):
-        # The profile id arrives resolved: a fetch failure is the only error this helper classifies.
-        # 1. Fetch error from upstream
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         upstream_err = {"code": "http_error", "error": "failed"}
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", AsyncMock(return_value=(None, upstream_err)))
         _data, err = await data_mod.fetch_card_data("abc123", "endpoint")
         assert err == upstream_err
 
-        # 2. Empty data flows through (no no_data error) for consistent empty-state cards
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", AsyncMock(return_value=({"data": []}, None)))
         _data, err = await data_mod.fetch_card_data("abc123", "endpoint")
         assert err is None
@@ -628,10 +608,7 @@ class TestDashboardToolsExecution:
         assert "Rendered NextDNS Dashboard" in res.content[0].text
         assert "$prefab" in res.structured_content
         content = str(res.structured_content)
-        # view_type is the global override: overview Resolved/Blocked + Reasons/
-        # Devices/Root/GAFAM/Countries all render bars.
         assert content.count("BarChart") >= 7
-        # Regression guard for #409: section="all" must fetch and render the countries card.
         requested = {(endpoint, params.get("type")) for endpoint, params in mock_all_endpoints}
         assert ("destinations", "countries") in requested
         assert ("destinations", "gafam") in requested
@@ -664,7 +641,6 @@ class TestDashboardToolsExecution:
             if endpoint in extra_endpoints and any(ep in active_endpoints for ep in overview_endpoints):
                 extra_started_while_overview_active.append(endpoint)
 
-            # status finishes first so slot frees up immediately in the single gather stage
             sleep_time = 0.005 if endpoint == "status" else 0.02
             await asyncio.sleep(sleep_time)
 
@@ -699,12 +675,9 @@ class TestDashboardToolsExecution:
         assert "Rendered NextDNS Dashboard" in res.content[0].text
         assert "$prefab" in res.structured_content
 
-        # Total calls must be exactly 12 (4 overview + 8 extra, including the countries card)
         assert len(started_calls) == 12
-        # Upstream concurrency must never exceed 4
         assert max_concurrency <= data_mod.OVERVIEW_FANOUT_CONCURRENCY
         assert max_concurrency == 4
-        # Single gather stage: extra calls must have started while overview calls were still in flight
         assert len(extra_started_while_overview_active) > 0
 
     @pytest.mark.asyncio
@@ -791,12 +764,10 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_security_analytics_error_paths(self, clean_env, monkeypatch):
-        # 1. Profile error
         res = await dash_module.overviewDashboard(section="security")
         assert isinstance(res, dict)
         assert res["code"] == "missing_profile_id"
 
-        # 2. Encryption error
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(
             data_mod,
@@ -806,7 +777,6 @@ class TestDashboardToolsExecution:
         res = await dash_module.overviewDashboard(section="security")
         assert res["code"] == "enc_err"
 
-        # 3. DNSSEC error
         monkeypatch.setattr(
             data_mod,
             "_fetch_analytics_payload",
@@ -927,9 +897,7 @@ class TestDashboardToolsExecution:
             assert res["code"] == "err"
 
     def test_overview_interval_and_budget(self):
-        # Short span <= 2 days uses 3600s
         assert data_mod._overview_interval("-1d", "now") == 3600
-        # Long span > 2 days uses 86400s
         assert data_mod._overview_interval("-30d", "now") == 86400
 
     def test_overview_interval_uses_the_shared_clock(self, monkeypatch):
@@ -965,8 +933,8 @@ class TestDashboardToolsExecution:
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
         bad_ranges = [
-            ("2026-11-02T00:00:00Z", "2026-11-01T00:00:00Z"),  # inverted: end before start
-            ("definitely-not-a-time", "now"),  # unresolvable relative string
+            ("2026-11-02T00:00:00Z", "2026-11-01T00:00:00Z"),
+            ("definitely-not-a-time", "now"),
         ]
         for from_time, to_time in bad_ranges:
             calls.clear()
@@ -1074,11 +1042,9 @@ class TestDashboardToolsExecution:
             data_mod.prepare_queries_series({"meta": {}})
 
     def test_empty_cards_rendering(self):
-        # Format summary with empty items
         assert fmt.format_items_summary("Test", "items", [], 0) == "[Rendered Test (0 items, 0 queries)]"
         assert fmt.format_items_summary("GAFAM Dominance", None, [], 0) == "[Rendered GAFAM Dominance (0 queries)]"
 
-        # Empty cards render fallback text
         assert ui.build_domains_card("Domains", "desc", [], view_type="table") is not None
         assert ui.build_domains_card("Domains", "desc", [], view_type="bar") is not None
         assert ui.build_reasons_card([], view_type="table") is not None
@@ -1096,7 +1062,6 @@ class TestDashboardToolsExecution:
         assert ui.build_destinations_card([], [], view_type="bar") is not None
         assert ui.build_destinations_card([], [], view_type="pie") is not None
         assert ui.build_destinations_card([{"name": "US", "queries": 10}], [("US", 10)], view_type="table") is not None
-        # Interval unparseable fallback
         assert data_mod._overview_interval("invalid", "now") == 86400
 
     @pytest.mark.asyncio
@@ -1272,7 +1237,6 @@ class TestLabelShapingReuse:
         res = await tool_mod.overviewDashboard(profile_id="abc123", section="overview")
 
         assert isinstance(res, ToolResult)
-        # 14 rows, one shaped label each: the summary reuses what the cards shaped.
         assert seen == [row["domain"] for row in resolved] + [row["domain"] for row in blocked]
         summary = res.content[0].text
         assert (

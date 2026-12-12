@@ -19,29 +19,13 @@ from typing import Any
 
 from ..json_bounds import BoundSpec, bound_json
 
-# Bound on the recorded result text. Enough to tell an answered read from an
-# empty one (and to match on a few expected substrings) without letting one
-# large analytics payload dominate the log.
 RESULT_CHARS = 2000
-
-# Bound on the recorded arguments row and the error text. Named because the
-# harness matches against them and a bare number in the code says nothing.
 ARGS_CHARS = 600
 ERROR_CHARS = 300
-
-# Bounds of the result projection, applied *before* serialization: lists keep
-# this many leading entries (then an omission marker) and strings are capped,
-# so a 2,000-point series or a 10,000-entry allowlist never has to be
-# serialized whole just to be sliced to RESULT_CHARS afterwards.
 PROJECT_MAX_ITEMS = 5
 PROJECT_MAX_KEYS = 50
 PROJECT_MAX_STRING_CHARS = 200
 PROJECT_MAX_DEPTH = 64
-
-# The caps this module applies to a result: strings are cut, lists keep a few
-# leading items and name the dropped ones, dicts keep the leading keys, and
-# anything deeper than the depth cap is dropped whole. The walk itself is the
-# shared bounder; only these numbers and the marker key are call-log's own.
 OMITTED_ITEMS_KEY = "_omitted_items"
 _PROJECTION_BOUNDS = BoundSpec(
     max_string_chars=PROJECT_MAX_STRING_CHARS,
@@ -110,8 +94,6 @@ def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
         # json.dumps of a string can double it (quote/backslash escaping), so
         # the head takes at most half the budget minus the envelope.
         return json.dumps({"truncated": True, "head": raw[: (cap - 64) // 2]}, sort_keys=True)
-    # No structured payload (e.g. a call that raised before answering is recorded
-    # with no result at all): record the shape of what came back rather than the bytes.
     blocks = getattr(result, "content", None) or []
     kinds = [getattr(b, "type", type(b).__name__) for b in blocks]
     return json.dumps({"content": kinds}, sort_keys=True)[:cap]

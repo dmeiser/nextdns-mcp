@@ -22,11 +22,9 @@ from nextdns_mcp.tools import logs as logs_module
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], None]:
     """Clean environment for each test - runs before all tests."""
-    # Clear all environment variables to ensure clean state
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
 
-    # Set minimal required env for the module to load
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key-12345")
     return monkeypatch.setenv
 
@@ -47,7 +45,6 @@ def owned_api_client() -> Iterator[None]:
 def mock_super_request() -> Any:
     """Mock the parent AsyncClient.request method."""
     with patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock) as mock:
-        # Create a successful mock response
         mock_response = MagicMock(spec=httpx.Response)
         mock_response.status_code = 200
         mock_response.json.return_value = {"data": "success"}
@@ -63,13 +60,11 @@ class TestAccessControlledClientReadAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that read requests are allowed when profile is readable."""
-        # Set up environment to restrict access
         clean_env("NEXTDNS_READABLE_PROFILES", "abc123")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("GET", "/profiles/abc123/settings")
 
-        # Should call the parent request method
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 
@@ -91,14 +86,12 @@ class TestAccessControlledClientReadAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that read requests are denied when profile is not readable."""
-        # Set up environment to restrict access to a different profile
         clean_env("NEXTDNS_READABLE_PROFILES", "xyz999")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("GET", "/profiles/abc123/settings")
 
-        # Should NOT call the parent request method
         mock_super_request.assert_not_called()
         error = exc_info.value
         assert error.code == "read_access_denied"
@@ -115,7 +108,6 @@ class TestAccessControlledClientReadAccess:
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("GET", "/profiles")
 
-        # Should call the parent request method without access checks
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 
@@ -124,13 +116,10 @@ class TestAccessControlledClientReadAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Regression test: GET /profiles with readable set unset (deny-all reads) must be denied."""
-        # Mirrors the per-tool list check in tools/profiles.py: readable set is None only
-        # when both readable and writable are unset (writable implies readable).
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("GET", "/profiles")
 
-        # Should NOT call the parent request method
         mock_super_request.assert_not_called()
         assert exc_info.value.code == "read_access_denied"
         assert "no profiles are readable" in str(exc_info.value)
@@ -144,13 +133,11 @@ class TestAccessControlledClientWriteAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that write requests are allowed when profile is writable."""
-        # Set up environment to allow writes
         clean_env("NEXTDNS_WRITABLE_PROFILES", "abc123")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("PATCH", "/profiles/abc123/settings", json={"name": "Test"})
 
-        # Should call the parent request method
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 
@@ -159,14 +146,12 @@ class TestAccessControlledClientWriteAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that write requests are denied when profile is not writable."""
-        # Set up environment to restrict writes to a different profile
         clean_env("NEXTDNS_WRITABLE_PROFILES", "xyz999")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("POST", "/profiles/abc123/denylist", json={"id": "example.com"})
 
-        # Should NOT call the parent request method
         mock_super_request.assert_not_called()
         error = exc_info.value
         assert error.code == "write_access_denied"
@@ -178,7 +163,6 @@ class TestAccessControlledClientWriteAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that all write requests are denied in read-only mode."""
-        # Set up environment for read-only mode (even if profile is writable)
         clean_env("NEXTDNS_WRITABLE_PROFILES", "abc123")
         clean_env("NEXTDNS_READ_ONLY", "true")
 
@@ -186,7 +170,6 @@ class TestAccessControlledClientWriteAccess:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("DELETE", "/profiles/abc123")
 
-        # Should NOT call the parent request method
         mock_super_request.assert_not_called()
         assert "read-only mode" in str(exc_info.value)
         assert exc_info.value.code == "write_access_denied"
@@ -219,12 +202,10 @@ class TestAccessControlledClientWriteAccess:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that POST /profiles is denied when no profiles are writable (issue #132)."""
-        # Collection endpoint with no profile_id in the URL; writable set unset = deny all
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("POST", "/profiles", json={"name": "New Profile"})
 
-        # Should NOT call the parent request method
         mock_super_request.assert_not_called()
         assert exc_info.value.code == "write_access_denied"
         assert "no profiles are writable" in str(exc_info.value)
@@ -240,7 +221,6 @@ class TestAccessControlledClientWriteAccess:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("POST", "/profiles", json={"name": "New Profile"})
 
-        # Should NOT call the parent request method
         mock_super_request.assert_not_called()
         assert "read-only mode" in str(exc_info.value)
         assert exc_info.value.code == "write_access_denied"
@@ -255,7 +235,6 @@ class TestAccessControlledClientWriteAccess:
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("POST", "/profiles", json={"name": "New Profile"})
 
-        # Should call the parent request method
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 
@@ -361,14 +340,12 @@ class TestAccessControlledClientFailsClosed:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that traversal payloads are denied even when they point at a denied profile."""
-        # Only the 'allowed123' profile is readable; the traversal target is denied.
         clean_env("NEXTDNS_READABLE_PROFILES", "allowed123")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             with pytest.raises(AccessDeniedError) as exc_info:
                 await client.request("GET", "/profiles/allowed123/../../profiles/denied456/settings")
 
-        # The request must NOT reach the transport; it must be denied.
         mock_super_request.assert_not_called()
         assert exc_info.value.code == "access_denied"
 
@@ -516,12 +493,10 @@ class TestAccessControlledClientRequestLogging:
                 await client.request("GET", request_url)
 
         info_messages = [record.message for record in caplog.records if record.levelno == logging.INFO]
-        # The PII must not appear in any INFO-level record.
         joined_info = "".join(info_messages)
         assert "secret-search-term" not in joined_info
         assert "secret-device-id" not in joined_info
         assert "secret-cursor-token" not in joined_info
-        # No INFO request log may contain a query string at all.
         for record in caplog.records:
             if record.levelno == logging.INFO:
                 assert "?" not in record.message, f"Query string leaked at INFO: {record.message}"
@@ -543,9 +518,7 @@ class TestAccessControlledClientRequestLogging:
         info_messages = [record.message for record in caplog.records if record.levelno == logging.INFO]
         debug_messages = [record.message for record in caplog.records if record.levelno == logging.DEBUG]
 
-        # INFO has the path without the query.
         assert any("/profiles/abc123/logs" in msg and "?" not in msg for msg in info_messages)
-        # DEBUG carries the full URL including the sensitive query string.
         assert any(sensitive_query in msg for msg in debug_messages)
 
     @pytest.mark.asyncio
@@ -565,10 +538,7 @@ class TestAccessControlledClientRequestLogging:
 
         mock_super_request.assert_not_called()
         assert exc_info.value.code == "access_denied"
-        # The typed error's message still names the full URL the caller passed.
         assert str(exc_info.value) == f"Forbidden URL: {request_url}"
-        # The WARNING record names the refusal and carries no request metadata:
-        # no query string, no path, no method (WORK-250 PM-verification scope).
         warning_messages = [record.message for record in caplog.records if record.levelno == logging.WARNING]
         assert warning_messages
         assert any("could not be classified against the profile ACL" in msg for msg in warning_messages)
@@ -818,12 +788,10 @@ class TestAccessControlledClientStreamLogging:
                 await response.aread()
 
         assert response.status_code == 200
-        # The PII must not appear in any INFO-level record.
         joined_info = "".join(record.message for record in caplog.records if record.levelno == logging.INFO)
         assert "secret-search-term" not in joined_info
         assert "secret-device-id" not in joined_info
         assert "secret-cursor-token" not in joined_info
-        # No INFO stream log may contain a query string at all.
         for record in caplog.records:
             if record.levelno == logging.INFO:
                 assert "?" not in record.message, f"Query string leaked at INFO: {record.message}"
@@ -985,7 +953,7 @@ class TestLibraryLoggerRedaction:
             lambda *args, **kwargs: real_async_client(transport=httpx.MockTransport(handler)),
         )
 
-        # The SSRF guard now fails closed on resolution failure, and
+        # The SSRF guard fails closed on resolution failure, and
         # ``cdn.example.com`` is not a resolvable name; stub the lookup to the
         # public address the URL names so the guard vets it as a real hop.
         def fake_getaddrinfo(host: str, port: Any, **kwargs: Any) -> list[Any]:
@@ -1023,7 +991,6 @@ class TestAccessDeniedError:
         assert err.profile_id == ""
 
     def test_is_not_an_httpx_error(self):
-        # An ACL denial must stay distinguishable from an upstream HTTP failure.
         assert not isinstance(AccessDeniedError("denied"), httpx.HTTPError)
 
     @pytest.mark.asyncio
@@ -1050,13 +1017,11 @@ class TestAccessControlledClientMethods:
     @pytest.mark.asyncio
     async def test_put_is_write_operation(self, mock_super_request: Any, clean_env: Callable[[str, str], None]) -> None:
         """Test that PUT is treated as a write operation."""
-        # Set up environment to allow writes
         clean_env("NEXTDNS_WRITABLE_PROFILES", "abc123")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("PUT", "/profiles/abc123/denylist", json=[])
 
-        # Should call the parent request method
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 
@@ -1065,13 +1030,11 @@ class TestAccessControlledClientMethods:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that PATCH is treated as a write operation."""
-        # Set up environment to allow writes
         clean_env("NEXTDNS_WRITABLE_PROFILES", "abc123")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("PATCH", "/profiles/abc123/settings", json={"name": "Test"})
 
-        # Should call the parent request method
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 
@@ -1080,13 +1043,11 @@ class TestAccessControlledClientMethods:
         self, mock_super_request: Any, clean_env: Callable[[str, str], None]
     ) -> None:
         """Test that DELETE is treated as a write operation."""
-        # Set up environment to allow writes
         clean_env("NEXTDNS_WRITABLE_PROFILES", "abc123")
 
         async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
             response = await client.request("DELETE", "/profiles/abc123")
 
-        # Should call the parent request method
         mock_super_request.assert_called_once()
         assert response.status_code == 200
 

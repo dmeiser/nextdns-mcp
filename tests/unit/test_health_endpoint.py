@@ -274,7 +274,6 @@ async def test_cached_failure_is_reused_and_expires_after_the_ttl(monkeypatch, m
     assert (await prober.check()) is not None
     assert len(client.calls) == 1
 
-    # Age the cached entry past the TTL by backdating its timestamp.
     cached_at, failure = prober._cache
     prober._cache = (cached_at - (HEALTH_CACHE_TTL + 1), failure)
     assert failure is not None
@@ -344,7 +343,7 @@ async def test_concurrent_pollers_share_one_probe(monkeypatch, mock_api_key):
 
     async def slow_probe() -> None:
         calls.append(1)
-        await asyncio.sleep(0.05)  # let the other poller arrive and wait on the lock
+        await asyncio.sleep(0.05)
 
     prober = ReadinessProber()
     monkeypatch.setattr(prober, "_probe", slow_probe)

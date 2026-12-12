@@ -40,7 +40,6 @@ class TestDohLookupWrapper:
     @pytest.mark.asyncio
     async def test_doh_lookup_tool_wrapper_delegates_to_impl(self):
         """Test dohLookup MCP tool wrapper calls _dohLookup_impl."""
-        # Calling the MCP tool directly exercises line 616 (return await _dohLookup_impl(...))
         result = await dohLookup("example.com", None, "A")
 
         assert "error" in result

@@ -1,17 +1,5 @@
 name: Revert Watchdog
 
-# Backstop for a bad merge: when the post-merge validation of a main-branch
-# push fails (E2E Container with live writes, or Unit Tests), open an automatic
-# revert PR of the offending commit so the merge is effectively cancelled
-# without waiting for a human. The release pipeline stays quiet because a
-# failed E2E also blocks Auto Release.
-#
-# Validation without breaking main: dispatch this workflow against a
-# known-good SHA, e.g.
-#   gh workflow run revert-watchdog.yml -f sha=<full-sha-on-main>
-# It runs the identical flow, pushing an auto-revert/<sha> branch and opening
-# a revert PR. Close the PR and delete the branch when the check is done.
-
 on:
   workflow_run:
     workflows: ["E2E Container", "Unit Tests"]
@@ -40,10 +28,6 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The git commands below need a real repository with full history:
-          # `git revert` must see the failing commit and its parent. Without
-          # this step the workspace is empty and the job aborts at
-          # "fatal: not in a git directory" (exit 128).
           fetch-depth: 0
 
       - name: Create revert PR for the failing head

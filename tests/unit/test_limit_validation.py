@@ -53,8 +53,6 @@ def mock_api_client(monkeypatch, request):
         return _StreamedResponse(200, client.stream_state["body"], httpx.Request(method, url))
 
     client.stream = _stream
-    # The client lives behind an explicit owner now (issue #642): the mock
-    # becomes the owner's lazy build instead of patching a module attribute.
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
     owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
     owner_cm.__enter__()

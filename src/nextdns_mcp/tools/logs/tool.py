@@ -41,12 +41,8 @@ async def _download_logs_controlled(profile_id: str, path: str) -> tuple[dict[st
         payload = await redirects._stream_download_to_path(profile_id, path)
         return payload, True
     except DownloadRedirectRefusedError as e:
-        # A redirect to a non-public or plaintext destination is refused
-        # before any request is made to the target, so no foreign body is ever
-        # written or returned. The message carries only scheme and host: the
-        # signed part of the URL never reaches the log or the payload. The
-        # temp file and its parent are removed by the caller's finally guard,
-        # which covers every non-successful exit.
+        # The refusal contains only scheme and host, keeping the signed URL's
+        # query out of logs and the typed payload.
         logger.warning(f"Refusing log download redirect: {e}")
         return (
             error_payload(
@@ -55,22 +51,15 @@ async def _download_logs_controlled(profile_id: str, path: str) -> tuple[dict[st
             False,
         )
     except client.AccessDeniedError as e:
-        # Raised by the ACL layer (via stream()) before any network request;
-        # kept out of the httpx.HTTPError branch so a real upstream 403 keeps
-        # its existing http_error path.
         logger.warning(f"Access denied downloading logs: {client._log_safe_error(e)}")
         return access_denied_payload_for(e), False
     except stream.DownloadTooLargeError as e:
-        # Raised mid-stream when the total-size cap is exceeded; the partially
-        # written CSV and its parent are removed by the caller's guard.
         logger.warning(f"Download aborted, size cap exceeded: {e}")
         return error_payload(ErrorCode.DOWNLOAD_TOO_LARGE, str(e)), False
     except TimeoutError:
-        # The chain deadline in redirects._follow_redirects_to_tempfile is an
-        # asyncio.timeout, which raises the builtin TimeoutError - not an
-        # httpx error - so without this branch it escaped to the caller's
-        # generic handler and a download timeout was reported as
-        # internal_error with an empty message (issue #760).
+        # asyncio.timeout raises builtin TimeoutError, not httpx.HTTPError;
+        # without this branch the chain deadline became an empty internal_error
+        # (issue #760).
         logger.error("Timed out while downloading logs")
         return error_payload(ErrorCode.HTTP_ERROR, "Timed out while downloading logs"), False
 
@@ -125,7 +114,7 @@ async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
         logger.debug("Abandoned log CSV temp-directory creation failed", exc_info=True)
         return
     if made is None:
-        return  # the directory was never created: there is nothing to hand back
+        return
     removal = asyncio.ensure_future(
         asyncio.to_thread(retention._remove_temp_file, os.path.join(made, LOG_TEMP_CSV_NAME))
     )
@@ -209,16 +198,11 @@ async def _register_successful_download(path: str, downloaded: bool) -> dict[str
     if not downloaded:
         return None
     try:
-        # Registration is where past-MAX_RETAINED_DOWNLOADS eviction unlinks the
-        # oldest CSV, and that unlink is a filesystem call: it runs on a worker
-        # thread so the next request is not queued behind it.
         await asyncio.to_thread(retention._note_successful_download, path, downloaded, evict=False)
     except Exception as e:
-        # A registry that answered with anything else still did not take the
-        # path, so handing the CSV out would leave it unregistered - invisible
-        # to shutdown reclaim and to eviction. Reject it and let the caller's
-        # cleanup guard remove it. Keep the traceback: a defect in the
-        # registration path is exactly what this catch-all can otherwise hide.
+        # Do not hand out an unregistered path: no shutdown or eviction could
+        # reclaim it. Keep the traceback so this catch-all cannot hide a
+        # registration defect.
         logger.exception("Downloaded logs could not be registered for reclaim")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Downloaded logs could not be handed out: {e}")
     return None
@@ -311,15 +295,6 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     commits: list[bool] = []
     try:
         payload, downloaded = await _download_logs_controlled(profile_id, path)
-        # The file must survive until the caller has read it; the server
-        # lifespan reclaims it at shutdown (see cleanup_successful_downloads).
-        # Registration requires an owning lifespan: without one the CSV could
-        # never be reclaimed, so a successful download is rejected there and
-        # removed like any other unsuccessful download (downloaded stays False
-        # for the finally below). Registration runs as its own shielded task:
-        # the download keeps ownership of the path until the payload is handed
-        # back, so a cancellation while the registry call is queued cannot stop
-        # the call from settling and undoing whatever it did.
         rejection = await _register_or_reject(path, downloaded, registrations, commits)
         if rejection is not None:
             return rejection
@@ -331,9 +306,4 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     finally:
-        # Every exit that is not a handed-out payload — including a cancelled
-        # task, which reaches neither handler — removes the temp file and its
-        # mkdtemp parent. A registration that raced the cancellation is settled
-        # and undone first, so no caller-less CSV is left for the registry to
-        # claim or for shutdown to miss.
         await _finish_download_cleanup(path, registrations, commits)

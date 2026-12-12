@@ -27,6 +27,4 @@ DashboardSection = Literal[
     "security",
 ]
 
-# The section table the published tool accepts, read from the same Literal so the
-# E2E sweep and the actor harness cannot drift from it (#470).
 DASHBOARD_SECTIONS = get_args(DashboardSection)

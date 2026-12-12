@@ -21,27 +21,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "src" / "nextdns_mcp" / "call_log"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
-# One concern per module, with the line budget each one carries. A split costs
-# lines over the module it replaces (a docstring and an import block per
-# module), so the total is the honest cost of the split file plus the SEC-8
-# checked-open growth and the SEC-11 execution-audit fields noted here - not a
-# number to squeeze the code under.
 PACKAGE_MODULES = {
     "__init__.py": 45,
-    # 110 -> 125 for SEC-8 (#766): every read and append now goes through the
-    # O_NOFOLLOW + S_ISREG checked open (`_checked_fd`); the check is the growth.
     "store.py": 125,
-    # Maintainer pass: strict-JSON normalization lives with the projection,
-    # nested Prefab callbacks with the evidence walk - the same two owners.
     "projection.py": 152,
     "evidence.py": 240,
     "record.py": 110,
     "middleware.py": 130,
 }
 
-# The public surface: `openapi.py` and the e2e harness import these from the
-# package root, and the harness reuses `read_call_log_rows` deliberately so no
-# second row parser can drift from the server's own reader.
 PUBLIC_SURFACE = (
     ("middleware.py", "CallLogMiddleware"),
     ("store.py", "CALL_LOG_ENV"),
@@ -51,15 +39,8 @@ PUBLIC_SURFACE = (
     ("record.py", "result_error"),
 )
 
-# The row's columns. Deciding them is `record.py`'s one job, so no other module
-# in the package may name one: that is how row semantics leak back into the
-# hook that only has to observe a call.
 ROW_COLUMNS = ('"ts":', '"tool":', '"profile_id":', '"args":', '"ok":', '"error":', '"result":', '"write":')
 
-# Reading or writing the log file. `store.py` owns the lock that keeps
-# concurrent records whole and opens the log through the shared fail-closed
-# opener (`private_fs.open_private_file`, issue #804); a second module holding an
-# `open()` is a second writer free to skip both.
 DISK_MARKERS = ("open(", "os.open", "os.fdopen", "os.fchmod", "threading", "_write_lock")
 
 
@@ -115,9 +96,6 @@ def test_each_module_stays_inside_its_line_budget():
         lines = len(_source(name).splitlines())
         total += lines
         assert lines <= budget, f"{name} is {lines} lines, over its {budget}-line budget"
-    # 595 -> 675 for SEC-11 (write flag, digest, parseable args, action
-    # evidence), then -> 760 for the maintainer pass (nested callbacks and
-    # strict-JSON normalization), with every addition in its owning module.
     assert total <= 790, f"the package is {total} lines, over the 790-line total"
 
 
@@ -228,7 +206,7 @@ def test_package_root_re_exports_and_holds_no_logic():
         if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign)):
             continue
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            continue  # the module docstring: prose is not logic
+            continue
         stray.append(type(node).__name__)
     assert not stray, f"__init__.py contains logic again: {stray}"
 

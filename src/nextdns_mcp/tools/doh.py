@@ -64,10 +64,6 @@ def _doh_timeout(config: ServerConfig | None) -> float:
     return config.http_timeout if config is not None else get_http_timeout()
 
 
-# The DoH client persists for keep-alive connection reuse, owned explicitly
-# (mirrors client.ApiClientOwner): a server lifespan owns one DohClientOwner
-# per server and publishes it with ``doh_client_owned``; standalone callers
-# build their own.
 class DohClientOwner:
     """Owns one persistent DoH HTTP client for one explicit lifetime.
 
@@ -109,12 +105,6 @@ class DohClientOwner:
             await client.aclose()
 
 
-# The owner whose DoH client the current context uses; published by a server
-# lifespan or by standalone callers for same-task work, and resolved from the
-# FastMCP request's lifespan context for served requests (see
-# nextdns_mcp.state). No module-level default: an absent owner fails loudly
-# instead of silently sharing one process-global client between independent
-# servers.
 doh_client_owner: ContextVar[DohClientOwner | None] = ContextVar("nextdns_doh_client_owner", default=None)
 
 
@@ -227,8 +217,6 @@ async def doh_lookup(
             logger.debug(f"DoH lookup result: {domain} -> {metadata['status_description']}")
         return {"data": result, "_metadata": metadata}
     except httpx.HTTPError as e:
-        # The domain names what was being looked up; it stays at DEBUG. The
-        # payload returned to the caller still carries it for diagnosis.
         logger.error(f"HTTP error during DoH lookup: {_log_safe_error(e)}")
         logger.debug("HTTP error during DoH lookup for %s", domain)
         payload = http_error_payload(f"HTTP error during DoH lookup: {e!s}", e, fallback_code=ErrorCode.HTTP_ERROR)
@@ -256,8 +244,6 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
         return resolved[1]
     target_profile = resolved[0]
 
-    # One snapshot for the whole lookup: this decision, the send-time gate in
-    # doh_lookup() and the query they authorize all use these values.
     access = load_profile_access_control()
     if not access.can_read(target_profile):
         return _read_denied(target_profile)
@@ -272,9 +258,8 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
         )
 
     doh_url = f"https://dns.nextdns.io/{target_profile}/dns-query"
-    # The queried domain is what the caller is asking *about* - query names are
-    # browsing-shaped sensitive data - so it belongs at DEBUG, while the
-    # routine "a lookup ran" fact stays at INFO without it.
+    # Query names are sensitive, so the domain stays at DEBUG; INFO records
+    # only that a lookup ran.
     logger.info(
         "DoH lookup (%s) via profile %s",
         escape_control_chars(record_type_upper),

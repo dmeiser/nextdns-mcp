@@ -60,11 +60,9 @@ class TestLazyApiClient:
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         owner = client_module.ApiClientOwner()
 
-        # Calling without a key must fail fast with ConfigurationError
         with pytest.raises(config.ConfigurationError):
             owner.get()
 
-        # Recreate with a key set later: header must be present
         monkeypatch.setenv("NEXTDNS_API_KEY", "late_key")
         keyed_client = client_module.ApiClientOwner().get()
         assert keyed_client.headers["X-Api-Key"] == "late_key"

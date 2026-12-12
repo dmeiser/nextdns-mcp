@@ -14,7 +14,7 @@ holding two different kinds of UI:
 
 - `overviewDashboard` and `plotAnalytics` render component trees this project wrote. The
   server knows every component in the tree before a call happens
-  (the registry built by `_composite_tools()` at `src/nextdns_mcp/server.py:151-167`).
+  (the registry built by `_composite_tools()` at `src/nextdns_mcp/server.py`).
 - FastMCP's `GenerativeUI` provider is the other shape: the **model** writes Python and
   the server executes it (`generate_prefab_ui(code, data)` answers with a `PrefabApp`).
   Nothing else in the catalog runs caller-authored code.
@@ -25,10 +25,10 @@ from the upstream defaults the provider starts from:
 
 - `prefab_ui.sandbox.PyodideSandbox` copies `os.environ` verbatim into the Deno worker,
   and generated code runs with Pyodide's full `os` module, so `NEXTDNS_API_KEY` was
-  readable from model-authored code (`src/nextdns_mcp/generative_sandbox.py:96-108`).
+  readable from model-authored code (`src/nextdns_mcp/generative_sandbox.py`).
 - The upstream worker is granted a 4 GiB V8 heap and keeps one warm interpreter reused
   across calls: a runaway render costs the host memory, and imports from one call can
-  poison later ones (`src/nextdns_mcp/generative_sandbox.py:39-41`, `:382-395`).
+  poison later ones (`src/nextdns_mcp/generative_sandbox.py`).
 - The worker is a lazily-started subprocess that, once started, outlived the server that
   started it (issue #408).
 - The answer is a tree the **client** renders, across boundaries this server cannot
@@ -47,51 +47,49 @@ and can sandbox it.
 obligations down instead of assuming them.**
 
 - The flag is read at mount time and nowhere else. `is_generative_ui_enabled()` is true
-  only for `true`/`1`/`on`/`yes` (`src/nextdns_mcp/config.py:252-259`), and an
+  only for `true`/`1`/`on`/`yes` (`src/nextdns_mcp/config.py`), and an
   unrecognized value fails startup with `ConfigurationError` rather than quietly
-  disabling the feature (`validate_configuration()`'s env parse, `src/nextdns_mcp/config.py:448-457`). `build_mcp_server()` mounts
-  the provider only when the flag is true (`register_generative_ui_provider()` at `src/nextdns_mcp/catalog.py:98-110`, called at `src/nextdns_mcp/server.py:347`, with the gate in
-  `src/nextdns_mcp/catalog.py:49-51`).
+  disabling the feature (`validate_configuration()`'s env parse, `src/nextdns_mcp/config.py`). `build_mcp_server()` mounts
+  the provider only when the flag is true (`register_generative_ui_provider()` at `src/nextdns_mcp/catalog.py`, called at `src/nextdns_mcp/server.py`, with the gate in
+  `src/nextdns_mcp/catalog.py`).
 - The catalog stays self-describing under the flag. `published_tool_names()` adds the
   provider's two names in the same conditional that registers them
-  (`published_tool_names()`, `src/nextdns_mcp/server.py:296-309`), so the `initialize` instructions, schema
+  (`published_tool_names()`, `src/nextdns_mcp/server.py`), so the `initialize` instructions, schema
   validation's completeness checks, and the container pre-flight see the pair exactly
   when the provider publishes it. No consumer hardcodes the conditional surface.
 - The two tools are partitioned by what they answer with, declared once on the module
   that registers them and exported so validation imports the split instead of restating
   it: `generate_prefab_ui` answers with UI content (so no payload exists for a schema to
   pin), `search_prefab_components` answers with plain JSON whose shape validation pins
-  (`src/nextdns_mcp/catalog.py:34-36, 54-80`).
+  (`src/nextdns_mcp/catalog.py`).
 - Code execution is annotated as code execution: `generate_prefab_ui` carries
   `read_only_hint=False, destructive_hint=False, open_world_hint=False`, while
-  `search_prefab_components` is read-only (`src/nextdns_mcp/generative.py:302-318`). A
+  `search_prefab_components` is read-only (`src/nextdns_mcp/generative.py`). A
   tool that runs generated code is never published as a read.
 - The upstream sandbox is owned, not trusted or subclassed. `DenoPyodideSandbox`
   (`src/nextdns_mcp/generative_sandbox.py`) keeps the worker's whole lifecycle in this
   repository — the subprocess environment carries only an explicit allowlist of variables,
   the V8 heap is bounded to 1 GiB, and the worker is discarded after every execution so no
-  interpreter state survives a call (`src/nextdns_mcp/generative_sandbox.py:58-112`,
-  `:353-467`). Inheriting `prefab_ui.sandbox.PyodideSandbox` and overriding its private
+  interpreter state survives a call (`src/nextdns_mcp/generative_sandbox.py`). Inheriting `prefab_ui.sandbox.PyodideSandbox` and overriding its private
   startup was the earlier shape; it meant an upstream rename of that private surface could
   silently drop one of these guards, so the class now speaks the runner's wire protocol
   itself. The Deno invocation is pinned:
   `--no-config`, `--frozen` against the vendored lock, and network to
-  `cdn.jsdelivr.net:443` only (`src/nextdns_mcp/generative_sandbox.py:160-192`). Size and time are
+  `cdn.jsdelivr.net:443` only (`src/nextdns_mcp/generative_sandbox.py`). Size and time are
   budgeted — 32 KiB of code, 128 KiB of data, 256 KiB of result, 10 s of execution, and a
   separate 60 s cold-start budget so a Pyodide boot never eats the user-code timeout — and
-  the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py:30-46`,
-  `:271-332`).
+  the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py`).
 - A failure mode that was observed is refused before execution: an AST walk rejects a
   chart nested inside a `Tab`, because tab panels initialize at 0 px width and the chart
   renders blank with nothing for the caller to act on
-  (`src/nextdns_mcp/chart_placement.py:80-91`).
+  (`src/nextdns_mcp/chart_placement.py`).
 - The renderer resource ships with the CSP domains read from the renderer's own
-  declaration and FastMCP's UI MIME type (`src/nextdns_mcp/generative.py:158-180`). What the host must
+  declaration and FastMCP's UI MIME type (`src/nextdns_mcp/generative.py`). What the host must
   add around it is documented, not implied ([docs/generative-ui.md](../generative-ui.md)).
 - The subprocess belongs to the provider that started it. It is created lazily, owned by
   the provider's own FastMCP lifespan, stopped off the event loop so a slow teardown
   cannot stall the rest of shutdown, and reset so teardown is idempotent
-  (`src/nextdns_mcp/generative.py:236-270`).
+  (`src/nextdns_mcp/generative.py`).
 
 ## Consequences
 
@@ -109,7 +107,7 @@ obligations down instead of assuming them.**
 
 - Two published tools are conditional, so any new consumer that pins the catalog must read
   the flag or import the server's accessors
-  (`generative_ui_tool_names()` and friends, `src/nextdns_mcp/catalog.py:54-80`); a
+  (`generative_ui_tool_names()` and friends, `src/nextdns_mcp/catalog.py`); a
   hardcoded list goes stale silently.
 - The provider used to borrow nine private FastMCP members (`_gen`, `_build_csp`,
   `_local._add_component`, `_setup_done`, `_get_sandbox`, `_sandbox`, `_tool_name`,
@@ -120,12 +118,11 @@ obligations down instead of assuming them.**
   `fastmcp>=4.1.8` floor.
 - Deno is a runtime dependency of the opt-in feature: with no `deno` on `PATH` the
   provider raises when the sandbox first starts
-  (`src/nextdns_mcp/generative_sandbox.py:163`).
-- Sandbox teardown is deliberately *not* in the server lifespan: that module has no
-  dependency on the optional generative module (the `PrefabGenerativeUI.lifespan()` comment, `src/nextdns_mcp/lifespan.py:14-18`). A
-  future optional subsystem owned by the server needs its own shutdown owner — the
-  process-global registry that used to own it killed sibling servers' sandboxes (issue
-  #542).
+  (`src/nextdns_mcp/generative_sandbox.py`).
+- Sandbox teardown is deliberately *not* in the server lifespan: that keeps the core
+  lifespan independent of the optional generative module. A future optional subsystem
+  owned by the server needs its own shutdown owner — the process-global registry that
+  used to own the sandboxes killed sibling servers' subprocesses (issue #542).
 - The host contract is not enforced here. A client that cannot sandbox an iframe or apply
   a CSP is told what to restrict instead ([docs/generative-ui.md](../generative-ui.md)),
   and the server's own guards are defense in depth, not a substitute.

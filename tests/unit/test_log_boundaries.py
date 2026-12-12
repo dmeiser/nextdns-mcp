@@ -20,26 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "src" / "nextdns_mcp" / "tools" / "logs"
 PACKAGE_DOTTED = "nextdns_mcp.tools.logs"
 
-# The fetchers: the authenticated API client and the transport helpers that read
-# a response body. guard.py vets destinations and owns no request of its own, so
-# neither name may appear in its imports, at any import level.
 FETCHER_MODULES = ("nextdns_mcp.client", "nextdns_mcp.transport")
 
-# One concern per module, per the recorded split:
-# __init__ - the re-exported surface only.
-# retention - the registry, eviction, shutdown cleanup, temp-file removal.
-# guard - hop vetting and the pinned resolver.
-# preview - the pure preview accounting (no httpx, no os, no I/O).
-# stream - body -> disk under the total-size cap.
-# redirects - the unauthenticated hop chain.
-# tool - downloadLogs's implementation and its error mapping.
 PACKAGE_MODULES = ("__init__.py", "retention.py", "guard.py", "preview.py", "stream.py", "redirects.py", "tool.py")
 
-# The dependency direction is a DAG and runs one way:
-# preview <- stream <- redirects <- tool; guard <- redirects; retention <- tool.
-# ``__init__`` is the surface: it may re-export from any sibling, but no sibling
-# may import it. ``tool`` additionally imports ``guard`` and ``stream`` for the
-# two exception types it maps to payloads - class objects, not behaviour.
 ALLOWED_PACKAGE_IMPORTS = {
     "__init__": {"retention", "guard", "preview", "stream", "redirects", "tool"},
     "retention": set(),
@@ -50,8 +34,6 @@ ALLOWED_PACKAGE_IMPORTS = {
     "tool": {"redirects", "retention", "guard", "stream"},
 }
 
-# The edges the split exists to create: drop one and a concern leaked back
-# into its consumer.
 REQUIRED_PACKAGE_IMPORTS = {
     "stream": {"preview"},
     "redirects": {"guard", "stream"},
@@ -81,15 +63,12 @@ def _resolved_imports(module_file: Path) -> set[str]:
             continue
         if node.level == 0:
             if node.module:
-                # Resolve per alias: ``from nextdns_mcp import client`` names the
-                # dependency in the alias, not in ``node.module``, so a check that
-                # kept only the module could not see that spelling either.
                 resolved.update(f"{node.module}.{alias.name}" for alias in node.names)
             continue
         base = ".".join(parts[: len(parts) - (node.level - 1)])
         if node.module:
             resolved.add(f"{base}.{node.module}" if base else node.module)
-        else:  # ``from . import guard`` / ``from ... import client``
+        else:
             resolved.update(f"{base}.{alias.name}" if base else alias.name for alias in node.names)
     return resolved
 
@@ -140,7 +119,7 @@ def test_import_edges_run_one_way():
             f"{name} imports {sorted(imports - ALLOWED_PACKAGE_IMPORTS[owner])}, outside the recorded edges"
         )
         if owner == "__init__":
-            continue  # the surface may re-export from any sibling
+            continue
         assert "__init__" not in imports, f"{name} imports the package surface back"
         assert imports <= ALLOWED_PACKAGE_IMPORTS[owner], f"{name} imports {imports - ALLOWED_PACKAGE_IMPORTS[owner]}"
     for owner, required in REQUIRED_PACKAGE_IMPORTS.items():

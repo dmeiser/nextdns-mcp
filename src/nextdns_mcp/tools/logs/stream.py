@@ -46,15 +46,8 @@ class DownloadTooLargeError(Exception):
     """Raised when a download exceeds the total-size cap mid-stream."""
 
 
-# Read off a failed stream at most this much of the body, so http_error_payload
-# can quote the upstream error document without reading a hostile multi-megabyte
-# failure page into memory. The size is the errors package's own body slice
-# (errors/body.py), so the read always covers what the payload will show.
 _ERROR_BODY_READ_BYTES = BODY_SLICE_BYTES
 
-# Once the preview is full, small stream chunks are gathered into writes of at
-# least this size. A 1 GiB CSV otherwise issues one thread offload per chunk to
-# write text that has already stopped contributing to the payload.
 _STREAM_WRITE_COALESCE_BYTES = 64 * 1024
 
 
@@ -69,7 +62,8 @@ def _account_preview(
     """Fold one decoded piece into the preview window and its record state."""
     piece, preview_carry = _preview._previewable(preview_carry, text)
     if len(preview_carry) > _preview.DOWNLOAD_PREVIEW_MAX_BYTES:
-        # A single record longer than the whole preview can never fit in it.
+        # Skip later chunk tails too, or they would reappear in the preview as
+        # new records.
         preview_carry = ""
         dropping_record = True
     piece, dropping_record = _preview._skip_dropped_record_tail(piece, dropping_record)
@@ -164,7 +158,7 @@ async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | N
             absorbed = True
             _record_absorbed_cancellation(absorbed_sink)
             current = asyncio.current_task()
-            assert current is not None  # this coroutine always runs inside a task
+            assert current is not None
             current.uncancel()
     return (None if task.cancelled() else task.result(), absorbed)
 
@@ -198,7 +192,7 @@ async def _close_abandoned_handle(opening: "asyncio.Future[Any]") -> None:
         logger.debug("Abandoned log CSV open failed", exc_info=True)
         return
     if handle is None:
-        return  # the opening was cancelled: no handle was ever made
+        return
     try:
         await settle_task(asyncio.ensure_future(asyncio.to_thread(handle.close)))
     except Exception:
@@ -247,15 +241,11 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
     preview_bytes = 0
     row_count = 0
     written_bytes = 0
-    # End-of-stream flag, not per-chunk state: it is recomputed for every
-    # chunk and is only true when the last chunk left a line unterminated.
+    # Recomputed per chunk so only an unterminated final record adds a row at
+    # EOF.
     open_line = False
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     preview_carry = ""
-    # True while skipping the remainder of a record already dropped from the
-    # preview for being longer than the whole preview cap: without it, the
-    # record's tail - arriving in a later chunk, after the carry was dropped -
-    # would be appended to the preview as if it were a new record.
     dropping_record = False
 
     def preview_needs_text() -> bool:
@@ -274,16 +264,11 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
                 )
             written_bytes += len(raw)
             if raw:
-                # Raw newline bytes are the same count the decoder's text gave,
-                # and reading them costs nothing once the preview is closed.
                 row_count += raw.count(b"\n")
                 open_line = raw[-1:] != b"\n"
-                # A write issued here runs on the event loop, and one download
-                # is thousands of writes: the worker thread keeps the loop free,
-                # and awaiting each write before pulling the next chunk keeps
-                # the bytes in stream order. Before the preview is full there
-                # are at most its 20 lines; after it, small chunks are gathered
-                # so one offload covers many of them.
+                # Offload each write and await it before reading more:
+                # filesystem writes must not block the event loop, and awaiting
+                # preserves stream order and bounds buffering.
                 await _write_raw_chunk(out, raw, wants_text, body_chunks)
             if wants_text:
                 preview_bytes, preview_carry, dropping_record = _account_preview(
@@ -291,19 +276,14 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
                 )
         await _flush_body_chunks(out, body_chunks)
     finally:
-        # Close belongs on the worker pool as well. A cancelled task unwinds
-        # here while a write is still in flight, and close() takes the buffered
-        # writer's lock that the in-flight write is holding; taken on the loop,
-        # that wait is the same stall, bounded by one chunk instead of the whole
-        # download. The size is read after this, so the flush still lands first.
+        # Close on the worker pool too: after cancellation a write may still
+        # hold the buffered writer's lock, and waiting for it on the event loop
+        # would stall the loop.
         await _close_offloaded(out.close)
     extra_rows, preview_bytes = _preview._flush_tail(
         preview_lines, preview_bytes, preview_carry, open_line, dropping_record
     )
     row_count += extra_rows
-    # The bytes this loop wrote, not a second filesystem round trip: the size
-    # cap is already measured on the same counter, so ``stat`` would only add a
-    # blocking call on the loop to re-derive a number we own.
     size = written_bytes
     text_preview = "".join(preview_lines)
     return {

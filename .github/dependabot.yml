@@ -1,18 +1,11 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
-
 version: 2
 updates:
-  # --- Python (uv) ---
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
-    # Only propose versions at least 7 days old, matching the uv
-    # `exclude-newer` cooldown in pyproject.toml.
+    # Match the uv `exclude-newer` cooldown in pyproject.toml.
     cooldown:
       default-days: 7
     allow:
@@ -23,21 +16,6 @@ updates:
     labels:
       - dependencies
       - no-release
-  # Docker base pins are bumped by docker-publish.yml's nightly digest-diff,
-  # not by a weekly Dependabot job: a weekly schedule with a cooldown cannot
-  # serve a nightly refresh cadence, and once the nightly pin PR exists the
-  # entry only duplicates that PR (ADR-0006). A base *tag-line* bump
-  # (python:3.15 -> 3.16) is a manual edit to the ARG default in
-  # Dockerfile/Dockerfile.alpine: docker-publish.yml's nightly build and
-  # pin-drift both read the floating reference out of that one line rather
-  # than repeating it, so a tag bump moves the build and the notifier
-  # together and never diffs a new tag against an old one's digest.
-
-  # --- npm (OpenAPI lint toolchain) ---
-  # Dependabot keeps the locked toolchain current, but the auto-merge gate
-  # deliberately treats package.json and CI configuration as manual-review
-  # inputs. This ecosystem is an inventory/refresh mechanism, not an
-  # auto-merge queue.
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
@@ -58,10 +36,6 @@ updates:
     labels:
       - dependencies
       - no-release
-  # --- GitHub Actions ---
-  # The pinned action SHAs are CI execution inputs. Dependabot proposes and
-  # validates refreshes, while the gate always routes workflow and composite
-  # action changes to a human maintainer.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

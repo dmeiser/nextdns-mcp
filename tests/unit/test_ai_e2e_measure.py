@@ -40,11 +40,6 @@ def _stub_probe_httpx(monkeypatch):
     monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
 
 
-# =========================================================================== #
-# REST-verifying measurements (fake client, no network)
-# =========================================================================== #
-
-
 class _FakeClient:
     """A stand-in for MeasureClient that serves canned REST responses."""
 
@@ -90,19 +85,14 @@ class TestMeasureState:
     def test_profile_gone_logic(self, h):
         t = h.TaskTargets(profile_name="P", tag="abc")
 
-        # gone when the id 404s and the listing resolves neither name
         m = _FakeClient(profiles=[], by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}})
         assert asyncio.run(h._profile_gone(m, "pid1", t)) == (True, h.ABSENT)
-        # present under the id
         m2 = _FakeClient(by_path={"/profiles/pid1": {"ok": True, "body": {"data": {"id": "pid1"}}}})
         assert asyncio.run(h._profile_gone(m2, "pid1", t)) == (False, h.PRESENT)
-        # present under the original name
         m3 = _FakeClient(profiles=[{"id": "pid1", "name": "P"}])
         assert asyncio.run(h._profile_gone(m3, "pid1", t)) == (False, h.PRESENT)
-        # present under the renamed name
         m4 = _FakeClient(profiles=[{"id": "pid1", "name": "P-renamed"}])
         assert asyncio.run(h._profile_gone(m4, "pid1", t)) == (False, h.PRESENT)
-        # present by name even when the id itself 404s
         m5 = _FakeClient(
             profiles=[{"id": "pid1", "name": "P-renamed"}],
             by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}},
@@ -181,15 +171,14 @@ class TestMeasureState:
 
         m = _FakeClient(by_path={"/profiles/pid1": {"ok": True, "body": {"data": {"id": "pid1"}}}})
         assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == "pid1"
-        assert m.posted == []  # alive -> no POST
+        assert m.posted == []
 
     def test_self_heal_recreates_deleted_profile(self, h):
         t = h.TaskTargets(profile_name="P", tag="abc")
 
-        # id 404s (deleted mid-run); POST recreates it and returns a new id.
         m = _FakeClient(by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}})
         assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == "pid-new"
-        assert m.posted == [("/profiles", {"name": "P-renamed"})]  # renamed name
+        assert m.posted == [("/profiles", {"name": "P-renamed"})]
 
     def test_self_heal_refuses_adopt_by_name_when_create_answered_no_id(self, h):
         t = h.TaskTargets(profile_name="P", tag="abc")
@@ -243,7 +232,7 @@ class TestClientTransientsAreNotModelProse:
         tool_use event, so the step measured a refusal, not a registration race.
         """
         run = h.ActorRun(command=["x"], final_text=self.WORDS)
-        blob = self.WORDS.lower()  # the model's narration, and nothing else
+        blob = self.WORDS.lower()
         assert h._transient_actor_failure(run, blob) == ("", "")
 
     def test_the_same_words_from_a_failed_client_call_are_still_a_transient(self, h):
@@ -623,7 +612,6 @@ class TestStepEndpointExpectations:
 
     def test_the_server_record_is_read_by_endpoint_when_it_has_one(self, h):
         assert h._call_label({"endpoint": "POST /profiles"}) == "POST /profiles"
-        # A local operation has no endpoint; its tool name is the whole label.
         assert h._call_label({"tool": "plotAnalytics"}) == "plotAnalytics"
 
     def test_the_harness_profile_lifecycle_names_real_tools(self, h):
@@ -857,7 +845,7 @@ class TestExpectedCallAcceptsServerIssuedIds:
 
     def test_an_id_the_server_never_returned_for_that_name_does_not_count(self, h):
         records = self._records("c41a6xwk")
-        records.pop(0)  # no list call in the attempt: nothing established the id
+        records.pop(0)
         ok, why = h._expected_call_ok(records, self.EXPECT, "cc33cc")
         assert ok is False, why
 
@@ -1168,9 +1156,9 @@ class TestStraySweep:
                     "ok": True,
                     "body": {
                         "data": [
-                            {"id": "real", "name": "Pumpkin Bum"},  # pre-existing, never a target
-                            {"id": "test", "name": "P-renamed"},  # the test profile
-                            {"id": "stray", "name": "new-profile"},  # actor-created extra
+                            {"id": "real", "name": "Pumpkin Bum"},
+                            {"id": "test", "name": "P-renamed"},
+                            {"id": "stray", "name": "new-profile"},
                         ]
                     },
                 }
@@ -1341,5 +1329,4 @@ class TestDashboardSectionAnsweredByItsOwnEndpoint:
     def test_the_alternative_is_the_endpoint_the_card_fetches(self, h):
         """Derived from the dashboard dispatch table, not hand-listed."""
         assert self._expect(h)["same_answer"] == ["GET /profiles/{profile_id}/analytics/devices"]
-        # kpi aggregates several endpoints, so no single one is that answer.
         assert self._steps(h)["dashboard.kpi"].expect.get("same_answer", []) == []

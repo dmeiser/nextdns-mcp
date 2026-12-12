@@ -1,11 +1,9 @@
 name: Auto-merge cleanup evidence
 
-# Controlled, throwaway proof for the Dependabot cleanup callers. The operator
-# dispatches this main-branch workflow against an already-created fixture PR.
 # Only a PR with the fixture/no-release labels, the exact selected head, and a
-# completed failing `unit-tests` required check may receive the fixture approval and arm.
-# The composite action is checked out from main, so dispatching an unreviewed
-# fixture branch cannot execute arbitrary code under write-capable token.
+# completed failing unit-tests check may receive the fixture approval and arm.
+# The composite action comes from main so an unreviewed fixture branch cannot
+# execute arbitrary code under a write-capable token.
 
 on:
   workflow_dispatch:

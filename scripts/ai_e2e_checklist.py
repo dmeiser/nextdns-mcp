@@ -26,10 +26,10 @@ class Step:
 
     id: str
     section: str
-    tool: str  # the published tool this step is about (a report label; the actor finds it itself)
+    tool: str
     description: str
-    prompt: str  # instruction to the actor ("{profile_id}" rendered at run time)
-    verify: str  # verifier key in _verify_step
+    prompt: str
+    verify: str
     vdata: dict[str, Any] = field(default_factory=dict)
     # The call this step must produce, matched against the server's own call
     # log (nextdns_mcp.call_log): either {"endpoints": ["METHOD /path/template"]}
@@ -132,15 +132,6 @@ ANY_PROFILE = "*"
 PLOT_PROFILE = "{plot_profile}"
 
 
-# ---------------------------------------------------------------------------
-# The checklist's API surface: the tools and endpoints each family of steps
-# drives, taken from the shipped OpenAPI document
-# (src/nextdns_mcp/nextdns-openapi.yaml).
-# ---------------------------------------------------------------------------
-
-# category -> the (read, write) tools for that settings endpoint. The seven
-# settings categories are seven separate endpoints, each with its own getter and
-# writer; "general" is /settings itself, which is where the web3 toggle lives.
 _SETTINGS_OPS: dict[str, tuple[str, str]] = {
     "general": ("getSettings", "updateSettings"),
     "logs": ("getLogsSettings", "updateLogsSettings"),
@@ -151,12 +142,6 @@ _SETTINGS_OPS: dict[str, tuple[str, str]] = {
     "parental": ("getParentalControlSettings", "updateParentalControlSettings"),
 }
 
-# list type -> the tool that performs each operation on that collection. A
-# missing key means the checklist does not perform that operation there (only
-# the free-form domain lists accept a synthetic "added" entry). The endpoint
-# each tool executes is resolved from the document, so the entry parameter's
-# spelling - `id` for parental control, `entry_id` elsewhere - is never
-# re-typed here.
 _LIST_TOOLS: dict[str, dict[str, str]] = {
     "allowlist": {
         "get": "getAllowlist",
@@ -201,9 +186,6 @@ _LIST_TOOLS: dict[str, dict[str, str]] = {
     },
 }
 
-# metric -> the tool answering that aggregate. The series tool is the same name
-# with a "Series" suffix (there is no series endpoint for domains, and the
-# checklist does not ask for one).
 _ANALYTICS_TOOLS: dict[str, str] = {
     "status": "getAnalyticsStatus",
     "domains": "getAnalyticsDomains",
@@ -241,8 +223,6 @@ def _endpoint(tool: str) -> str:
     return endpoints[tool]
 
 
-# Written by the MCP server (nextdns_mcp.call_log) into the run's workdir; the
-# harness reads it back per step.
 CALL_LOG_NAME = "mcp_calls.jsonl"
 
 
@@ -265,8 +245,6 @@ def _dict_answered(payload: dict[str, Any]) -> bool:
         return True
     if "data" in payload:
         return payload["data"] is not None
-    # Anything else the tool answered with - a chart's content blocks, a
-    # DNS answer, a status document - is the payload for that tool.
     return bool(payload)
 
 
@@ -418,13 +396,8 @@ def _wanted_calls(expect: dict[str, Any], pid: str, alt_pid: str) -> dict[str, A
 
 
 def _endpoints_for(expect: dict[str, Any], equivalent: dict[str, Any]) -> list[str]:
-    # Endpoint expectations are matched against the spec's path templates, so
-    # `{profile_id}` stays literal and a step whose call targets another
-    # profile (plots, log download) still matches.
     endpoints = [str(item) for item in expect.get("endpoints", [])]
     if equivalent.get("endpoint"):
-        # The parent read answers the same question (see _equivalent_rejection
-        # for the value check that keeps it honest).
         endpoints = [*endpoints, str(equivalent["endpoint"])]
     return endpoints
 
@@ -440,8 +413,6 @@ def _matches(record: dict[str, Any], wanted: dict[str, Any]) -> bool:
 
 
 def _no_match_reason(records: list[dict[str, Any]], wanted: dict[str, Any]) -> str:
-    # Why the closest candidate was rejected, so a failure names the condition
-    # it failed instead of guessing from the tool name alone.
     label = wanted["label"]
     if any(_matches(r, wanted) and not r.get("ok") for r in records):
         return f"{label} reached the server but every such call failed"
@@ -719,9 +690,6 @@ def _step_prompt(task: str) -> str:
     return f"Do the following in NextDNS:\n\n{task}"
 
 
-# The steps that own the test profile's lifecycle. A range that leaves one out
-# means the harness performs that part of the lifecycle itself (the actor is
-# never asked to do it, and the run still starts and ends clean).
 PROFILE_CREATE_STEP = "profiles.create"
 PROFILE_DELETE_STEP = "profiles.delete"
 

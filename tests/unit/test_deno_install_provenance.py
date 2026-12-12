@@ -44,7 +44,6 @@ DENO_RELEASE_FILE = REPO_ROOT / ".deno-release.json"
 DENO_METADATA_SCRIPT = REPO_ROOT / "scripts" / "deno_release_metadata.py"
 DENO_BUILD_INPUTS = (".dvmrc", ".deno-release.json", "scripts/deno_release_metadata.py")
 
-#: Tooling needed to fetch and unpack Deno; the shipped stage must not install it.
 RUNTIME_FORBIDDEN_PACKAGES = ("curl", "unzip")
 
 _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -53,7 +52,6 @@ _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
 #: possessive quantifiers (Python 3.11+) commit the matcher to each assignment,
 #: which is what keeps CodeQL's py/redos from flagging the repeated group.
 _PIPE_TO_SHELL = re.compile(r"\|\s*+(?:[A-Za-z_][A-Za-z0-9_]*=\S+)*+\s*+(?:sh|bash|dash|ksh|zsh)\b")
-#: The versioned release asset path, e.g. ``releases/download/v${DENO_VERSION}/``.
 _RELEASE_ASSET = re.compile(r"github\.com/\S*releases/download/v")
 
 

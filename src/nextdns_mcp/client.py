@@ -29,20 +29,7 @@ from .state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
-# Hosts this client is allowed to send a request to. Every request carries the
-# X-Api-Key client header, so without a destination allow-list the account's API
-# key follows the request to whatever host the URL names (issue #262). These are
-# the two NextDNS hosts the code actually calls: the REST API base and the DoH
-# endpoint built by tools/doh.py. The host of the API base the requesting client
-# resolved at construction is added as well (see _configured_destination_base and
-# _allowed_destination_hosts) so pointing NEXTDNS_API_BASE at a self-hosted/proxy
-# base keeps working without inventing a second configuration mechanism, and so
-# the allowance cannot move out from under a client that is still in use.
 ALLOWED_DESTINATION_HOSTS = frozenset({"api.nextdns.io", "dns.nextdns.io"})
-
-# The loopback allowance this client also sends requests to lives in
-# ``constants.LOOPBACK_HOSTS`` — the same set the run-options check reads to
-# decide whether an ``MCP_HOST`` bind is loopback-only.
 
 
 def _normalized_host(host: str | None) -> str:
@@ -70,11 +57,6 @@ def _configured_destination_base() -> str:
         return ""
 
 
-# Memo of ``_allowed_destination_hosts()`` keyed on the base each client
-# captured at construction, so the per-request destination check does not
-# rebuild the set and re-parse a URL on every call. Keyed on that base (not
-# computed once at import) because the answer changes with it - one entry per
-# distinct configured base, which is a handful at most.
 _ALLOWED_HOSTS_BY_BASE: dict[str, frozenset[str]] = {}
 
 
@@ -140,19 +122,11 @@ def log_safe_error(error: Exception) -> str:
     return redacted(str(error))
 
 
-# Pre-rename private names, kept bound for the callers this rename does not
-# move (tools/doh.py, tools/logs/tool.py); transport takes the public names
-# (issue #783).
 _redacted = redacted
 _log_safe_error = log_safe_error
 
 
-# Match the first path segment case-insensitively; anything under a
-# /profiles segment that does not yield a safe id is unclassifiable (issue #285).
 _PROFILE_PREFIX = re.compile(r"^/profiles/([^/]+)(?:/|$)", re.IGNORECASE)
-# The bare collection root ("/profiles", with or without a trailing slash) names
-# no profile and keeps its collection-endpoint handling, so only paths with a
-# segment after the prefix are unclassifiable.
 _PROFILE_ROOT = re.compile(r"^/profiles/", re.IGNORECASE)
 
 
@@ -200,16 +174,12 @@ def _extract_profile_id_from_path(path: str | None) -> str | None:
     if path is None:
         return None
 
-    # Reject any path containing parent-directory references before matching.
-    # httpx does not normalize ".." segments, so /profiles/allowed123/../../profiles/denied456
-    # would otherwise be normalized downstream into the denied profile while the
-    # ACL check is skipped for the "safe" id we extracted here.
+    # Reject traversal before extracting an id: downstream normalization could otherwise send a different
+    # profile than the ACL checked.
     if ".." in path:
         return None
 
-    # Normalize the path so that equivalent paths are treated consistently.
     normalized = posixpath.normpath(path)
-    # Match /profiles/{profile_id}/... pattern
     match = _PROFILE_PREFIX.match(normalized)
     if match:
         profile_id = match.group(1)
@@ -328,9 +298,6 @@ def _check_destination(base_url: Any, method: str, url: Any, configured_base: st
     """
     host = _destination_host(base_url, url)
     if not host:
-        # No host resolves: the request is relative and this client has no
-        # base URL, so httpx itself rejects it before any I/O. There is no
-        # destination to allow or to protect, and no key to leak.
         return
     if host in _allowed_destination_hosts(configured_base):
         return
@@ -351,14 +318,6 @@ class _WrappedHttpxClient:
 
     def __init__(self, client: httpx.AsyncClient, configured_base: str | None = None) -> None:
         self._client = client
-        # The destination allowance is the API base this client was created
-        # on, so changing NEXTDNS_API_BASE later cannot move the guard off the
-        # host this client is still sending to. Pass configured_base alongside
-        # base_url whenever both come from one configuration read: resolving
-        # the environment a second time here could name a different base from
-        # the one the client is actually aimed at, which is the drift this
-        # field exists to prevent. Unset (a hand-built client) falls back to
-        # one read here.
         self._configured_base = _configured_destination_base() if configured_base is None else configured_base
 
     async def __aenter__(self) -> Self:
@@ -423,8 +382,6 @@ class AccessControlledClient(_WrappedHttpxClient):
             kwargs["timeout"] = timeout
         if transport is not None:
             kwargs["transport"] = transport
-        # The destination allowance (``configured_base``) is settled by the
-        # shared wrapper base; see ``_WrappedHttpxClient``.
         super().__init__(httpx.AsyncClient(**kwargs), configured_base)
 
     @property
@@ -532,19 +489,11 @@ class AccessControlledClient(_WrappedHttpxClient):
         request_path = _normalized_request_path(url_str)
         profile_id = _extract_profile_id_from_path(request_path)
 
-        # One snapshot per request: every check below, and the decision to send
-        # the request upstream at all, is made against the same env values even
-        # if the environment changes while this call is in flight (issue #179).
         access = load_profile_access_control()
 
         if profile_id:
             self._check_access(profile_id, method, access)
         elif _unmatchable_profile_url(request_path):
-            # Fail closed: a URL whose profile cannot be classified is denied
-            # instead of being allowed to bypass the profile ACL check. The log
-            # record names the refusal only: no safe profile id or host exists
-            # for an unclassifiable URL, so no request metadata is logged. The
-            # caller-facing error still carries the full URL.
             logger.warning("Forbidden URL: request could not be classified against the profile ACL")
             raise AccessDeniedError(f"Forbidden URL: {url_str}", code=ErrorCode.ACCESS_DENIED, profile_id="")
         else:
@@ -567,18 +516,13 @@ class AccessControlledClient(_WrappedHttpxClient):
         Returns:
             Response from the API
         """
-        # Query strings can carry sensitive data (search terms, device IDs, cursor
-        # tokens). Log only the path at INFO; log the full URL at DEBUG. (issue #139)
         logged_path = redacted(url)
         logger.info(f"HTTP Request: {method} {logged_path}")
         logger.debug(f"HTTP Request: {method} {url}")
 
         self._authorize(method, url)
 
-        # No body coercion here: string values in JSON bodies are passed through
-        # unchanged. Schema-aware coercion of tool arguments already happens in
-        # StripExtraFieldsMiddleware, so blindly coercing body values would corrupt
-        # string fields such as profile names ("12345") or passwords ("0012").
+        # Do not coerce JSON body strings here: profile names and passwords may be numeric strings.
         return await self._client.request(method, url, **kwargs)
 
     async def get(self, url: Any, **kwargs: Any) -> httpx.Response:
@@ -619,15 +563,9 @@ class AccessControlledClient(_WrappedHttpxClient):
         ``__aenter__``) without any network request, exactly as ``request()``
         does (issue #262).
         """
-        # Query strings can carry sensitive data (search terms, device IDs, cursor
-        # tokens). Log only the path. (issue #249)
         logged_path = redacted(url)
         logger.info(f"HTTP Stream: {method} {logged_path}")
 
-        # _authorize() applies the destination allow-list and the profile ACL
-        # (including the case-insensitive fail-closed /profiles classification
-        # from _is_unclassifiable_profiles_path), so both entry points share one
-        # decision and cannot drift apart again (issues #262, #285).
         self._authorize(method, url)
 
         async with self._client.stream(method, url, **kwargs) as response:
@@ -767,8 +705,6 @@ class ApiClientOwner:
         snapshot; a standalone owner keeps reading the environment at creation.
         """
         if self._client is None:
-            # Standalone owners keep the no-argument creation path so tests and
-            # scripts that substitute a zero-argument factory keep working.
             self._client = create_nextdns_client() if self.config is None else create_nextdns_client(self.config)
         return self._client
 
@@ -786,15 +722,6 @@ class ApiClientOwner:
             await client.aclose()
 
 
-# The owner whose client the current context uses. A server lifespan sets this
-# to the owner its ServerResources holds (see nextdns_mcp.openapi), as may
-# standalone callers (tests, scripts) with ``api_client_owned`` for work that
-# runs in the same task. Requests served by FastMCP resolve the owner from the
-# request's lifespan context instead (see nextdns_mcp.state): the lifespan
-# task does not propagate context variables into request tasks, so this var
-# alone cannot serve per-request traffic. There is deliberately NO
-# module-level default: an absent owner fails loudly instead of silently
-# serving one process-global client to independent servers.
 api_client_owner: ContextVar[ApiClientOwner | None] = ContextVar("nextdns_api_client_owner", default=None)
 
 

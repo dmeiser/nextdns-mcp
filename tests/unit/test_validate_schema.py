@@ -71,12 +71,10 @@ def test_cyclic_ref_invalid_response_fails():
         },
     }
 
-    # Invalid response: child is a primitive string instead of an object
     status, errors = validate_tool_response("getNode", {"name": "root", "child": "not-a-node"}, spec)
     assert status == "INVALID"
     assert any("$.child" in error and "is not of type 'object'" in error for error in errors)
 
-    # Valid response: child is an object
     status, errors = validate_tool_response("getNode", {"name": "root", "child": {"name": "leaf"}}, spec)
     assert status == "VALID"
     assert errors == []
@@ -106,12 +104,10 @@ def test_cyclic_ref_tool_response_validation():
             }
         },
     }
-    # Invalid response should fail validation
     status, errors = validate_tool_response("getNodes", {"child": 12345}, spec)
     assert status == "INVALID"
     assert any("$.child" in error and "is not of type 'object'" in error for error in errors)
 
-    # Valid response should pass validation
     status, errors = validate_tool_response("getNodes", {"child": {}}, spec)
     assert status == "VALID"
     assert errors == []
@@ -139,12 +135,10 @@ def test_cyclic_ref_array_items_invalid_response_fails():
         },
     }
 
-    # Invalid response: item in children is not an object
     status, errors = validate_tool_response("getTree", {"children": ["invalid_string"]}, spec)
     assert status == "INVALID"
     assert any("$.children[0]" in error and "is not of type 'object'" in error for error in errors)
 
-    # Valid response: item in children is an object
     status, errors = validate_tool_response("getTree", {"children": [{"children": []}]}, spec)
     assert status == "VALID"
     assert errors == []
@@ -257,7 +251,6 @@ def test_body_schema_ref_resolution_edges():
         }
     }
 
-    # Non-ref schemas pass through; the declared type reads explicit and implicit shapes.
     assert _resolve_body_schema(spec, {"type": "array"}) == {"type": "array"}
     assert _declared_schema_type({"type": "array"}) == "array"
     assert _declared_schema_type({"properties": {"a": {}}}) == "object"
@@ -265,14 +258,12 @@ def test_body_schema_ref_resolution_edges():
     assert _declared_schema_type({"anyOf": [{"type": "integer"}]}) is None
     assert _declared_schema_type("not-a-dict") is None
 
-    # A single ref resolves to its target, and a ref chain to the end of the chain.
     assert _resolve_body_schema(spec, {"$ref": "#/components/schemas/Name"}) == {"type": "string"}
     assert _resolve_body_schema(spec, {"$ref": "#/components/schemas/Aliased"}) == {
         "type": "object",
         "properties": {"a": {}},
     }
 
-    # A cyclic chain and a dangling pointer yield "nothing to read" instead of recursing forever.
     assert _resolve_body_schema(spec, {"$ref": "#/components/schemas/Loop"}) == {}
     assert _resolve_body_schema(spec, {"$ref": "#/components/schemas/Missing"}) == {}
 
@@ -309,14 +300,10 @@ def test_validate_tool_response_download_logs_receipt():
     assert status == "VALID"
     assert errors == []
 
-    # A receipt missing what the caller needs to use the file is a real failure, and it
-    # has to be reported rather than wave
-    # through by the endpoint's permissive string schema.
     status, errors = validate_tool_response("downloadLogs", {"size": 128}, spec)
     assert status == "INVALID"
     assert any("file_path" in error for error in errors)
 
-    # The CSV itself is not what the tool returns; a bare string is not a receipt.
     status, _ = validate_tool_response("downloadLogs", "timestamp,domain\n", spec)
     assert status == "INVALID"
 
@@ -387,7 +374,7 @@ def test_response_index_is_built_once_per_spec_object():
             }
         }
     }
-    assert _response_index(spec) is _response_index(spec)  # memo hit: the walk ran once
+    assert _response_index(spec) is _response_index(spec)
     assert get_operation_response_schema(spec, "listProfiles") == {"type": "object"}
     other = {
         "paths": {
@@ -482,7 +469,6 @@ def test_every_generative_ui_name_is_classified_exactly_once():
     pinned = names & set(validate_schema.TOOL_RESPONSE_SCHEMAS)
     assert content | pinned == names
     assert content & pinned == set()
-    # The classification the validator reaches is the server's own partition, not a restatement.
     assert content == set(generative_ui_content_tool_names())
     assert pinned == set(generative_ui_data_tool_names())
 
@@ -529,7 +515,6 @@ def test_coverage_rejects_a_titled_non_object_request_body():
     with pytest.raises(ValueError, match="titled non-object schemas.*replaceThing"):
         assert_operation_coverage(spec, ["replaceThing"])
 
-    # The title behind a $ref counts the same as an inline one.
     ref_spec = {
         "paths": {
             "/things": {
@@ -561,7 +546,6 @@ def test_coverage_accepts_titled_objects_and_untitled_non_object_bodies():
     assert titled_non_object_bodies(untitled_array) == []
     assert_operation_coverage(untitled_array, ["replaceThing"])
 
-    # The shipped document — 12 object bodies, 7 arrays, 9 $ref-to-object — passes.
     from scripts.validate_schema import load_openapi_spec
 
     spec = load_openapi_spec(str(REAL_SPEC_PATH))
@@ -587,7 +571,6 @@ def test_a_tool_with_a_pinned_shape_does_not_fall_back_to_its_endpoint():
     }
     status, errors = validate_tool_response("downloadLogs", {"unexpected": "payload"}, spec)
     assert status == "INVALID"
-    # The complaint names the receipt's missing fields, not the CSV's string type.
     assert not any("expected string" in error for error in errors)
     assert any("file_path" in error for error in errors)
 

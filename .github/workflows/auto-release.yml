@@ -1,10 +1,5 @@
 name: Auto Release
 
-# A release is cut only AFTER the post-merge validation of a main push is
-# green. The E2E Container workflow (live writes against the dev account) is
-# the gate: if it fails, this workflow never runs, so no broken build is ever
-# published. The unit-test result for the same head is verified below as well.
-
 on:
   workflow_run:
     workflows: ["E2E Container"]
@@ -17,7 +12,6 @@ permissions:
 
 jobs:
   release:
-    # Only a successful E2E run triggered by a main-branch push may release.
     if: |
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -90,11 +84,8 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      # workflow_run executes the default branch's workflow against the
-      # triggering commit, which can predate scripts/version_sync.py. The CLI
-      # comes from the workflow's own revision (workflow_sha), so a queued run
-      # keeps the helper that shipped with its workflow; the version still comes
-      # from the release tree at the workspace root.
+      # workflow_run uses the default-branch workflow against the triggering
+      # commit; workflow_sha keeps a queued run's helper at its matching revision.
       - name: Checkout workflow revision (version helper)
         if: steps.pr.outputs.proceed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

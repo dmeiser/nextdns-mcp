@@ -125,7 +125,6 @@ def test_publish_callers_read_a_pre_cli_release_tree(
     """A delayed/retried release of a pre-CLI commit still gets its version and tag outputs."""
     release = tmp_path / "release"
     release.mkdir()
-    # The triggering release tree predates scripts/version_sync.py.
     (release / "pyproject.toml").write_text('[project]\nname = "nextdns-mcp"\nversion = "4.2.1"\n')
     helper = release / "workflow-ref" / "scripts"
     helper.mkdir(parents=True)

@@ -89,8 +89,6 @@ def create_mcp_server(
     snapshot = config if config is not None else ServerConfig.from_env()
     mcp, endpoints = _build_fastmcp_instance(tool_names, endpoints, snapshot)
 
-    # Add middleware to strip unknown fields from tool arguments
-    # This allows AI clients (like OpenAI) that send extra fields to work properly
     mcp.add_middleware(StripExtraFieldsMiddleware(tool_names=tool_names))
 
     _add_call_log_middleware(mcp, endpoints)
@@ -139,14 +137,6 @@ def _build_fastmcp_instance(
         transforms=transforms,
     )
 
-    # Under disclosure the caller reaches tools only through call_tool, and
-    # live runs show three ways it gets that wrapper wrong: the whole search
-    # answer where a name belongs (`name: result.result`), a name typed from
-    # memory, and the tool's parameters sent beside `name` instead of inside
-    # `arguments`. Each is refused by call_tool's own schema or stripped by the
-    # filter below, so the step ends with no call at all. Added first, so it
-    # runs before that filter (which would drop the misplaced parameters) and
-    # before the call log (which then records the call that actually happened).
     if search_transform is not None:
         mcp.add_middleware(
             CallToolShapeMiddleware(

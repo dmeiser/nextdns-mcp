@@ -45,26 +45,20 @@ WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 LOCKFILE = "uv.lock"
 PROJECT_NAME = "nextdns-mcp"
 
-#: Release workflow file -> the job that bumps the version and commits it.
 RELEASE_JOBS: dict[str, str] = {
     "version-bumper.yml": "bump-version",
     "weekly-maintenance.yml": "prepare",
 }
 
-#: Scratch-project manifests: dependency-free so ``uv lock`` needs no network.
 _SCRATCH_PYPROJECT = '[project]\nname = "{name}"\nversion = "{version}"\nrequires-python = ">=3.12"\n'
 _SCRATCH_INIT = '__version__ = "{version}"\n'
 _SCRATCH_DOCKERFILE = 'LABEL org.opencontainers.image.version="{version}"\n'
 
-#: A ``uv lock`` invocation and the flags it was given on that line.
 _UV_LOCK = re.compile(r"(?:^|[\s;&|(`])uv\s+lock(?P<flags>[^\n]*)")
 
 requires_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="resolving a lockfile requires uv")
 
 
-# --------------------------------------------------------------------------- #
-# Typed workflow model
-# --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class Step:
     index: int
@@ -127,9 +121,6 @@ def load_release_job(path: Path, job_id: str) -> ReleaseJob:
     return ReleaseJob(workflow=path.name, job_id=job_id, steps=tuple(steps))
 
 
-# --------------------------------------------------------------------------- #
-# Scratch project: a dependency-free stand-in for the released repository
-# --------------------------------------------------------------------------- #
 def locked_version(root: Path) -> str:
     """The version ``uv.lock`` pins for this project, read as TOML."""
     with (root / LOCKFILE).open("rb") as handle:
@@ -169,7 +160,6 @@ def write_scratch_project(root: Path, cache: Path, version: str) -> None:
     # scratch project needs both.
     (root / "scripts").mkdir()
     shutil.copy(REPO_ROOT / "scripts" / "version_sync.py", root / "scripts" / "version_sync.py")
-    # The baseline the bump script reads the current version from.
     baseline = root / "main-ref"
     baseline.mkdir()
     (baseline / "scripts").mkdir()
@@ -258,9 +248,6 @@ def _repo_version() -> str:
 _REPO_VERSION = _repo_version()
 
 
-# --------------------------------------------------------------------------- #
-# Tests
-# --------------------------------------------------------------------------- #
 def test_lockfile_pins_the_project_version() -> None:
     """Ground the tests: ``uv.lock`` is a fifth copy of the release version."""
     pinned = locked_version(REPO_ROOT)
@@ -308,7 +295,6 @@ def test_bump_leaves_the_ci_lockfile_check_passing(workflow_name: str, job_id: s
 
     bumped = manifest_version(root)
     assert bumped != _REPO_VERSION, f"the version-rewrite step did not bump {_REPO_VERSION}"
-    # Reproduce the defect: the rewrite alone leaves CI's lockfile check failing.
     assert not ci_lockfile_check_passes(root, cache), (
         f"{workflow_name}:{job_id} did not reproduce the stale-lockfile failure, so the rest of this "
         "test would pass without proving anything"

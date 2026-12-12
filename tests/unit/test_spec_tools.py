@@ -86,8 +86,6 @@ class TestGeneratedCatalog:
     def test_an_array_body_is_one_argument_the_spec_describes(self, routes):
         body = routes["replaceDenylist"].flat_param_schema["properties"]["body"]
         assert body["type"] == "array"
-        # The spec writes the description on the body schema itself, so the
-        # argument is not an opaque "body" to the caller.
         assert "denylist" in body["description"]
         assert body["items"]["properties"]["id"]["type"] == "string"
 
@@ -537,7 +535,6 @@ class TestPublishedTitles:
                 continue
             tool = spec.SpecApiTool(route)
             assert tool.title and tool.title != tool.name
-            # The default mangling capitalises the whole id into one word.
             assert tool.title.replace(" ", "").lower() == tool.name.lower()
 
 

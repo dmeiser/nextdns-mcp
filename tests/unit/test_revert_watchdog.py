@@ -41,9 +41,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "revert-watchdog.yml"
 
 
-# Shim for `gh`: records every invocation (NUL-separated) and answers the
-# duplicate-PR guard's `gh pr list` with the given count. `pr create` records
-# its arguments and succeeds.
 def _gh_shim(pr_count: int) -> str:
     return (
         "#!/bin/sh\n"

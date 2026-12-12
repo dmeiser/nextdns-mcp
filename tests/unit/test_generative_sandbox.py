@@ -69,9 +69,6 @@ def _assert_typed_generation_error(result: Any, code: str, message_part: str) ->
     assert message_part in result.structured_content["error"]
 
 
-# --- Concurrent renders (issue #793 / PERF-7) ---
-
-
 def _blocking_worker(name: str, entered: threading.Event, release: threading.Event) -> MagicMock:
     """A worker double whose reap blocks until released, as the real ~5s reap does."""
     worker = MagicMock(name=name)
@@ -114,11 +111,9 @@ async def test_a_render_executes_while_a_peer_render_is_paused_in_its_reap():
         mock_exec.side_effect = _exec_result
 
         render_a = asyncio.create_task(gen_tool.fn(code="print('a')"))
-        # A has executed and is now blocked reaping its worker:
         assert await asyncio.to_thread(reap_a_entered.wait, 10)
 
         render_b = asyncio.create_task(gen_tool.fn(code="print('b')"))
-        # B enters execution on its own worker while A's reap is still blocked:
         result_b = await asyncio.wait_for(render_b, timeout=10)
         assert result_b is app_b
         assert not release_reap_a.is_set()
@@ -161,7 +156,7 @@ async def test_render_concurrency_is_bounded_by_the_worker_capacity():
 
         waiting_render = asyncio.create_task(gen_tool.fn(code="print('waiting')"))
         await asyncio.sleep(0.1)
-        assert mock_exec.await_count == MAX_CONCURRENT_SANDBOXES  # the extra render has not executed
+        assert mock_exec.await_count == MAX_CONCURRENT_SANDBOXES
 
         release_reaps.set()
         waiting_result = await asyncio.wait_for(waiting_render, timeout=10)
@@ -347,7 +342,6 @@ async def test_run_frames_one_request_per_execution_and_discards_the_worker():
     assert request["data"] == {"k": "v"}
     assert len(request["id"]) == 32
     int(request["id"], 16)
-    # The worker is discarded after the execution: a fresh one starts next time.
     assert sandbox._process is None
     assert proc.terminated
 
@@ -533,10 +527,10 @@ async def test_start_cold_starts_only_when_no_live_worker_runs(monkeypatch):
 
     await sandbox.start()
     assert len(spawned) == 1
-    await sandbox.start()  # live worker: no second spawn
+    await sandbox.start()
     assert len(spawned) == 1
     sandbox._process = None
-    await sandbox.start()  # dead worker: respawn
+    await sandbox.start()
     assert len(spawned) == 2
 
 
@@ -585,7 +579,7 @@ async def test_concurrent_renders_own_their_own_worker(monkeypatch):
     assert not procs[0].terminated and not procs[1].terminated
 
     released[0].set()
-    assert await first == "app-1"  # the first render's cleanup runs here
+    assert await first == "app-1"
     assert procs[0].terminated, "the first render did not reap its own worker"
     assert not procs[1].terminated, "the first render's cleanup reached the other render's worker"
     assert gen_ui._active_workers == {seen[1]}
@@ -670,9 +664,6 @@ async def test_generate_ui_execution_timeout():
     worker.stop.assert_called_once()
 
 
-# --- Worker hardening (issue #541) ---
-
-
 def test_sandbox_env_strips_host_secrets(monkeypatch):
     """Host variables outside the allowlist never reach the Deno subprocess.
 
@@ -708,10 +699,8 @@ def test_sandbox_env_strips_host_secrets(monkeypatch):
         "DENO_KV_ACCESS_TOKEN",
     ):
         assert stripped not in env
-    # Approved variables the worker needs are preserved.
     assert env.get("PATH") == os.environ.get("PATH")
     assert env.get("HOME") == os.environ.get("HOME")
-    # Only the explicitly approved Deno runtime variables pass through.
     monkeypatch.setenv("DENO_DIR", "/tmp/deno-cache")
     monkeypatch.setenv("DENO_NO_UPDATE_CHECK", "1")
     env = sandbox_module._sandbox_env()
@@ -762,7 +751,6 @@ async def test_start_spawns_with_sanitized_env_and_a_bounded_heap(monkeypatch):
     assert "NEXTDNS_API_KEY" not in env
     assert env["DENO_V8_FLAGS"] == f"--max-old-space-size={sandbox_module.SANDBOX_V8_HEAP_MB}"
     assert sandbox._process is proc
-    # Every answer the worker gives passes through the bounded reader.
     assert isinstance(proc.stdout, sandbox_module._BoundedStdout)
 
 
@@ -804,11 +792,11 @@ async def test_start_cancellation_registers_reclaim(monkeypatch):
     sandbox = sandbox_module.DenoPyodideSandbox()
 
     task = asyncio.ensure_future(sandbox._start())
-    await asyncio.sleep(0)  # let the task reach the shield
+    await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert pending.recorded_callbacks  # worker will be reclaimed if it appears
+    assert pending.recorded_callbacks
 
 
 @pytest.mark.asyncio
@@ -838,7 +826,7 @@ async def test_stop_during_cold_start_reaps_the_worker_that_boots_after_it(monke
     sandbox = sandbox_module.DenoPyodideSandbox()
     task = asyncio.ensure_future(sandbox._start())
     await booted.wait()
-    sandbox.stop()  # teardown lands mid-cold-start, on the shutdown's worker thread
+    sandbox.stop()
     release_boot.set()
 
     with pytest.raises(RuntimeError, match="Sandbox is shut down"):
@@ -930,7 +918,7 @@ def test_reap_process_tolerates_unopened_pipes():
     proc = _reap_mock(value=0)
     proc.stdin = None
 
-    sandbox_module._reap_process(proc)  # must not raise
+    sandbox_module._reap_process(proc)
 
     proc.terminate.assert_not_called()
 
@@ -963,12 +951,12 @@ async def test_discard_startup_reclaims_only_completed_workers():
 
         cancelled: asyncio.Future = asyncio.get_running_loop().create_future()
         cancelled.cancel()
-        sandbox_module._discard_startup(cancelled)  # no-op
+        sandbox_module._discard_startup(cancelled)
         assert stopped == [fake_proc]
 
         failed: asyncio.Future = asyncio.get_running_loop().create_future()
         failed.set_exception(RuntimeError("spawn error"))
-        sandbox_module._discard_startup(failed)  # no-op
+        sandbox_module._discard_startup(failed)
         assert stopped == [fake_proc]
 
 
@@ -1042,7 +1030,6 @@ def test_deno_command_scopes_host_filesystem_access(isolated_sandbox_deno_dir, m
     monkeypatch.setattr(generative_sandbox.shutil, "which", lambda _name: "/usr/local/bin/deno")
     cmd = generative_sandbox._deno_command()
 
-    # Neither bare flag may survive: each must carry an explicit path list.
     assert "--allow-read" not in cmd
     assert "--allow-write" not in cmd
     read_paths = {Path(p).resolve() for p in _flag_paths("--allow-read", cmd)}
@@ -1052,21 +1039,16 @@ def test_deno_command_scopes_host_filesystem_access(isolated_sandbox_deno_dir, m
 
     sandbox_dir = generative_sandbox._sandbox_deno_dir().resolve()
 
-    # Reads cover the sandbox assets the runner needs — the runner itself, the
-    # Prefab source tree it walks, the frozen lockfile — and its own cache dir.
     assert {Path(RUNNER_JS).resolve(), Path(PREFAB_SRC).resolve(), Path(DENO_LOCK).resolve()} <= read_paths
-    # ...and nothing else: no path outside the assets and the sandbox cache dir.
     assert read_paths <= {
         Path(RUNNER_JS).resolve(),
         Path(PREFAB_SRC).resolve(),
         Path(DENO_LOCK).resolve(),
         sandbox_dir,
     }
-    # The server's own source tree is not readable: no read path is inside src/.
     source_tree = Path(generative_sandbox.__file__).resolve().parents[1]
     assert not any(p == source_tree or p.is_relative_to(source_tree) for p in read_paths)
 
-    # Writes reach only the dedicated sandbox cache directory.
     assert write_paths == {sandbox_dir}
     assert sandbox_dir != Path(tempfile.gettempdir()).resolve()
 
@@ -1112,16 +1094,13 @@ def test_sandbox_deno_dir_never_adopts_a_preexisting_path(isolated_sandbox_deno_
     sandbox_dir = generative_sandbox._sandbox_deno_dir()
 
     assert sandbox_dir not in (planted_dir, planted_link)
-    # Its own real directory, not a symlink, private to this process.
     st = os.lstat(sandbox_dir)
     assert stat.S_ISDIR(st.st_mode)
     assert stat.S_IMODE(st.st_mode) == 0o700
     if hasattr(os, "getuid"):
         assert st.st_uid == os.getuid()
-    # Unpredictable name: the prefix plus a random suffix, never the uid key.
     assert sandbox_dir.name.startswith("nextdns-mcp-sandbox-")
     assert sandbox_dir.name != f"nextdns-mcp-sandbox-{uid}"
-    # The planted paths are left exactly as they were found.
     assert os.readlink(planted_link) == "/"
     assert stat.S_IMODE(planted_dir.stat().st_mode) == 0o777
 
@@ -1143,7 +1122,6 @@ def test_sandbox_deno_dir_is_canonical_reused_and_recreated(isolated_sandbox_den
     assert not first.is_symlink()
     assert first == first.resolve()
     assert first != link_root / first.name
-    # The next worker start reuses the same cache instead of re-downloading.
     assert generative_sandbox._sandbox_deno_dir() == first
 
     shutil.rmtree(first)
@@ -1178,7 +1156,7 @@ def test_drop_sandbox_deno_dir_without_a_created_cache_is_a_noop(isolated_sandbo
     """The exit hook must tolerate a cache that was never created (e.g. no sandbox ran)."""
     from nextdns_mcp import generative_sandbox
 
-    generative_sandbox._drop_sandbox_deno_dir()  # must not raise when the cache is absent
+    generative_sandbox._drop_sandbox_deno_dir()
 
 
 def test_sandbox_startup_env_relocates_deno_cache(isolated_sandbox_deno_dir, monkeypatch):
@@ -1248,7 +1226,7 @@ def test_bounded_stderr_detects_ready_split_across_chunks():
 
     assert bounded.readline() == b"pyodide:ready\n"
     assert bounded.ready is True
-    bounded._observe(b"pyodide:ready")  # once ready, further bytes are ignored
+    bounded._observe(b"pyodide:ready")
 
 
 def test_bounded_stderr_keeps_lines_past_a_chunk_newline():
@@ -1318,7 +1296,7 @@ async def test_await_ready_consumes_diagnostic_after_stderr_cap():
 @pytest.mark.asyncio
 async def test_await_ready_consumes_lines_until_ready():
     proc = _FakeProc([b"boot log\n", b"pyodide:ready\n"])
-    await sandbox_module._await_ready(proc)  # returns once readiness is signalled
+    await sandbox_module._await_ready(proc)
 
 
 @pytest.mark.asyncio
@@ -1326,7 +1304,7 @@ async def test_await_ready_raises_when_worker_dies():
     proc = _FakeProc([b"import error\n", b""], returncode=1)
     with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start"):
         await sandbox_module._await_ready(proc)
-    assert proc.stderr.reads == 2  # the log line, then the EOF that ends the wait
+    assert proc.stderr.reads == 2
 
 
 @pytest.mark.asyncio
@@ -1353,10 +1331,10 @@ async def test_await_ready_raises_on_stderr_eof_while_worker_alive():
     `while True` loop re-submitted reads to the executor until the caller's cold-start
     timeout cancelled it (issue #595).
     """
-    proc = _FakeProc([b"boot log\n"], returncode=None)  # poll() stays None: the worker is alive
+    proc = _FakeProc([b"boot log\n"], returncode=None)
     with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start"):
         await sandbox_module._await_ready(proc)
-    assert proc.stderr.reads == 2  # the log line, then the EOF that ends the wait
+    assert proc.stderr.reads == 2
 
 
 @pytest.mark.asyncio
