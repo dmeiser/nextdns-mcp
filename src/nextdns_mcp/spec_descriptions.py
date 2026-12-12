@@ -15,9 +15,6 @@ from fastmcp.utilities.openapi import HTTPRoute
 
 from .utils import _truncate_at_boundary, schema_required
 
-# Bound on a published description. The spec's longest is 545 characters; the cap
-# exists so a future spec edit cannot silently make one tool dominate every search
-# answer the server gives back.
 DESCRIPTION_MAX_CHARS = 1200
 
 

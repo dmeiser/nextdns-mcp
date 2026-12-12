@@ -23,5 +23,4 @@ PlotMetric = Literal[
     "ips",
 ]
 
-# Derived from the typed literal (issue #292), so the two cannot disagree.
 PLOT_METRICS = frozenset(get_args(PlotMetric))

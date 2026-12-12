@@ -46,7 +46,6 @@ def test_api_key_file_fixture_loads_through_config(monkeypatch, temp_api_key_fil
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(temp_api_key_file))
     assert config.get_api_key() == "test_api_key_12345"
 
-    # A missing secret file must yield None, not raise.
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", f"{temp_api_key_file}.missing")
     assert config.get_api_key() is None
 
@@ -82,7 +81,6 @@ async def test_doh_response_fixture_drives_lookup(mock_profile_id, mock_doh_resp
     assert metadata["status_description"] == "NOERROR - Success"
     assert metadata["doh_endpoint"] == f"{doh_url}?name=google.com&type=A"
 
-    # The request the tool actually sent is pinned too.
     (sent,) = fake.requests
     assert sent["url"] == doh_url
     assert sent["params"] == {"name": "google.com", "type": "A"}

@@ -10,18 +10,9 @@ and the component types of a Prefab UI document. Reads the full payload
 
 from typing import Any
 
-# Dedicated bounded evidence (see ``result_evidence``): how many id/name pairs
-# one row may carry, and how long each field may be. An id or name over the cap
-# is an anomaly; 50 pairs covers every list this server publishes a budget for.
 EVIDENCE_MAX_ITEMS = 50
 EVIDENCE_MAX_ID_CHARS = 120
-
-# The walk over a Prefab UI view tree stops here; documents are iteratively
-# traversed so a deeply nested view cannot exhaust the stack.
 COMPONENT_MAX_DEPTH = 64
-
-# UI handlers (`onClick`, `onMount`, ...) carry action descriptors. Only the
-# view tree and the document root are scanned, never the call's data rows.
 ACTIONS_MAX_ITEMS = 20
 ACTION_MAX_CHARS = 80
 

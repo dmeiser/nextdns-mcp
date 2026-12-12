@@ -51,8 +51,6 @@ def _remove_temp_file(path: str) -> bool:
     try:
         os.unlink(path)
     except FileNotFoundError:
-        # Nothing was ever written (e.g. the ACL refused before the file was
-        # opened), so there is nothing to remove and nothing to report.
         removed = True
     except OSError:
         logger.warning(f"Failed to remove temp log file: {path}")
@@ -60,7 +58,7 @@ def _remove_temp_file(path: str) -> bool:
     else:
         removed = True
     try:
-        os.rmdir(os.path.dirname(path))  # the mkdtemp() parent is empty once the CSV is gone
+        os.rmdir(os.path.dirname(path))
     except OSError:
         pass
     return removed
@@ -76,24 +74,6 @@ class MissingDownloadRegistryError(RuntimeError):
     """
 
 
-# Successful downloads this server lifespan has handed out. The CSV must
-# outlive the tool call - the caller reads the file at the returned path after
-# the call returns - so it cannot be removed when the call ends. Registration
-# is what bounds total disk use: the owning server's lifespan removes
-# everything in its registry at shutdown, so successful downloads no longer
-# accumulate on disk for the life of the container.
-#
-# Ownership is PER SERVER, not per process. The registry a download registers
-# with is the one the current server lifespan owns (the ``download_registry``
-# context var, set by ``nextdns_mcp.lifespan.server_lifespan``). There is no
-# process-global fallback: a download handled outside any lifespan has no
-# owner that could ever reclaim it, so registration fails fast with
-# ``MissingDownloadRegistryError`` instead of leaking the CSV for the life of
-# the process (issue #647). The registries used to be one process-global set
-# that EVERY server's lifespan emptied, so one embedded server deleted another
-# live server's tracked CSVs mid-read. Insertion-ordered, so the oldest entry
-# is always first: that order is the eviction order (see
-# ``_note_successful_download``).
 class DownloadRegistry:
     """Owns the successful downloadLogs CSVs for one explicit lifetime.
 
@@ -104,21 +84,12 @@ class DownloadRegistry:
 
     def __init__(self) -> None:
         self._paths: dict[str, None] = {}
-        # A download that registered but has not handed its payload back yet
-        # lives here, outside the retained set. Only committed paths count
-        # against MAX_RETAINED_DOWNLOADS: otherwise a cancelled in-flight
-        # registration could push another download's commit into evicting a
-        # CSV that was already returned to a caller.
+        # In-flight paths do not count toward retention: cancelling one must
+        # not evict a CSV already returned to another caller.
         self._in_flight: dict[str, None] = {}
-        # Registration and reclaim no longer run on the caller's event loop:
-        # they run on worker threads (see the download tool and the lifespan
-        # shutdown paths), so two servers' downloads - or one server's downloads
-        # racing its own eviction sweep - can mutate ``_paths`` concurrently.
-        # Insertion order is the eviction order, so the whole register-then-
-        # evict step is held under one lock: it is a check-then-act, and a
-        # mutation inside the eviction loop raises ``RuntimeError: dictionary
-        # changed size during iteration`` out of a download that already
-        # succeeded.
+        # Registration and reclaim run on worker threads. Keep register/evict
+        # under one lock so concurrent mutation cannot raise "dictionary
+        # changed size during iteration" after a download already succeeded.
         self._lock = threading.Lock()
 
     def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
@@ -221,14 +192,10 @@ download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars
     "nextdns_download_registry", default=None
 )
 
-# Pre-rename private name, kept bound for the package's compatibility
-# re-export and its callers; lifespan takes the public name (issue #783).
+# Compatibility alias for package callers; lifespan uses the public name
+# (issue #783).
 _download_registry = download_registry
 
-# A long-lived server would otherwise keep every CSV it ever handed out until
-# shutdown - and shutdown never runs at all under SIGKILL. Retaining at most
-# the newest N bounds disk use between those two reclaim points; the oldest
-# download is evicted (unlinked) past the cap.
 MAX_RETAINED_DOWNLOADS = 8
 
 

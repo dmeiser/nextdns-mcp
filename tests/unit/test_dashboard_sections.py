@@ -184,7 +184,6 @@ class TestExtraSectionBinding:
             "encryption": "encryption",
             "dnssec": "dnssec",
         }
-        # All 12 endpoints were fetched: the 4 overview cards plus the 8 extra sections.
         assert len(started) == 12
 
     def test_extraction_reads_the_extra_results_from_a_name_keyed_mapping(self):
@@ -292,7 +291,6 @@ class TestWidgetDispatchTypingContract:
         """Verify mypy enforces _WidgetHandler call site and dispatch table type checks."""
         import mypy.api
 
-        # 1. Valid call and valid handler definition must pass mypy
         valid_code = """
 from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
 
@@ -304,7 +302,6 @@ async def call_valid() -> None:
         stdout, stderr, exit_status = mypy.api.run(["--config-file", "", str(valid_file)])
         assert exit_status == 0, f"Valid call failed mypy:\n{stdout}\n{stderr}"
 
-        # 2. Too many positional arguments at the call site must fail mypy
         extra_arg_code = """
 from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
 
@@ -317,7 +314,6 @@ async def call_extra() -> None:
         assert exit_status != 0, "mypy unexpectedly passed call with 6 positional arguments"
         assert 'Too many arguments for "__call__" of "_WidgetHandler"' in stdout
 
-        # 3. Mismatched handler parameter names in dispatch table must fail mypy
         bad_param_code = """
 from typing import Any, Literal
 from fastmcp.tools.base import ToolResult
@@ -343,7 +339,6 @@ table: dict[str, _WidgetHandler] = {
         assert exit_status != 0, "mypy unexpectedly accepted handler with renamed parameter"
         assert "expected" in stdout and "_WidgetHandler" in stdout
 
-        # 4. Incompatible return type in dispatch table must fail mypy
         bad_ret_code = """
 from typing import Literal
 from nextdns_mcp.coercion import OptionalProfileId
@@ -629,9 +624,6 @@ class TestViewTypeScope:
         res = await dash_module.overviewDashboard(profile_id="abc123", section="all", domain_view="bar")
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
-        # Resolved + Blocked + Root Domains take domain_view="bar"; the reasons
-        # card's own auto default is a bar too. Devices, GAFAM and Countries do
-        # not, which is what the coercion used to force.
         assert counts["BarChart"] == 4
         assert counts["PieChart"] == 1
 
@@ -640,7 +632,6 @@ class TestViewTypeScope:
         res = await dash_module.overviewDashboard(profile_id="abc123", section="all", view_type="bar")
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
-        # Resolved, Blocked, Root, Reasons, Devices, GAFAM, Countries; IPs has no chart form.
         assert counts["BarChart"] == 7
         assert "PieChart" not in counts
 
@@ -793,7 +784,7 @@ class TestSanitizeLabel:
         assert items == [("1.2.3.4INJECTED", 2)]
 
     def test_format_top_items_does_not_double_sanitize(self):
-        capped = utils_mod.sanitize_label("x" * 300)  # 200 x's plus the ellipsis
+        capped = utils_mod.sanitize_label("x" * 300)
         out = fmt._format_top_items([(capped, 5)])
         assert f"{capped} (5)" in out
 

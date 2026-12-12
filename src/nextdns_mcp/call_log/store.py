@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 
 CALL_LOG_ENV = "NEXTDNS_CALL_LOG"
 
-# One server process may serve concurrent calls; keep records whole.
 _write_lock = threading.Lock()
 
 

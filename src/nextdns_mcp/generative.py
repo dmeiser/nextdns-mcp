@@ -47,11 +47,9 @@ from .typed_error_tool import TypedArgumentTool
 
 logger = logging.getLogger(__name__)
 
-# Passive component allowlist exposed to generated code: every export of
-# prefab_ui.components except Embed, whose un-sandboxed srcDoc iframe is
-# active content. The prelude is ergonomics, not the security boundary —
-# model code can import anything inside the sandbox — so
-# _validate_generated_tree re-checks the returned tree server-side.
+# Convenience only: generated code can import inside the sandbox, so this prelude
+# cannot replace server-side validation of the returned tree. Embed is omitted
+# because its unsandboxed srcDoc iframe is active content.
 SANDBOX_PRELUDE = """from prefab_ui.app import PrefabApp
 from prefab_ui.components import (
     ERROR, EVENT, H1, H2, H3, H4, INDEX, ITEM, RESULT, STATE,
@@ -96,20 +94,14 @@ class DataTable(_BaseDataTable):
 MAX_CODE_BYTES = 32 * 1024
 MAX_DATA_BYTES = 128 * 1024
 MAX_JSON_DEPTH = 100
-# How many renders may hold a live sandbox worker at once. Every render owns
-# its own worker, so this bounds concurrent Deno subprocesses: a render paused
-# in its multi-second reap holds only its own permit, never the renders behind
-# it (issue #793).
+# Each render owns a worker; its permit must cover the blocking reap so this
+# bounds live Deno subprocesses, not just active executions (issue #793).
 MAX_CONCURRENT_SANDBOXES = 2
 
-# The chart lists below come from the same constant the tab-placement validator
-# reads, so guidance and validation name one set of components (WORK-369 / DRY-4).
 _CHART_NAMES = ", ".join(CHART_COMPONENT_NAMES)
 _CHART_PLACEMENT_NOTE = f"\n\nNote: Place charts ({_CHART_NAMES}) outside Tabs so their container width is measurable."
 
-# Server-owned docs: upstream's execute() docstring names a ``components`` tool and
-# a caller-supplied ``sandbox`` that this published tool does not take. Callers see
-# this text, so it describes the two parameters the server actually exposes.
+# Upstream execute() documents parameters this published tool does not expose.
 GENERATE_DOC = (
     "Execute Prefab Python code in a sandbox and render the result.\n\n"
     "Arguments:\n"
@@ -418,10 +410,7 @@ def _rendered_app(app: PrefabApp) -> PrefabApp:
     return app
 
 
-# Wire shapes a generated tree may never carry (SEC-3, nextdns-mcp#749).
-# prefab_generative.execute returns PrefabApp.from_json, which builds the app
-# with model_construct and skips every pydantic guard, so the renderer would
-# otherwise receive whatever the model-authored code produced.
+# PrefabApp.from_json uses model_construct, bypassing pydantic validation (nextdns-mcp#749).
 _BLOCKED_COMPONENT_TYPES = frozenset({"Embed"})
 _BLOCKED_ACTIONS = frozenset({"toolCall", "sendMessage", "updateContext", "fetch"})
 _OPEN_LINK_ACTION = "openLink"
@@ -455,9 +444,8 @@ def _check_reserved_state_map(state: Any) -> None:
 def _check_component_type(node: dict[str, Any]) -> None:
     node_type = node.get("type")
     if not isinstance(node_type, str):
-        # Data rows and state values may carry list/dict "type" fields (e.g.
-        # DNS record-type filters); only string component types are checkable,
-        # and the renderer's own schema rejects non-string component types.
+        # Data rows and state values may carry non-string "type" fields; only
+        # string component types are checkable here.
         return
     if node_type in _BLOCKED_COMPONENT_TYPES:
         _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
@@ -637,10 +625,6 @@ class PrefabGenerativeUI(Provider):
         if include_components_tool:
             self._tools.append(_build_components_tool(components_tool_name))
         self._resources: list[TextResource] = [_build_renderer_resource(_renderer_csp())]
-        # Every worker a render started and has not reaped yet. Per-render
-        # ownership is the point: a shared worker let one render's cleanup stop
-        # another render's worker mid-flight (issue #746). The set is instance
-        # state, so one server's teardown still reaps only its own subprocesses.
         self._active_workers: set[DenoPyodideSandbox] = set()
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_SANDBOXES)
 
@@ -706,8 +690,6 @@ class PrefabGenerativeUI(Provider):
                 return await _execute_within_budget(code, data, worker)
             finally:
                 self._active_workers.discard(worker)
-                # Reaping blocks for up to ~5s: never do it on the loop. This is
-                # the safety net for a worker cold-started but never executed.
                 await asyncio.to_thread(worker.stop)
 
 
@@ -793,11 +775,9 @@ def _build_generate_tool(
         _validate_generated_tree(result)
         return result
 
-    # A plain Tool.from_function would let FastMCP reject a wrong-typed
-    # argument (e.g. data=["value"]) before generate_ui could answer it, so the
-    # caller would get a bare ValidationError with structured_content=None.
-    # The subclass converts the signature's refusals into the typed payload;
-    # the published input schema is still built from the same signature.
+    # Plain Tool.from_function would reject wrong-typed arguments (e.g.
+    # data=["value"]) before generate_ui could return a typed error payload.
+    # The subclass preserves that contract and the signature-derived input schema.
     return TypedArgumentTool.from_function(
         generate_ui,
         name=name,

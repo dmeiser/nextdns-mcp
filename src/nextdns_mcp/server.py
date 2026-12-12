@@ -59,9 +59,6 @@ from .typed_error_tool import TypedArgumentTool
 logger = logging.getLogger(__name__)
 
 
-# Operations the server performs itself instead of calling one API endpoint for:
-# `dohLookup` resolves a name through a DNS-over-HTTPS resolver, and `plotAnalytics`
-# alongside `overviewDashboard` render interactive Prefab UI views from analytics queries.
 class _CompositeTool(NamedTuple):
     """One composite operation, and the FastMCP `app` flag it is registered with.
 
@@ -77,13 +74,6 @@ class _CompositeTool(NamedTuple):
     app: bool | None
 
 
-# The operations the generated surface performs through a handler instead of an
-# endpoint call, and the handler for each. `downloadLogs` is the one: the endpoint
-# answers with a redirect to a signed URL, and the safe way to follow it - size
-# cap, per-hop public-address checks, no API key on the follow-up request - already
-# lives in `tools.logs`, so this server hands that implementation to the generated
-# tool at registration instead of making `spec_tools` import the tool layer. A
-# generated tool with no handler here calls its endpoint like any other.
 def _delegate_download_logs(profile_id: str) -> Awaitable[dict[str, Any]]:
     """Forward to the guarded downloader, resolved on its module at call time.
 
@@ -97,16 +87,8 @@ def _delegate_download_logs(profile_id: str) -> Awaitable[dict[str, Any]]:
 
 _DELEGATED_HANDLERS: dict[str, DelegatedHandler] = {"downloadLogs": _delegate_download_logs}
 
-# None of the composite tools mutate anything: dohLookup answers a DNS question and
-# plotAnalytics renders a chart from analytics already collected. The generated
-# SpecApiTool derives these hints from the endpoint method; the composites have
-# no endpoint, so the hints are stated here — without them a caller scanning for
-# destructive tools gets no signal either way.
 _COMPOSITE_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
 
-# The composite tools point at this server-owned resource instead of FastMCP's
-# synthesized CDN renderer. The bundled document needs no external origin, and
-# generated Prefab Python executes in the guarded Deno sandbox, never here.
 _COMPOSITE_RENDERER_URI = "ui://nextdns/renderer.html"
 
 
@@ -127,9 +109,7 @@ def _register_composite_renderer(server: FastMCP) -> None:
         ),
     )
     def _bundled_renderer() -> str:
-        # Imported where the document is rendered, not at module import: reading
-        # the catalog must not pull the Prefab UI component tree into a process
-        # that renders nothing (issue #780).
+        # Keep this import lazy so catalog-only processes do not load the Prefab UI tree (issue #780).
         from prefab_ui.renderer import get_renderer_html
 
         return get_renderer_html(mode="bundled")
@@ -195,17 +175,6 @@ def _register_composite_tools(server: FastMCP) -> None:
     composites = _composite_tools()
     _assert_composite_catalog_parity(composites)
     for composite in composites:
-        # FastMCP publishes only the first text section of a docstring as the tool
-        # description, so the accepted values and the worked example further down
-        # would never reach a caller — and for these three tools that is exactly the
-        # part a caller needs (a chart's interval range, a lookup's record types).
-        #
-        # Registered as CompositeTool (not through server.tool, which builds a
-        # plain FunctionTool) so enum/type violations answer the typed error
-        # contract instead of raising out of pydantic argument validation. The
-        # app config is folded into meta["ui"] with FastMCP's own helper, so
-        # the tools advertise the renderer _register_composite_renderer publishes,
-        # byte-identically to server.tool(app=...).
         server.add_tool(
             CompositeTool.from_function(
                 _with_error_flag(composite.tool),
@@ -261,9 +230,6 @@ class McpServerOwner:
         return self._server
 
 
-# The owner whose server the current context uses, published by configure()
-# (the entrypoint path). No module-level default: an absent owner fails
-# loudly instead of silently handing every caller one process-global server.
 mcp_server_owner: ContextVar[McpServerOwner | None] = ContextVar("nextdns_mcp_server_owner", default=None)
 
 
@@ -332,14 +298,8 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     snapshot = config
     if snapshot is None:
         snapshot = ServerConfig.from_env(generative_ui_enabled=is_generative_ui_enabled())
-    # Resolved once: the published-name list and the registered provider must
-    # not disagree about whether the code-execution tool exists.
     read_only = is_read_only()
     logger.info(f"Creating HTTP client for {snapshot.api_base}")
-    # One parse of the shipped document feeds all three views of it: the tool
-    # surface, the call-log endpoint map, and the published-name list in the
-    # initialize instructions (spec_tool_names hits the process-wide route
-    # cache). Each used to parse the YAML independently.
     routes = spec_routes()
     server = create_mcp_server(
         tool_names=published_tool_names(snapshot.generative_ui_enabled, read_only),
@@ -418,13 +378,11 @@ def _composite_tool_attr(name: str) -> Any:
     try:
         composites = _composite_tools()
     except ImportError as err:
-        # A module __getattr__ may only raise AttributeError; a partially
-        # installed tool layer must still leave hasattr/getattr usable.
+        # Convert ImportError so hasattr()/getattr() still see a missing attribute during partial installs.
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from err
     for composite in composites:
         if composite.tool.__name__ == name:
             return composite.tool
-    # The name may be catalogued while the imported function has been renamed.
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -439,11 +397,7 @@ def _run_server() -> None:
 
 
 def _reexec_through_package_entrypoint() -> None:  # pragma: no cover
-    # Note: excluded from coverage because os.execvpe replaces the running
-    # process image, so this call can never return inside the process that is
-    # measuring coverage. The decision to re-exec is covered in-process (with
-    # this function stubbed) and the re-exec target is covered end-to-end in
-    # tests/unit/test_server_dotenv.py.
+    # os.execvpe replaces the process, so this call cannot return under in-process coverage.
     os.execvpe(sys.executable, [sys.executable, "-m", "nextdns_mcp", *sys.argv[1:]], os.environ)
 
 
@@ -469,15 +423,5 @@ def _run_module_entrypoint() -> None:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    # Note: This block is excluded from unit test coverage because:
-    # 1. It only executes when running `python -m nextdns_mcp.server` directly
-    # 2. When pytest imports the module, __name__ != "__main__"
-    # 3. The mcp_server.run() call starts a blocking event loop unsuitable for unit tests
-    # The entrypoint logic IS tested via tests/unit/test_server_dotenv.py,
-    # which calls _run_module_entrypoint() directly and end-to-end in a
-    # subprocess; the options building logic IS tested via
-    # tests/unit/test_mcp_run_options.py
-    # Load .env only for the real entrypoint (issue #177): calling load_dotenv() at
-    # import time made importing server.py from any working directory walk upward and
-    # load whatever .env it found into the importing process.
+    # This guard runs only as a module entrypoint; its body is covered through _run_module_entrypoint().
     _run_module_entrypoint()

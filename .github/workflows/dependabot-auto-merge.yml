@@ -1,47 +1,26 @@
 name: Dependabot Auto-Merge
 
 on:
-  # Use pull_request_target so Dependabot PRs run in the base repository context with a
-  # GITHUB_TOKEN that may write to pull requests (approve/comment/auto-merge). The job
-  # grants contents:write, a write-capable grant whose push use is subject to the
-  # repository's branch rules; that grant is what the enablePullRequestAutoMerge call
-  # needs (see the permissions block below), and tests/unit/test_workflow_token_permissions.py
-  # guards that this workflow never uses it against a contents endpoint.
-  # This workflow does NOT check out or execute any PR code; it only queries
-  # workflow-run statuses and calls the GitHub PR API (review + auto-merge), which is the
-  # documented safe pattern for pull_request_target.
+  # pull_request_target permits writes without executing PR code; do not add a
+  # checkout. contents:write is required by enablePullRequestAutoMerge ("Resource
+  # not accessible by integration" under contents:read);
   pull_request_target:
     types: [opened, synchronize, reopened]
 
 concurrency:
-  # pull_request_target's github.ref is the base branch, so ref-scoping would
-  # put every PR in one group and cancel/queue them against each other. One
-  # group per PR lets concurrent Dependabot PRs run independently while still
-  # serializing repeated events for the same PR.
+  # pull_request_target's github.ref is the base branch; group by PR to avoid
+  # serializing unrelated PRs.
   group: dependabot-auto-merge-${{ github.workflow }}-${{ github.event.pull_request.number }}
-  # A newer push must not race an older gate and arm auto-merge after it.
-  # Keep runs serialized; the head check below rejects any moved head.
+  # Serialize runs so an older gate cannot race a newer push; head checks reject
+  # any moved head.
   cancel-in-progress: false
 
 jobs:
   auto-merge:
     runs-on: ubuntu-latest
     timeout-minutes: 105
-    # Only run on dependabot PRs
     if: github.actor == 'dependabot[bot]'
 
-    # Least privilege: this workflow only approves/reviews, comments, and enables
-    # auto-merge on Dependabot PRs. It never checks out or executes PR code, so
-    # contents:write changes no attack surface: the token is never used to push
-    # code, and it is required because the enable-auto-merge API call
-    # (gh pr merge --auto -> enablePullRequestAutoMerge) fails with
-    # "Resource not accessible by integration" under contents:read, even though
-    # the approve call succeeds with pull-requests:write.
-    #   contents: write      - required for enablePullRequestAutoMerge
-    #   pull-requests: write - approve + comment + enable auto-merge
-    #   actions: read        - list workflow runs for the PR head SHA
-    #   checks: read         - read check run status
-    #   vulnerability-alerts: read - read open Dependabot alerts for the lockfile security guard
     permissions:
       contents: write
       pull-requests: write
@@ -667,9 +646,8 @@ jobs:
 
   disarm-stale-auto-merge-after-gate:
     name: Withdraw a stale gate approval
-    # The gate's own token can create an approval and arm auto-merge before a
-    # later head check fails. Run one shared cleanup implementation after the
-    # gate job itself, rather than duplicating mutation code in both places.
+    # The gate can approve and arm before a later head check fails; always run
+    # the shared cleanup when the gate requests it.
     needs: auto-merge
     if: always() && github.actor == 'dependabot[bot]' && needs.auto-merge.outputs.gate_cleanup == 'true'
     concurrency:

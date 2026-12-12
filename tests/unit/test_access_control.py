@@ -106,7 +106,6 @@ class TestGetReadableProfiles:
         """Test that writable profiles don't affect get_readable_profiles result."""
         clean_env("NEXTDNS_WRITABLE_PROFILES", "ghi789")
         result = get_readable_profiles()
-        # None means deny all (readable not set)
         assert result is None
 
     def test_combines_readable_and_writable(self, clean_env):
@@ -114,7 +113,6 @@ class TestGetReadableProfiles:
         clean_env("NEXTDNS_READABLE_PROFILES", "abc123")
         clean_env("NEXTDNS_WRITABLE_PROFILES", "def456,ghi789")
         result = get_readable_profiles()
-        # get_readable_profiles() returns ONLY what's in NEXTDNS_READABLE_PROFILES
         assert result == {"abc123"}
 
     def test_readable_without_writable(self, clean_env):
@@ -177,9 +175,9 @@ class TestCanReadProfile:
         """Test that writable profiles are readable."""
         clean_env("NEXTDNS_READABLE_PROFILES", "abc123")
         clean_env("NEXTDNS_WRITABLE_PROFILES", "ghi789")
-        assert can_read_profile("abc123") is True  # In readable list
-        assert can_read_profile("ghi789") is True  # In writable list (write implies read)
-        assert can_read_profile("xyz999") is False  # Not in either list
+        assert can_read_profile("abc123") is True
+        assert can_read_profile("ghi789") is True
+        assert can_read_profile("xyz999") is False
 
     def test_writable_implies_readable_when_readable_unset(self, clean_env):
         """Test that writable profiles are readable when readable is unset."""
@@ -383,11 +381,11 @@ class TestSafeIdValidation:
         assert is_safe_profile_id("abc12") is False
         assert is_safe_profile_id("abc123def01") is False
         assert is_safe_profile_id("abc123\n") is False
-        assert is_safe_profile_id("AbC123") is False  # mixed case
-        assert is_safe_profile_id("ABCDEF") is False  # uppercase
-        assert is_safe_profile_id("abc_def") is False  # underscore
-        assert is_safe_profile_id("abc-def") is False  # hyphen
-        assert is_safe_profile_id("abc.def") is False  # dot
+        assert is_safe_profile_id("AbC123") is False
+        assert is_safe_profile_id("ABCDEF") is False
+        assert is_safe_profile_id("abc_def") is False
+        assert is_safe_profile_id("abc-def") is False
+        assert is_safe_profile_id("abc.def") is False
 
     def test_is_safe_profile_id_rejects_path_traversal(self):
         assert is_safe_profile_id("abc/../def") is False

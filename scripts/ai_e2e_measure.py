@@ -122,11 +122,6 @@ class MeasureClient:
         return _profile_named(rows, name)
 
 
-# =========================================================================== #
-# Measurement checks (each produces a CheckResult)
-# =========================================================================== #
-
-
 def _response_ok(resp: Any) -> bool:
     """Whether a REST answer came back ok."""
     return isinstance(resp, dict) and bool(resp.get("ok"))
@@ -240,8 +235,6 @@ async def _all_profile_rows(m: MeasureClient) -> list[Any] | None:
     as the end of the list. Callers must treat ``None`` as "account state
     uncertain" — no other failure mode escapes this function.
     """
-    # Same pagination contract the protection probe holds: a page-truncated
-    # listing under-protects and under-deletes.
     cursor: str | None = None
     seen_cursors: set[str] = set()
     rows: list[Any] = []
@@ -371,10 +364,8 @@ def _deletable_by_this_run(pid: str, created_ids: set[str]) -> bool:
 
 
 def _created_id_from_record(record: dict[str, Any]) -> str:
-    # The dedicated evidence column first: it is lifted from the full
-    # payload before any bounding, so a create receipt survives even when
-    # the result projection was truncated. The result parse is the
-    # fallback for rows written by older builds.
+    # The dedicated evidence column is lifted before result bounding, so a
+    # create receipt survives even when the result projection was truncated.
     evidence = record.get("evidence")
     if isinstance(evidence, dict) and evidence.get("created_id"):
         return str(evidence["created_id"])
@@ -421,7 +412,7 @@ def _doomed_strays(created: set[str], keep: set[str]) -> list[str]:
 
 async def _remove_stray(m: MeasureClient, stray: str, current: dict[str, str]) -> None:
     if stray not in current:
-        return  # already gone (deleted mid-run, or by the run's own teardown)
+        return
     _progress(f"stray sweep: removing profile {stray} ({current[stray]!r}) created during the run")
     await m.rest_delete(f"/profiles/{stray}")
 
@@ -499,11 +490,6 @@ async def _self_heal_profile(m: MeasureClient, pid: str, targets: TaskTargets) -
         return pid
     created = await m.rest_post("/profiles", {"name": targets.renamed_name})
     return _self_heal_outcome(pid, created)
-
-
-# =========================================================================== #
-# Harness-owned profile lifecycle (targeted runs)
-# =========================================================================== #
 
 
 def _mcp_transport(server: dict[str, Any]) -> Any:
@@ -597,11 +583,6 @@ async def _harness_delete_profile(config: HarnessConfig, pid: str) -> str:
     tool, arguments, _label = _profile_lifecycle_call("delete", pid=pid)
     res = await _mcp_call(config.server, tool, arguments)
     return str(res.get("error") or "")
-
-
-# =========================================================================== #
-# Orchestration
-# =========================================================================== #
 
 
 def _progress(msg: str) -> None:

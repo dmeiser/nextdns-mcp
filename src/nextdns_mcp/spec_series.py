@@ -23,9 +23,6 @@ from .charts import current_time, resolve_time_point, series_budget_error
 from .errors import ErrorCode, error_payload
 from .transport import MAX_SERIES_RESPONSE_BYTES, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE
 
-# The endpoint's adaptive series-interval default, priced for calls that state
-# no interval. Probed live 2026-11: windows over 7 days answer at 86400s with
-# no self-cap (a 4000-day range returns 4000 points), 7-day windows at 10800s.
 _UNINTERVALLED_FINEST_DEFAULT = 10800
 
 
@@ -76,7 +73,7 @@ def _price_series_range(from_time: Any, to_time_raw: Any, interval: int | None) 
     if interval is None:
         interval = _default_interval_estimate(from_time, to_time_raw)
         if interval is None:
-            return None  # unresolvable range: the endpoint gives its own 400
+            return None
     to_time = "now" if to_time_raw is None else to_time_raw
     return series_budget_error(from_time, to_time, interval)
 

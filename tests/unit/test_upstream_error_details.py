@@ -128,8 +128,6 @@ class TestTheTwoLogEndpointsSayWhichOneTheyRead:
             described = {tool.name: (tool.description or "") for tool in await client.list_tools()}
         logs = " ".join(described["getLogs"].split())
         assert "GET /profiles/{profile_id}/logs" in logs
-        # Reading the retention setting is a different call; the query log's own
-        # description must not read like it.
         assert "settings/logs" not in logs
 
     @pytest.mark.asyncio

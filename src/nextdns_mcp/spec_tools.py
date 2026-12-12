@@ -1,34 +1,13 @@
-"""Every NextDNS API operation as a tool, generated from the shipped OpenAPI document.
+"""Generate one ``SpecApiTool`` per operation in the shipped OpenAPI document.
 
 SPDX-License-Identifier: MIT
 
-The spec is the tool contract: ``nextdns-openapi.yaml`` names, describes and documents
-every operation and argument with its type, enum, default and example, so this module
-does not restate any of that - FastMCP's OpenAPI parser turns each operation into a tool
-named and described from the spec itself. Tuning what a caller sees means editing the YAML.
-
-This module is the composition: ``SpecApiTool`` is the only thing that knows the pieces,
-so the order their refusals fire in is readable in one place - path safety and a malformed
-id, delegation, the argument split, the schema check, the series budget, the empty-write
-refusal, dispatch. Whether a write is permitted at all is not one of them: that decision
-belongs to ``AccessControlledClient``, which every request takes. The pieces are
-``spec_routes``, ``spec_descriptions``, ``spec_arguments``, ``spec_validation`` and
-``spec_series``.
-
-Only the transport is ours: calls go through ``transport.api_request_payload``, the
-access-controlled client enforcing the profile allowlists, read-only mode and the
-protected-profile denylist - including the decision that a collection write has
-nowhere to land when every writable profile is also protected - and answering
-failures with the server's typed payload rather than an HTTP status that discards
-the body. FastMCP's own transport bypasses that ACL layer and raises on non-2xx -
-the reason this module exists at all.
-
-The one operation performed through a handler rather than an endpoint call is
-``downloadLogs``: following its signed-URL redirect safely lives in
-``tools.logs``, and the server that composes this surface hands that handler to
-``register_spec_tools`` at registration, so ``spec_tools`` never imports the tool
-layer. ``api_request_payload`` and ``resolve_profile_id`` resolve from these
-globals, which the suite patches.
+This module composes route parsing, descriptions, argument handling, schema
+validation, and series budgets. The document owns the published names,
+descriptions, and schemas; requests use this server's access-controlled
+transport. ``downloadLogs`` is delegated to ``tools.logs`` so this layer does
+not import the tool package. ADR 0001 owns the generation decision and its
+exceptions.
 """
 
 from __future__ import annotations
@@ -61,8 +40,6 @@ from .spec_validation import normalized_for_validation, schema_validation_payloa
 from .transport import MAX_SERIES_RESPONSE_BYTES, api_request_payload, is_error_payload
 from .utils import resolve_profile_id
 
-# The generated surface's public names, unchanged by the split: the server,
-# the OpenAPI layer and the suite import these from here.
 __all__ = [
     "DESCRIPTION_MAX_CHARS",
     "MAX_SERIES_RESPONSE_BYTES",
@@ -87,16 +64,8 @@ def _probe_target(transport: Callable[..., Any] | None) -> Callable[..., Any]:
     return transport if transport is not None else api_request_payload
 
 
-# An operation this server performs itself instead of calling one API endpoint
-# for, and the handler that performs it, supplied by whoever composes the
-# surface. The mapping is the whole special case: adding a delegated operation
-# means one entry where the handlers are declared and a guarded implementation
-# in ``tools``, and nothing in ``SpecApiTool`` changes.
 DelegatedHandler = Callable[[str], Awaitable[dict[str, Any]]]
 
-# Split a camelCase operation id into display words, keeping acronyms whole:
-# "getAnalyticsIPsSeries" -> get, Analytics, IPs, Series; "replaceSecurityTLDs"
-# -> replace, Security, TLDs; "getDoHStatus" -> get, Do, H, Status.
 _WORD_RE = re.compile(r"[A-Z]{2,}s?(?![a-z])|[A-Z]?[a-z]+|[A-Z]|[0-9]+")
 _SIGNAL_WORD = re.compile(r"^[A-Z]{2,}s?$")
 
@@ -142,14 +111,8 @@ class SpecApiTool(Tool):
         delegated_handler: DelegatedHandler | None = None,
     ) -> None:
         method = str(route.method).upper()
-        # readOnlyHint is derived from the HTTP method, with one override:
-        # downloadLogs answers a GET but WRITES a CSV to disk, so marking it
-        # read-only would tell callers a call has no side effects it has.
+        # downloadLogs is a GET that writes a CSV, so readOnlyHint must stay false.
         read_only = method in {"GET", "HEAD"} and route.operation_id != "downloadLogs"
-        # destructiveHint is derived from the HTTP method, with one override:
-        # an operation the spec declares `x-mcp-destructive: true` destroys
-        # state no matter its method, so a future POST-shaped purge cannot
-        # publish as non-destructive (see x-mcp-divergences in the spec).
         destructive = method in {"DELETE", "PUT", "PATCH"} or bool(
             (getattr(route, "extensions", None) or {}).get("x-mcp-destructive")
         )
@@ -168,18 +131,8 @@ class SpecApiTool(Tool):
         self._route = route
         self._transport = transport
         self._delegated_handler = delegated_handler
-        # A transport's capabilities belong to the callable and cannot change
-        # while it lives, so they are read once here rather than on every
-        # dispatch, and no process-wide table has to hold a reference to every
-        # transport this server ever called. The default transport stays a
-        # module global resolved at call time (tests replace it by attribute),
-        # so the probe is retaken when that resolution hands back a different
-        # callable than the one read at construction.
         self._probed_transport: Callable[..., Any] = _probe_target(transport)
         self._transport_capabilities: TransportCapabilities = transport_capabilities(self._probed_transport)
-        # The published schema is the contract this tool accepts, so it is also
-        # what the call is checked against before anything goes out; compiling
-        # the validator once per route makes per-call validation cheap.
         self._validator = jsonschema.Draft202012Validator(route.flat_param_schema or {})
 
     def __repr__(self) -> str:
@@ -205,7 +158,6 @@ class SpecApiTool(Tool):
         args = arguments or {}
         refused = self._request_refusal(args)
         if refused is not None:
-            # Path-safety and malformed-id refusals are errors, not results.
             return ToolResult(structured_content=refused, is_error=True)
         if self._delegated_handler is not None:
             return await self._run_delegated(args, self._delegated_handler)
@@ -302,9 +254,6 @@ class SpecApiTool(Tool):
         if error is not None:
             return ToolResult(structured_content=error, is_error=True)
         payload = await handler(str(resolved))
-        # The delegated handler (downloadLogs) answers errors as typed payloads;
-        # they must surface as errors, while a successful download payload must
-        # not. Detection is the same rule _wrap_call_result uses.
         return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
 
     def _unsafe_path_payload(self, names: list[str]) -> dict[str, Any]:

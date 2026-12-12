@@ -22,43 +22,18 @@ from typing import Any
 
 from ..json_bounds import BoundSpec, bound_json, bound_key
 
-# Server-side cap on the number of characters of an unparseable upstream
-# response body inlined into an error payload. The tool result is read by an
-# LLM client, so a multi-hundred-KB HTML error page must not be copied
-# verbatim into the context window for a request that already failed.
 MAX_RESPONSE_BODY_CHARS = 2048
 
-# Marker appended to a response body that was cut at the cap.
 TRUNCATION_MARKER = "... [truncated]"
 
-# Typed fields callers branch on (issue #148 contract): a *string* value under one
-# of these keys is surfaced verbatim when a structured error document is inlined
-# into a tool result. A dict or list under such a key is still bounded at every
-# depth, so a whole document cannot hide there.
 _UNBOUNDED_STRUCTURED_FIELDS = frozenset({"code", "error", "status_code"})
 
-# Structure caps on an inlined upstream document (issue #753): the document is
-# upstream's, so its *shape* is as unbounded as its strings were - a deeply
-# nested body used to crash the walk with RecursionError and a wide or long one
-# could stall the event loop. 64 levels is far past any real error document;
-# 50 keys and 20 list items keep every plausible diagnosis whole while making
-# the walk's work linear in what survives.
 MAX_BODY_DEPTH = 64
 MAX_BODY_KEYS = 50
 MAX_BODY_ITEMS = 20
 
-# Marker key naming how many list items the item cap dropped, matching the
-# convention the call-log projection uses for the same walk.
 BODY_OMITTED_ITEMS_KEY = "_omitted_items"
 
-# The caps this module applies to an upstream document: strings are cut at the
-# body cap and cut values carry the marker, dict keys are cut by the same cap
-# because an upstream document names its own fields and a key is as much a size
-# cost as a value (issue #600), nesting past the depth cap is projected to None,
-# dicts keep their leading keys, and lists keep their leading items with the
-# dropped ones named by the omission marker. The structure of an upstream error
-# document is the diagnosis, so the caps are sized to trim only what no reader
-# could use. Containers are rebuilt, never edited in place.
 _BODY_BOUNDS = BoundSpec(
     max_string_chars=MAX_RESPONSE_BODY_CHARS,
     string_marker=TRUNCATION_MARKER,
@@ -193,11 +168,9 @@ def read_response_body_prefix(response: Any) -> tuple[str | None, bool]:
     """
     try:
         raw = getattr(response, "content", None)
-    except RuntimeError:  # httpx.ResponseNotRead: the stream was never read
+    except RuntimeError:
         return None, False
     if raw is None:
-        # Not an httpx response (a test stub with only .text): treat the text
-        # it offers as the whole body.
         try:
             return getattr(response, "text", None), False
         except RuntimeError:

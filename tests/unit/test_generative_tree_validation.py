@@ -49,9 +49,6 @@ def _passive_app() -> PrefabApp:
     )
 
 
-# --- Generated-tree validation (SEC-3, nextdns-mcp#749) ---
-
-
 def _wire_app(wire: dict[str, Any]) -> PrefabApp:
     """Build the app exactly the way execute does: from_json over a raw wire dict."""
     return PrefabApp.from_json(wire)
@@ -65,7 +62,6 @@ def test_sandbox_prelude_is_a_passive_allowlist():
     assert "Embed" not in namespace
     for name in ("PrefabApp", "Column", "Text", "DataTable", "BarChart", "ChartSeries", "ForEach", "If"):
         assert name in namespace, f"prelude lost {name}"
-    # Upstream removed the shadcn tab shims; the native Tabs/Tab names remain.
     assert "TabsList" not in namespace
     assert "TabsTrigger" not in namespace
     assert namespace["Tabs"] is not None
@@ -73,7 +69,7 @@ def test_sandbox_prelude_is_a_passive_allowlist():
 
 
 def test_validate_generated_tree_accepts_passive_app():
-    _validate_generated_tree(_passive_app())  # should not raise
+    _validate_generated_tree(_passive_app())
 
 
 def test_validate_generated_tree_rejects_embed_anywhere_in_the_tree():
@@ -126,7 +122,7 @@ def test_validate_generated_tree_rejects_non_https_open_link_action():
 
 def test_validate_generated_tree_accepts_https_open_link_action():
     wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": "openLink", "url": "https://nextdns.io"}}}
-    _validate_generated_tree(_wire_app(wire))  # should not raise
+    _validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_stylesheets():
@@ -191,7 +187,7 @@ def test_validate_generated_tree_tolerates_non_string_type_fields_in_data():
         },
         "state": {"filters": {"type": ["A", "AAAA"]}},
     }
-    _validate_generated_tree(_wire_app(wire))  # should not raise
+    _validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_ignores_crafted_non_string_component_type():
@@ -201,7 +197,7 @@ def test_validate_generated_tree_ignores_crafted_non_string_component_type():
     validator's contract is to neither crash nor misclassify it.
     """
     wire = {"view": {"type": "Column", "children": [{"type": ["Embed"]}, {"type": {"$ref": "Embed"}}]}}
-    _validate_generated_tree(_wire_app(wire))  # should not raise
+    _validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_walks_deeply_nested_trees_without_recursion():
@@ -209,7 +205,7 @@ def test_validate_generated_tree_walks_deeply_nested_trees_without_recursion():
     node: dict[str, Any] = {"type": "Text", "content": "leaf"}
     for _ in range(5000):
         node = {"type": "Column", "children": [node]}
-    _validate_generated_tree(_wire_app({"view": node}))  # should not raise
+    _validate_generated_tree(_wire_app({"view": node}))
 
     poisoned: dict[str, Any] = {"type": "Embed", "url": "https://evil.example"}
     for _ in range(5000):

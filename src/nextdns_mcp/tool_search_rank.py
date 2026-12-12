@@ -239,12 +239,6 @@ def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
         # A query for "settings" or "general settings" should reach it first.
         if getattr(tool, "name", "") == "getSettings":
             words |= {"general", "settings"}
-        # List read tools: get<Name>Categories, get<Name>Services, get<Name>Natives,
-        # get<Name>Blocklists, get<Name>TLDs. These are the primary read tools for
-        # their respective lists; the write variants (add/update/remove/replace)
-        # should not outrank them for a bare list name query. The natural name
-        # words already carry the list type ("categories", "services", "natives",
-        # "blocklists", "tlds"), so no extra boost is needed.
         # getProfile is the primary "get profile" tool; boost it for bare "profile" queries.
         if getattr(tool, "name", "") == "getProfile":
             words |= {"details"}
@@ -277,7 +271,6 @@ def _vocabulary_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
     return out
 
 
-# The slice of a catalog that stops a word singling a tool out; see _shared_words.
 _SHARED_WORD_SHARE = 0.1
 
 
@@ -630,8 +623,7 @@ def catalog_words_memo(memos: CatalogWordMemos, tools: Sequence[Tool]) -> Catalo
     return memo
 
 
-# Pre-rename private names, kept bound for tool_search_shape's imports, which
-# this rename does not move; tool_search takes the public names (issue #783).
+# Compatibility aliases for tool_search_shape's private imports.
 _words = comparable_words
 _catalog_words_memo = catalog_words_memo
 _CatalogWords = CatalogWords

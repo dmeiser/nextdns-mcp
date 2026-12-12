@@ -36,9 +36,7 @@ class SanitizingFormatter(logging.Formatter):
     """
 
     def format(self, record: logging.LogRecord) -> str:
-        # A copy, not a mutation: the record is shared with every other handler
-        # on the logger, and sanitizing it here must not hide the original bytes
-        # from a handler that adds its own (e.g. structured) rendering.
+        # Copy the record so sanitizing one handler does not alter records seen by other handlers.
         safe = logging.makeLogRecord(record.__dict__)
         safe.msg = escape_control_chars(record.getMessage())
         safe.args = None

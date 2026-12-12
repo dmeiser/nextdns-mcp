@@ -1,15 +1,5 @@
 name: Dependency Audit
 
-# Scans the Python dependency versions resolved in uv.lock for published
-# advisories (PyPI/OSV sources) with pip-audit, and the OpenAPI lint toolchain
-# resolved in package-lock.json with npm audit. Runs on every PR and every
-# main push, so a dependency bump is audited at the moment it lands.
-#
-# pip-audit reads requirements files, not uv.lock, so the exact locked pins are
-# exported first with `uv export` (every dependency group and extra, the
-# project itself excluded). Any known advisory makes pip-audit exit non-zero,
-# which fails this check.
-
 on:
   push:
     branches:
@@ -43,19 +33,13 @@ jobs:
           enable-cache: 'true'
 
       - name: Export locked dependencies
-        # --frozen plus the lock check means the audit judges the committed
-        # lockfile, never a re-resolved one. --no-hashes: hashes prove
-        # integrity, which is not what an advisory scan consumes.
         run: |
           uv lock --check
           uv export --frozen --all-extras --no-emit-project --no-hashes \
             --output-file "$RUNNER_TEMP/requirements-audit.txt"
 
       - name: Run pip-audit
-        # Exact pin so the scanner's own advisory set is reproducible between
-        # runs (2.10.1, released 2026-06-10, well clear of the 7-day cooldown
-        # the repository applies to dependencies). Exits non-zero and prints
-        # name, version, advisory id and fix versions for each hit.
+        # Pin the scanner so its advisory behavior is reproducible.
         run: |
           uvx --from 'pip-audit==2.10.1' pip-audit \
             --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
@@ -78,11 +62,4 @@ jobs:
           node-version: 22.20.0
 
       - name: Run npm audit
-        # npm audit reads the committed lockfile directly; installing the
-        # toolchain here would only add a network and post-install failure mode.
-        # The lockfile covers the OpenAPI lint toolchain (devDependencies only),
-        # unlike pip-audit, which scans the shipped Python runtime. High and
-        # critical dev-tool advisories remain blocking; medium or lower findings
-        # do not halt unrelated PRs. Dependabot still opens updates for every
-        # advisory it classifies as vulnerable.
         run: npm audit --audit-level=high

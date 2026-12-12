@@ -36,7 +36,7 @@ def mock_logger(monkeypatch, active_config):
 def test_get_api_key_from_file(monkeypatch, active_config, tmp_path):
     """Test reading API key from file."""
     key_file = tmp_path / "api_key.txt"
-    key_file.write_text("test-api-key-from-file\n")  # Add newline to test stripping
+    key_file.write_text("test-api-key-from-file\n")
 
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
@@ -94,16 +94,16 @@ def test_parse_profile_list_empty(active_config):
 @pytest.mark.parametrize(
     "input_str,expected",
     [
-        ("", None),  # Empty string
-        ("  ", None),  # Only whitespace
-        ("ALL", set()),  # Allow all uppercase
-        ("all", set()),  # Allow all lowercase
-        ("profile1", {"profile1"}),  # Single profile
-        ("profile1,profile2", {"profile1", "profile2"}),  # Multiple profiles
-        ("  profile1  ,  profile2  ", {"profile1", "profile2"}),  # Extra whitespace
-        ("profile1,,profile2", {"profile1", "profile2"}),  # Empty entries
-        (",,,", None),  # Only commas: punctuation is not a grant, deny all
-        ("profile1,profile1,profile2", {"profile1", "profile2"}),  # Duplicates
+        ("", None),
+        ("  ", None),
+        ("ALL", set()),
+        ("all", set()),
+        ("profile1", {"profile1"}),
+        ("profile1,profile2", {"profile1", "profile2"}),
+        ("  profile1  ,  profile2  ", {"profile1", "profile2"}),
+        ("profile1,,profile2", {"profile1", "profile2"}),
+        (",,,", None),
+        ("profile1,profile1,profile2", {"profile1", "profile2"}),
     ],
 )
 def test_parse_profile_list_variants(active_config, input_str, expected):

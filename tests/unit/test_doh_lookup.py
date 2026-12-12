@@ -254,12 +254,10 @@ class TestDohLookup:
     @pytest.mark.asyncio
     async def test_doh_lookup_case_insensitive_record_type(self, mock_profile_id):
         """Test that record type is case-insensitive."""
-        # Test lowercase
         result = await dohLookup("example.com", mock_profile_id, "a")
         assert "_metadata" in result
         assert result["_metadata"]["query_type"] == "A"
 
-        # Test mixed case
         result = await dohLookup("example.com", mock_profile_id, "AaAa")
         assert "_metadata" in result
         assert result["_metadata"]["query_type"] == "AAAA"
@@ -281,10 +279,8 @@ class TestMetadataKeyCollision:
 
         result = await dohLookup("example.com", mock_profile_id, "A")
 
-        # The raw DoH payload is preserved verbatim under "data".
         assert "_metadata" in result["data"]
         assert result["data"]["_metadata"] == "attacker-supplied-value"
-        # Injected metadata lives in the wrapper and is intact.
         assert result["_metadata"]["profile_id"] == mock_profile_id
         assert result["_metadata"]["query_domain"] == "example.com"
         assert result["_metadata"]["query_type"] == "A"

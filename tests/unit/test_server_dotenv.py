@@ -36,10 +36,6 @@ class TestImportDoesNotLoadDotenv:
     """Importing nextdns_mcp.server must have no dotenv side effects."""
 
     def test_importing_server_does_not_mutate_environ_from_stray_env_file(self, tmp_path):
-        # A stray .env in the working directory (and one further up the tree,
-        # which is what the old import-time load_dotenv() walk would find) must
-        # never leak into the environment of a process that only imports the
-        # server module.
         stray_dir = tmp_path / "cwd"
         stray_dir.mkdir()
         (tmp_path / ".env").write_text("NEXTDNS_API_KEY=leaked_from_stray_env\n")
@@ -70,10 +66,8 @@ class TestImportHasNoServerSideEffects:
     """Importing nextdns_mcp.server must build nothing and mutate nothing."""
 
     def test_importing_server_creates_no_instance_and_mutates_no_environ(self, tmp_path):
-        # Importing the server module must not construct a FastMCP instance and
-        # must not change the environment of the importing process. FASTMCP is
-        # imported first so that its own (import-time) work is excluded from the
-        # comparison and only nextdns_mcp.server's effects are measured.
+        # Import FastMCP before the snapshot so its own import-time work is not
+        # attributed to nextdns_mcp.server.
         code = (
             "import os\n"
             "import fastmcp\n"

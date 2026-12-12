@@ -52,12 +52,8 @@ class TestNameAwareRanking:
         from nextdns_mcp.tool_search_rank import _words
 
         assert _words("queryTimeSeries") == {"query", "time", "sery"}
-        # "analytics" loses its trailing s the same way "Domains" does, which is what
-        # lets a caller write either spelling and still match the tool's name.
         assert _words("getAnalyticsDomains") == {"get", "analytic", "domain"}
         assert _words("delete profile") == {"delete", "profile"}
-        # '-ies' folds to 'y' on both sides, so a plural query reaches a tool
-        # whose name and prose spell it singular ('categories' names 'Category').
         assert _words("categories") == {"category"}
         assert "category" in _words("getPrivacyCategories")
 
@@ -273,7 +269,6 @@ class TestPublishedDescriptions:
         published = " ".join(described["plotAnalytics"].split())
         docstring = " ".join((inspect.getdoc(plotAnalytics) or "").split())
         assert published == docstring
-        # Named on purpose: the parts that were being dropped.
         assert "interval`` must be between 60 and 86400 seconds" in published
         assert "Examples:" in published
 
@@ -327,14 +322,13 @@ class TestPublishedDescriptions:
 
         from nextdns_mcp.tool_search import SEARCH_DESCRIPTION_CHARS
 
-        one_line = "parameter details. " * 300  # > budget, and not a single newline
+        one_line = "parameter details. " * 300
         assert len(one_line) > SEARCH_DESCRIPTION_CHARS
         tool = Tool.from_function(lambda: None, name="wideTool", description=one_line)
 
         [result] = search_answer._compact_search_results([tool])
         assert result["description"].endswith("[description truncated]")
         assert len(result["description"]) <= SEARCH_DESCRIPTION_CHARS + len("\n[description truncated]")
-        # Cut at the budget, and nothing before it is lost: the excerpt starts at the beginning.
         assert result["description"].startswith("parameter details.")
 
     def test_an_unresolvable_name_against_an_empty_catalog_answers_nothing(self):
@@ -368,7 +362,6 @@ class TestSearchPathGuards:
 
         assert _leading_word("") == ""
         assert _leading_word("---") == ""
-        # A name that starts with a separator still leads with its verb.
         assert _leading_word("_addToDenylist") == "add"
 
     def test_a_one_tool_catalog_has_no_scope_words(self):
@@ -410,7 +403,6 @@ class TestSyntheticToolDescriptions:
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
         async with Client(build_mcp_server()) as client:
             described = {t.name: (t.description or "") for t in await client.list_tools()}
-        # Prose wraps, so compare on collapsed whitespace.
         search = " ".join(described["search_tools"].split()).casefold()
         assert "did not return" in search
         assert "exact name" in described["call_tool"].casefold()
@@ -431,7 +423,6 @@ class TestSyntheticToolDescriptions:
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
         async with Client(build_mcp_server()) as client:
             described = {t.name: (t.description or "") for t in await client.list_tools()}
-        # Prose wraps, so compare on collapsed whitespace.
         search = " ".join(described["search_tools"].split()).casefold()
         call = " ".join(described["call_tool"].split()).casefold()
         assert "array" in search
@@ -505,8 +496,6 @@ class TestToolSearchServerWiring:
             found = await client.call_tool("search_tools", {"query": "addToDenylist"}, raise_on_error=False)
             assert any(t.get("name") == "addToDenylist" for t in found.data)
 
-            # The hidden tool is still resolvable server-side (call path),
-            # even though it is absent from the listing.
             tool = await server.get_tool("addToDenylist")
             assert tool is not None
 
@@ -561,12 +550,6 @@ class TestSearchFallback:
         assert names, "an unmatchable query returned nothing"
         assert set(names) <= set(published_tool_names())
         assert set(names) & set(spec_tool_names())
-        # The fallback answers with the WHOLE catalog, not a six-entry sample
-        # (which used to be six add* writes - a page of mutations) and not a
-        # byte-bounded slice that silently dropped entries: the caller that
-        # matched nothing needs the entire surface, reads first. The
-        # fallback's own ceiling (SEARCH_FALLBACK_MAX_BYTES, larger than the
-        # ranked-answer 8 KB) is what bounds it.
         assert set(names) == set(published_tool_names()), "the fallback dropped catalog entries"
         answer_bytes = len(json.dumps(found.data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
         assert answer_bytes <= ts.SEARCH_FALLBACK_MAX_BYTES
@@ -578,8 +561,6 @@ class TestSearchFallback:
         from nextdns_mcp.tool_search import FallbackBM25SearchTransform, build_search_transform
 
         assert isinstance(build_search_transform("bm25", endpoints={}), FallbackBM25SearchTransform)
-        # The fold is direct: FallbackBM25SearchTransform subclasses FastMCP's
-        # transform itself (no untyped mixin in between, PRIN-1/ARCH-3).
         assert isinstance(build_search_transform("bm25", endpoints={}), BM25SearchTransform)
         assert FallbackBM25SearchTransform.__mro__[1] is BM25SearchTransform
         assert build_search_transform("off", endpoints={}) is None

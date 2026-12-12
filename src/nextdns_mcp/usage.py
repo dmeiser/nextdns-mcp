@@ -19,8 +19,6 @@ from, and each tool's own description carries what its endpoint accepts.
 import textwrap
 from collections.abc import Sequence
 
-# Below this many tools, the instructions describe the catalog instead of
-# pointing at search: the hop costs a caller more than the context it saves.
 ADVERTISE_CATALOG_MAX_TOOLS = 1000
 
 

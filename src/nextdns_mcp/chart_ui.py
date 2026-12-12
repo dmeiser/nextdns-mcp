@@ -31,15 +31,6 @@ from prefab_ui.components.charts import AreaChart, ChartSeries
 from .errors import ErrorCode, error_payload
 from .utils import sanitize_label
 
-# Byte ceiling on one rendered analytics result, however many cards it holds.
-# Both hand-written analytics surfaces answer with a whole ``PrefabApp`` in
-# ``structured_content``, and that document goes straight into the calling model's
-# context: the caps in ``charts`` bound what a single chart can hold, this bounds
-# what a page of them can cost. It is the same size the generative-UI sandbox
-# puts on a generated view (``MAX_RESULT_BYTES`` in ``generative_sandbox``) - one
-# rendered app is one rendered app, whatever produced it. A page that still
-# breaches it is refused with a typed payload rather than trimmed: a silently
-# shorter dashboard is one the caller cannot tell was cut (issue #789).
 MAX_RESULT_BYTES = 256 * 1024
 
 

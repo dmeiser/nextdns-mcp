@@ -41,8 +41,6 @@ def _is_loopback_host(host: str) -> bool:
     return host in LOOPBACK_HOSTS
 
 
-# The only transports the server supports. Anything else is a configuration
-# error (issue #294) rather than a silent downgrade to stdio.
 _VALID_TRANSPORTS = frozenset({"stdio", "http"})
 
 
@@ -125,6 +123,5 @@ def get_mcp_run_options() -> dict[str, Any]:
             )
         return {"transport": "http", "host": host, "port": port, "json_response": True}
 
-    # Default: stdio transport
     logger.info("  Transport: stdio")
     return {}

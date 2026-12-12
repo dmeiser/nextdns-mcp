@@ -23,7 +23,8 @@ from .codes import ErrorCode, error_payload
 from .rate_limit import attach_rate_limit_headers
 from .upstream import add_upstream_diagnosis
 
-# httpx's boilerplate on every raise_for_status() message.
+# Strip httpx's MDN status-link boilerplate, which can consume the call log's
+# 300-character error budget without describing the failed request.
 _STATUS_DOC_LINK = re.compile(r"\s*For more information check: \S+")
 
 
@@ -57,11 +58,8 @@ def http_error_payload(message: str, exc: Exception, fallback_code: str = ErrorC
         try:
             parsed = response.json()
         except (ValueError, TypeError, RuntimeError):
-            # RuntimeError covers httpx.ResponseNotRead: a streaming failure
-            # (mid-download 503) reaches here with the body unread, and the
-            # payload builder must describe the failure, not raise on it. An
-            # unread body parses as no body at all; the bounded text read below
-            # answers the same way.
+            # An unread streaming response raises httpx.ResponseNotRead (a RuntimeError);
+            # treat it as no parsed body so error reporting does not raise again.
             parsed = None
         structured = _structured_error_payload(parsed, fallback_code, status_code)
         if structured is not None:
@@ -72,10 +70,6 @@ def http_error_payload(message: str, exc: Exception, fallback_code: str = ErrorC
     _attach_error_body(payload, response)
     add_upstream_diagnosis(payload, parsed)
     attach_rate_limit_headers(payload, response)
-    # httpx appends a pointer to the MDN page for the status code to every
-    # raise_for_status() message. It describes HTTP, not this request, and it
-    # eats the room the diagnosis needs - the call log keeps 300 characters of
-    # the message, and the link was what survived.
     payload["error"] = _STATUS_DOC_LINK.sub("", str(payload["error"]))
     return payload
 

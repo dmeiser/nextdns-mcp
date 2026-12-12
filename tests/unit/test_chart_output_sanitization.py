@@ -63,8 +63,6 @@ def test_build_domains_card_validates_caller_color():
 
 
 def test_queries_series_failure_log_omits_exception_text(monkeypatch, caplog):
-    # The series validation moved to the data layer (WORK-339); the warning
-    # about a malformed payload must still carry no exception text.
     monkeypatch.setattr(data_module, "extract_series_fields", _raise_marker)
     with caplog.at_level(logging.WARNING, logger=data_module.logger.name):
         assert data_module.prepare_queries_series({}) is None

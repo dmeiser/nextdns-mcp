@@ -126,13 +126,8 @@ class _FakeUnauthenticatedClient:
         self.responses = responses
         self.calls: list[tuple[str, str]] = []
         self.closed = False
-        # The shared client's cookie jar is cleared around every chain; a plain
-        # dict answers .clear() the way the real jar does.
         self.cookies: dict[str, str] = {}
-        # What the jar held at each request, so a leak between downloads is visible.
         self.jars: list[dict[str, str]] = []
-        # The timeout each request was sent with, so a config change mid-process
-        # either reaches the next download or visibly does not.
         self.timeouts: list[Any] = []
         self.constructions = 0
 
@@ -226,8 +221,6 @@ class TestStreamingToDisk:
         assert payload["content_type"] == "text/csv"
         assert payload["row_count"] == 60
         assert payload["size"] == os.path.getsize(path)
-        # The preview is a window, not the document: bounded in lines and bytes,
-        # and flagged as a partial view of a larger file.
         assert payload["preview"]["line_count"] == logs_module.DOWNLOAD_PREVIEW_MAX_LINES
         assert payload["preview"]["bytes"] <= logs_module.DOWNLOAD_PREVIEW_MAX_BYTES
         assert payload["preview"]["truncated"] is True
@@ -280,11 +273,7 @@ class TestStreamingToDisk:
         assert payload["row_count"] == 29
         assert payload["preview"]["line_count"] == logs_module.DOWNLOAD_PREVIEW_MAX_LINES
         assert payload["preview"]["text"] == "".join(chunks[: logs_module.DOWNLOAD_PREVIEW_MAX_LINES])
-        # The decoder is needed only while text can enter the preview; the
-        # skipped body still contributes raw bytes and raw newline counts.
         assert decode_calls == logs_module.DOWNLOAD_PREVIEW_MAX_LINES
-        # One offload per preview-filling chunk, then the small body tail is
-        # coalesced into one write instead of one offload per stream chunk.
         assert len(writes) == logs_module.DOWNLOAD_PREVIEW_MAX_LINES + 1
         assert b"".join(writes) == expected_bytes
 
@@ -369,7 +358,6 @@ class TestStreamingToDisk:
         )
         assert payload["preview"]["line_count"] == 2
         assert payload["preview"]["text"] == "l1\nl2\n"
-        # The rows past the window are still on disk and still counted.
         assert payload["row_count"] == 5
 
     async def test_the_preview_stops_at_the_byte_cap(self, tmp_path, monkeypatch):
@@ -459,7 +447,7 @@ class _LoopStallWatcher:
         self.loop_stayed_free = self._progress.wait(_PROGRESS_SECONDS)
         if not self.loop_stayed_free:
             self.note = f"nothing else on the loop ran for {_PROGRESS_SECONDS}s while one write was pending"
-        self._sink.release()  # the download then finishes and the failure is reported, not swallowed
+        self._sink.release()
 
 
 async def _second_request(progress: threading.Event) -> None:
@@ -498,7 +486,6 @@ class TestDiskWritesDoNotStallTheLoop:
             thread.join(_WRITE_START_SECONDS + _RELEASE_SECONDS)
 
         assert watcher.loop_stayed_free, watcher.note
-        # Offloading the write changes when bytes land, not which bytes land.
         assert payload["row_count"] == 3
         assert Path(path).read_text(encoding="utf-8") == "".join(chunks)
 
@@ -655,9 +642,6 @@ class TestCancellationDuringAWrite:
         sink = _BlockingRawSink()
         monkeypatch.setattr(os, "fdopen", sink.open_over)
         monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
-        # The download resolves its client through the current owner (issue
-        # #642): the key comes first, then an owner carrying the scripted
-        # client is published around the whole flow.
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
         monkeypatch.setattr(
@@ -668,7 +652,7 @@ class TestCancellationDuringAWrite:
             ),
         )
         owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-        owner_cm.__enter__()  # exited in this test's own finally, same task
+        owner_cm.__enter__()
 
         loop = asyncio.get_running_loop()
         cancel_requested = threading.Event()
@@ -680,8 +664,6 @@ class TestCancellationDuringAWrite:
         thread = threading.Thread(target=watcher.run, name="cancellation-watcher", daemon=True)
         thread.start()
         try:
-            # The caller's handlers never see a cancelled task, so nothing is
-            # returned here: the task raises and its guard runs in ``finally``.
             await download
         except asyncio.CancelledError:
             pass

@@ -100,7 +100,6 @@ class TestEndpointRecord:
         assert "profile_id" in rows[0]["args"]
         assert rows[0]["ok"] is False
         assert rows[0]["error"]
-        # The payload is recorded too: it is what makes a read verifiable.
         assert rows[0]["error"] in rows[0]["result"]
 
     @pytest.mark.asyncio
@@ -123,8 +122,6 @@ class TestEndpointRecord:
         rows = _rows(path)
         assert [r["write"] for r in rows] == [True, False]
         assert rows[0]["endpoint"] == "POST /profiles/{profile_id}/denylist"
-        # The flag comes from the same HTTP-method rule the access-control layer
-        # uses, so a record and the request that produced it cannot disagree.
         assert is_write_operation("POST") and not is_write_operation("GET")
 
 
@@ -173,7 +170,6 @@ class TestLoggingIsOffUnlessConfigured:
             result = await client.call_tool("getDenylist", {"profile_id": "abc123"}, raise_on_error=False)
 
         assert list(tmp_path.iterdir()) == []
-        # The call itself still answers in the contract's shape.
         assert (result.structured_content or {})["code"]
 
     async def test_a_middleware_built_without_a_path_writes_nothing(self, tmp_path):
@@ -213,10 +209,6 @@ class TestALocalOperationHasNoEndpoint:
         path = tmp_path / "calls.jsonl"
         monkeypatch.setenv(CALL_LOG_ENV, str(path))
 
-        # An empty series: the fetch is not what this test is about, and the tool
-        # returns a typed no-data payload without rendering anything. The
-        # signature mirrors transport.api_request_payload, including the series
-        # cap the plot fetch passes.
         async def empty_series(method, url, params=None, json_body=None, max_response_bytes=None):
             return {"meta": {"series": {"times": []}}, "data": []}
 
@@ -253,9 +245,6 @@ class TestCallLogMiddleware:
         assert [r["tool"] for r in rows] == ["listProfiles"]
         assert rows[0]["endpoint"] == "GET /profiles"
         assert rows[0]["write"] is False
-        # No readable-profile ACL is set, so the server's own denial comes back
-        # as an error payload rather than a raised exception — and the log has
-        # to record it as a failure, not a success.
         assert rows[0]["ok"] is False
         assert rows[0]["error"]
 
@@ -285,9 +274,6 @@ class TestCallLogMiddleware:
 
         rows = _rows(path)
         assert rows and rows[0]["tool"] == "getDenylist" and rows[0]["ok"] is False
-        # FastMCP turns the crash into a ToolError inside the middleware chain, and the
-        # record keeps that type name plus the cause, so a reader can tell a crash from
-        # an ordinary error payload.
         assert rows[0]["error"].startswith("ToolError:")
         assert "transport blew up" in rows[0]["error"]
 
@@ -299,7 +285,7 @@ class TestCallLogMiddleware:
         monkeypatch.delenv(CALL_LOG_ENV, raising=False)
         path = tmp_path / "calls.jsonl"
         monkeypatch.setattr("nextdns_mcp.openapi.call_log_path", lambda: str(path))
-        create_mcp_server()  # must not raise, and must not write
+        create_mcp_server()
         assert not path.exists()
 
         monkeypatch.setenv(CALL_LOG_ENV, str(path))
@@ -403,8 +389,6 @@ class TestBoundedProjection:
         for _ in range(PROJECT_MAX_DEPTH - 1):
             assert isinstance(node, list) and len(node) == 1
             node = node[0]
-        # The nesting past PROJECT_MAX_DEPTH is projected to None: the list at
-        # the depth limit is the last one kept, so nothing deeper survives.
         assert node == [None]
 
     def test_a_large_dict_consumes_only_the_key_cap(self):
@@ -466,8 +450,6 @@ class TestLoggingCannotBreakACall:
         from nextdns_mcp.call_log import CallLogMiddleware
 
         middleware = CallLogMiddleware(path=str(tmp_path / "calls.jsonl"), endpoints={})
-        # A directory where the log file should open: real OSError, no mocks of
-        # our own functions.
         monkeypatch.setattr(
             "nextdns_mcp.call_log.store._open_log_file",
             lambda path: (_ for _ in ()).throw(PermissionError("read-only filesystem")),
@@ -533,7 +515,7 @@ class TestLoggingCannotBreakACall:
     def test_an_unreadable_log_reads_as_empty_not_raised(self, tmp_path, monkeypatch, caplog):
         from nextdns_mcp.call_log import CALL_LOG_ENV, get_call_log
 
-        monkeypatch.setenv(CALL_LOG_ENV, str(tmp_path))  # a directory, not a file
+        monkeypatch.setenv(CALL_LOG_ENV, str(tmp_path))
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
             assert get_call_log() == []
         assert any("call log read failed" in record.getMessage() for record in caplog.records)
@@ -598,8 +580,6 @@ class TestLogPathIsNotFollowed:
         link.symlink_to(target)
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
             _append_row(str(link), {"tool": "x", "ok": True})
-        # No append landed through the link, and the tightening fchmod never
-        # touched the file the link points at.
         assert target.read_text(encoding="utf-8") == "not the log\n"
         assert stat.S_IMODE(target.stat().st_mode) == 0o644
         assert any("call log write failed" in r.getMessage() for r in caplog.records)
@@ -629,7 +609,7 @@ class TestLogPathIsNotFollowed:
         from nextdns_mcp.call_log import read_call_log_rows
 
         with pytest.raises(OSError):
-            read_call_log_rows(str(tmp_path))  # a directory
+            read_call_log_rows(str(tmp_path))
 
     def test_a_fifo_is_refused_promptly_by_writer_and_reader(self, tmp_path, caplog):
         """A FIFO without a reader used to block in os.open before S_ISREG ran.
@@ -648,7 +628,7 @@ class TestLogPathIsNotFollowed:
         finished: list[str] = []
 
         def write() -> None:
-            _append_row(str(fifo), {"tool": "x", "ok": True})  # refuses with a warning
+            _append_row(str(fifo), {"tool": "x", "ok": True})
             finished.append("write")
 
         def read() -> None:
@@ -742,15 +722,15 @@ class TestEvidenceColumn:
 
         entries = {"data": [{"id": f"id-{i:04d}-padpadpad", "name": f"entry-{i:04d}"} for i in range(80)]}
         row = self._row("getDenylist", {"getDenylist": ("GET", "/profiles/{profile_id}/denylist")}, True, entries)
-        assert len(row["evidence"]["ids"]) == 50  # EVIDENCE_MAX_ITEMS
+        assert len(row["evidence"]["ids"]) == 50
         assert {"id": "id-0007-padpadpad", "name": "entry-0007"} in row["evidence"]["ids"]
         # The result column, by contrast, is lossy for this payload: the
         # projection keeps five list items, so a reader matching identity #7
         # through it alone would be reading a truth the row never recorded.
         projected = json.loads(result_text(self._R(entries)))["data"]
-        assert len(projected) == 6  # PROJECT_MAX_ITEMS + the omission marker
+        assert len(projected) == 6
         assert all("entry-0007" not in json.dumps(item) for item in projected)
-        assert len(json.dumps(row["evidence"])) < RESULT_CHARS * 3  # bounded by construction
+        assert len(json.dumps(row["evidence"])) < RESULT_CHARS * 3
 
     def test_evidence_absent_for_error_and_payloadless_rows(self):
         row = self._row("createProfile", {"createProfile": ("POST", "/profiles")}, False, {"error": "boom"})
@@ -851,7 +831,7 @@ class TestEvidenceColumn:
             cur = nxt
         cur["id"] = "too-deep"
         out: list[dict[str, str]] = []
-        _walk_identities(bottomless, out, set())  # must not raise
+        _walk_identities(bottomless, out, set())
         assert out == []
 
         # Sparse ids so the depth cap, not the item bound, decides: one id
@@ -953,15 +933,13 @@ class TestIntermediateSerialization:
         mw = CallLogMiddleware(path="")
         row = mw._record_row("addToDenylist", {"z_key": "1", "a_key": "2"}, True, "", self._R())
         # The harness matches the column as text (e.g. '"active": false'), so
-        # it stays the bounded JSON string it always was.
+        # it must stay a bounded JSON string.
         assert isinstance(row["args"], str)
         assert len(row["args"]) <= 600
         assert json.loads(row["args"]) == {"z_key": "1", "a_key": "2"}
-        # The intermediate dump is NOT re-sorted: caller key order survives,
-        # and only the final row serialization sorts keys. Pre-fix this was
-        # ["a_key", "z_key"] (sorted twice); post-fix it is insertion order.
+        # Only the final row serialization sorts keys; the intermediate dump
+        # preserves caller key order.
         assert list(json.loads(row["args"])) == ["z_key", "a_key"]
-        # The final row serialization sorts keys exactly once.
         log_file = tmp_path / "calls.jsonl"
         _append_row(str(log_file), row)
         raw = log_file.read_text(encoding="utf-8").strip()
@@ -974,5 +952,5 @@ class TestIntermediateSerialization:
         assert isinstance(row["result"], str)
         assert json.loads(row["result"]) == {"data": [{"b": 1, "a": 2}]}
         # Same single-sort contract as ``args``: the intermediate dump keeps
-        # caller key order (pre-fix ``sort_keys`` rewrote it to ``a`` first).
+        # caller key order.
         assert row["result"].index('"b"') < row["result"].index('"a"')

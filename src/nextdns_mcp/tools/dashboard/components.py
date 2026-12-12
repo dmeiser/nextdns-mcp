@@ -67,12 +67,9 @@ SHARE_COLUMN = DataTableColumn(key="share", header="Share", sortable=True, forma
 # row collections with the component's own element type instead of suppressing mypy.
 _TableRows = list[dict[str, Any] | ExpandableRow]
 
-# A ``DataTable`` serializes every row it is given, so ``limit`` (accepted up to
-# 500) was the only thing between a caller and 500 rows per card inside one
-# result: ``section="all"`` at ``limit=500`` embedded thousands of rows in the
-# document handed back to the model (issue #789). Tables render the busiest rows
-# and paginate them - a capped table and a paginated table are the same decision,
-# so they are written once, in ``_data_table``.
+# ``DataTable`` serializes every row it receives: ``section="all"`` at
+# ``limit=500`` embedded thousands of rows in one model result (issue #789).
+# Cap and paginate centrally so no card can bypass either bound.
 MAX_TABLE_ROWS = 100
 TABLE_PAGE_SIZE = 25
 
@@ -328,7 +325,6 @@ def _gafam_table(table_rows: list[dict[str, Any]]) -> DataTable:
 
 def _render_gafam_content(chart_data: list[dict[str, Any]], table_rows: list[dict[str, Any]], view_type: str) -> None:
     """Render the GAFAM card content: one view, or the combined pie-plus-table default."""
-    # ``chart_data`` holds one row per upstream item, so an empty chart means empty data.
     if not chart_data:
         Text("No GAFAM traffic recorded for this period.", css_class="text-sm text-muted-foreground py-4")
     elif view_type == "bar":

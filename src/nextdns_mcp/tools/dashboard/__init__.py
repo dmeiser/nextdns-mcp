@@ -29,9 +29,6 @@ from typing import TYPE_CHECKING, Any
 from .constants import DASHBOARD_SECTIONS, DashboardSection
 
 if TYPE_CHECKING:
-    # Static-only binding: type checkers see the real signature and `__all__`
-    # resolves, while runtime access still goes through `__getattr__` and
-    # never loads the Prefab UI component tree.
     from .tool import overviewDashboard
 
 __all__ = ["DASHBOARD_SECTIONS", "DashboardSection", "overviewDashboard"]

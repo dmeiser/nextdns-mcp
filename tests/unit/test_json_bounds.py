@@ -182,7 +182,6 @@ class TestDepthCap:
 
     def test_the_depth_offset_is_honored(self):
         spec = BoundSpec(max_string_chars=200, max_depth=1)
-        # Depth 1 is the first allowed level; the list at depth 2 arrives as None.
         bounded, _ = bound_json([["deep"]], spec, depth=1)
         assert bounded == [None]
 

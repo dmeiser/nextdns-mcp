@@ -26,56 +26,22 @@ from typing import Any
 from .errors import ErrorCode, error_payload
 from .utils import RELATIVE_AMOUNT_PATTERN, RELATIVE_UNIT_CLASS, RELATIVE_UNIT_SECONDS
 
-# Maximum number of data points a single series response may contain (issue #267).
-# The point count is the requested range divided by the interval, so bounding the
-# count - not the interval argument alone - is what keeps a series response small
-# enough to buffer and then render. It is enforced as a typed rejection naming the
-# limit, never by silently rewriting the caller's request: the ``;series`` endpoints
-# take no ``limit`` parameter, so the range is the only exposure knob. The sibling
-# bound on the ``interval`` argument itself stays with the tool that publishes it.
 PLOT_MAX_POINTS = 2000
 
-# Visual cap on the points one rendered chart carries: even when the series budget
-# allows up to PLOT_MAX_POINTS points, embedding that many raw point dicts in
-# structured_content bloats MCP/LLM client contexts. When a series exceeds this,
-# the visual chart is downsampled into buckets by ``downsample_chart_series``.
-# The plotting tool set this ceiling; the dashboard's queries card must render
-# under it too - it sits inside a page of other cards, so an unbudgeted chart
-# there is worse, not better, than in a single-chart result (issue #550).
+# Downsample the visual payload independently of the upstream series budget to
+# bound MCP/LLM context size.
 PLOT_CHART_MAX_POINTS = 250
 
-# JSON numbers beyond 2**53 - 1 lose integer precision when a browser parses
-# the rendered payload with JSON.parse, and very large ints can arrive as
-# Infinity there. Counts outside this exact-integer range are upstream data,
-# not plottable values (issue #763).
+# Browser JSON.parse loses integer precision beyond this range (issue #763).
 _MAX_EXACT_JSON_INTEGER = 2**53 - 1
 
-# Visual cap on the categories (bars, slices, legend entries) one rendered chart
-# carries. ``limit`` bounds what an analytics endpoint may answer - up to 500 rows
-# - and every answered row used to be embedded in the rendered ``PrefabApp``, so a
-# dashboard asked for 500 rows paid for 500 bars per chart (issue #789). The cap
-# keeps the busiest categories and rolls the rest into one entry, which bounds the
-# rendered rows while leaving the chart's totals true.
+# A 500-row upstream answer otherwise becomes 500 rendered bars or slices (issue #789).
 CHART_MAX_CATEGORIES = 25
 
-# The same ceiling on the number of series one time-series chart renders. Chart
-# rows are dense - ``build_chart_data`` writes one value per series into every
-# interval - so M series cost 250 x M point values before a single pixel is drawn
-# (issue #789). ``cap_chart_series`` limits the series *before* those rows are
-# built and rolls the omitted series' counts into one entry, so the plotted
-# totals still add up to the whole answer.
 CHART_MAX_SERIES = 25
 
-# Label of the entry both caps append. One name so a bar chart, a pie chart and a
-# multi-series area chart cannot spell the same rollup three different ways.
 CHART_ROLLUP_LABEL = "Other"
 
-# The relative-offset grammar (amount matcher, unit alphabet and unit table) is
-# shared through ``utils``: this module owns resolution to Unix seconds and
-# ``utils`` owns rewriting spellings for the API, both recognizing the same
-# amount and units. Resolution stays strict here - the unit letter is read
-# case-sensitively and no space separates amount from unit - because that is the
-# form the analytics endpoints accept.
 _RELATIVE_TIME_RE = re.compile(rf"^(-?)({RELATIVE_AMOUNT_PATTERN})({RELATIVE_UNIT_CLASS})$")
 
 

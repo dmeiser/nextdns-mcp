@@ -1,38 +1,9 @@
-"""Progressive-disclosure search transforms tuned for small models.
+"""Mount FastMCP's BM25 progressive tool disclosure.
 
-FastMCP's ``BM25SearchTransform`` powers progressive tool disclosure:
-``tools/list`` exposes only ``search_tools`` + ``call_tool``, and the model
-discovers the real tools by searching. (FastMCP also offers a regex transform;
-it is not mounted here — it ranks nothing, and no live validation ran under
-it, so it was removed before shipping.)
-
-The transform can return an EMPTY list when a query shares no tokens with any
-tool, and it ranks by prose similarity rather than by what the caller asked to
-*do*. Small models reliably query with guessed tool names (``updateProfile``,
-``replace_parental_services``, ``add dns rewrite record``) rather than task
-descriptions, so the search comes back empty and the model then invents a
-non-existent tool and fails. This module adds two generic, task-independent
-safety nets. Neither is a task hint — both behave identically for every query —
-and both are client-agnostic (they live in the MCP server, not in a prompt):
-
-1. Full-catalog fallback: when a search matches nothing, return the catalog.
-2. Name-aware re-rank: a tool whose own NAME contains the caller's words ranks
-   first, with BM25's order preserved on ties.
-
-The serving side is split across three modules with distinct owners:
-
-- :mod:`nextdns_mcp.tool_search_rank` — the ranking machinery (word folding,
-  morphological variants, shared-word discounting, the name-overlap re-rank).
-- :mod:`nextdns_mcp.tool_search_answer` — search-answer construction (the
-  per-result compaction, the description cut, the byte budget, the serializer).
-- :mod:`nextdns_mcp.tool_search_shape` — call-shape handling (resolving what a
-  caller meant, lifting misplaced parameters, the write refusals).
-
-This module mounts them: the transform's ``_search`` wires the ranking into
-FastMCP's hook, and the fallback and the answer rendering hang off it. The two
-synthetic entry points keep FastMCP's fixed names: ``search_tools`` is
-plural and ``call_tool`` singular — the asymmetry is FastMCP's contract, not a
-local inconsistency to rename.
+The transform adds a full-catalog fallback and name-aware re-ranking. Ranking,
+answer construction, and call-shape repair live in ``tool_search_rank``,
+``tool_search_answer``, and ``tool_search_shape`` respectively. ADR 0003 owns
+the disclosure decision, synthetic tool contract, and middleware invariants.
 
 SPDX-License-Identifier: MIT
 """
@@ -68,13 +39,6 @@ from .tool_search_shape import is_write_tool
 
 CATALOG_MAX_RESULTS = 6
 
-# Written for the model that reads them, and client-agnostic: nothing here
-# assumes an agent CLI, a code-mode sandbox, or any particular call syntax, and
-# nothing instructs the model how to behave — it describes what this server does.
-# The argument shape is spelled out because it is part of the contract, and
-# getting it wrong is the single most common way a call never reaches a tool:
-# observed live, a model passed a bare string to search_tools and two objects to
-# call_tool, and concluded from the rejections that the server had no tools.
 _SEARCH_TOOL_DESCRIPTION = """Search this server's tools with the words of the task.
 
 Takes one argument object, {"query": "<words of the task>"}. The answer is an
@@ -118,7 +82,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
     measured hot path.
     """
 
-    _max_results: int  # private attribute set by BaseSearchTransform.__init__
+    _max_results: int
 
     def __init__(
         self,
@@ -137,14 +101,8 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             call_tool_name=call_tool_name,
             search_result_serializer=search_result_serializer,
         )
-        # tool name -> (method, path template), from the server's single route
-        # parse. The full-catalog fallback classifies writes from this map; a
-        # name it does not carry - the three composite operations and the
-        # generative-UI pair - is classified from its own readOnlyHint.
         self._endpoints: dict[str, tuple[str, str]] = dict(endpoints)
         self._word_memos = CatalogWordMemos()
-        # tool name -> (fingerprint, pins, compacted payload, byte cost); see
-        # _cached_compaction for why the key is the name and not the instance.
         self._compacted_cache: dict[str, tuple[tuple[Any, ...], tuple[Any, ...], dict[str, Any], int]] = {}
         self._synthetic_tools: dict[str, Tool] = {}
 
@@ -171,25 +129,15 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         before the name scorer ever saw them, worst on the fallback path where
         the ranking is the only signal left.
         """
-        # A scope reference is scored out before anything else, because it is
-        # the one phrase every task in this API contains and the one that most
-        # often points the ranking at the wrong tool.
         query = query[:512] if isinstance(query, str) else query
         catalog = self._catalog_words(tools)
         stripped = strip_scope_mentions(query, catalog.scope)
-        # Only the scoring query widens; the name-inclusion below stays on the
-        # caller's own words, which is what "named" has always meant. Shared
-        # scope words are never widened - they name every tool at once.
+        # Name matching must use the caller's words, not the widened scoring query.
         scored = self._augment_query(
             stripped,
             variant_words(stripped, catalog.raw_names, exclude=catalog.name_shared | catalog.vocab_shared),
         )
         results = list(await super()._search(tools, scored) or [])
-        # A tool whose own name carries the caller's word is never left out of
-        # the answer. BM25 ranks prose, so which prose wins changes when a
-        # description gets longer: publishing the full docstrings once moved
-        # the `doh` match off the tool named for it, and that tool dropped out
-        # of the result set entirely.
         _removed = comparable_words(query) - comparable_words(stripped)
         words = comparable_words(stripped) | (_removed & set(catalog.scope))
         named = named_tools(
@@ -202,23 +150,10 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             catalog.generic_verbs,
         )
         if not results:
-            # Nothing matched at all: the caller's words are the only signal
-            # left, so answer with the catalog and let the name order sort it.
-            # Write/read classification comes from the endpoint map (built once
-            # from the shipped spec's routes), not from name shapes: the
-            # heuristic this replaced read every list* tool as a write. A name
-            # the map does not carry is classified from its own readOnlyHint,
-            # so a tool that runs code is never sorted in with the reads.
             results = sorted(
                 tools,
                 key=lambda t: (is_write_tool(getattr(t, "name", ""), self._endpoints, t), getattr(t, "name", "")),
             )
-            # The fallback IS the catalog: an unmatchable query gets every tool
-            # (reads first), not a six-entry sample - a small model that finds
-            # nothing needs the surface, and six entries of it taught it the
-            # catalog was six add* writes. Serialization holds the fallback to
-            # its own whole-catalog budget (SEARCH_FALLBACK_MAX_BYTES) instead
-            # of the ranked-answer 8 KB, which silently dropped most entries.
             fell_back = True
         else:
             fell_back = False
@@ -318,8 +253,6 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         cached = self._compacted_cache.get(tool.name)
         if cached is None or cached[0] != fingerprint:
             dumped, cost = compact_entry(tool)
-            # The identity-compared fingerprint slots ride along as strong
-            # references, so an id cannot be recycled under a live entry.
             pins = (
                 tool.parameters,
                 tool.output_schema,
@@ -375,13 +308,8 @@ def _tool_fingerprint(tool: Tool) -> tuple[Any, ...]:
     )
 
 
-# The verbs that say what the caller wants DONE, split by whether the doing
-# writes. The ranker scores names against the query's objects; it has no notion of
-# direction, so "read the current parental_services" ranked updateParentalControl,
-# removeFromParentalControlServices and addToParentalControlServices above
-# getParentalControlServices - three writes ahead of the read that was asked for.
-# A small model takes the first plausible entry, which is how gemma-4-12b ended up
-# nowhere near the read tool it needed.
+# Incident: "read the current parental_services" ranked three writes above
+# getParentalControlServices, and gemma-4-12b never reached the requested read.
 _READ_VERBS = frozenset({"read", "show", "get", "list", "fetch", "view", "retrieve", "inspect", "check", "current"})
 _WRITE_VERBS = frozenset(
     {"add", "remove", "delete", "replace", "update", "set", "create", "rename", "clear", "change", "put", "insert"}
@@ -495,11 +423,6 @@ def build_search_transform(mode: str, endpoints: Mapping[str, tuple[str, str]]) 
     raise ConfigurationError(f"Unknown tool-search mode {mode!r}; expected 'bm25' or 'off'.")
 
 
-# The public surface of the split modules stays reachable from this module:
-# ``openapi`` wires the middleware and the transform factory from here, and the
-# constants are the documented budget knobs. Private helpers are NOT re-exported
-# - each belongs to the module that owns the concern, so import it there
-# (``tool_search_rank`` / ``tool_search_answer`` / ``tool_search_shape``).
 from fastmcp.exceptions import ToolError
 
 from .constants import is_write_operation

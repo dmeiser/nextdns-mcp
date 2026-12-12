@@ -125,11 +125,6 @@ def _report_selection(cli_steps: list[Any], selection: str) -> int | None:
 
 def _print_steps_or_select(args: Any, cli_steps: list[Any]) -> int | None:
     """The print-steps / selection stage. Returns an exit code, or None to continue."""
-    # The step catalog needs no API key and runs no model: it is how a user
-    # finds the ids and positions a --steps selection takes, and it states what
-    # a selection that leaves out the profile lifecycle implies. A bad selection
-    # is rejected here, before an expensive live run, with the catalog as the
-    # remedy.
     if args.print_steps:
         print(harness.render_step_catalog(cli_steps))
         return 0
@@ -148,9 +143,6 @@ def _load_dotenv_file(args: Any) -> None:
         load_dotenv(args.env_file, override=True)
 
 
-# CLI arguments that override one field of the loaded config: the arg name, the
-# config attribute it lands in, and how it converts ("argv" splits a command
-# line; anything else is stored as given).
 _ARG_OVERRIDES = (
     ("harness_cmd", "command", "argv"),
     ("model", "model", None),
@@ -173,9 +165,6 @@ def _config_from_args(args: Any) -> tuple[Any, int | None]:
     try:
         config = harness.HarnessConfig.load(args.config)
     except (ValueError, harness.HarnessAbortError) as exc:
-        # A plaintext http base (or any other invalid base) is refused before
-        # any request carries the key, and a failed profile-protection probe
-        # aborts rather than running unprotected; there is nothing to run.
         print(f"error: {exc}", file=sys.stderr)
         return None, 2
     _apply_cli_overrides(config, args)
@@ -225,7 +214,6 @@ def _verdict_exit_code(report: Any) -> int:
 
 def _early_exit(args: Any) -> int | None:
     """The stages that answer before any live run: summarize, and tool-search setup."""
-    # Needs no API key and runs no model: it reads a report that already exists.
     if args.summarize:
         print(harness.summarize_reports(list(args.summarize)))
         return 0
@@ -260,8 +248,6 @@ def _run_and_finalize(args: Any, api_key: str) -> int:
     try:
         report = asyncio.run(harness.run_harness(api_key, config))
     except ValueError as exc:
-        # Same refusal class as config load: the measuring client also resolves
-        # the base at run time, and a late discovery must fail as loudly.
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -281,7 +267,6 @@ def main(argv: list[str] | None = None) -> int:
     if exit_code is not None:
         return exit_code
 
-    # Load environment from a .env file if present (or the one given explicitly).
     _load_dotenv_file(args)
 
     api_key = os.environ.get("NEXTDNS_API_KEY")

@@ -22,17 +22,8 @@ the package, so the edge cannot close a cycle.
 
 import re
 
-# The loopback host names. The client allows them as request destinations so
-# local test doubles and loopback mock servers stay usable (no shipped tool
-# ever targets them), and the run-options check reads the same set to decide
-# whether an ``MCP_HOST`` bind is loopback-only. Membership is exact: ``127.0.0.2``
-# or ``evil.localhost`` is not in here and is not treated as loopback.
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
-# Safe identifier patterns to prevent path traversal and ACL bypass.
-# Profile IDs are 6 to 10 lowercase alphanumeric characters (legacy profiles
-# use 6, newer ones span up to 10); anything else fails fast locally instead
-# of 404ing upstream.
 # The anchors are ``\A``/``\Z``, not ``^``/``$``: ``$`` also matches just before a
 # trailing newline, so ``"abc123\n"`` validated as a profile id. An upstream
 # ``/profiles/abc123%0a/settings`` decodes to exactly that, and the newline keeps
@@ -40,25 +31,12 @@ LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 # request was classified against a profile the ACL never named (issue #747).
 SAFE_PROFILE_ID_PATTERN = re.compile(r"\A[a-z0-9]{6,10}\Z")
 
-# The hint every profile-id failure repeats: the shape, and where a real id
-# comes from. One string so the generated tools, the delegation guard and the
-# 404 diagnosis can never word the same contract differently.
 PROFILE_ID_HINT = "the profile id is 6 to 10 characters; listProfiles() returns the ids this API key can access"
 
-# HTTP methods that change server state. A tool bound to one of these wrote,
-# whatever it was named; the call log's ``write`` field is derived from this.
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-# Synthetic entries of the progressive-disclosure transform. The shape-repair
-# middleware answers ``call_tool`` itself and the call log records the real
-# tool the wrapper dispatches to, so logging these names would double-count
-# discovery. This is the one definition; the log and the transform read it.
 SYNTHETIC_TOOL_NAMES = frozenset({"search_tools", "call_tool"})
 
-# The answer vocabulary of the DoH lookup tool: the record types it accepts and
-# the rcode descriptions it reports back. These are data the tool formats, not
-# a policy it enforces, and ``config`` re-exports both names to its callers, so
-# the definition sits below both layers instead of in the tool that reads them.
 VALID_DNS_RECORD_TYPES = [
     "A",
     "AAAA",
@@ -84,15 +62,6 @@ DNS_STATUS_CODES = {
 }
 
 
-# The characters a log record may not carry: CR/LF end one record and start
-# another that reads like the server's own output, and the C0/C1 bytes are the
-# terminal's formatting commands - a raw ESC turns caller data into display
-# state (issue #767). One definition, read by every layer that writes a record:
-# ``utils.sanitize_label`` strips them from upstream labels, ``client._redacted``
-# and ``client._log_safe_error`` escape them in the URL and error text the
-# transport logs, and ``logging_config.SanitizingFormatter`` escapes them in
-# every record the server composes. Keeping one class here is what stops the
-# label path and the log path from drifting to two different definitions.
 CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f]")
 
 

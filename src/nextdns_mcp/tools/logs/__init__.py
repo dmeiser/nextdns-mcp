@@ -35,12 +35,6 @@ and the owner names are re-exported here, never a mutable client singleton -
 the client itself is per-server state on ``ServerResources`` (issue #774).
 """
 
-# One statement per owning module; every name is a rebind, not a copy.
-# ``__all__`` below is the supported surface. The leading-underscore names are
-# NOT exports - they stay out of ``__all__`` - but they must stay bound on the
-# package, because ``spec_tools`` and ``lifespan`` read them there and the
-# boundary suites call them through it; the ``F401`` silence marks them as
-# re-exports rather than unused imports.
 from ...errors import BODY_SLICE_BYTES
 from .guard import (
     _PIN_FETCH_LOCK,  # noqa: F401

@@ -119,8 +119,6 @@ def resolve_profile_id(
     """
     if allow_default:
         target_profile: str | int | None = _defaulted_profile(profile_id)
-        # The explicit None check is for mypy's narrowing; _profile_id_missing alone
-        # covers it at runtime.
         if target_profile is None or _profile_id_missing(target_profile):
             return None, _missing_profile_payload()
         if not is_safe_profile_id(target_profile):
@@ -184,9 +182,6 @@ def _truncate_at_boundary(text: str, limit: int, *, sentence: bool = False) -> s
     return cut[: boundary + step].rstrip()
 
 
-# The window a published ``limit`` argument may take. Both composite tools that
-# publish one reject a value outside it rather than clamping the caller's
-# request, so both owe the same bounds and the same error payload.
 ANALYTICS_LIMIT_MIN = 1
 ANALYTICS_LIMIT_MAX = 500
 
@@ -257,30 +252,11 @@ def build_series_params(
     )
 
 
-# The relative-offset grammar the analytics endpoints accept: a digit run
-# (``RELATIVE_AMOUNT_PATTERN``) followed by one unit letter (``RELATIVE_UNIT_CLASS``),
-# with each unit's size in ``RELATIVE_UNIT_SECONDS`` - ``-1d`` and ``-7d`` are the
-# forms, and "y" is a 365-day year, matching how the analytics endpoints read a
-# year. The unit letter is matched case-sensitively: an upper-case letter is a
-# different unit upstream ("-1M" reads as months), so folding it onto its
-# lower-case twin would size a months-long range as minutes.
-# Two paths read a relative offset and both recognize it from these one
-# definition each: ``charts.resolve_time_point`` resolves the amount to Unix
-# seconds, and ``normalize_time_value`` below rewrites the spellings the API
-# reads wrongly. Each path keeps its own sign, spacing and case policy for the
-# input forms it accepts; sharing the amount and unit grammar is what keeps a
-# unit or an amount shape from being recognized on one path and not the other.
+# Unit letters are case-sensitive upstream: "-1M" means months, so do not fold it onto minutes.
 RELATIVE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}
 RELATIVE_AMOUNT_PATTERN = r"\d+"
-# The unit letters as a regex character class, generated from the table so the
-# alphabet and the conversion data can never drift apart.
 RELATIVE_UNIT_CLASS = "[" + "".join(sorted(RELATIVE_UNIT_SECONDS)) + "]"
 
-# The spellings of a relative range that the analytics endpoints do NOT accept
-# but callers reach for: `now-1d` (Grafana/Prometheus) and a bare negative
-# number, which upstream reads as an absolute Unix timestamp. Both recognizers
-# are built from the grammar above, so every offset rewritten here is one
-# ``charts.resolve_time_point`` can also price.
 NOW_OFFSET_RE = re.compile(rf"^now\s*(?:-\s*({RELATIVE_AMOUNT_PATTERN}\s*{RELATIVE_UNIT_CLASS}))?$", re.IGNORECASE)
 BARE_NEGATIVE_RE = re.compile(rf"^-{RELATIVE_AMOUNT_PATTERN}$")
 
@@ -319,16 +295,9 @@ def normalize_time_value(value: Any) -> Any:
 def _normalize_numeric_time(value: float) -> Any:
     """The offset spelling for a negative number; the number itself otherwise."""
     if isinstance(value, float) and not math.isfinite(value):
-        # NaN and Infinity survive Python's JSON decoder (see
-        # charts._numeric_seconds). They keep the spelling they had before this
-        # rewrite - upstream refuses them, and the chart layer resolves them -
-        # because int() on either raises inside the tool call.
         return _non_finite_time(value)
     if value >= 0:
         return value
-    # The API accepts only whole-second offsets; truncate toward zero.
-    # A sub-second negative offset truncates to zero seconds, i.e. now -
-    # a signless "0s" has no verified acceptance anywhere.
     whole = int(value)
     return f"{whole}s" if whole else "now"
 
@@ -349,12 +318,8 @@ def _normalize_time_text(value: Any) -> Any:
     return value
 
 
-# The two values the `;series` endpoints accept for `partials` (probed live:
-# `none` and `all` answer 200, everything else answers 400 enum without naming
-# the allowed set). Callers send a boolean instead.
 PARTIALS_VALUES = ("none", "all")
-# ``""`` is a false token for env flags but is not a ``partials`` spelling, so it
-# is excluded here rather than mapped onto "none".
+# Empty string is not a partials value; unlike environment flags, it must not become "none".
 _PARTIALS_ALIASES = {
     **{token: "none" for token in sorted(BOOL_FALSE_TOKENS - {""})},
     **{token: "all" for token in sorted(BOOL_TRUE_TOKENS)},
@@ -397,17 +362,12 @@ def schema_required(schema: dict[str, Any] | None) -> list[str]:
     return [str(name) for name in ((schema or {}).get("required") or [])]
 
 
-# Invisible format controls can reorder text or alter joining without changing
-# bytes, and U+2028/U+2029 render as line breaks in some clients. All are data
-# in an upstream label, not formatting the dashboard is allowed to honour
-# (issue #763). The shared pattern covers ordinary controls; labels strip the
-# wider bidi/zero-width set here.
+# Upstream labels are data, not client formatting: strip invisible bidi/zero-width controls and
+# U+2028/U+2029, which some clients render as line breaks (issue #763).
 _LABEL_BIDI_CHARS_RE = re.compile(
     r"[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
 )
-# Collapse each maximal brace run in one pass: inserting a space between every
-# adjacent pair is idempotent, while replace("{{", ...) can re-form a delimiter
-# from the trailing brace of its own replacement on a run of three or more.
+# Split each maximal brace run in one pass: replace("{{", ...) can re-form a delimiter on longer runs.
 _BRACE_RUN_RE = re.compile(r"\{+|\}+")
 _MAX_LABEL_LENGTH = 200
 _LABEL_TRUNCATION_MARKER = "…"
@@ -427,12 +387,6 @@ def sanitize_label(value: Any) -> str:
     """
     text = CONTROL_CHARS_PATTERN.sub("", str(value))
     text = _LABEL_BIDI_CHARS_RE.sub("", text)
-    # Any string prop can carry a Prefab expression. Splitting every brace run
-    # preserves the visible characters while making the string inert as a
-    # template; no client-side escaping convention is relied upon.
     text = _BRACE_RUN_RE.sub(lambda match: " ".join(match.group()), text)
-    # errors.body.cap_with_marker holds the one cap-and-marker implementation,
-    # borrowed from the package root by public name; re-inlining the comparison
-    # here is the second copy of the cut both callers must make identically.
     capped, _ = cap_with_marker(text, _MAX_LABEL_LENGTH, _LABEL_TRUNCATION_MARKER)
     return capped

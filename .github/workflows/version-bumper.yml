@@ -9,7 +9,6 @@ permissions:
 
 jobs:
   bump-version:
-    # Only run on specific bump labels and avoid forks or already closed PRs
     if: |
       (github.event.label.name == 'bump-patch' || 
        github.event.label.name == 'bump-minor' || 
@@ -31,8 +30,7 @@ jobs:
           ref: main
           path: main-ref
 
-      # Resolve the action from the main baseline checkout: the workspace root
-      # holds github.head_ref, which may predate the composite action.
+      # Load the action from main, not PR code running with contents:write.
       - name: Set up Python and uv
         uses: ./main-ref/.github/actions/setup-python-uv
         with:
@@ -52,8 +50,7 @@ jobs:
           NEXT_V=$(python3 main-ref/scripts/version_sync.py bump --root . --label "$BUMP_LABEL" --baseline main-ref)
           echo "next_version=$NEXT_V" >> "$GITHUB_OUTPUT"
 
-      # uv.lock pins this package's own version, so it must be re-locked after
-      # the version edits or `uv lock --check` fails in every unit-tests.yml job.
+      # Re-lock after the version edit or unit-tests.yml's `uv lock --check` fails.
       - name: Refresh Lockfile
         run: uv lock
 

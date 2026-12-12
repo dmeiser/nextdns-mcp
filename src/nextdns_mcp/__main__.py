@@ -32,10 +32,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":  # pragma: no cover
-    # Note: excluded from coverage because:
-    # 1. It only executes when running `python -m nextdns_mcp`
-    # 2. When pytest imports the module, __name__ != "__main__"
-    # The body of main() IS covered: tests/unit/test_server_dotenv.py calls it
-    # directly, and the import-before-FastMCP ordering it exists for is
-    # exercised in a fresh interpreter there.
+    # This guard runs only as a module entrypoint; main() itself is covered directly.
     main()

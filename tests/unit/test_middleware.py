@@ -57,10 +57,7 @@ class TestStripExtraFieldsMiddleware:
     def mock_context(self, mock_tool):
         """Create a mock middleware context."""
         fastmcp_context = MagicMock()
-        # Mock fastmcp_context and get_tool method (fastmcp 3.0.1 API, async)
         fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=mock_tool)
-        # The ignored-argument hint builds its owner index from the registered
-        # catalog; this fixture's catalog is empty, so the hint stays generic.
         fastmcp_context.fastmcp.list_tools = AsyncMock(return_value=[])
         return _call_context(
             "testTool",
@@ -92,7 +89,6 @@ class TestStripExtraFieldsMiddleware:
     @pytest.mark.asyncio
     async def test_preserves_known_fields(self, middleware, mock_context):
         """Test that known fields are preserved."""
-        # Set arguments with only known fields
         mock_context.message.arguments = {
             "domain": "test.com",
             "record_type": "AAAA",
@@ -135,7 +131,6 @@ class TestStripExtraFieldsMiddleware:
 
         await middleware.on_call_tool(context, call_next)
 
-        # Arguments should remain unchanged and the same context passed on
         assert context.message.arguments == {"domain": "test.com", "extra": "field"}
         call_next.assert_called_once_with(context)
 
@@ -148,7 +143,6 @@ class TestStripExtraFieldsMiddleware:
 
         await middleware.on_call_tool(mock_context, call_next)
 
-        # Arguments remain unchanged on the pass-through; call_next still runs
         assert _downstream_arguments(call_next) == {"domain": "test.com", "extra": "field"}
         assert mock_context.message.arguments == {"domain": "test.com", "extra": "field"}
         call_next.assert_called_once()
@@ -198,11 +192,9 @@ class TestStripExtraFieldsMiddleware:
         with pytest.raises(ToolError, match="failed closed"):
             await middleware.on_call_tool(mock_context, call_next)
 
-        # The call must not proceed with unstripped/un-coerced arguments
         call_next.assert_not_called()
         assert mock_context.message.arguments == {"domain": "test.com", "extra": "field"}
 
-        # The error is logged at error level and carries the root cause
         assert any(record.levelno >= 40 for record in caplog.records)
         assert "schema fetch failed" in caplog.text
 
@@ -263,9 +255,6 @@ class TestStripExtraFieldsMiddleware:
         with patch("nextdns_mcp.relaxation.logger"):
             await middleware.on_call_tool(mock_context, call_next)
 
-            # Verify call_next was called (middleware completed successfully)
-            # Fields were stripped, so debug should have been called
-            # but only the downstream copy carries the filtered arguments.
             call_next.assert_called_once()
             assert _downstream_arguments(call_next) == {
                 "domain": "example.com",
@@ -310,7 +299,7 @@ class TestStripExtraFieldsMiddleware:
         assert middleware._coerce_string_value("315244", {"string"}) == "315244"
         assert middleware._coerce_string_value("true", {"string"}) == "true"
         assert middleware._coerce_string_value("42", {"string"}) == "42"
-        # Unicode digit-like characters must not crash int() or float()
+        # Superscript digits and fractions raise in int()/float(); coercion must leave them unchanged.
         assert middleware._coerce_string_value("²", {"integer"}) == "²"
         assert middleware._coerce_string_value("³", {"integer"}) == "³"
         assert middleware._coerce_string_value("¹", {"integer"}) == "¹"
@@ -351,11 +340,9 @@ class TestStripExtraFieldsMiddleware:
         coerced = middleware._coerce_value(value, None)
 
         assert coerced is value
-        # The literal strings inside are preserved, not coerced.
         assert coerced["entries"][0]["id"] == "007"
         assert coerced["entries"][0]["enabled"] == "true"
 
-        # A declared integer array still coerces its items.
         assert middleware._coerce_value(["7"], {"type": "array", "items": {"type": "integer"}}) == [7]
 
     def test_coerce_value_passes_a_non_string_scalar_through_untouched(self, middleware):
@@ -845,8 +832,6 @@ class TestIgnoredArgumentsHintDedup:
         )
         structured = result.structured_content
         assert structured["ignored_arguments"] == ["privacy", "name"]
-        # One rendering of the union - the shared name appears once, and the
-        # prior sentence does not ride along beside a text that already covers it.
         assert structured["ignored_arguments_hint"] == "owners(privacy,name)"
         assert structured["hint"] == "owners(privacy,name)"
 

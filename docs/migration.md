@@ -23,14 +23,6 @@ CSV) covers what it was used for.
 | plotAnalytics | plotAnalytics (unchanged) |
 <!-- migration-table:end -->
 
-The 3.x grouped list tool selected its list family through a `ListType`
-argument covering SEVEN families (allowlist, denylist, privacy blocklists,
-privacy natives, security TLDs, parental categories, and parental services),
-so all seven families map in the table above; only the two allowlist/denylist
-families kept their old one-list-per-tool shape. Likewise, the grouped
-rewrite tool already answered a list operation in 3.x, so `listRewrites` maps
-existing surface rather than adding new surface.
-
 Entry ids changed meaning: the grouped list and rewrite tools took a
 hostname or domain and addressed entries by value, where the new tools
 address an entry by its opaque `id` — the `id` field of the entry in that

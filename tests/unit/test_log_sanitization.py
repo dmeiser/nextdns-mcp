@@ -151,7 +151,6 @@ def _write_one_warning_record_through(formatter: logging.Formatter, *, sanitized
     previous_level = logger.level
     logger.setLevel(logging.WARNING)
     try:
-        # The exact call shape of ``transport._api_request``'s denial line.
         if sanitized_inputs:
             logged_url, logged_error = client._redacted(url), client._log_safe_error(error)
         else:

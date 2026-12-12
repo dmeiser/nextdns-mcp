@@ -40,9 +40,7 @@ from .tool_search_rank import (
 )
 from .utils import schema_required
 
-# The shape-repair WARNING records are a log contract: filters keyed to
-# "nextdns_mcp.tool_search" must keep seeing them even though this module is no
-# longer named tool_search — pin the name explicitly instead of using __name__.
+# Keep this logger name stable: deployed filters key shape-repair warnings to it.
 logger = logging.getLogger("nextdns_mcp.tool_search")
 
 
@@ -300,8 +298,6 @@ def _annotate_resolved_from(result: Any, supplied: Any, resolved: str | None) ->
         _append_content_note(result, _resolved_from_note(supplied, resolved))
         return result
     structured["resolved_from"] = _supplied_name_label(supplied)
-    # Name it in the other direction too: a caller that reads only the
-    # result (not the transport logs) learns which tool actually ran.
     structured["resolved_name"] = resolved
     return result
 
@@ -407,8 +403,6 @@ class CallToolShapeMiddleware(Middleware):
             return await call_next(context)
 
         supplied = arguments.get("name")
-        # Exact-name fast path: the catalog fetch only exists to resolve
-        # names, and a well-formed exact call needs no resolution.
         if self._is_exact_ready_call(supplied, arguments):
             return await call_next(context)
         tools = await self._catalog(context)
@@ -524,8 +518,6 @@ class CallToolShapeMiddleware(Middleware):
         """
         properties = _tool_properties(tool)
         nested = _dict_or_empty(arguments.get("arguments"))
-        # The wrapper's own keys, and anything already supplied nested: those
-        # stay exactly where they are.
         taken = {"name", "arguments"} | set(nested)
         moved = [key for key in arguments if key in properties and key not in taken]
         if not moved:

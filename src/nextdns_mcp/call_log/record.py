@@ -81,22 +81,14 @@ def build_row(
     arguments = args if isinstance(args, dict) else {}
     endpoint = endpoints.get(tool)
     digest = code_sha256(arguments)
-    # An endpoint's HTTP method is the fact of what changed upstream: `POST
-    # /profiles/{profile_id}/rewrites` changed state whatever the tool was named.
-    # A tool with no endpoint (the composites, the generative UI) is classified by
-    # its own readOnlyHint, which the middleware resolves from the live catalog.
     write = is_write_operation(endpoint[0]) if endpoint else annotation_write
     row = {
         "ts": time.time(),
         "tool": tool,
         "profile_id": _bounded_profile_id(arguments),
-        # Bounded before serialization and always valid JSON (see args_text).
         "args": args_text(arguments, digest),
         "ok": ok,
         "error": error[:ERROR_CHARS],
-        # What the call returned. This is what makes a READ verifiable: the
-        # API cannot show that a read happened, but it can show that this
-        # read answered with data.
         "result": result_text(result),
         "write": write,
     }

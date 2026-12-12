@@ -28,17 +28,13 @@ class TestTimeValues:
     @pytest.mark.parametrize(
         ("given", "expected"),
         [
-            # A bare negative number is an offset, never an absolute time.
             (-86400, "-86400s"),
             (-1, "-1s"),
             # The API accepts only whole-second offsets: a fractional offset is
             # truncated toward zero, not emitted as "-86400.5s" which it rejects.
             (-86400.5, "-86400s"),
-            # A sub-second negative offset truncates to zero seconds, i.e. now -
-            # a signless "0s" has no verified acceptance anywhere.
             (-0.5, "now"),
             ("-86400", "-86400s"),
-            # The Grafana/Prometheus spelling, in the API's own relative form.
             ("now-1d", "-1d"),
             ("now - 7d", "-7d"),
             ("NOW-30m", "-30m"),
@@ -58,8 +54,6 @@ class TestTimeValues:
     @pytest.mark.parametrize(
         ("given", "expected"),
         [
-            # NaN is not an offset and is not handed to int(): the chart layer
-            # resolves it. Infinity keeps the offset spelling upstream refuses.
             (float("nan"), float("nan")),
             (float("inf"), float("inf")),
             (float("-inf"), "-infs"),

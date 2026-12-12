@@ -32,8 +32,6 @@ class TestTheTwoIdsAProfilePathCanMiss:
         )
         hint = payload["hint"]
         assert "profile id or the entry id" in hint
-        # The one call that answers the question, named in the form the caller can
-        # actually make on this surface.
         assert "listProfiles()" in hint
 
     def test_a_404_on_an_entry_under_a_real_profile_gets_the_same_two_way_hint(self):
@@ -96,9 +94,7 @@ class TestPublishedExamples:
             if "profile_id=" in description:
                 assert 'profile_id="<profile id>"' in description, name
                 shown += 1
-        # Only the three composite tools write a worked call in their own prose; a
-        # generated description is the spec's summary plus the endpoint line. Requiring
-        # at least one keeps the loop above from passing because nothing was checked.
+        # Require at least one worked call so the loop cannot pass vacuously.
         assert shown >= 1, "no published description shows a profile_id example"
         assert {"plotAnalytics", "dohLookup"} <= set(described), "the hand-written tools are not published"
 
@@ -109,6 +105,4 @@ class TestPublishedExamples:
 
         instructions = server_instructions("off", published_tool_names())
         assert "abc123" not in instructions
-        # And it must not promise an argument this surface does not have: the server
-        # describing itself wrongly is how a caller ends up sending `operation`.
         assert "no operation to choose" in instructions

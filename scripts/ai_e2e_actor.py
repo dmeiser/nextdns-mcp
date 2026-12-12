@@ -103,15 +103,10 @@ def _flatten_text(res: Any) -> str:
     return str(res)[:5000]
 
 
-# A generic wrapper tool: the real MCP tool name is only inside its ``input.code``.
 _GENERIC_WRAPPER_TOOLS = ("execute", "bash", "run", "")
 
-# opencode invokes MCP tools as tools.nextdns["<tool>"](...), while other
-# harnesses use a nextdns_<tool> prefix or a generic
-# tools.mcp.call_tool({name: "<tool>", ...}) wrapper. The wrapper is tried FIRST
-# so a progressive-disclosure call (tools.nextdns.call_tool({name:
-# "addToDenylist", ...})) resolves to the proxied tool rather than to the
-# synthetic "call_tool" itself.
+# Match a wrapper's proxied operation before the synthetic call_tool itself,
+# or a progressive-disclosure call is attributed to the wrong tool.
 _WRAPPER_CODE_PATTERNS = (
     re.compile(r'call_tool\(\s*\{[^}]*?name["\']?\s*:\s*["\']([A-Za-z0-9_]+)'),
     re.compile(r'nextdns["\']?\s*\[\s*["\']([A-Za-z0-9_]+)'),
@@ -165,8 +160,6 @@ def _tool_event_name(part: dict[str, Any]) -> str:
     return _normalize_tool_name(_tool_name_in_code(_event_code(part)) or tool)
 
 
-# A tool call the client itself reported as finished: opencode spells the
-# success status "completed", other harnesses spell it the way they print it.
 _OK_STATUSES = ("completed", "success", "succeeded")
 
 
@@ -240,8 +233,6 @@ def _block_event(block: dict[str, Any]) -> tuple[list[ToolCall], str]:
 
 
 def _message_event(ev: dict[str, Any]) -> tuple[list[ToolCall], str]:
-    # Claude Code ``stream-json``: assistant ``message`` events carry the
-    # ``tool_use`` content blocks and the answer text.
     calls: list[ToolCall] = []
     final_text = ""
     for block in _content_blocks(_or_dict(ev.get("message"), {}).get("content")):
@@ -264,9 +255,6 @@ def _no_event(_ev: dict[str, Any]) -> tuple[list[ToolCall], str]:
     return [], ""
 
 
-# One handler per event shape; an event type with no handler is ignored,
-# exactly as the chain of ``elif``s it replaces did. The alias is what a
-# future handler must satisfy: take an event dict, return (calls, final text).
 _EventHandler = Callable[[dict[str, Any]], tuple[list[ToolCall], str]]
 
 _EVENT_HANDLERS: dict[str, _EventHandler] = {
@@ -304,11 +292,6 @@ def _handler_for(event_type: Any) -> Any:
     if not isinstance(event_type, str):
         return _no_event
     return _EVENT_HANDLERS.get(event_type, _no_event)
-
-
-# =========================================================================== #
-# Driving the actor (subprocess)
-# =========================================================================== #
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -432,8 +415,6 @@ async def run_actor(config: HarnessConfig, prompt: str, workdir: Path, retries: 
         if not retryable or attempt >= retries:
             return run
         await asyncio.sleep(2)
-    # A negative retry budget runs no attempt at all; answer with an empty run
-    # naming the command rather than carrying a phantom "last attempt".
     return ActorRun(command=argv)
 
 
@@ -453,7 +434,6 @@ async def _actor_attempt(
     started = time.monotonic()
     proc = await _spawn_actor(argv, env, workdir, run, started)
     if proc is None:
-        # The spawn failed; only the caller knows whether an attempt is left.
         return run, True
 
     timed_out = await _record_event_stream(run, proc, timeout_s, started)
@@ -521,7 +501,6 @@ def _settle_exit(run: ActorRun, proc: asyncio.subprocess.Process) -> None:
 
 
 def _retry_after_attempt(run: ActorRun) -> bool:
-    # Retry on transient provider/transport failures.
     return not run.ok and _is_transient(run.error + " " + run.stderr)
 
 

@@ -28,18 +28,12 @@ from .errors import ConfigurationError
 
 logger = logging.getLogger(__name__)
 
-# Constants for profile access control
-# The "ALL profiles" sentinel. An immutable empty set: it is compared and
-# copied by every access decision in this module, and nothing may ever add a
-# profile id to the value every reader shares.
-ALLOW_ALL_PROFILES: frozenset[str] = frozenset()  # Represents "ALL" profiles
+ALLOW_ALL_PROFILES: frozenset[str] = frozenset()
 
 BOOL_TRUE_TOKENS = frozenset(("true", "1", "yes", "on"))
 BOOL_FALSE_TOKENS = frozenset(("false", "0", "no", "off", ""))
 _BOOL_TOKENS = BOOL_TRUE_TOKENS | BOOL_FALSE_TOKENS
 
-# Pre-rename private names, kept bound for config's compatibility re-export
-# block; cross-module consumers take the public names (issue #783).
 _BOOL_TRUE_TOKENS = BOOL_TRUE_TOKENS
 _BOOL_FALSE_TOKENS = BOOL_FALSE_TOKENS
 
@@ -102,15 +96,11 @@ def parse_profile_list(profile_str: str) -> set[str] | None:
         tests rather than re-shaped per call site.
     """
     if _is_empty_profile_list(profile_str):
-        return None  # Empty/unset = deny all
+        return None
     if _is_allow_all(profile_str):
-        return set()  # Empty set = allow all
+        return set()
     ids = _normalized_profile_ids(profile_str)
     if not ids:
-        # Non-blank input that parses to no ids (e.g. ",,," or ", ,"): it is
-        # neither unset nor ALL, and it names nothing - fail closed. Reading a
-        # malformed allowlist as "allow all" inverts a typo into the widest
-        # possible grant.
         return None
     return ids
 
@@ -238,7 +228,6 @@ def load_profile_access_control() -> ProfileAccessControl:
     """
     read_only = _read_only_from_env()
     readable = _profile_list_env("NEXTDNS_READABLE_PROFILES")
-    # Read-only mode denies all writes, so the writable set stays None.
     writable = None if read_only else _profile_list_env("NEXTDNS_WRITABLE_PROFILES")
     return ProfileAccessControl(
         read_only=read_only,
@@ -255,11 +244,9 @@ def _combine_readable(readable: set[str] | None, writable: set[str] | None) -> f
         None if nothing is readable (deny all), an empty frozenset if all
         profiles are readable (allow all), else the set of readable profile IDs.
     """
-    # No writable profiles: the readable list alone decides, and both unset = deny all
     if writable is None:
         return None if readable is None else frozenset(readable)
 
-    # Readable unset but writable set: writable profiles are implicitly readable
     if readable is None:
         return frozenset(writable)
 
@@ -296,7 +283,7 @@ def get_writable_profiles() -> set[str] | None:
         or set of specific profile IDs
     """
     if is_read_only():
-        return None  # Read-only mode = deny all writes
+        return None
     return _profile_list_env("NEXTDNS_WRITABLE_PROFILES")
 
 

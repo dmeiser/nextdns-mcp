@@ -1,8 +1,6 @@
 name: Build and Push Docker Image
 
 on:
-  # Trigger after Unit Tests completes on main. The docker-publish job's
-  # condition re-verifies the run passed, so no in-step polling is needed.
   workflow_run:
     workflows: ["Unit Tests"]
     types:
@@ -10,24 +8,18 @@ on:
     branches:
       - main
 
-  # Version tags are published by the workflow_run path above (when a commit lands on
-  # main), so there is no separate tag-push trigger. That avoids a race where a tag
-  # created by auto-release could be processed before the short-SHA image was pushed.
-
-  # Allow manual rebuild
+  # No tag-push trigger: auto-release can create a tag before the short-SHA
+  # image exists; version tags publish through the workflow_run path above.
   workflow_dispatch:
 
-  # Nightly float of the base image on the unstable rolling channel, plus a
-  # check for a drifted stable pin (docker-publish.yml:pin-drift).
+  # Channel design: docs/architecture/0006-base-image-channels.md and
+  # docs/architecture/0007-rolling-channel-non-reproducible.md.
   schedule:
     - cron: '0 3 * * *'
 
 permissions:
   contents: read
-  # docker-publish is the only job that pushes to ghcr.io; it declares
-  # packages:write itself so the gate and quality-check tokens stay read-only.
 
-# Prevent duplicate runs for the same commit
 concurrency:
   group: docker-publish-${{ github.event.workflow_run.head_sha || github.sha }}-${{ github.event_name }}
   cancel-in-progress: false
@@ -40,18 +32,13 @@ jobs:
     if: github.event_name != 'workflow_run'
     uses: ./.github/workflows/unit-tests.yml
 
-  # For workflow_run events, decide whether the merged commit came from a
-  # release PR. A PR merged with the `no-release` label publishes no tags:
-  # the docker-publish job below is skipped entirely.
   gate:
     name: Determine release status
     permissions:
       contents: read
       pull-requests: read
-    # Only a push from this repository can produce a release merge. Unit Tests
-    # also runs on pull_request, so a fork PR (even from a branch named main)
-    # completes a workflow_run; without these guards the gate would run
-    # against untrusted fork code with registry-push credentials downstream.
+    # workflow_run also fires for fork PRs; require a same-repo main push before
+    # registry-push credentials are reachable downstream.
     if: |
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'push' &&
@@ -86,17 +73,8 @@ jobs:
             console.log(`Is release merge: ${isRelease}`);
             core.setOutput('is_release', isRelease.toString());
 
-  # The stable channel's base pin is here to stay. When the floating tag moves
-  # past it, tell the repository with a no-release PR: a human merges the pin,
-  # and the next release merge builds X.Y.Z from those CI-verified bytes. The
-  # nightly itself never edits the pin and never publishes a version tag.
-  #
-  # A GITHUB_TOKEN-opened PR runs no pull_request workflows (PR #900), and main
-  # requires Unit Tests, both E2E Container jobs and both Version Guard checks.
-  # So this job deliberately dispatches those checks on the pin branch itself:
-  # an App/PAT secret is not configured in this repository.
-  # Matrix job outputs are last-leg-wins, so the per-variant digests reach
-  # pin-drift through artifacts, folded into one JSON mapping here.
+  # Matrix job outputs are last-leg-wins; carry per-variant base records through
+  # artifacts and fold them into one mapping here.
   nightly-bases:
     name: Collect the base digests the nightly resolved
     if: |
@@ -138,17 +116,12 @@ jobs:
 
   pin-drift:
     name: Notify base-image pin drift
-    # Runs after the nightly build, so a pin PR is only opened for base bytes the
-    # unstable channel actually published. On any other trigger docker-publish is
-    # skipped, so this job never runs either.
     if: |
       github.event_name == 'schedule' &&
       always() &&
       needs.quality.result == 'success' &&
       needs.docker-publish.result == 'success'
     runs-on: ubuntu-latest
-    # Registry reads plus a short chain of API writes; nothing here needs the
-    # 360-minute hosted-runner default.
     timeout-minutes: 10
     needs: [quality, docker-publish, nightly-bases]
     permissions:
@@ -159,9 +132,6 @@ jobs:
     steps:
       - name: Compare floating base digests with the pins
         env:
-          # What the build legs resolved for the tag they built from (reference ->
-          # digest), so drift is only ever reported for the bytes this run built
-          # against.
           BUILT_BASES: ${{ needs.nightly-bases.outputs.bases }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
@@ -659,8 +629,6 @@ jobs:
   docker-publish:
     name: Build and Push Docker Image (${{ matrix.variant }})
     runs-on: ubuntu-latest
-    # A job-level permissions block replaces the workflow-level one for this job,
-    # so it repeats what the build already needs and adds the artifact write.
     permissions:
       contents: read      # checkout the tested commit
       packages: write     # push to ghcr.io
@@ -670,14 +638,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One row per variant carries the file and the ARG name, so adding or
-        # renaming a variant is one row here: a step that read the wrong pair
-        # would build one image while floating another variant's ARG. pin-drift
-        # keeps its own copy of these pairs (it is one script, outside this
-        # matrix), so a new variant has to be added there too or it floats in
-        # the nightly while its pin is never compared or reported.
-        # tests/unit/test_docker_base_channels.py fails when the two lists
-        # disagree.
+        # Keep these dockerfile/base_arg pairs synchronized with pin-drift's variants.
         include:
           - variant: slim
             dockerfile: Dockerfile
@@ -686,11 +647,6 @@ jobs:
             dockerfile: Dockerfile.alpine
             base_arg: ALPINE_BASE
     env:
-      # The scheduled run is the one that floats the base, per issue #903: "on
-      # schedule only, pass the floating overrides via build-args". A manual
-      # rebuild — any workflow_dispatch — keeps the Dockerfile's digest pin, the
-      # same bytes a release merge ships. Anything wider has to supersede that
-      # decision in writing, not in a workflow condition.
       FLOATING_CHANNEL: ${{ github.event_name == 'schedule' }}
     needs: [quality, gate]
     if: |
@@ -715,17 +671,11 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # For workflow_run events, checkout the commit that triggered the workflow
-          # For schedule events, checkout main (stable release code)
           ref: ${{ github.event.workflow_run.head_sha || (github.event_name == 'schedule' && 'main') || github.sha }}
           persist-credentials: false
 
-      # A workflow_run runs the default branch's workflow against the triggering
-      # commit, which can predate scripts/version_sync.py; a workflow_dispatch of
-      # a branch runs that branch's workflow. workflow_sha is the revision of the
-      # workflow being run, so it carries the helper for every trigger, and a
-      # queued run keeps the helper that shipped with its own workflow. The
-      # version still comes from the release tree at the workspace root.
+      # workflow_run uses the default-branch workflow against the triggering
+      # commit; workflow_sha keeps a queued run's helper at its matching revision.
       - name: Checkout workflow revision (version helper)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -775,10 +725,6 @@ jobs:
       - name: Extract metadata for Docker (${{ matrix.variant }})
         id: meta
         env:
-          # One metadata configuration serves both variants (issue #804); the
-          # variant's tag names and suffix are the only differences. slim
-          # publishes latest/nightly and unsuffixed tags, alpine publishes
-          # alpine/nightly-alpine and -alpine-suffixed tags.
           FLOATING_TAG: ${{ matrix.variant == 'alpine' && 'alpine' || 'latest' }}
           NIGHTLY_TAG: ${{ matrix.variant == 'alpine' && 'nightly-alpine' || 'nightly' }}
           TAG_SUFFIX: ${{ matrix.variant == 'alpine' && '-alpine' || '' }}
@@ -804,19 +750,6 @@ jobs:
             type=raw,value=${{ steps.version.outputs.major }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
             type=raw,value=${{ steps.version.outputs.major_minor }}${{ env.TAG_SUFFIX }},enable=${{ (github.event_name == 'workflow_run' && needs.gate.outputs.is_release == 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}
 
-      # The floating reference has exactly one home: the ARG default in the
-      # variant's Dockerfile, which is also what the pin-drift job reads. A
-      # tag-line bump (python:3.15-slim -> 3.16-slim) is therefore a one-line
-      # edit, and the rolling channel can never keep building the old tag while
-      # the notifier tracks the new one.
-      #
-      # This step resolves the tag; it does not pin the build. The nightly hands
-      # BuildKit the bare floating reference, which is the observable proof that
-      # the base floats: issue #903 names `load metadata for
-      # docker.io/library/python:3.15-slim` — with no `@sha256` — as the oracle,
-      # and a build-arg that carried a digest would put one on that line. What
-      # this step resolves is recorded instead, so the pin PR can name the bytes
-      # this run built against.
       - name: Record the floating base for this variant (${{ matrix.variant }})
         if: env.FLOATING_CHANNEL == 'true'
         id: base
@@ -942,15 +875,6 @@ jobs:
       - name: Build and push Docker image (${{ matrix.variant }})
         id: build
         env:
-          # Only the scheduled rolling channel floats. A manual rebuild keeps the
-          # Dockerfile's digest-pinned ARG defaults, the bytes a release ships.
-          #
-          # The override below passes the bare reference, never tag@digest: the
-          # scheduled build log has to show BuildKit resolving the tag
-          # (`load metadata for docker.io/library/python:3.15-slim`, no @sha256),
-          # which is issue #903's oracle that the base actually floats. The FROM
-          # line is not an oracle — BuildKit prints the resolved digest there even
-          # when the reference floats.
           BASE_ARG: ${{ matrix.base_arg }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -969,24 +893,12 @@ jobs:
             FLOATING_CHANNEL=${{ env.FLOATING_CHANNEL }}
             ${{ env.FLOATING_CHANNEL == 'true' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.reference) || '' }}
 
-      # What BuildKit actually used is in the build's own provenance:
-      # `buildx.build.provenance.materials` names every image the build pulled,
-      # with the digest it resolved and the platform it resolved it for. A registry
-      # read taken before the build and another taken after it can agree with each
-      # other while the tag was re-pushed underneath BuildKit in between, so this
-      # leg records the digest BuildKit itself named — and only once every platform
-      # the matrix built names that same one. When the pre-build read disagrees,
-      # the leg fails: the nightly must not publish a record the build never
-      # earned, and a pin PR must never name bytes this run did not build against.
       - name: Record the base digest BuildKit used (${{ matrix.variant }})
         if: env.FLOATING_CHANNEL == 'true' && steps.base.outputs.reference != ''
         env:
           METADATA: ${{ steps.build.outputs.metadata }}
           REFERENCE: ${{ steps.base.outputs.reference }}
           RESOLVED: ${{ steps.base.outputs.digest }}
-          # The same list the build step passes as `platforms:`. Both platforms
-          # have to name one digest before the leg can record anything, and an
-          # index that serves only one is not what the pin would name.
           PLATFORMS: linux/amd64,linux/arm64
           RECORD_PATH: base-record/${{ matrix.variant }}.json
         run: |

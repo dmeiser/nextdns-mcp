@@ -26,9 +26,6 @@ from fastmcp import FastMCP
 
 from .config import is_generative_ui_enabled, is_read_only
 
-# The three composite operations, in registration order. ``server`` imports the
-# tool functions at the registration site and asserts the registered functions
-# still carry these names, so this copy cannot drift from what is published.
 _COMPOSITE_TOOL_NAMES = ("plotAnalytics", "dohLookup", "overviewDashboard")
 
 _GENERATIVE_UI_CONTENT_TOOLS = ("generate_prefab_ui",)

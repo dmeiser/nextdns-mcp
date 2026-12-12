@@ -175,8 +175,6 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     mcp = build_mcp_server()
 
     assert reads == 1
-    # The access decision is resolved once and handed to both gates, so the
-    # published names and the registered provider cannot disagree.
     assert read_only_reads == 1
     assert providers == [(mcp, True, False)]
     assert catalog.enabled_generative_ui_tool_names(True) == catalog.generative_ui_tool_names()
@@ -212,7 +210,6 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
     catalog.register_generative_ui_provider(on_server)
     assert len(registered) == 1
     assert isinstance(registered[0], DummyProvider)
-    # Not read-only here, so the code-execution tool is part of the provider.
     assert registered[0].include_generate_tool is True
 
 

@@ -35,15 +35,10 @@ from ...utils import (
 
 logger = logging.getLogger(__name__)
 
-# Byte ceiling on the bounded (non-``;series``) analytics endpoints this
-# dashboard fetches. A ``;series`` answer is capped at MAX_SERIES_RESPONSE_BYTES
-# at every door; the eleven non-series endpoints take a ``limit`` (<= 500 rows),
-# and the widest honest answer - 500 destination rows carrying domain samples -
-# fits well inside this ceiling, so the cap only ever fires on a pathological
-# upstream document. overviewDashboard was the analytics door that capped
-# nothing: with ``section="all"`` it fans out to 12 endpoints, and an uncapped
-# aggregate went straight into a rendered PrefabApp (issue #550, follow-up to
-# #424).
+# ``section="all"`` fans out to 12 endpoints, so an uncapped aggregate can
+# produce an unbounded PrefabApp (issue #550, follow-up to #424). The widest
+# legitimate answer - 500 destination rows with domain samples - fits inside
+# this ceiling, which should trip only on a pathological upstream document.
 MAX_DASHBOARD_RESPONSE_BYTES = 512_000
 
 
@@ -344,10 +339,6 @@ async def fetch_card_data(
 
 OVERVIEW_FANOUT_CONCURRENCY = 4
 
-# What one overview fan-out fetch answers: the payload or the typed error. Every
-# fetch is built under a name, and that name is what the unpacking layer reads,
-# so the payload a field gets follows the key it was fetched under and never the
-# slot its answer happened to land in.
 FetchResult = tuple[dict[str, Any] | None, dict[str, Any] | None]
 
 

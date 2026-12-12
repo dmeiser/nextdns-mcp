@@ -39,12 +39,6 @@ from .metrics import PLOT_METRICS, PlotMetric
 
 logger = logging.getLogger(__name__)
 
-# Server-side ceiling on the ``interval`` parameter (issue #267). Its partner, the
-# maximum number of data points one series response may carry, sits with the shared
-# series primitives in ``nextdns_mcp.charts`` because the dashboard prices the same
-# budget. Both are enforced as typed rejections naming the limit, never by silently
-# rewriting the caller's request: the ``;series`` endpoints take no ``limit``
-# parameter, so the range is the only exposure knob.
 PLOT_INTERVAL_MAX = 86400
 
 
@@ -203,8 +197,6 @@ async def _plot_analytics_series_impl(
     partials: str | bool = "none",
 ) -> dict[str, Any] | ToolResult:
     """Generate an interactive chart from a NextDNS analytics time-series endpoint."""
-    # Read the caller's range before bounding it: a bare negative number means
-    # an offset, not 1969 (see utils.normalize_time_value).
     from_time = normalize_time_value(from_time)
     to_time = normalize_time_value(to_time)
     normalized_partials, partials_error = _normalize_and_validate_partials(partials)
@@ -253,10 +245,8 @@ async def _fetch_plot_series(metric: str, target_profile: str, params: dict[str,
     if fetch_error:
         return fetch_error
     if payload is None:
-        # The fetcher promises a payload whenever it reports no error; if that
-        # ever breaks, say so as the typed internal error rather than asserting
-        # (python -O strips asserts; a stripped assert turns into a TypeError
-        # on None several frames later, far from the truth).
+        # Return a typed failure instead of asserting: python -O would strip the
+        # assert and defer the failure to a None dereference.
         return error_payload(ErrorCode.INTERNAL_ERROR, f"{metric} series fetch returned no payload or error")
     return _plot_rendered_series(metric, target_profile, payload)
 

@@ -52,6 +52,11 @@ FastMCP's OpenAPI parser, with the transport kept ours.** In the shorthand the c
   out, so a schema-invalid call is refused locally instead of round-tripping an error.
 - Nothing about a tool is restated in Python: names, descriptions, enums, defaults and
   examples live in the YAML, and the only place to tune what a caller sees is the YAML.
+- Full-list replacement remains one endpoint-specific tool per collection
+  (`replacePrivacyBlocklists` and its siblings). It takes `profile_id` and the entry
+  array as the single `body` argument described for that endpoint. Generated tools take
+  the endpoint's path, query, and body fields flattened one level, not raw request bodies;
+  an array-shaped body is the document's own single argument and schema.
 
 The document is the contract, which means the checks that matter are catalog-to-document
 checks: `scripts/validate_schema.py`'s `assert_operation_coverage()` compares the served
@@ -62,10 +67,7 @@ at startup and hard-fails on drift, and the container test pins the served catal
 ## Deviations from a pure proxy
 
 The generator is a proxy for the document, with the exceptions below recorded here because
-a silent exception is what makes a generated surface impossible to trust. They are also
-recorded where they are implemented: the query normalizers and the path-segment
-guard in `spec_arguments.py`, the withheld operation in `spec_routes.py`, and
-the delegated handlers in `server.py`.
+a silent exception is what makes a generated surface impossible to trust.
 
 1. **Query normalizers for the analytics window** (`_QUERY_NORMALIZERS`: `from`, `to`,
    `partials`). Two spellings callers reach for fail *silently* upstream rather than
@@ -86,6 +88,9 @@ the delegated handlers in `server.py`.
 A guardrail is not a deviation: `_UNSAFE_PATH_VALUE` refuses a path argument that could
 address a *different* endpoint (`/`, `?`, `#`, `\`, whitespace, `..`, non-printables),
 which only ever fires on a value that would not have meant this tool's operation anyway.
+A blank path value stays the template's placeholder instead of being substituted: an
+empty `profile_id` in the middle of a URL otherwise produces a 404 that blames the wrong
+target.
 
 ## The composite visual and lookup tools are declared exceptions
 
@@ -97,6 +102,12 @@ the decision, stated rather than discovered later — the document generates 78 
 published tools and names none of the composites. Adding a new composite means touching
 the registration list and the validation script's catalog policy, which is the point at
 which a `x-mcp-composite`-style declaration in the YAML would start paying for itself.
+
+`dohLookup` is also a transport exception. The DoH endpoint answers DNS questions on
+`dns.nextdns.io`, and its URL carries the profile id outside the `/profiles/...` shape
+that `AccessControlledClient` classifies. The composite therefore enforces the profile
+read gate itself, both before resolving the query and in the send function, against one
+environment snapshot so the decision and request share authorization state (issue #179).
 
 ## Consequences
 

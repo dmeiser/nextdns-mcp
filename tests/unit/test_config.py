@@ -4,9 +4,6 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-# We need to test the functions before the module initializes
-# So we'll import them individually after setting up the environment
-
 
 class TestGetApiKey:
     """Test the get_api_key() function."""
@@ -15,7 +12,6 @@ class TestGetApiKey:
         """Test loading API key from environment variable."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        # Import after setting env var
         from nextdns_mcp.config import get_api_key
 
         result = get_api_key()
@@ -23,9 +19,7 @@ class TestGetApiKey:
 
     def test_get_api_key_from_file(self, monkeypatch, temp_api_key_file, mock_api_key):
         """Test loading API key from Docker secret file."""
-        # Remove direct env var
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
-        # Set file path
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(temp_api_key_file))
 
         from nextdns_mcp.config import get_api_key
@@ -72,12 +66,10 @@ class TestGetApiKey:
         result = get_api_key()
         assert result is None
 
-        # Check error message was logged
         assert "API key file not found" in caplog.text
 
     def test_get_api_key_file_read_error(self, monkeypatch, caplog):
         """Test handling of file read errors."""
-        # Create a directory (can't be read as a file)
         with tempfile.TemporaryDirectory() as tmpdir:
             monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
             monkeypatch.setenv("NEXTDNS_API_KEY_FILE", tmpdir)
@@ -87,7 +79,6 @@ class TestGetApiKey:
             result = get_api_key()
             assert result is None
 
-            # Check error message was logged
             assert "Failed to read API key file" in caplog.text
 
     def test_get_api_key_none_when_not_set(self, monkeypatch):
@@ -126,7 +117,6 @@ class TestEnvironmentConfiguration:
         monkeypatch.setenv("NEXTDNS_API_KEY", "dummy_key")
         monkeypatch.delenv("NEXTDNS_HTTP_TIMEOUT", raising=False)
 
-        # Clean import of config
         import sys
 
         if "nextdns_mcp.config" in sys.modules:
@@ -142,14 +132,12 @@ class TestEnvironmentConfiguration:
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "60")
 
         with patch.dict("os.environ", {"NEXTDNS_API_KEY": "dummy_key", "NEXTDNS_HTTP_TIMEOUT": "60"}, clear=True):
-            # Clean import of config
             import importlib
             import sys
 
             if "nextdns_mcp.config" in sys.modules:
                 del sys.modules["nextdns_mcp.config"]
 
-            # Import and reload to ensure fresh state
             import nextdns_mcp.config
 
             importlib.reload(nextdns_mcp.config)

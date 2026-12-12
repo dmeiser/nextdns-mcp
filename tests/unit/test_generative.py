@@ -176,31 +176,31 @@ def test_validate_chart_placement_accepts_valid_code():
         "with Column():\n    PieChart(data=[])",
     ]
     for code in good_codes:
-        validate_chart_placement(code)  # should not raise
+        validate_chart_placement(code)
 
 
 def test_chart_after_tab_block_is_accepted():
     """A dedented chart after a Tab block is not nested (false-rejection regression)."""
     code = "with Tab('Data'):\n    DataTable(columns=[], rows=[])\nAreaChart(data=[], series=[])\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_in_card_after_tab_block_is_accepted():
     """A chart in a Card following a Tab block is not nested (false-rejection regression)."""
     code = "with Tab('Data'):\n    DataTable(columns=[], rows=[])\nwith Card():\n    AreaChart(data=[], series=[])\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_before_tab_block_is_accepted():
     """A chart placed before any Tab block is not nested."""
     code = "AreaChart(data=[], series=[])\nwith Tab('Data'):\n    DataTable(columns=[], rows=[])\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_multiple_tab_blocks_without_charts_are_accepted():
     """Several chart-free Tab blocks must not trip the validator."""
     code = "".join(f"with Tab('T{i}'):\n    DataTable(columns=[], rows=[])\n" for i in range(5))
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_with_tabstrigger_chart_is_rejected():
@@ -218,7 +218,6 @@ def test_placement_error_names_every_rejected_tab_form():
     message = str(excinfo.value)
     assert "DonutChart" in message
     assert "TabsTrigger" in message
-    # The chart list stays derived from CHART_COMPONENT_NAMES.
     assert all(name in message for name in chart_placement_module.CHART_COMPONENT_NAMES)
 
 
@@ -253,7 +252,7 @@ def test_repeated_tab_blocks_scale_subquadratically(monkeypatch):
 
         monkeypatch.setattr(chart_placement_module, "_node_visits", counting)
         code = "".join(f"with Tab('T{i}'):\n    pass\n" for i in range(blocks))
-        validate_chart_placement(code)  # should not raise
+        validate_chart_placement(code)
         return examinations["n"]
 
     # The walk visits the Module root plus four nodes per Tab block (the
@@ -267,13 +266,13 @@ def test_repeated_tab_blocks_scale_subquadratically(monkeypatch):
 def test_with_alias_context_is_not_a_tab():
     """`with foo:` has a Name (not Call) context expr — charts inside are accepted."""
     code = "with foo:\n    AreaChart(data=[], series=[])\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_attribute_tab_call_is_not_a_tab():
     """`mod.Tab(...)` is an attribute call, not the bare Tab alias — accepted."""
     code = "with mod.Tab('Charts'):\n    AreaChart(data=[], series=[])\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_tab_positional_chart_arg_is_rejected():
@@ -286,7 +285,7 @@ def test_tab_positional_chart_arg_is_rejected():
 def test_bare_tab_call_without_chart_is_accepted():
     """A chart-free Tab(...) call leaves a later top-level chart alone."""
     code = "Tab('Data')\nAreaChart(data=[], series=[])\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_all_chart_types_in_tab_are_rejected():
@@ -352,19 +351,19 @@ def test_annotated_tab_binding_parent_is_rejected():
 def test_walrus_chart_call_without_tab_is_accepted():
     """A walrus-bound chart outside any tab stays accepted."""
     code = "(c := AreaChart(data=[], series=[]))\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_parent_non_tab_binding_is_accepted():
     """parent= referencing a non-Tab container stays accepted."""
     code = "c = Card()\nAreaChart(data=[], series=[], parent=c)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_parent_before_tab_binding_is_accepted():
     """parent= naming a Tab bound only later stays accepted (source-order binding)."""
     code = "AreaChart(data=[], series=[], parent=t)\nt = Tab('Charts')\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_in_card_attached_to_tab_is_rejected():
@@ -398,13 +397,13 @@ def test_chart_in_tab_attached_container_after_children_keyword_is_rejected():
 def test_chart_parent_rebound_to_container_is_accepted():
     """An earlier Tab binding does not survive a rebinding to a non-Tab."""
     code = "t = Tab('Charts')\nt = Column()\nAreaChart(data=[], series=[], parent=t)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_parent_parameter_shadows_tab_binding_is_accepted():
     """A same-named parameter in another function is not the earlier Tab binding."""
     code = "def build():\n    t = Tab('Charts')\n    return t\ndef panel(t):\n    return AreaChart(data=[], series=[], parent=t)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_parent_outer_tab_binding_in_function_is_rejected():
@@ -417,7 +416,7 @@ def test_chart_parent_outer_tab_binding_in_function_is_rejected():
 def test_chart_parent_never_bound_name_is_accepted():
     """A parent= name with no binding anywhere resolves to no Tab."""
     code = "AreaChart(data=[], series=[], parent=unknown)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_method_parent_skips_class_scope_and_sees_enclosing_tab():
@@ -430,19 +429,19 @@ def test_method_parent_skips_class_scope_and_sees_enclosing_tab():
 def test_chart_parent_attribute_is_accepted():
     """Only bare names get binding lookups; an attribute is not a known Tab binding."""
     code = "AreaChart(data=[], series=[], parent=container.tab)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_chart_parent_loop_target_is_accepted():
     """A loop target rebinds the name to an unknown value, not the earlier Tab."""
     code = "t = Tab('Charts')\nfor t in rows:\n    AreaChart(data=[], series=[], parent=t)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_module_chart_parent_is_not_overridden_by_local_in_uncalled_function():
     """A local Tab in an uncalled function does not change a module-level Column."""
     code = "t = Column()\ndef unused():\n    t = Tab('Charts')\n    return t\nAreaChart(data=[], series=[], parent=t)\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_module_tab_parent_is_not_shadowed_by_parameter_in_uncalled_function():
@@ -462,7 +461,7 @@ def test_nested_function_closes_over_tab_binding():
 def test_chart_parent_comprehension_target_is_accepted():
     """A comprehension target rebinds the name to an unknown value."""
     code = "t = Tab('Charts')\n[(AreaChart(data=[], series=[], parent=t)) for t in rows]\n"
-    validate_chart_placement(code)  # should not raise
+    validate_chart_placement(code)
 
 
 def test_nested_tabs_with_chart_is_rejected():
@@ -474,12 +473,12 @@ def test_nested_tabs_with_chart_is_rejected():
 
 def test_syntax_error_is_ignored():
     """Unparseable input cannot nest anything, so it is accepted."""
-    validate_chart_placement("with Tab('x':\n")  # should not raise
+    validate_chart_placement("with Tab('x':\n")
 
 
 def test_star_kwargs_are_walked_without_a_chart():
     """`Tab(**config)` is a keyword with arg=None — the **-unpacked Name must be visited."""
-    validate_chart_placement("Tab(**config)\n")  # should not raise
+    validate_chart_placement("Tab(**config)\n")
     with pytest.raises(ValueError, match="Recharts chart components"):
         validate_chart_placement("Tab(children=[AreaChart(data=[], series=[])], **config)\n")
 
@@ -521,10 +520,10 @@ def test_multi_item_with_scales_linearly_in_items():
         return f"with {head}:\n{body}"
 
     start = time.perf_counter()
-    validate_chart_placement(with_code(50))  # should not raise
+    validate_chart_placement(with_code(50))
     small_elapsed = time.perf_counter() - start
     start = time.perf_counter()
-    validate_chart_placement(with_code(800))  # should not raise
+    validate_chart_placement(with_code(800))
     large_elapsed = time.perf_counter() - start
     assert large_elapsed < 10
     assert large_elapsed / max(small_elapsed, 1e-6) < 10
@@ -533,7 +532,7 @@ def test_multi_item_with_scales_linearly_in_items():
 def test_deeply_nested_expression_does_not_recurse():
     """500 chained '+' ops nest hundreds of nodes deep — the walker must not use Python recursion."""
     expr = " + ".join(str(i) for i in range(500))
-    validate_chart_placement(f"with Tab('Charts'):\n    value = {expr}\n")  # should not raise
+    validate_chart_placement(f"with Tab('Charts'):\n    value = {expr}\n")
 
 
 def test_deeply_nested_chart_under_tab_is_still_rejected():
@@ -875,7 +874,6 @@ async def test_lifespan_teardown_stops_only_the_provider_it_was_entered_on():
     host_b._active_workers = {worker_b}
 
     async with host_a.lifespan():
-        # Server B starts and finishes WHILE server A is live:
         async with host_b.lifespan():
             pass
         worker_b.stop.assert_called_once()
@@ -883,7 +881,6 @@ async def test_lifespan_teardown_stops_only_the_provider_it_was_entered_on():
         assert host_b._active_workers == set()
         assert host_a._active_workers == {worker_a}
 
-    # A's own shutdown reclaims its own subprocess:
     worker_a.stop.assert_called_once()
 
 

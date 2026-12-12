@@ -1,11 +1,5 @@
 name: Disarm stale auto-merge
 
-# Called after the Dependabot gate becomes invalid, either because the gate job
-# itself did not succeed or because a human pushed a new head to a Dependabot
-# PR. It withdraws every approval made by the gate identity and disarms only an
-# auto-merge that the same identity enabled. Human approvals and human-enabled
-# auto-merges remain untouched.
-
 on:
   workflow_call:
     inputs:

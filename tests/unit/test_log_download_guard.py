@@ -126,13 +126,8 @@ class _FakeUnauthenticatedClient:
         self.responses = responses
         self.calls: list[tuple[str, str]] = []
         self.closed = False
-        # The shared client's cookie jar is cleared around every chain; a plain
-        # dict answers .clear() the way the real jar does.
         self.cookies: dict[str, str] = {}
-        # What the jar held at each request, so a leak between downloads is visible.
         self.jars: list[dict[str, str]] = []
-        # The timeout each request was sent with, so a config change mid-process
-        # either reaches the next download or visibly does not.
         self.timeouts: list[Any] = []
         self.constructions = 0
 
@@ -396,7 +391,7 @@ class TestUnauthenticatedFollowUp:
     async def test_close_waits_for_an_active_fetch(self):
         """The shutdown close runs under the fetch lock (issue #774): it must wait
         for a chain holding the lock rather than close the client mid-fetch."""
-        async with logs_module._PIN_FETCH_LOCK:  # stands in for an in-flight chain
+        async with logs_module._PIN_FETCH_LOCK:
             close_task = asyncio.create_task(logs_module.close_redirect_client())
             await asyncio.sleep(0.05)
             assert not close_task.done(), "close completed while a fetch held the lock"
@@ -426,7 +421,7 @@ class TestUnauthenticatedFollowUp:
             await asyncio.gather(hold(), hold())
 
         asyncio.run(contend())
-        asyncio.run(contend())  # a loop-bound lock raises RuntimeError here
+        asyncio.run(contend())
 
     async def test_a_cancelled_waiter_never_leaks_the_lock(self):
         """A waiter cancelled while queued (the download's overall timeout can
@@ -435,12 +430,10 @@ class TestUnauthenticatedFollowUp:
         tied to its completion."""
         async with logs_module._PIN_FETCH_LOCK:
             waiter = asyncio.create_task(logs_module._PIN_FETCH_LOCK.__aenter__())
-            await asyncio.sleep(0.05)  # the waiter is blocked in its worker thread
+            await asyncio.sleep(0.05)
             waiter.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await waiter
-        # The orphaned acquire completes once the holder releases, and the
-        # handoff gives the lock straight back: a fresh acquire must not hang.
         async with asyncio.timeout(5):
             async with logs_module._PIN_FETCH_LOCK:
                 pass
@@ -453,7 +446,7 @@ class TestUnauthenticatedFollowUp:
         lock = guard._CrossLoopLock()
 
         def hold_section() -> None:
-            lock._lock.acquire()  # another server's download chain
+            lock._lock.acquire()
             time.sleep(0.5)
             lock._lock.release()
 
@@ -463,13 +456,13 @@ class TestUnauthenticatedFollowUp:
 
         async def torn_down_loop() -> None:
             asyncio.ensure_future(lock.__aenter__())
-            await asyncio.sleep(0.15)  # the waiter is queued in its worker thread
+            await asyncio.sleep(0.15)
             # returning makes asyncio.run cancel every pending task, the
             # shielded acquire included, and then join the worker
 
         asyncio.run(torn_down_loop())
         holder.join()
-        time.sleep(0.1)  # let the orphaned worker finish its acquire
+        time.sleep(0.1)
 
         assert not lock._lock.locked()
         assert lock._lock.acquire(blocking=False) is True
@@ -492,7 +485,7 @@ class TestUnauthenticatedFollowUp:
         time.sleep(0.05)  # noqa: ASYNC251 - a thread holds the section, not this loop
 
         waiter = asyncio.ensure_future(lock.__aenter__())
-        await asyncio.sleep(0.1)  # the waiter's worker is blocked in acquire
+        await asyncio.sleep(0.1)
         release_holder.set()
         # Hold the loop: the worker takes the freed section and its result
         # queues up undelivered, so the waiter is cancelled with the lock
@@ -503,7 +496,7 @@ class TestUnauthenticatedFollowUp:
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
-        await asyncio.sleep(0)  # reap the completed acquire task
+        await asyncio.sleep(0)
         assert not lock._lock.locked()
 
     async def test_an_acquire_that_failed_releases_nothing(self, monkeypatch):
@@ -520,7 +513,7 @@ class TestUnauthenticatedFollowUp:
 
         with monkeypatch.context() as patcher:
             patcher.setattr(asyncio, "to_thread", refuse)
-            assert lock._lock.acquire(blocking=False)  # a sibling's in-flight chain
+            assert lock._lock.acquire(blocking=False)
             try:
                 with pytest.raises(RuntimeError, match="cannot schedule new futures"):
                     await lock.__aenter__()
@@ -552,7 +545,7 @@ class TestUnauthenticatedFollowUp:
 
         async def torn_down_shutdown() -> None:
             asyncio.ensure_future(doomed.aclose())
-            await asyncio.sleep(0.15)  # the close is queued behind the chain
+            await asyncio.sleep(0.15)
             # returning cancels the close task, as loop teardown does
 
         asyncio.run(torn_down_shutdown())

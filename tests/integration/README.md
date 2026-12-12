@@ -15,29 +15,9 @@ accident or looks for coverage that has moved.
 | The real MCP wire over a built container, plus `/health` | `scripts/run_container_e2e.py`, run by `.github/workflows/e2e-container.yml` |
 | Live model-driven validation against the account | `scripts/ai_e2e_harness.py` (see `scripts/README.md`) |
 
-## The tool surface those tests describe
+## Tool-surface contract
 
-The server publishes one tool per operation of the shipped OpenAPI document
-(`src/nextdns_mcp/nextdns-openapi.yaml`): 78 of the document's 79 operations, each named
-for its own `operationId` (`getProfile`, `addToDenylist`, `getAnalyticsStatusSeries`)
-and taking that endpoint's own arguments. There is no grouped CRUD surface and no
-operation argument.
-
-Three operations are not plain generated proxies, and the tests treat them accordingly:
-
-- `streamLogs` is withheld: it is a Server-Sent Events stream, and a tool call is
-  request/response. It is published as no tool at all.
-- `downloadLogs` is generated under its own name but delegated to the guarded downloader
-  in `src/nextdns_mcp/tools/logs/tool.py`. It answers with a local `file_path` and a bounded
-  preview rather than an API document, which is why the schema validator treats it as an
-  exception.
-- `plotAnalytics`, `dohLookup`, and `overviewDashboard` are hand-written composites registered beside the
-  generated ones. They have no endpoint, so the call-log row records no endpoint for
-  them and they are scored as reads.
-
-Under the default disclosure mode (`NEXTDNS_TOOL_SEARCH=bm25`) a client sees only
-`search_tools` + `call_tool` in `tools/list`; the container E2E job pins
-`NEXTDNS_TOOL_SEARCH=off` so its steps can name tools directly.
+[ADR 0001](../../docs/architecture/0001-openapi-spec-generated-tools.md) defines the generated catalog and its exceptions. The composite tools covered beside it are `overviewDashboard`, `plotAnalytics`, and `dohLookup`. The container E2E job pins `NEXTDNS_TOOL_SEARCH=off` so its steps can name tools directly instead of using the default disclosure pair.
 
 ## Running the tests
 
@@ -58,15 +38,11 @@ with `uv run python scripts/run_container_e2e.py --help` for its own options.
 
 ## Adding tests
 
+Follow the [testing strategy](../../AGENT.md#testing-strategy) and place coverage for this layer as follows:
+
 - New behaviour in the generated surface: add to `tests/unit/test_spec_tools.py` (or
   `test_error_contract.py` when the point is the payload shape). Use mocks; no live calls.
 - New local/composite tool: cover it in its own unit suite, and add its exception to
   `scripts/validate_schema.py` so the catalog-to-document check still holds.
 - Anything that needs the real API belongs in `scripts/run_container_e2e.py` (deterministic
   wire checks) or `scripts/ai_e2e_harness.py` (model-driven), not in this directory.
-
-## Notes
-
-- These unit suites need no NextDNS API key and make no network calls.
-- They verify server construction, the generated catalog, the ACL, and the error
-  payloads — the live behaviour is the container job's and the harness's job.

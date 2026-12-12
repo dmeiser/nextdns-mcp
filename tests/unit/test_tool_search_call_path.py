@@ -39,9 +39,8 @@ class TestRankingOnTheWordsTheCatalogOwns:
             ("delete profile", "delete profile"),
             ("delete profile TEST_PROFILE_20261029", "delete profile TEST_PROFILE_20261029"),
             ("plot aa11aa", "plot aa11aa"),
-            # `profile_id=87c444` is the shape the strip's comment cites and the
-            # one the old exact-token match never stripped: the regex holds the
-            # compound token while the scope set holds the split words.
+            # The regex must strip compound `profile_id=...` tokens even though
+            # the scope set contains only split words.
             ("delete profile_id=87c444", "delete"),
             ("update profile_id 87c444 now", "update now"),
             # `added` and `facade` are entirely hex letters, but they are
@@ -90,11 +89,6 @@ class TestRankingOnTheWordsTheCatalogOwns:
         ranked = [tool.name for tool in ts.rank_by_name_overlap(tools, "read the current settings")]
         assert ranked[0] == "updateSettings"
 
-    # Three live shapes - "replace privacy_natives with alexa profile <id>",
-    # "update performance settings for profile <id>" and "delete profile <id>" - were
-    # dropped from this list when a 78-operation catalog answered them with another
-    # tool. They are back: the ranking now reads the verb a name leads with, which is
-    # the only thing two tools over one object differ on.
     @pytest.mark.parametrize(
         ("query", "first"),
         [
@@ -109,16 +103,7 @@ class TestRankingOnTheWordsTheCatalogOwns:
             ("replace privacy_natives with alexa profile 87c444", "replacePrivacyNatives"),
             ("update performance settings for profile 51c8a4", "updatePerformanceSettings"),
             ("delete profile TEST_PROFILE_20261029", "deleteProfile"),
-            # The bare form of the flagship query: the shared-word discount ties
-            # deleteProfile and deleteRewrite on the verb, and only the
-            # undiscounted name-overlap tie-break puts the name the caller
-            # actually spelled first (qwen FUNC-3; the scope-referenced form
-            # above was pinned, the bare one - the live mis-call path - now is).
             ("delete profile", "deleteProfile"),
-            # A generic leading verb no longer carries a tool into the top on
-            # its own: "get profile" reaches getProfile because the query also
-            # carries its object word, not to whichever get* tool has the
-            # friendlier prose (gemini ARCH-2).
             ("get profile", "getProfile"),
         ],
     )
@@ -165,9 +150,8 @@ class TestATypedNameSaysWhichNamesThereAre:
     def _server_env(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
-        # This class compares against the real catalog, so it asks for the
-        # full listing explicitly; the shipped default (bm25) would publish
-        # only the synthetic discovery pair.
+        # These tests compare against the real catalog; bm25 would list only
+        # the synthetic discovery pair.
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
 
     def _catalog(self) -> list:
@@ -392,8 +376,6 @@ class TestUnknownNameReusesTheCatalogsWordData:
         first = await self._resolve(middleware, "generate analytics plot")
         assert isinstance(first, ToolError)
         assert "plotAnalytics takes" in str(first)
-        # The first unknown request built the catalog's data: both candidates
-        # were flat-normalized and word-tokenized exactly once.
         assert counts["_catalog_words_for"] == 1
         assert set(normalized) == {"getDenylist", "plotAnalytics", "generate analytics plot"}
 
@@ -402,10 +384,7 @@ class TestUnknownNameReusesTheCatalogsWordData:
         second = await self._resolve(middleware, "generate analytics plot")
 
         assert str(second) == str(first)
-        # Zero catalog-side normalizations: only the typed name itself was
-        # folded and tokenized, no candidate name was touched.
         assert set(normalized) == {"generate analytics plot"}
-        # Zero ranking-data rebuilds: no memo entry point fired again.
         assert dict(counts) == snapshot
 
     async def test_the_search_answer_shape_reuses_the_built_data(self, middleware, work_counts):
@@ -450,8 +429,6 @@ class TestUnknownNameReusesTheCatalogsWordData:
 
         per_candidate = Counter(text for text in normalized if text in set(names))
         assert per_candidate == Counter({"getDenylist": 2, "plotAnalytics": 2})
-        # The fallback builds just the two comparison dicts — no ranking-data
-        # rebuild at all.
         assert counts["_catalog_words_for"] == 0
         assert counts["_name_words"] == 0
         assert counts["_vocabulary_words"] == 0
@@ -506,8 +483,7 @@ class TestTheGenericVerbGate:
         )
         gated = _words_score(*args, frozenset({"get"}))
         assert gated == 0
-        # Without the gate (the module-level default) the old full exemption is
-        # intact, so callers that pass no generic set keep the old arithmetic.
+        # Omitting the generic set leaves the leading verb ungated.
         assert _words_score(*args) == 3
 
     def test_a_second_word_the_tool_carries_restores_the_verb(self):
@@ -522,7 +498,7 @@ class TestTheGenericVerbGate:
             "get",
             frozenset({"get"}),
         )
-        assert score == 5  # name hits {get, privacy} * 2 + the verb's extra
+        assert score == 5
 
     def test_a_verb_unique_to_one_name_is_that_tool_word_not_a_generic(self):
         """dohLookup leads with `doh`; no other name does - the gate never fires."""
@@ -555,8 +531,6 @@ class TestTieBreakOnUndiscountedNameOverlap:
             Tool.from_function(lambda: None, name="deleteRewrite"),
             Tool.from_function(lambda: None, name="deleteProfile"),
         ]
-        # deleteRewrite is listed first and ties on the weighted score; the
-        # tie-break must not let registration order answer for the name itself.
         assert rank_by_name_overlap(tools, "delete profile")[0].name == "deleteProfile"
 
 
@@ -580,9 +554,7 @@ class TestMemoizedCatalogStructures:
             Tool.from_function(lambda: None, name="bTool"),
         ]
         first = transform._catalog_words(tools)
-        # Same names, any order: the same memo object, not a recompute.
         assert transform._catalog_words(list(reversed(tools))) is first
-        # A different catalog (different name set) is a different memo.
         assert transform._catalog_words(tools[:1]) is not first
 
     def test_warm_catalog_word_lookup_pays_no_sorts(self, monkeypatch):
@@ -594,7 +566,7 @@ class TestMemoizedCatalogStructures:
             Tool.from_function(lambda: None, name="aTool"),
             Tool.from_function(lambda: None, name="bTool"),
         ]
-        first = transform._catalog_words(tools)  # cold: builds the words and sorts once
+        first = transform._catalog_words(tools)
         sorts = 0
         real_sorted = sorted
 
@@ -604,8 +576,6 @@ class TestMemoizedCatalogStructures:
             return real_sorted(*args, **kwargs)
 
         monkeypatch.setattr("builtins.sorted", counting_sorted)
-        # The hot path: the same effective catalog on every call (FastMCP hands
-        # the search a fresh sequence of the same instances each time).
         for _ in range(3):
             assert transform._catalog_words(list(tools)) is first
         assert sorts == 0
@@ -736,9 +706,6 @@ class TestAnswerByteBudget:
 
         tool = Tool.from_function(lambda: None, name="accentedTool", description="café " * 400)
         dumped, cost = ts.compact_entry(tool)
-        # The cost is the UTF-8 byte length of the wire JSON (unescaped, as the
-        # MCP payload carries it), not the character count its dumps reported:
-        # each é is one character and two bytes.
         wire = json.dumps(dumped, sort_keys=True, ensure_ascii=False)
         assert cost == len(wire.encode("utf-8"))
         assert cost > len(wire)
@@ -756,7 +723,6 @@ class TestAnswerByteBudget:
         cost_huge = ts.compact_entry(huge)[1]
         cost_two = ts.compact_entry(small_two)[1]
         assert cost_huge > cost_one and cost_huge > cost_two
-        # The budget fits exactly the two small results, framing comma counted.
         monkeypatch.setattr(nextdns_mcp.tool_search_answer, "SEARCH_ANSWER_MAX_BYTES", cost_one + len(",") + cost_two)
         names = [result["name"] for result in search_answer._compact_search_results([small_one, huge, small_two])]
         assert names == ["smallOne", "smallTwo"]
@@ -910,7 +876,7 @@ class TestCallPathCatalogLookup:
             Tool.from_function(lambda: None, name="aTool"),
             Tool.from_function(lambda: None, name="bTool"),
         ]
-        first = middleware._catalog_words(tools)  # cold: builds the words and sorts once
+        first = middleware._catalog_words(tools)
         sorts = 0
         real_sorted = sorted
 
@@ -923,7 +889,6 @@ class TestCallPathCatalogLookup:
         for _ in range(3):
             assert middleware._catalog_words(list(tools)) is first
         assert sorts == 0
-        # A different name set is a different memo, and it sorts once.
         assert middleware._catalog_words(tools[:1]) is not first
         assert sorts == 1
 
@@ -958,7 +923,6 @@ class TestAWriteOffTheRouteMapIsStillAWrite:
         with pytest.raises(ToolError, match="generate_prefab_ui") as raised:
             await middleware._resolve_tool_name("ui_prefab_generate", [generator])
         assert "ui_prefab_generate" in str(raised.value)
-        # The exact name still resolves: only the loose write is refused.
         resolved, target = await middleware._resolve_tool_name("generate_prefab_ui", [generator])
         assert resolved == "generate_prefab_ui"
         assert target is generator
@@ -1193,10 +1157,6 @@ class TestFastMCPPrivateSurface:
 
         for name in ("_search", "_make_search_tool", "_make_call_tool", "_render_results"):
             assert hasattr(BM25SearchTransform, name), name
-        # The pyproject floor, not an exact pin: uv.lock decides the resolved
-        # version, and this guard fails when it drifts below the floor the
-        # borrowed surface was validated against. Leading numeric segments so
-        # a pre-release string fails the assert, not the parse.
         version = tuple(int(part) for part in re.findall(r"\d+", fastmcp.__version__)[:3])
         assert version >= (4, 1, 8), fastmcp.__version__
 
@@ -1224,7 +1184,6 @@ def test_a_loosely_matched_write_name_is_refused_with_the_catalog(monkeypatch):
         message = str(excinfo.value)
         assert "'profiles_delete' is not a tool of this server" in message
         assert "deleteProfile takes" in message
-        # The exact name still resolves: only the loose write is refused.
         resolved, target = await middleware._resolve_tool_name("deleteProfile", tools)
         assert resolved == "deleteProfile"
         assert target is tools[0]
@@ -1314,8 +1273,6 @@ class TestQueryLengthCap:
         server = build_mcp_server()
         huge = "profiles settings privacy " + "z" * 100_000
         async with Client(server) as client:
-            # Uncapped, the quadratic regex alone needs minutes for 100 KB;
-            # this completing at all is the regression signal.
             big = await client.call_tool("search_tools", {"query": huge}, raise_on_error=False)
             capped = await client.call_tool("search_tools", {"query": huge[:512]}, raise_on_error=False)
         assert [t.get("name") for t in big.data] == [t.get("name") for t in capped.data]

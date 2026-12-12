@@ -178,9 +178,6 @@ class TestRefusalsBeforeTransport:
             located,
             {"profile_id": "abc123", "entry_id": "{profile_id}"},
         )
-        # The inserted value is never rescanned: the second placeholder stays
-        # exactly what the caller sent, instead of becoming the authorized
-        # profile id a sequential-replace renderer would have substituted.
         assert rendered == "/profiles/abc123/denylist/{profile_id}"
 
     def test_many_schema_violations_are_named_then_counted(self):
@@ -504,7 +501,7 @@ class TestSchemaProblemStreamIsBounded:
         body = [{"wrong": i} for i in range(1500)]
         kept, extra = spec_validation._schema_problems(validator, body)
         assert len(kept) == spec_validation._SCHEMA_ERROR_LIMIT
-        assert extra == spec_validation._SCHEMA_ERROR_COUNT_CAP  # counting stopped at the cap
+        assert extra == spec_validation._SCHEMA_ERROR_COUNT_CAP
 
     async def test_an_over_cap_violation_tail_says_at_least(self, monkeypatch, calls):
         monkeypatch.setattr(spec_tools, "api_request_payload", _fake_api({"data": []}, calls))
@@ -548,7 +545,7 @@ class TestLegacyInjectedTransportCompatibility:
         assert seen, "the legacy transport must be called with the legacy signature, not killed by the cap kwarg"
         assert payload["code"] == "invalid_argument"
         assert "series response ceiling" in payload["error"]
-        assert payload["response_bytes"] > spec_tools.MAX_SERIES_RESPONSE_BYTES  # the backstop priced it
+        assert payload["response_bytes"] > spec_tools.MAX_SERIES_RESPONSE_BYTES
 
     async def test_a_modern_injected_transport_that_ignores_the_cap_is_still_priced(self):
         """A signature that accepts the cap is not a transport that honours it.
@@ -710,25 +707,19 @@ def test_empty_write_refusal_branches():
         summary="",
     )
     tool = spec_tools.SpecApiTool(route=route)
-    # None body
     res = tool._empty_write_refusal("PATCH", None)
     assert res is not None and res.is_error
-    # empty dict
     res2 = tool._empty_write_refusal("PATCH", {})
     assert res2 is not None and res2.is_error
-    # non-empty body
     assert tool._empty_write_refusal("PATCH", {"a": 1}) is None
-    # non-write method
     assert tool._empty_write_refusal("GET", None) is None
 
 
 def test_split_body_drops_none():
 
-    # located body prop with None
     located = [("typoSquatting", "typoSquatting", "body")]
     args = {"typoSquatting": None}
     body = spec_arguments._split_body_arguments(located, args)
-    # should be None (no body props)
     assert body is None
 
 

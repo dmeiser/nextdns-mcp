@@ -29,8 +29,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src" / "nextdns_mcp"
 
-# The reported sites: importer (relative to the package root) -> source module
-# (resolved, dotted) -> the private names it was reported importing.
 REPORTED_PRIVATE_IMPORTS: dict[str, dict[str, frozenset[str]]] = {
     "generative.py": {"chart_placement": frozenset({"_validate_chart_placement"})},
     "utils.py": {"config": frozenset({"_BOOL_FALSE_TOKENS", "_BOOL_TRUE_TOKENS"})},
@@ -68,14 +66,10 @@ REPORTED_PRIVATE_IMPORTS: dict[str, dict[str, frozenset[str]]] = {
     },
     "call_log/record.py": {
         "call_log.evidence": frozenset({"_result_evidence"}),
-        # `project_result` is no longer imported here at all: the args column now
-        # goes through projection.args_text, which bounds it before serialization.
         "call_log.projection": frozenset({"_result_text"}),
     },
 }
 
-# The public name each reported private import crossed under, defined in the
-# module that owns the helper.
 PUBLIC_DEFINITIONS: dict[str, frozenset[str]] = {
     "chart_placement": frozenset({"validate_chart_placement"}),
     "profile_access": frozenset({"BOOL_FALSE_TOKENS", "BOOL_TRUE_TOKENS"}),

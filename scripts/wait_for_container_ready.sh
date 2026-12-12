@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Wait for a just-started E2E container's MCP endpoint to answer HTTP.
-#
-# Usage: wait_for_container_ready.sh <port> <container-name>
-#
-# The three container-start steps in .github/workflows/e2e-container.yml share
-# this loop: it polls http://127.0.0.1:<port>/mcp for up to 30 seconds and
-# fails the step - after dumping the container's logs - when no answer arrives.
-# A failed container is still removed by each step's `if: always()` cleanup
-# step, so this script only reports; it does not tear anything down.
 set -u
 
 PORT="$1"

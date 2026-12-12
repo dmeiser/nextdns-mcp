@@ -70,10 +70,6 @@ def _instrument_tokens(path: str) -> list[str]:
 
 
 def _actor_read_the_instrument(run: ActorRun, call_log: str | os.PathLike[str]) -> bool:
-    # True when the actor opened the harness's own call log. The path is in the
-    # MCP config the actor can read, so the subject can see the instrument the
-    # verdict is made from. Detection is by path or file name in any call's
-    # arguments, whichever tool it used to get there.
     tokens = _instrument_tokens(str(call_log or ""))
     if not tokens:
         return False
@@ -182,7 +178,6 @@ def _client_reported_errors(run: ActorRun) -> str:
     return " ".join(parts).lower()
 
 
-# Signatures of opencode's lazy MCP tool registration, not of a model decision.
 _LAZY_REGISTRATION_MARKERS = ("unknown tool", "no tool named", "is currently available")
 
 # The provider refusing to serve the model at all. Observed verbatim:
@@ -200,16 +195,6 @@ _PROVIDER_OUTAGE_MARKERS = (
 PROVIDER_OUTAGE_STEPS = 3
 
 
-# The client's built-in inventory, quoted back with a denial of the MCP server.
-# Observed verbatim from nemotron-3.5-lightning on 1 of 4 identical runs of the
-# same step: "I don't have access to tools that can interact with NextDNS
-# analytics ... The available tools are focused on automation, image/video
-# generation, and code execution, but none provide NextDNS API integration."
-# The mount line was present in the client log for that attempt, and the same
-# prompt/config called `nextdns_search_tools` on the other three, so this is the
-# client's lazy registration losing the race with the session's first turn -
-# the attempt never put a call in front of the server. Distinct from a refusal
-# that mentions a tool name: this one enumerates the client's own built-ins.
 _TOOLS_ABSENT_MARKERS = (
     "none provide nextdns",
     "available tools are focused on",
@@ -217,12 +202,8 @@ _TOOLS_ABSENT_MARKERS = (
     "access to tools that can interact with nextdns",
 )
 
-# The code-mode name used as a direct tool name. opencode registers a direct MCP
-# tool as `<server>_<tool>`, so `tools.<server>.<tool>` is not a name it has.
 _CODE_MODE_TOOL_PATH_MARKERS = ('no tool named "tools.', "no tool named 'tools.")
 
-# What the client says about a name it could not resolve. Ordered: the first
-# matching mode wins.
 _CLIENT_ERROR_MODES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (_CODE_MODE_TOOL_PATH_MARKERS, "wrong-tool-path", "actor called the code-mode tool name directly"),
     (_LAZY_REGISTRATION_MARKERS, "unknown-tool", "MCP tool not registered yet"),
@@ -240,16 +221,14 @@ _RATE_LIMIT_MARKERS = ("too many requests", "ratelimit")
 
 
 def _provider_outage(run: ActorRun) -> bool:
-    # Distinct from a bad answer: the attempt produced no tool call at all, so
-    # the step measured the provider rather than the model. The message arrives
-    # as an {"type":"error"} event in the actor's event stream, not in stderr.
+    # The provider's message arrives as an {"type":"error"} event in the
+    # actor's event stream, not in stderr.
     if run.tool_calls:
         return False
     blob = " ".join(_extract_error_events(run) + [run.stderr or "", run.final_text or ""]).lower()
     return any(marker in blob for marker in _PROVIDER_OUTAGE_MARKERS)
 
 
-# Signatures of a provider/transport drop rather than a model decision.
 _PROVIDER_STREAM_MARKERS = (
     "stream ended without finish_reason",
     "econnreset",
@@ -272,7 +251,6 @@ TRANSIENT_ATTEMPTS = {
 }
 
 
-# The ACTOR lines are a fixed chain: what was called, what was not, and why.
 _ACTOR_SAMPLE = 4
 _DISCOVERY_TOOLS = ("search_tools", "call_tool")
 _STATUS_TAG = {"passed": "PASS", "failed": "FAIL", "skipped": "SKIP"}
@@ -381,8 +359,6 @@ def _feedback_block(
     if verbose:
         out.extend(_attempt_lines(run, shown))
     if server_calls is not None:
-        # The server's own account of the attempt — the only evidence a read
-        # step leaves anywhere.
         out.append(f"  SERVER  : {_server_calls_text(server_calls)}")
     out.append(_verify_line(rest_v))
     out.append(_result_line(status, error, reason))

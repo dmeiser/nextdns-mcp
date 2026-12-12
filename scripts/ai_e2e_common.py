@@ -41,10 +41,6 @@ from nextdns_mcp.payload import error_field_text
 from nextdns_mcp.private_fs import open_private_file
 from nextdns_mcp.tools.metrics import PlotMetric
 
-# --------------------------------------------------------------------------- #
-# Constants
-# --------------------------------------------------------------------------- #
-
 
 def api_base() -> str:
     """The NextDNS API base, read when it is used rather than when it is imported.
@@ -67,8 +63,6 @@ def api_base() -> str:
     return get_api_base()
 
 
-# Checklist coverage, grouped into run sections. A section maps 1:1 onto an
-# entry of the validation checklist.
 SECTIONS: dict[str, str] = {
     "profiles": "profile create/list/get/update/delete",
     "settings": "7 settings categories (read + update + REST verify)",
@@ -81,10 +75,6 @@ SECTIONS: dict[str, str] = {
     "dashboard": "NextDNS overview dashboard & specialized analytics widgets (interactive Prefab UI)",
 }
 
-# Settings categories -> REST path, "set" payload, expected read-back, "restore"
-# payload, and expected read-back after restore. The read-back assertion is
-# tolerant: it passes if every listed field is present (nested or top-level)
-# with the expected value.
 SETTINGS_CATEGORIES: dict[str, dict[str, Any]] = {
     "general": {
         "path": "/settings",
@@ -160,8 +150,6 @@ SERIES_METRICS = [m for m in AGGREGATE_METRICS if m != "domains"]  # no series f
 # between runs.
 PLOT_METRICS: list[str] = list(get_args(PlotMetric))
 
-# List types: REST path segment + per-entry update support + optional post-run
-# "restore" entry (so a fresh profile is left in a sane state).
 _LIST_SPECS: list[dict[str, Any]] = [
     {"name": "allowlist", "path": "/allowlist", "updatable": True},
     {"name": "denylist", "path": "/denylist", "updatable": True},
@@ -173,12 +161,6 @@ _LIST_SPECS: list[dict[str, Any]] = [
 ]
 
 
-# The entry each list step leaves behind, in one table. The prompt the actor is
-# given and the REST read-back that judges it name the same entry because both read
-# this; the two copies that used to exist (the harness's ``TaskTargets.list_entries``
-# and the ``_list_values`` switch below) drifted the moment one was edited.
-# ``{tag}`` marks the free-form domain lists, whose entries are invented per run;
-# the rest are closed enums the API only accepts by their own ids.
 LIST_ENTRIES: dict[str, str] = {
     "allowlist": "ai-e2e-allow-{tag}.example.com",
     "denylist": "ai-e2e-deny-{tag}.example.com",
@@ -195,9 +177,6 @@ def _random_tag(n: int = 6) -> str:
     return "e2eh" + "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
 
 
-# One run suffix per process: two resolutions of the name inside one run must
-# agree, while two runs on the same day must not. 32 bits keeps two
-# independently started processes from drawing the same suffix.
 _RUN_SUFFIX = f"{random.randrange(0x100000000):08x}"
 
 
@@ -260,11 +239,6 @@ def private_open(path: Any, mode: str = "w"):
         fh.close()
 
 
-# =========================================================================== #
-# Result model (pure helpers are unit-tested)
-# =========================================================================== #
-
-
 @dataclass
 class CheckResult:
     """Outcome of a single harness check."""
@@ -272,7 +246,7 @@ class CheckResult:
     id: str
     section: str
     description: str
-    status: str  # "passed" | "skipped" | "failed"
+    status: str
     mcp_tool: str | None = None
     mcp_request: dict[str, Any] | None = None
     mcp_response: Any = None
@@ -304,8 +278,6 @@ class Report:
     api_key_present: bool = False
     profile_id: str | None = None
     profile_name: str | None = None
-    # Harness-owned lifecycle work for a targeted (step-range) run: how the
-    # test profile was provisioned when the range excluded profiles.create.
     setup: str = ""
     cleanup: str = ""
     skipped_sections: list[str] = field(default_factory=list)
@@ -314,7 +286,6 @@ class Report:
     # Printed by --summarize so a contaminated number cannot be read as a score.
     notes: list[str] = field(default_factory=list)
     results: list[CheckResult] = field(default_factory=list)
-    # LLM-actor metadata (the "who acted" half of the report).
     actor_kind: str = ""
     actor_command: list[str] = field(default_factory=list)
     actor_tool_calls: int = 0
@@ -484,7 +455,6 @@ def _is_skip(res: Any) -> bool:
     return isinstance(s, dict) and s.get("skipped") is True
 
 
-# The structured keys a payload can carry an "unsupported..." explanation in.
 _UNSUPPORTED_DETAIL_KEYS = ("detail", "detailMessage", "error")
 
 
@@ -555,11 +525,6 @@ def _raised_error_text(res: Any) -> str:
     return str(res.get("text", ""))[:500] if isinstance(res, dict) else ""
 
 
-# =========================================================================== #
-# MCP content blocks (pure helpers, shared by both E2E runners)
-# =========================================================================== #
-
-
 def _content_blocks(result: Any) -> list[Any]:
     """The content blocks an MCP tool result carries, in the order the server sent them.
 
@@ -598,11 +563,6 @@ def _content_texts(result: Any) -> list[str]:
     way and reads each one through ``_content_block_text``.
     """
     return [text for block in _content_blocks(result) if (text := _content_block_text(block))]
-
-
-# =========================================================================== #
-# REST read-back helpers (pure; used by the measuring half)
-# =========================================================================== #
 
 
 def _resp_status(resp: Any) -> Any:
@@ -804,7 +764,6 @@ def _row_has_count(row: dict[str, Any]) -> bool:
     return any(isinstance(value, (int, float)) and value > 0 for value in row.values())
 
 
-# The scalar counters the analytics endpoints put directly on the body.
 _COUNT_KEYS = ("queries", "blockedQueries", "total")
 
 

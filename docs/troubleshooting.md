@@ -10,7 +10,7 @@ Fix common setup and runtime issues.
 
 - **Drops extra fields and reports them** (no error): the answer carries `ignored_arguments` naming every field that was not applied, with a `hint` pointing at the tool that does declare the name. Nothing is dropped silently — a call that carried a field this endpoint has no use for says so
 - **Maintains type safety** for known/required fields, coercing the obvious string spellings of a boolean, integer or number field at the top level (`"true"`, `"86400"`)
-- **Works with every published tool** — the ones generated from the OpenAPI document included, which is the point: a generated tool has no hand-written Python signature to reject a keyword against, so the relaxation runs between the caller and the generator
+- **Works with every published tool**, including those generated from the OpenAPI document
 - **Logs stripped fields** at DEBUG level for troubleshooting
 
 The middleware inspects each tool's parameter schema and removes any arguments that aren't defined in the schema. For example:

@@ -126,7 +126,6 @@ class TestHarnessProfileLifecycle:
         assert "createProfile" in note
         assert captured["tool"] == "createProfile"
         assert captured["arguments"] == {"name": "P"}
-        # the same server spec (and ACL env) the actor's opencode.json gets
         assert captured["transport"].env["NEXTDNS_WRITABLE_PROFILES"] == "ALL"
         assert captured["transport"].args == ["-m", "nextdns_mcp.server"]
 
@@ -412,7 +411,7 @@ class TestScratchIsolation:
     def test_prepare_scratch_moves_tmpdir_to_home(self, h, tmp_path, monkeypatch):
         home = tmp_path / "home"
         monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: home))
-        monkeypatch.setenv("TMPDIR", "preset")  # snapshot + restore TMPDIR around the test
+        monkeypatch.setenv("TMPDIR", "preset")
 
         old_cached = tempfile.tempdir
         scratch = h._prepare_scratch_dir()
@@ -544,8 +543,6 @@ class TestEvidenceBackedExtraction:
         row = {
             "endpoint": "POST /profiles",
             "ok": True,
-            # The result column: a truncation envelope whose head never
-            # reaches data.id - json.loads succeeds, the id is simply absent.
             "result": '{"truncated": true, "head": "{\\"data\\": {\\"nam"}',
             "evidence": {"created_id": "pid-created-77"},
         }

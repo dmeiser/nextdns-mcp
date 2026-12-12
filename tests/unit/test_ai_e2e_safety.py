@@ -41,11 +41,6 @@ def _stub_probe_httpx(monkeypatch):
     monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
 
 
-# ===========================================================================
-# secret handling: the key travels as a reference, never a value (SEC-4)
-# =========================================================================== #
-
-
 class TestSecretHandling:
     def test_api_base_reads_env_at_call_time(self, h, monkeypatch):
         """Resolved when used, not at import: main() loads dotenv after importing."""
@@ -106,11 +101,11 @@ class TestSecretHandling:
 
             def fake_render(self, values):
                 captured.update(values)
-                return []  # empty argv -> run_actor stops before spawning anything
+                return []
 
             monkeypatch.setattr(h.HarnessConfig, "render_argv", fake_render)
             run = await h.run_actor(cfg, "prompt text", tmp_path)
-            assert run.error  # the command-not-found path proves nothing ran
+            assert run.error
             env_json = captured[h.PLACEHOLDER_SERVER_ENV]
             assert "sk-inline-9f3a" not in env_json
             assert h.ENV_REF_API_KEY in env_json
@@ -130,7 +125,6 @@ class TestHttpsBaseRequired:
         monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
         with pytest.raises(ValueError, match="https://"):
             h.HarnessConfig.load(None)
-        # The probe never fired: the key never left for a plaintext host.
         assert calls == []
 
     def test_https_base_proceeds_to_the_probe(self, h, monkeypatch):
@@ -281,9 +275,9 @@ class TestProtectionProbeFollowsPagination:
         [
             {"data": None},
             {"data": "not-a-list"},
-            {"cursor": "c2"},  # data missing entirely
+            {"cursor": "c2"},
             {"data": [{"id": "pre1"}, "not-a-dict"]},
-            {"data": [{"id": "pre1"}, {}]},  # row without an id
+            {"data": [{"id": "pre1"}, {}]},
             {"data": [{"id": "pre1"}], "cursor": 0},
             {"data": [{"id": "pre1"}], "cursor": ""},
             {"data": [{"id": "pre1"}], "meta": {"pagination": {"cursor": 7}}},
@@ -395,7 +389,7 @@ class TestAbnormalExitKillsTheProcessGroup:
             proc = await self._spawn()
             _out, _err, timed_out = await h._collect_streams(proc, 0.3)
             assert timed_out
-            await asyncio.wait_for(proc.wait(), 5)  # reap before probing
+            await asyncio.wait_for(proc.wait(), 5)
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())
@@ -426,8 +420,8 @@ class TestAbnormalExitKillsTheProcessGroup:
             proc = await self._spawn()
             with pytest.raises(KeyboardInterrupt):
                 await h._collect_streams(proc, 60)
-            await proc.wait()  # wait_for is patched; the SIGKILL'd child reaps immediately
-            await asyncio.sleep(0.1)  # let the drain tasks see their closed pipes
+            await proc.wait()
+            await asyncio.sleep(0.1)
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())
@@ -490,7 +484,7 @@ class TestAbnormalExitKillsTheProcessGroup:
             proc = await self._spawn()
             with pytest.raises(asyncio.CancelledError):
                 await h._collect_streams(proc, 60)
-            await real_wait_for(proc.wait(), 5)  # the patched wait_for is still in force here
+            await real_wait_for(proc.wait(), 5)
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())
@@ -596,8 +590,8 @@ class TestAbnormalExitKillsTheProcessGroup:
         marker = tmp_path / "actor-pgid"
         cfg = h.HarnessConfig(command=["sh", "-c", f"sleep 30 & echo $$ > {marker}; exit 1"])
         run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
-        assert run.error  # the attempt itself failed ...
-        assert run.ok is False  # ... and the group was torn down with it
+        assert run.error
+        assert run.ok is False
         self._assert_group_reaped(int(marker.read_text().strip()))
 
     def test_the_scratch_dir_is_reclaimed_when_the_run_aborts(self, h, monkeypatch):
@@ -646,7 +640,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         import asyncio
 
         config = h.HarnessConfig(None) if None else h.HarnessConfig()
-        config.steps = "logs.get"  # a targeted range whose profile is harness-owned
+        config.steps = "logs.get"
 
         async def provision(config_, targets):
             return "pid-crash", "provisioned"

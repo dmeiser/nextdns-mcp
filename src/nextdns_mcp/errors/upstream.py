@@ -39,9 +39,7 @@ def upstream_error_codes(body: Any) -> list[str]:
     return [str(item["code"]) for item in _upstream_error_items(body) if isinstance(item.get("code"), str)]
 
 
-# Upstream codes NextDNS sends with no `detail` text, in the words that say
-# what the caller can do about them. Only codes seen from this API are listed;
-# an unlisted code is still named, just without a gloss.
+# Some NextDNS error codes arrive without `detail`; these glosses keep those failures actionable.
 _UPSTREAM_CODE_GLOSS = {
     "duplicate": "the entry already exists",
     "notFound": "nothing matches that id",

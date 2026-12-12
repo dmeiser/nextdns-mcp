@@ -39,18 +39,9 @@ else:
     import ai_e2e_common as common
     from ai_e2e_checklist import CALL_LOG_NAME
 
-# --------------------------------------------------------------------------- #
-# Make the in-tree ``nextdns_mcp`` package importable when running as a script
-# (``uv run python scripts/ai_e2e_harness.py``) without needing an install.
-# --------------------------------------------------------------------------- #
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-# The tool catalog the actor is measured against: one tool per operation of the
-# shipped OpenAPI document, plus the three composite operations the server performs itself.
-# Read from the server rather than typed out here - the document is the
-# contract, and a list kept beside it would drift the moment an operation is
-# added to it.
 @lru_cache(maxsize=1)
 def allowed_tools() -> frozenset[str]:
     from nextdns_mcp.server import published_tool_names
@@ -58,8 +49,6 @@ def allowed_tools() -> frozenset[str]:
     return frozenset(published_tool_names())
 
 
-# Harness-side tools the actor may legitimately use (discovery, sandbox);
-# attempts outside these and the catalog are flagged in verbose feedback.
 _BUILTIN_TOOLS = frozenset(
     {"execute", "glob", "read", "write", "edit", "bash", "search", "websearch", "patch", "search_tools", "call_tool"}
 )
@@ -70,10 +59,6 @@ def _known_tools() -> frozenset[str]:
     return allowed_tools() | _BUILTIN_TOOLS
 
 
-# Default way to launch the in-tree MCP server (overridden by config/env).
-# Uses the running interpreter (``sys.executable``) plus a PYTHONPATH pointing
-# at the in-tree package, so it works no matter how the harness itself was
-# launched (``uv run python scripts/...`` from the repo root).
 DEFAULT_SERVER = {
     "command": sys.executable,
     "args": ["-m", "nextdns_mcp.server"],
@@ -81,11 +66,6 @@ DEFAULT_SERVER = {
     "env": {"PYTHONPATH": str(_REPO_ROOT / "src"), "MCP_TRANSPORT": "stdio"},
 }
 
-# The default harness command template. ``opencode`` is the documented default
-# because it has native, built-in MCP support: it reads ``opencode.json`` from
-# its working directory, launches the declared local MCP server over stdio, and
-# exposes its tools to the model. The task prompt and (optional) model are
-# substituted from the ``{prompt}`` / ``{model}`` placeholders.
 DEFAULT_HARNESS_COMMAND = [
     "opencode",
     "run",
@@ -100,7 +80,6 @@ DEFAULT_HARNESS_COMMAND = [
     "{prompt}",
 ]
 
-# Placeholders understood in the harness command template.
 PLACEHOLDER_PROMPT = "{prompt}"
 PLACEHOLDER_MODEL = "{model}"
 PLACEHOLDER_WORKDIR = "{workdir}"
@@ -166,14 +145,14 @@ class HarnessConfig:
     """
 
     command: list[str] = field(default_factory=lambda: list(DEFAULT_HARNESS_COMMAND))
-    model: str = ""  # empty => let the harness use its configured default
-    profile_name: str = ""  # empty => make_profile_name() (fixed name + date)
-    prompt: str = ""  # empty => use the built-in task prompt
-    workdir: str = ""  # empty => a fresh temporary directory
+    model: str = ""
+    profile_name: str = ""
+    prompt: str = ""
+    workdir: str = ""
     server: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(DEFAULT_SERVER)))
-    timeout_s: float = 7200.0  # overall run budget (99 sequential model steps)
-    step_timeout_s: float = 300.0  # per-step actor timeout
-    verbose: bool = False  # per-step feedback includes failed/unknown tool attempts
+    timeout_s: float = 7200.0
+    step_timeout_s: float = 300.0
+    verbose: bool = False
     # opencode mounts MCP servers through Code Mode unless told otherwise: the
     # model's only native tool is `execute`, and this server's tools are JS
     # bindings inside it. False registers them natively as `nextdns_<tool>`.
@@ -183,9 +162,6 @@ class HarnessConfig:
     # registration removes that layer while leaving progressive disclosure
     # (nextdns_search_tools / nextdns_call_tool) exactly what is measured.
     codemode: bool = False
-    # Targeted run: comma-separated step ids, 1-based positions and inclusive
-    # A-B ranges (see select_steps). start_step/end_step are the single-range
-    # shorthand for the same thing; empty means "the whole checklist".
     steps: str = ""
     start_step: str = ""
     end_step: str = ""
@@ -207,7 +183,6 @@ class HarnessConfig:
         cfg = cls()
         if path:
             _apply_config_file(cfg, json.loads(Path(path).read_text(encoding="utf-8")))
-        # Environment overrides (explicit and documented).
         _apply_harness_env_overrides(cfg)
         _apply_server_env_overrides(cfg)
         _apply_server_env_defaults(cfg)
@@ -230,12 +205,8 @@ class HarnessConfig:
         return render_argv(self.command, values)
 
 
-# The JSON file's scalar fields, applied with the named conversion.
 _FILE_STR_FIELDS = ("model", "prompt", "profile_name", "workdir", "start_step", "end_step", "steps")
 _FILE_FLOAT_FIELDS = ("timeout_s", "step_timeout_s")
-# The MCP server's own read/write ACLs and protected set, passed through from
-# the environment; without them every tool call is denied ("no profiles are
-# readable").
 _SERVER_ACL_VARS = (
     "NEXTDNS_READABLE_PROFILES",
     "NEXTDNS_WRITABLE_PROFILES",
@@ -303,12 +274,6 @@ def _apply_server_env_overrides(cfg: HarnessConfig) -> None:
 
 def _apply_server_env_defaults(cfg: HarnessConfig) -> None:
     """The child server's env: key reference, API base, and the ACL passthrough."""
-    # The API key (and its base) are handed to the MCP server via its env;
-    # the actor itself never needs the key (the server uses it). The key
-    # goes in as a `{env:...}` reference, never the value: this env dict is
-    # serialized into the actor's `{server_env}` placeholder and the run
-    # report, and the actor's own config loader (and the harness's
-    # `_expand_env_refs`) resolve the reference at launch time.
     cfg.server["env"] = dict(cfg.server["env"])
     if os.environ.get("NEXTDNS_API_KEY"):
         cfg.server["env"].setdefault("NEXTDNS_API_KEY", ENV_REF_API_KEY)
@@ -323,8 +288,6 @@ def _as_argv(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(v) for v in value]
     if isinstance(value, str) and value.strip():
-        # Split on whitespace (the harness launches via argv, not a shell, so
-        # this is for convenience/documentation only).
         return value.split()
     return list(DEFAULT_HARNESS_COMMAND)
 
@@ -365,12 +328,6 @@ def render_argv(template: list[str], values: dict[str, str]) -> list[str]:
     return _drop_empty_flags(rendered)
 
 
-# No harness-side prompt of any kind. The harness sends the task and nothing
-# else: it does not tell the model how to behave inside a given agent CLI, and
-# it does not describe the MCP server on the server's behalf. That guidance is
-# the server's to publish, through channels any MCP client sees — the MCP
-# ``initialize`` instructions, the tool descriptions, and the usage
-# prompt/resource (see ``nextdns_mcp.usage`` and ``tool_search``).
 class HarnessAbortError(RuntimeError):
     """The run cannot be made safe, so it must not start (or must not continue).
 
@@ -399,9 +356,6 @@ def _probe_httpx() -> Any:
 
 
 def _probe_page(client: Any, api_key: str, cursor: str | None) -> tuple[list[dict[str, Any]], str | None]:
-    # api_base() validates https before any request is built (see
-    # ai_e2e_common.api_base); the ValueError it raises on a plaintext
-    # base propagates unchanged — it is the same loud refusal.
     params = {"cursor": cursor} if cursor else {}
     resp = client.get(f"{common.api_base()}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
     resp.raise_for_status()
@@ -410,10 +364,6 @@ def _probe_page(client: Any, api_key: str, cursor: str | None) -> tuple[list[dic
 
 def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]]:
     """Every row of the account's profile listing, following its cursor."""
-    # The ProfileList contract paginates, so one GET protects only the first
-    # page and every pre-existing profile on later pages stays writable. Follow
-    # the cursor to exhaustion; any page's transport/HTTP/JSON/shape failure
-    # aborts, the same fail-closed contract the first page is held to.
     rows: list[dict[str, Any]] = []
     cursor: str | None = None
     seen_cursors: set[str] = set()
@@ -649,9 +599,6 @@ def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:
                 "cwd": srv.get("cwd"),
                 "environment": srv_env,
                 "enabled": True,
-                # Client plumbing, not model-facing text: Code Mode is opencode's
-                # default and puts a JS evaluation between the model and the
-                # server's contract. Turning it off registers the tools natively.
                 "codemode": config.codemode,
             }
         },

@@ -27,42 +27,31 @@ Options:
 - `--health-only`: Validate only the `/health` endpoint and skip the MCP tool suite (default: `false`)
 #### Live-run rate limits
 
-NextDNS enforces the quota per account, not per run, and the CI job runs this suite for every PR
-push and every main push with the same API key. Even with one suite active at a time, an unpaced
-burst across ~70 read/dashboard requests immediately followed by 60+ mutations can trigger `429`
-answers on write endpoints (`PATCH`, `DELETE`, `POST /profiles`). Three layers keep runs clean:
+NextDNS enforces quotas per account. The `E2E Container` workflow serializes live runs with the
+`nextdns-live-api` concurrency group (`cancel-in-progress: false`) and serializes the slim and Alpine
+variants with `max-parallel: 1`.
 
-- the `E2E Container` workflow holds a constant concurrency group at the workflow level
-  (`nextdns-live-api`, `cancel-in-progress: false`), so only one live E2E run executes at a time
-  across every branch and event while the rest queue (with `slim` and `alpine` serialized inside
-  the run via `max-parallel: 1`);
-- the runner smooths single-suite request bursts with lightweight inter-call pacing
-  (`READ_PACE_SECONDS = 0.15`, `WRITE_PACE_SECONDS = 0.35`), a brief pre-write cooldown
-  (`PHASE_COOLDOWN_SECONDS = 3.0`), and an adaptive `2x` pacing bump (up to `ADAPTIVE_PACE_CAP_SECONDS`)
-  if a `429` is seen;
-- a `429` that still arrives is retried up to `DEFAULT_MAX_RETRIES` (4 attempts) honoring any
-  upstream `Retry-After` header surfaced by `http_error_payload` or walking the full bounded
-  backoff table (`RATE_LIMIT_BACKOFF`: 15 s, 30 s, 60 s = 105 s total) instead of aborting early.
+The runner paces reads and writes (`READ_PACE_SECONDS`, `WRITE_PACE_SECONDS`), pauses before the write
+phase (`PHASE_COOLDOWN_SECONDS`), and increases pacing after a `429` up to `ADAPTIVE_PACE_CAP_SECONDS`.
+It retries a `429` up to `DEFAULT_MAX_RETRIES`, using the bounded `RATE_LIMIT_BACKOFF` table or the
+upstream `Retry-After` value capped by `MAX_ADVERTISED_RETRY_AFTER_SECONDS`.
 
-Neither touches the server's own behaviour: the server still never retries, by design
-(see [docs/safety.md](../docs/safety.md), "Rate limiting").
+These are client-side safeguards only; the server never retries (see
+[docs/safety.md](../docs/safety.md), "Rate limiting").
 
 #### Validating the `/health` readiness probe
 
-`/health` reports whether the server's configured NextDNS credentials actually work, so the
-E2E suite asserts the contract a client receives. Against a container started with a
-deliberately invalid key, no NextDNS credential and no live write are required:
+Run the failure-path check against a container started with a deliberately invalid key; no valid
+NextDNS credential or live write is required:
 
 ```bash
 uv run python scripts/run_container_e2e.py --health-only --expect-health not-ok \
   --health-url http://127.0.0.1:8001/health --api-key "<the invalid key>"
 ```
 
-That asserts a `503` whose body is exactly `{"status": "error"}` — a body that also names the
-failure class or a reason is a contract violation, since this route is unauthenticated (issue
-#603) — and that the body leaks no key material. The `200 {"status": "ok"}` path is asserted on
-the credentialed container run, so a server whose credentials are rejected can no longer pass by
-always answering `ok`. The `E2E Container` CI job wires both cases up.
+The failure-path check requires a `503` whose body is exactly `{"status": "error"}` and contains no
+key material. The credentialed container run requires `200 {"status": "ok"}`. The `E2E Container`
+CI job wires both cases up; [docs/safety.md](../docs/safety.md) owns the response security contract.
 
 ### Schema Validation
 
@@ -75,14 +64,12 @@ Example:
 uv run python scripts/validate_schema.py listProfiles '{"data":[{"id":"abc123","name":"My Profile"}]}'
 ```
 
-**What it checks.** A published tool *is* one OpenAPI operation, named by its `operationId`, so the
-tool name is the schema lookup key: `get_operation_response_schema()` resolves it against the
-operation's `application/json` or `text/csv` responses. A response is `VALID` when it matches that
-schema, `INVALID` when it does not, and `SKIPPED` when there is no response body to check (synthetic
-`{"success": true}` payloads). The tools the server performs itself rather than proxying answer with a
-payload no endpoint returns, so they are the exception: `dohLookup` validates against a pinned literal
-schema in `TOOL_RESPONSE_SCHEMAS`, and composite visual tools answer with interactive Prefab UI content (`CONTENT_TOOLS`), which the
-runner asserts as structured chart/dashboard content rather than a document.
+**What it checks.** `get_operation_response_schema()` uses the tool name as the OpenAPI `operationId`
+and resolves its `application/json` or `text/csv` response schema. A response is `VALID` when it
+matches, `INVALID` when it does not, and `SKIPPED` when there is no response body to check (synthetic
+`{"success": true}` payloads). Local tools use pinned schemas in `TOOL_RESPONSE_SCHEMAS` or structured
+UI content in `CONTENT_TOOLS`. [ADR 0001](../docs/architecture/0001-openapi-spec-generated-tools.md)
+owns the catalog-generation design and its exceptions.
 
 Because the strategy is a union and most vendored schemas declare no `required` fields, this is a
 drift smoke signal, not a strict conformance check; the E2E job summary labels it
@@ -90,13 +77,9 @@ drift smoke signal, not a strict conformance check; the E2E job summary labels i
 values (`VALID` / `INVALID` / `SKIPPED`) and `INVALID` results fail the E2E job.
 
 **When adding or renaming an operation.** `run_container_e2e.py` calls `assert_operation_coverage()` at
-startup, which hard-fails the E2E run when the served catalog drifts from the spec in either direction:
-- a published tool names no operation in the spec (and is not one of the local operations),
-- a spec operation is published as no tool (unless withheld with a reason — `streamLogs`, the SSE
-  stream, is the one), which is what a stale image produces,
-- a local tool's answer is neither pinned in `TOOL_RESPONSE_SCHEMAS` nor content, or
-- a published read resolves to no response schema, because a read whose schema cannot be found is
-  validated as SKIPPED — neither pass nor fail.
+startup. It fails on catalog/spec drift, a local tool without a pinned schema or content classification,
+or a published read without a response schema. The catalog policy and its exceptions are recorded in
+[ADR 0001](../docs/architecture/0001-openapi-spec-generated-tools.md).
 
 ### MCP-Native, API-Verified E2E Harness
 
@@ -123,12 +106,10 @@ The test profile is named `TEST_PROFILE_YYYYMMDD` by default (overridable via
 placeholders). The model can be chosen with `--model`, `NEXTDNS_E2E_MODEL`, or
 left to opencode's own configured default.
 
-Progressive disclosure is on by default (`bm25`), so the MCP server hides the real tool
-catalog behind FastMCP's `search_tools` + `call_tool` pair and the actor has to discover
-tools on demand instead of seeing them listed up front. `--tool-search off` (or
-`NEXTDNS_TOOL_SEARCH=off` in the env file) restores the full listing, which is what the
-container E2E job pins so its steps can name tools directly; `--tool-search bm25` sets
-the default explicitly.
+Progressive disclosure defaults to `bm25`. `--tool-search off` (or `NEXTDNS_TOOL_SEARCH=off` in the
+env file) exposes the full listing, which the container E2E job uses so its steps can name tools
+directly; `--tool-search bm25` sets the default explicitly. See
+[ADR 0003](../docs/architecture/0003-bm25-progressive-tool-disclosure.md) for the disclosure design.
 
 ```bash
 NEXTDNS_API_KEY=... uv run python scripts/ai_e2e_harness.py --tool-search bm25

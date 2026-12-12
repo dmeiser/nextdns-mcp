@@ -1,37 +1,12 @@
-"""DNS-over-HTTPS lookup tool for NextDNS MCP Server.
+"""Implement the composite ``dohLookup`` tool and its dedicated DoH transport.
 
 SPDX-License-Identifier: MIT
 
-This is one of the three composite tools the server performs itself (alongside
-``plotAnalytics`` and ``overviewDashboard``). It deliberately does *not* go through the
-access-controlled API client: the DoH endpoint is a different host
-(``dns.nextdns.io``, allow-listed in ``client.ALLOWED_DESTINATION_HOSTS``), it
-answers DNS questions rather than REST resources, and its URL carries the
-profile id as the path, so the ACL layer's "extract the profile id from a
-``/profiles/...`` path" authorization has nothing to authorize. The read gate
-is instead enforced here, twice against one environment snapshot (issue #179):
-once before deciding to query and once on the function that sends. That
-substitution of gate-for-transport is the one place the server sends an
-authorized request without ``AccessControlledClient`` holding the door, and it
-is the reason this module builds its own denial payload through the shared
-transport helper rather than depending on the ACL's ``AccessDeniedError``.
-
-Three names, one operation, in the order a call passes through them. One of
-the three is the published tool, the other two are internal: the server
-registers a composite tool under the wrapper function's own ``__name__``
-(``server._composite_tools()``, with the names published by
-``catalog.composite_tool_names()``), so ``dohLookup`` is what callers see and it
-keeps the camelCase of the generated operation tools, while the wrapper itself
-exists to hold the MCP-facing signature and docstring apart from the request
-logic (AGENT.md). ``_dohLookup_impl`` is the private half that wrapper
-forwards to by keyword: profile resolution, the one access snapshot the whole
-lookup is authorized by, record-type validation, and the resolver URL.
-``doh_lookup`` is the function that sends - snake_case because it is a helper
-with no tool name of its own - and the read gate is checked again on it, so
-the decision to query and the query itself are authorized by the same
-environment snapshot (issue #179). Renaming any of the three is not a
-tidy-up: ``dohLookup`` is the name in every caller's tool list, and
-``doh_lookup`` is the send-time gate the access-control tests call directly.
+The read gate is checked before resolution and again at send time against one
+environment snapshot (issue #179). ADR 0001 records why this composite bypasses
+the REST access-controlled client. The published wrapper forwards every
+argument to ``_dohLookup_impl`` by keyword; ``doh_lookup`` is the send-time gate
+used directly by access-control tests.
 """
 
 import logging
@@ -64,10 +39,6 @@ def _doh_timeout(config: ServerConfig | None) -> float:
     return config.http_timeout if config is not None else get_http_timeout()
 
 
-# The DoH client persists for keep-alive connection reuse, owned explicitly
-# (mirrors client.ApiClientOwner): a server lifespan owns one DohClientOwner
-# per server and publishes it with ``doh_client_owned``; standalone callers
-# build their own.
 class DohClientOwner:
     """Owns one persistent DoH HTTP client for one explicit lifetime.
 
@@ -109,12 +80,6 @@ class DohClientOwner:
             await client.aclose()
 
 
-# The owner whose DoH client the current context uses; published by a server
-# lifespan or by standalone callers for same-task work, and resolved from the
-# FastMCP request's lifespan context for served requests (see
-# nextdns_mcp.state). No module-level default: an absent owner fails loudly
-# instead of silently sharing one process-global client between independent
-# servers.
 doh_client_owner: ContextVar[DohClientOwner | None] = ContextVar("nextdns_doh_client_owner", default=None)
 
 
@@ -227,8 +192,6 @@ async def doh_lookup(
             logger.debug(f"DoH lookup result: {domain} -> {metadata['status_description']}")
         return {"data": result, "_metadata": metadata}
     except httpx.HTTPError as e:
-        # The domain names what was being looked up; it stays at DEBUG. The
-        # payload returned to the caller still carries it for diagnosis.
         logger.error(f"HTTP error during DoH lookup: {_log_safe_error(e)}")
         logger.debug("HTTP error during DoH lookup for %s", domain)
         payload = http_error_payload(f"HTTP error during DoH lookup: {e!s}", e, fallback_code=ErrorCode.HTTP_ERROR)
@@ -256,8 +219,6 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
         return resolved[1]
     target_profile = resolved[0]
 
-    # One snapshot for the whole lookup: this decision, the send-time gate in
-    # doh_lookup() and the query they authorize all use these values.
     access = load_profile_access_control()
     if not access.can_read(target_profile):
         return _read_denied(target_profile)
@@ -272,9 +233,8 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
         )
 
     doh_url = f"https://dns.nextdns.io/{target_profile}/dns-query"
-    # The queried domain is what the caller is asking *about* - query names are
-    # browsing-shaped sensitive data - so it belongs at DEBUG, while the
-    # routine "a lookup ran" fact stays at INFO without it.
+    # Query names are sensitive, so the domain stays at DEBUG; INFO records
+    # only that a lookup ran.
     logger.info(
         "DoH lookup (%s) via profile %s",
         escape_control_chars(record_type_upper),
