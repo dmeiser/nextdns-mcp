@@ -1,34 +1,13 @@
-"""Every NextDNS API operation as a tool, generated from the shipped OpenAPI document.
+"""Generate one ``SpecApiTool`` per operation in the shipped OpenAPI document.
 
 SPDX-License-Identifier: MIT
 
-The spec is the tool contract: ``nextdns-openapi.yaml`` names, describes and documents
-every operation and argument with its type, enum, default and example, so this module
-does not restate any of that - FastMCP's OpenAPI parser turns each operation into a tool
-named and described from the spec itself. Tuning what a caller sees means editing the YAML.
-
-This module is the composition: ``SpecApiTool`` is the only thing that knows the pieces,
-so the order their refusals fire in is readable in one place - path safety and a malformed
-id, delegation, the argument split, the schema check, the series budget, the empty-write
-refusal, dispatch. Whether a write is permitted at all is not one of them: that decision
-belongs to ``AccessControlledClient``, which every request takes. The pieces are
-``spec_routes``, ``spec_descriptions``, ``spec_arguments``, ``spec_validation`` and
-``spec_series``.
-
-Only the transport is ours: calls go through ``transport.api_request_payload``, the
-access-controlled client enforcing the profile allowlists, read-only mode and the
-protected-profile denylist - including the decision that a collection write has
-nowhere to land when every writable profile is also protected - and answering
-failures with the server's typed payload rather than an HTTP status that discards
-the body. FastMCP's own transport bypasses that ACL layer and raises on non-2xx -
-the reason this module exists at all.
-
-The one operation performed through a handler rather than an endpoint call is
-``downloadLogs``: following its signed-URL redirect safely lives in
-``tools.logs``, and the server that composes this surface hands that handler to
-``register_spec_tools`` at registration, so ``spec_tools`` never imports the tool
-layer. ``api_request_payload`` and ``resolve_profile_id`` resolve from these
-globals, which the suite patches.
+This module composes route parsing, descriptions, argument handling, schema
+validation, and series budgets. The document owns the published names,
+descriptions, and schemas; requests use this server's access-controlled
+transport. ``downloadLogs`` is delegated to ``tools.logs`` so this layer does
+not import the tool package. ADR 0001 owns the generation decision and its
+exceptions.
 """
 
 from __future__ import annotations

@@ -1,38 +1,9 @@
-"""Progressive-disclosure search transforms tuned for small models.
+"""Mount FastMCP's BM25 progressive tool disclosure.
 
-FastMCP's ``BM25SearchTransform`` powers progressive tool disclosure:
-``tools/list`` exposes only ``search_tools`` + ``call_tool``, and the model
-discovers the real tools by searching. (FastMCP also offers a regex transform;
-it is not mounted here — it ranks nothing, and no live validation ran under
-it, so it was removed before shipping.)
-
-The transform can return an EMPTY list when a query shares no tokens with any
-tool, and it ranks by prose similarity rather than by what the caller asked to
-*do*. Small models reliably query with guessed tool names (``updateProfile``,
-``replace_parental_services``, ``add dns rewrite record``) rather than task
-descriptions, so the search comes back empty and the model then invents a
-non-existent tool and fails. This module adds two generic, task-independent
-safety nets. Neither is a task hint — both behave identically for every query —
-and both are client-agnostic (they live in the MCP server, not in a prompt):
-
-1. Full-catalog fallback: when a search matches nothing, return the catalog.
-2. Name-aware re-rank: a tool whose own NAME contains the caller's words ranks
-   first, with BM25's order preserved on ties.
-
-The serving side is split across three modules with distinct owners:
-
-- :mod:`nextdns_mcp.tool_search_rank` — the ranking machinery (word folding,
-  morphological variants, shared-word discounting, the name-overlap re-rank).
-- :mod:`nextdns_mcp.tool_search_answer` — search-answer construction (the
-  per-result compaction, the description cut, the byte budget, the serializer).
-- :mod:`nextdns_mcp.tool_search_shape` — call-shape handling (resolving what a
-  caller meant, lifting misplaced parameters, the write refusals).
-
-This module mounts them: the transform's ``_search`` wires the ranking into
-FastMCP's hook, and the fallback and the answer rendering hang off it. The two
-synthetic entry points keep FastMCP's fixed names: ``search_tools`` is
-plural and ``call_tool`` singular — the asymmetry is FastMCP's contract, not a
-local inconsistency to rename.
+The transform adds a full-catalog fallback and name-aware re-ranking. Ranking,
+answer construction, and call-shape repair live in ``tool_search_rank``,
+``tool_search_answer``, and ``tool_search_shape`` respectively. ADR 0003 owns
+the disclosure decision, synthetic tool contract, and middleware invariants.
 
 SPDX-License-Identifier: MIT
 """

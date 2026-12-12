@@ -128,11 +128,9 @@ close, does.
 - The compat `__getattr__` shims keep an old spelling of each singleton alive, so code
   holding `from nextdns_mcp import server; server.mcp` still resolves — through a path
   that hides which owner accessor it depends on.
-- Each `/health` route owns its TTL cache and single-flight lock through a
-  `ReadinessProber` created when the route is registered
-  (`src/nextdns_mcp/health.py`), so an embedded pair does not share
-  probe state. The cache is a TTL: the worst case is a stale readiness answer for up to
-  `HEALTH_CACHE_TTL` seconds, not a leaked resource.
+- Each `/health` route owns a `ReadinessProber` created during registration
+  (`src/nextdns_mcp/health.py`), so embedded servers do not share probe state.
+  [ADR 0009](0009-readiness-probe-disclosure.md) owns the probe and cache contract.
 
 ## History
 

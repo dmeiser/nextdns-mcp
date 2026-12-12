@@ -827,7 +827,7 @@ class TestRefusalPathsVisibleServerSide:
     on the server logger that identifies the refusal by the applicable safe
     profile id or blocked hostname, while the caller-facing typed error is
     preserved. Record metadata is limited to that identifier — no HTTP method,
-    request path, or query string (WORK-250 PM-verification scope, AGENT.md:48).
+    request path, or query string (WORK-250 PM-verification scope, AGENT.md).
     """
 
     @pytest.mark.asyncio

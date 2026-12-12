@@ -1,35 +1,8 @@
-"""MCP server creation.
+"""Assemble the FastMCP instance, middleware, resources, lifespan, and HTTP routes.
 
-This module assembles the server and nothing else: the ``FastMCP`` instance,
-the middleware chain whose order is load-bearing (see "Middleware order
-invariants" in AGENT.md), the per-server ``ServerResources``, the lifespan,
-and the HTTP routes. Every one of those implementations lives in its own
-module and is wired in here:
-
-- ``relaxation`` — ``StripExtraFieldsMiddleware``: drops top-level arguments the
-  target tool's schema does not declare and coerces obvious string spellings of
-  typed fields (see docs/troubleshooting.md for the relaxation contract).
-- ``health`` — the ``/health`` readiness endpoint and its ``ReadinessProber``.
-- ``compat`` — the OpenWebUI compatibility routes served beside ``/mcp``.
-- ``lifespan`` — ``server_lifespan`` and ``ServerResources``, the explicitly
-  owned per-server state released on shutdown.
-
-The tool catalog is generated from the shipped NextDNS OpenAPI document
-(``spec_tools``): one tool per operation, named by its ``operationId``. FastMCP's
-own OpenAPI *transport* is deliberately not used — it sends through an
-``httpx2.AsyncClient`` of its own, which would bypass this project's
-``AccessControlledClient`` (profile allowlists, read-only mode, the
-protected-profile denylist) and raise away the upstream body that the typed error
-payloads are built from. What is used is FastMCP's OpenAPI *parser*, which turns
-the document into the names, descriptions and parameter schemas; the request then
-goes through this project's own client.
-
-That distinction is the whole answer to the two historical objections to
-spec-based generation here (issues #141 and #146): the earlier attempt used
-``FastMCP.from_openapi``, whose generated tools were both stripped from the server
-and incompatible with ``httpx.AsyncClient``, so the server went back to hand-written
-tools. Parsing the document and owning the transport keeps the single source of truth
-without either problem.
+The catalog uses FastMCP's OpenAPI parser with this server's transport (ADR
+0001). Middleware ordering and call logging follow ADR 0003; per-server
+resource ownership and shutdown follow ADR 0004.
 
 SPDX-License-Identifier: MIT
 """

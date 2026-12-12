@@ -1,41 +1,13 @@
-"""The API transport: execute a request through the access-controlled client and return a typed payload.
+"""Execute NextDNS API requests through the current server's access-controlled client.
 
 SPDX-License-Identifier: MIT
 
-Every generated tool and every hand-written one that talks to the NextDNS API
-reaches it through this module. It owns exactly one thing: sending a request
-through ``client.get_api_client()`` - the current owner's access-controlled
-client, which enforces the
-profile read/write allowlists, read-only mode and the protected-profile
-denylist - and turning every way a request can fail into the standardized
-payload shape the server documents (the ``errors`` package):
+``api_request_payload()`` is the single boundary that converts raised transport
+and ACL failures into typed tool payloads. Internal callers retain exceptions,
+including for upstream error documents returned with 2xx. ADR 0010 owns the
+transport, payload, and fail-closed routing contracts.
 
-- an ``AccessDeniedError`` from the ACL layer (no network request was made at
-  that point) is logged with redaction and raised like every other failure;
-- an upstream HTTP failure becomes the typed exception matching its status
-  (auth / rate-limit / server);
-- a 2xx that carries an error document instead of a payload is normalized into
-  the same typed failure, because returning it as data would make an error
-  look like a success;
-- ``api_request_payload`` is the one place that turns those raised failures -
-  including the ACL denial - into the standardized payloads;
-- a 404 under ``/profiles/<id>`` gets the hint naming both ids it could be
-  blaming, because upstream does not say which one is wrong.
-
-``utils`` deliberately does not live here: it validates and normalizes values
-and imports no network layer at all. The dependency runs one way - transport
-imports client - and the call log, the client and the transport share their
-few name definitions through ``constants`` and the payload predicates through
-``payload``, so the call log never imports this network layer.
-
-There is deliberately no rate limiter in this module: upstream 429 handling is
-never retried and the request/download bounds above cover the expensive axes;
-the reasoning (and where a per-client limiter belongs instead) is in
-``docs/safety.md`` under "Rate limiting" (issue #266 review, SEC-5).
-
-Tests replace these functions by attribute on this module (or on the calling
-module that imports them), which is why call sites resolve them as module
-globals rather than capturing them at construction time.
+Call sites resolve helpers as module globals so tests can replace them.
 """
 
 import logging

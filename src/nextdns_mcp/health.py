@@ -1,24 +1,8 @@
-"""``/health`` readiness endpoint and its NextDNS API probe.
+"""Register the ``/health`` readiness route and its NextDNS prober.
 
-``GET /health`` is a real readiness check, not a liveness constant: it probes
-the NextDNS API with the configured API key and returns ``200 OK`` with
-``{"status": "ok"}`` only when that probe succeeds. A failing probe returns
-``503`` with the minimal body ``{"status": "error"}`` — no failure class and
-no reason. The HTTP transport is unauthenticated by design (``docs/safety.md``:
-an authenticating reverse proxy is the caller's job), so anything this body
-says is readable by every host that can reach the port. A class of ``auth``
-plus a reason naming the upstream status is an oracle for "is this API key
-accepted", which is not something a route that cannot identify its caller
-should answer (issue #603). The class and reason stay on the operator's side
-of the boundary, in the process log (``_log_readiness_failure``). Results are
-cached for ``HEALTH_CACHE_TTL`` seconds so a polling load balancer cannot
-hammer the API. The route is registered with FastMCP's ``custom_route`` so it
-is served alongside the ``/mcp`` streamable-HTTP endpoint; in stdio mode there
-is no HTTP surface, so the route is simply not reachable.
-
-The probe sends through the raw probe transport the server owns (issue #603's
-ACL-free transport, held on the server's ``ServerResources`` and handed to
-the prober when the route is registered).
+The prober uses the server's raw transport and exposes only a binary readiness
+body. ADR 0009 owns the response, logging, caching, and credential-disclosure
+contracts; ADR 0004 owns the transport and per-server probe state.
 
 SPDX-License-Identifier: MIT
 """

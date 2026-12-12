@@ -103,6 +103,12 @@ published tools and names none of the composites. Adding a new composite means t
 the registration list and the validation script's catalog policy, which is the point at
 which a `x-mcp-composite`-style declaration in the YAML would start paying for itself.
 
+`dohLookup` is also a transport exception. The DoH endpoint answers DNS questions on
+`dns.nextdns.io`, and its URL carries the profile id outside the `/profiles/...` shape
+that `AccessControlledClient` classifies. The composite therefore enforces the profile
+read gate itself, both before resolving the query and in the send function, against one
+environment snapshot so the decision and request share authorization state (issue #179).
+
 ## Consequences
 
 **Gained**
