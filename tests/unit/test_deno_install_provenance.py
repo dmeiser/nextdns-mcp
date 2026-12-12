@@ -451,11 +451,7 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
 
 def test_all_release_path_deno_runtimes_use_the_same_release() -> None:
     """Neither the release image nor CI may select a Deno release different from
-    ``.dvmrc``. The rolling channel is the one sanctioned exception: it passes
-    ``FLOATING_CHANNEL=true`` and installs the newest release by design
-    (ADR-0007), which is why every assertion here pins the *pinned* branch — the
-    exact resolver call, its order against the package install, and the
-    ``deno=${…}`` constraint — rather than the Dockerfile's floating branch."""
+    ``.dvmrc``; the rolling channel's float is the one exception (ADR-0007)."""
     version = _deno_version_file_contents()
     sources: dict[str, str] = {".dvmrc": version}
 
@@ -500,11 +496,9 @@ def test_all_release_path_deno_runtimes_use_the_same_release() -> None:
 def test_the_rolling_channel_floats_deno_but_never_unverified() -> None:
     """ADR-0007 floats the release, not the verification.
 
-    The rolling branch of the slim install resolves the newest GitHub release
-    and the asset's sha256 digest from the GitHub API, downloads that archive,
-    and checks the hash before extraction — the same download/verify/extract
-    order the pinned branch keeps. The alpine rolling branch takes the newest
-    package from the signed Alpine repository without a version constraint.
+    The slim rolling branch downloads the newest GitHub release and checks the
+    asset digest before extraction; the alpine rolling branch takes the newest
+    package from the signed Alpine repository.
     """
     slim_text = DOCKERFILE.read_text(encoding="utf-8")
     install_run = next(

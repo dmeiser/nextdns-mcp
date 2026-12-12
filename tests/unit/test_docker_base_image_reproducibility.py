@@ -1,24 +1,12 @@
 """Base-image reproducibility for the release channel (issues #607, ADR-0007).
 
-Both Dockerfiles used to resolve mutable `python:3.15-slim` /
-`python:3.15-alpine` tags and then run build-time distro upgrades
-(`apt-get upgrade -y` / `apk upgrade --no-cache`) in the builder and runtime
-stages. Two rebuilds of the same revision therefore produced different
-images: the base layer moved under the tag, and each upgrade pulled whatever
-the distro mirrors served that day. Issue #607 fixed that by pinning every
-`FROM` to a digest and dropping the upgrades entirely — which also turned the
-nightly into a byte-identical rebuild of a frozen base.
-
-ADR-0007 splits the two contracts the single fix had merged. The release
-channel (version tags and manual rebuilds, i.e. every build that runs the
-Dockerfile defaults) MUST be reproducible: every `FROM` resolves to an
-explicit digest, and no `RUN` upgrades the distro in place. The rolling
-channel (the scheduled nightly) is never meant to be reproducible: it passes
-`FLOATING_CHANNEL=true`, which floats the base, upgrades the OS packages and
-floats Deno — but only behind that gate, so a release build cannot drift by
-accident. These tests read the Dockerfiles as the build contract they are:
-the pinning checks hold for every stage, and an upgrade or floating install
-is sanctioned solely inside a `FLOATING_CHANNEL`-gated `RUN`.
+The release channel (every build that runs the Dockerfile defaults) MUST be
+reproducible: every ``FROM`` resolves to an explicit digest, and no ``RUN``
+upgrades the distro in place. The rolling channel's build-time upgrades are
+the one sanctioned drift, and only behind the ``FLOATING_CHANNEL`` gate — an
+ungated upgrade leaks mirror state into a release build, which is the defect
+issue #607 fixed. These tests read the Dockerfiles as the build contract they
+are, the same way ``test_deno_install_provenance.py`` reads the Deno install.
 """
 
 from __future__ import annotations
