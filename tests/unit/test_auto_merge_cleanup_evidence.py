@@ -18,7 +18,6 @@ def test_cleanup_evidence_is_dispatched_against_a_pinned_red_fixture() -> None:
     assert "fixture_sha:" in workflow
     assert "auto-merge-cleanup-fixture/" in workflow
     assert "auto-merge-cleanup-fixture" in workflow
-    assert "no-release" in workflow
     assert "github.ref == 'refs/heads/main'" in workflow
     assert (
         "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          ref: main"

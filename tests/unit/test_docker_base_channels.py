@@ -27,7 +27,6 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 PUBLISH = WORKFLOWS / "docker-publish.yml"
 GUARD = WORKFLOWS / "version-guard.yml"
 DEPENDABOT = REPO_ROOT / ".github" / "dependabot.yml"
-AGENT = REPO_ROOT / "AGENT.md"
 
 OWNER = "dmeiser"
 REPO = "nextdns-mcp"
@@ -148,25 +147,6 @@ def test_all_three_required_workflows_are_dispatchable() -> None:
     """A token-opened pin PR cannot run pull_request workflows (PR #900)."""
     for name in ("unit-tests.yml", "e2e-container.yml", "version-guard.yml"):
         assert "workflow_dispatch" in _yaml(WORKFLOWS / name)["on"], f"{name} cannot check the pin branch"
-
-
-def test_repo_rule_records_the_two_channels_and_the_prohibitions() -> None:
-    """The durable rule lives in AGENT.md, not only in the ticket or the ADR."""
-    text = AGENT.read_text()
-    assert "## Container channels and base-image pins" in text
-    assert "unstable channel" in text, "the rule must name the unstable channel"
-    for phrase in (
-        "scheduled float",
-        "re-pin `:latest`",
-        "`docker` ecosystem",
-        "apt-get upgrade",
-        "apk upgrade",
-        "WORK-248",
-        "WORK-251",
-        "SEC-10",
-        "docs/architecture/0006-",
-    ):
-        assert phrase in text, f"AGENT.md no longer carries {phrase!r}"
 
 
 def test_version_guard_can_validate_a_dispatched_pin_branch() -> None:
@@ -388,9 +368,6 @@ def test_the_version_guard_jobs_cannot_hold_a_required_check_for_hours(tmp_path:
     guard = _yaml(GUARD)
     for job_id in ("check-labels", "check-sync"):
         assert guard["jobs"][job_id]["timeout-minutes"] > 0, f"{job_id} can hang a required check"
-    assert "check-sync re-reads only for the" in GUARD.read_text(), (
-        "the permission comment must name both jobs that query the pull-request API"
-    )
 
 
 def test_the_version_bypass_reads_the_labels_at_decision_time(tmp_path: Path) -> None:

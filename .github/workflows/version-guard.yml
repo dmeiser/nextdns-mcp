@@ -21,8 +21,6 @@ jobs:
     name: Verify Release Labels
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Both jobs query the pull-request API: check-labels resolves the dispatched
-    # PR's labels; check-sync re-reads only for the triggers without label state.
     permissions:
       contents: read
       pull-requests: read

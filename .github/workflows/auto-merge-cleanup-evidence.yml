@@ -1,7 +1,5 @@
 name: Auto-merge cleanup evidence
 
-# Only a PR with the fixture/no-release labels, the exact selected head, and a
-# completed failing unit-tests check may receive the fixture approval and arm.
 # The composite action comes from main so an unreviewed fixture branch cannot
 # execute arbitrary code under a write-capable token.
 
