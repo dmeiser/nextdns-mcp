@@ -51,15 +51,20 @@ This file contains repository-specific agent rules. Agents should follow these w
 
 This is a rule, not a description of today's pipeline. `:latest`, `:alpine`,
 `:nightly`, `:nightly-alpine` and the short-sha tags are the unstable channel:
-the scheduled 03:00 UTC build floats the base image and republishes them. The
-version tags (`X.Y.Z`, `X.Y`, `X`) are the only stable channel and the only
-place a digest pin governs what ships. The pin exists so a version tag names
-the exact base bytes CI verified, not merely the tag those bytes once resolved
-from. When the floating base moves, the nightly opens a `no-release` pin PR;
-the pin reaches users through review and the next release merge. A base
-tag-line bump (`python:3.15` → `python:3.16`) is an edit to the Dockerfile's
-`ARG` default alone: the scheduled build and the drift notifier both read that
-one line, so nothing elsewhere repeats the tag.
+the scheduled float at 03:00 UTC republishes them from the floating base, and
+ADR-0007 makes the float total — behind `FLOATING_CHANNEL=true` the rolling
+build also upgrades the OS packages (`apt-get upgrade` / `apk upgrade`) and
+takes the newest Deno. The unstable channel is never meant to be
+reproducible; that is the decision, not drift to file or freeze. The version
+tags (`X.Y.Z`, `X.Y`, `X`) are the only stable channel and MUST be
+reproducible: the digest pin governs every `FROM`, release builds run no
+build-time `apt-get upgrade` / `apk upgrade`, and Deno resolves from
+`.dvmrc`/`.deno-release.json`. The pin exists so a version tag names the
+exact base bytes CI verified. When the floating base moves, the nightly opens
+a `no-release` pin PR; the pin reaches users through review and the next
+release merge. A base tag-line bump (`python:3.15` → `python:3.16`) is an
+edit to the Dockerfile's `ARG` default alone: the scheduled build and the
+drift notifier both read that one line, so nothing elsewhere repeats the tag.
 
 A security, dependency or Dependabot card may tighten the stable channel, but
 may **not**:
@@ -67,14 +72,23 @@ may **not**:
 - remove the scheduled float or stop floating `:latest`;
 - re-pin `:latest` or make the nightly build from the digest pin;
 - re-add the `docker` ecosystem to `.github/dependabot.yml`;
-- restore build-time `apt-get upgrade` / `apk upgrade`.
+- run `apt-get upgrade` / `apk upgrade`, or float the Deno install, outside
+  the `FLOATING_CHANNEL` gate — the release path stays frozen;
+- pin the rolling channel's Deno back to `.dvmrc`, which would re-couple the
+  nightly to release pins it cannot control (the December 2026 Alpine 3.25
+  outage: three red nights because a pruned package broke the rolling build).
 
 Precedent: WORK-248 and WORK-251 were each locally correct supply-chain
-changes, and together they turned the nightly into a byte-identical rebuild of
-a frozen base. SEC-10 (WORK-334, PR #835, open) proposes more of the same.
-The evidence, the two channels and the non-overrides are recorded in
-`docs/architecture/0006-*.md`; a change that wants a different shape must
-supersede that ADR in writing, not as a drive-by cleanup.
+changes, and together they turned the nightly into a byte-identical rebuild
+of a frozen base; SEC-10 (WORK-334, PR #835) extended the freeze to Deno.
+That freeze is right for the release channel and wrong for the unstable one.
+ADR-0007 (`docs/architecture/0007-*.md`) restores the owner's original
+nightly semantics — latest base, latest packages, latest Deno — while keeping
+releases reproducible, and the float rides a named build-arg gate so release
+builds cannot drift by accident. The evidence, the two channels and the
+non-overrides are recorded in `docs/architecture/0006-*.md`; a change that
+wants a different shape must supersede these ADRs in writing, not as a
+drive-by cleanup.
 
 ## Middleware order invariants
 

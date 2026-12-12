@@ -1037,9 +1037,10 @@ def test_only_the_scheduled_run_floats_the_base() -> None:
     assert _step(job, "Record the floating base for this variant (${{ matrix.variant }})")["if"] == (
         "env.FLOATING_CHANNEL == 'true'"
     )
-    assert (
-        "env.FLOATING_CHANNEL == 'true'"
-        in _step(job, "Build and push Docker image (${{ matrix.variant }})")["with"]["build-args"]
+    build_args = _step(job, "Build and push Docker image (${{ matrix.variant }})")["with"]["build-args"]
+    assert "env.FLOATING_CHANNEL == 'true'" in build_args
+    assert "FLOATING_CHANNEL=${{ env.FLOATING_CHANNEL }}" in build_args, (
+        "ADR-0007: the rolling gate reaches the build on every trigger; only the job env sets its value"
     )
     assert "github.event_name == 'schedule' && format" not in str(job), "one spelling of the condition, not two"
 
