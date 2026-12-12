@@ -638,8 +638,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Keep these dockerfile/base_arg pairs synchronized with pin-drift's
-        # variants; tests/unit/test_docker_base_channels.py enforces the lists.
+        # Keep these dockerfile/base_arg pairs synchronized with pin-drift's variants.
         include:
           - variant: slim
             dockerfile: Dockerfile

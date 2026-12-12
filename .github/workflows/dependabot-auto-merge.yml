@@ -4,7 +4,6 @@ on:
   # pull_request_target permits writes without executing PR code; do not add a
   # checkout. contents:write is required by enablePullRequestAutoMerge ("Resource
   # not accessible by integration" under contents:read);
-  # tests/unit/test_workflow_token_permissions.py guards contents endpoint use.
   pull_request_target:
     types: [opened, synchronize, reopened]
 
