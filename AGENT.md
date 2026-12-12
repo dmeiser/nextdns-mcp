@@ -43,6 +43,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 ## Development and quality rules
 
 - Add pytest-based unit tests for new functionality. Unit tests live in `tests/unit/`; `tests/integration/` holds no tests. The container E2E (`scripts/run_container_e2e.py`) exercises the real MCP endpoint and `/health`.
+- Do not add pytest tests for GitHub Actions workflows, Dockerfiles, or other repository infrastructure. The sole exception is a specific security risk that could expose secrets; `tests/unit/test_container_checkout_credentials.py` is the retained example. Use actionlint, Docker builds, and E2E checks for infrastructure validation.
 - All tests must pass with 100% statement and branch coverage, project-wide and per file. Check that `Miss` and `BrPart` are both zero.
 - Coverage exclusions require `# pragma: no cover` plus a why-comment, or `# pragma: no branch` for an impossible branch.
 - Every Python block, module, and the project average in `src/` and `scripts/` must have xenon grade A (cyclomatic complexity at most 5). Refactor violations and never narrow the gate's paths.
