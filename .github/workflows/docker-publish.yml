@@ -692,10 +692,8 @@ jobs:
       # same bytes a release merge ships. Anything wider has to supersede that
       # decision in writing, not in a workflow condition.
       #
-      # ADR-0007 widens what the scheduled float means: FLOATING_CHANNEL=true
-      # also refreshes the base's OS packages and floats Deno, so the rolling
-      # channel is never reproducible. workflow_run and workflow_dispatch pass
-      # false, and the release path stays byte-reproducible.
+      # ADR-0007 widens the scheduled float: true also floats OS packages and
+      # Deno; every other trigger passes false, the release contract.
       FLOATING_CHANNEL: ${{ github.event_name == 'schedule' }}
     needs: [quality, gate]
     if: |
@@ -949,9 +947,9 @@ jobs:
         env:
           # Only the scheduled rolling channel floats. A manual rebuild keeps the
           # Dockerfile's digest-pinned ARG defaults, the bytes a release ships.
-          # FLOATING_CHANNEL is passed on every run: true floats the base, OS
-          # packages and Deno (ADR-0007); false pins all three. The Dockerfile
-          # default is also false, so an omitted arg is a release build.
+          # FLOATING_CHANNEL is passed explicitly on every run, not only when it
+          # is true: the value belongs in the build log, and an omitted arg must
+          # stay a release build (the Dockerfile default is false).
           #
           # The override below passes the bare reference, never tag@digest: the
           # scheduled build log has to show BuildKit resolving the tag
