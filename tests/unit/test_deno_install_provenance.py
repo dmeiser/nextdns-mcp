@@ -449,8 +449,9 @@ def test_premerge_ci_builds_each_architecture_pinned_asset() -> None:
     assert build_script.index("EXPECTED_DENO_VERSION=") < build_script.index("docker buildx build")
 
 
-def test_all_deno_runtimes_use_the_same_release() -> None:
-    """Neither image nor CI may select a Deno release different from ``.dvmrc``."""
+def test_all_release_path_deno_runtimes_use_the_same_release() -> None:
+    """Neither the release image nor CI may select a Deno release different from
+    ``.dvmrc``; the rolling channel's float is the one exception (ADR-0007)."""
     version = _deno_version_file_contents()
     sources: dict[str, str] = {".dvmrc": version}
 
@@ -490,3 +491,43 @@ def test_all_deno_runtimes_use_the_same_release() -> None:
         assert not re.search(r"deno-version:\s*['\"]?[0-9]", text), f"{workflow.name} hard-codes a Deno release"
 
     assert set(sources.values()) == {version}
+
+
+def test_the_rolling_channel_floats_deno_but_never_unverified() -> None:
+    """ADR-0007 floats the release, not the verification.
+
+    The slim rolling branch downloads the newest GitHub release and checks the
+    asset digest before extraction; the alpine rolling branch takes the newest
+    package from the signed Alpine repository.
+    """
+    slim_text = DOCKERFILE.read_text(encoding="utf-8")
+    install_run = next(
+        instruction
+        for instruction in (
+            step for stage in dockerfile_stages(slim_text) for step in stage if step.upper().startswith("RUN")
+        )
+        if "FLOATING_CHANNEL" in instruction and "deno" in instruction.lower()
+    )
+    floating_branch = install_run.split("else", 1)[1]
+    assert "api.github.com/repos/denoland/deno/releases/latest" in floating_branch
+    assert "releases/download/v${DENO_VERSION}/" in floating_branch
+    assert "digest" in floating_branch, "the rolling build verifies against the API's asset digest, not nothing"
+    steps = run_steps(floating_branch)
+    download = _first_index(steps, lambda step: step.lower().startswith("curl") and " -o " in f"{step} ")
+    verify = _first_index(steps, lambda step: "sha256sum -c" in step.lower())
+    extract = _first_index(steps, lambda step: step.lower().startswith("unzip"))
+    assert -1 < download < verify < extract, (
+        f"the floating archive must be verified between download and extraction: {steps}"
+    )
+
+    alpine_text = (REPO_ROOT / "Dockerfile.alpine").read_text(encoding="utf-8")
+    alpine_run = next(
+        instruction
+        for instruction in (
+            step for stage in dockerfile_stages(alpine_text) for step in stage if step.upper().startswith("RUN")
+        )
+        if "FLOATING_CHANNEL" in instruction and "deno" in instruction.lower()
+    )
+    assert re.search(r"\bapk\s+add\s+--no-cache\s+deno\s*;", alpine_run), (
+        "the alpine rolling branch installs Deno without a version constraint"
+    )

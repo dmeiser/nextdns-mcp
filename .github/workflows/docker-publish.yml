@@ -966,6 +966,7 @@ jobs:
             BUILDTIME=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.created'] }}
             VERSION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.version'] }}
             REVISION=${{ fromJSON(steps.meta.outputs.json).labels['org.opencontainers.image.revision'] }}
+            FLOATING_CHANNEL=${{ env.FLOATING_CHANNEL }}
             ${{ env.FLOATING_CHANNEL == 'true' && format('{0}={1}', env.BASE_ARG, steps.base.outputs.reference) || '' }}
 
       # What BuildKit actually used is in the build's own provenance:

@@ -1,6 +1,10 @@
 # ADR 0006 — Two base-image channels: floating nightly, pinned releases
 
-Status: accepted. Applies to `Dockerfile`, `Dockerfile.alpine`,
+Status: accepted; superseded in part by ADR-0007
+(`0007-rolling-channel-non-reproducible.md`). The two-channel machinery below
+stands; the reproducibility trade binds the release channel only, and the
+rolling channel additionally floats OS packages and Deno behind
+`FLOATING_CHANNEL=true`. Applies to `Dockerfile`, `Dockerfile.alpine`,
 `.github/workflows/docker-publish.yml`, `.github/dependabot.yml`, and the
 version-guard workflow's dispatch path.
 
