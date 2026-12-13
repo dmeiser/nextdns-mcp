@@ -232,7 +232,7 @@ def prepare_queries_series(series_payload: dict[str, Any]) -> tuple[list[dict[st
         times, series_data = extract_series_fields(series_payload)
         if not times or not series_data:
             return None
-        chart_data, chart_series_data = prepare_chart_series(times, series_data)
+        chart_data, chart_series_data, _ = prepare_chart_series(times, series_data)
     except (ValueError, TypeError, KeyError, AttributeError):
         logger.warning("Error preparing queries series data")
         return None

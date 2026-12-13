@@ -576,15 +576,31 @@ class TestChartSeriesPreparation:
             return real_finite(value)
 
         monkeypatch.setattr(charts_module, "_finite_query_count", _counting_finite)
-        chart_data, chart_series_data = charts_module.prepare_chart_series(times, series_data)
+        result = plots_module._build_series_chart("status", times, series_data)
 
+        expected_total = sum(sum([i + 1] * 300) for i in range(30))
+        assert isinstance(result, ToolResult)
         assert validations == 30 * 300
         assert [s.get_calls for s in series_data] == [1] * 30
-        assert len(chart_series_data) == charts_module.CHART_MAX_SERIES
-        assert len(chart_data) == 150
-        series_keys = [key for key in chart_data[0] if key != "time"]
-        expected_total = sum(sum([i + 1] * 300) for i in range(30))
-        assert sum(sum(row[key] for key in series_keys) for row in chart_data) == expected_total
+        assert self._metrics(result)["Total Queries"] == f"{expected_total:,}"
+        chart = result.structured_content["view"]["children"][0]["children"][2]
+        assert len(chart["series"]) == charts_module.CHART_MAX_SERIES
+        assert len(chart["data"]) == 150
+        series_keys = [key for key in chart["data"][0] if key != "time"]
+        assert sum(sum(row[key] for key in series_keys) for row in chart["data"]) == expected_total
+
+    def test_prepare_chart_series_keeps_busiest_series_past_safe_integer_sum(self):
+        times = ["2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z"]
+        series_data = [{"name": "busiest", "queries": [2**53 - 1, 1]}] + [
+            {"name": f"s{i}", "queries": [1, 0]} for i in range(25)
+        ]
+        chart_data, chart_series_data, total_queries = charts_module.prepare_chart_series(times, series_data)
+
+        assert chart_series_data[0]["name"] == "busiest"
+        assert [row["series_0"] for row in chart_data] == [2**53 - 1, 1]
+        assert chart_series_data[-1]["name"] == charts_module.CHART_ROLLUP_LABEL
+        assert [row["series_24"] for row in chart_data] == [2, 0]
+        assert total_queries == 0
 
 
 @pytest.fixture
