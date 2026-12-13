@@ -156,7 +156,7 @@ def _cleanup_verdict(state: _RunState, pid: str, gone: bool) -> None:
 async def _delete_via_mcp(state: _RunState, m: Any, pid: str) -> bool:
     try:
         err = await _harness_delete_profile(state.config, pid)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         err = f"{type(e).__name__}: {e}"
     gone, _verdict = await _profile_gone(m, pid, state.targets)
     if gone:

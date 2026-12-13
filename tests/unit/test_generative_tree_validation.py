@@ -81,7 +81,8 @@ def test_sandbox_prelude_is_a_passive_allowlist():
     """The prelude names every import and never exposes an active primitive to generated code."""
     assert "import *" not in SANDBOX_PRELUDE
     namespace: dict[str, Any] = {}
-    exec(SANDBOX_PRELUDE, namespace)  # noqa: S102 - the prelude is a module constant
+    # The prelude is a module constant.
+    exec(SANDBOX_PRELUDE, namespace)
     for active in sorted(_ACTIVE_COMPONENT_TYPES):
         assert active not in namespace, f"the prelude exposes the active primitive {active}"
     for name in ("PrefabApp", "Column", "Text", "DataTable", "BarChart", "ChartSeries", "ForEach", "If"):

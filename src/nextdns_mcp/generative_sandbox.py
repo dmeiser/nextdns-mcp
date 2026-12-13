@@ -971,5 +971,6 @@ def _decode_response(line: bytes, request_id: str) -> dict[str, Any]:
         raise _WorkerGone("Invalid sandbox response")
     error = response.get("error")
     if isinstance(error, str):
-        raise RuntimeError(error)  # noqa: TRY004 - the worker's error text, surfaced for execute() to map
+        # The worker's error text is surfaced for execute() to map.
+        raise RuntimeError(error)
     return response["result"]

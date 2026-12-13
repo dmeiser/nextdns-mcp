@@ -79,7 +79,7 @@ def _download_error_details(error: Exception) -> tuple[Any, Any, Any]:
     if request is not None:
         try:
             url = getattr(request, "url", None)
-        except Exception:  # noqa: BLE001
+        except Exception:
             url = None
     scheme = getattr(url, "scheme", None)
     host = getattr(url, "host", None)
@@ -362,7 +362,7 @@ async def _stream_download(
     except httpx.HTTPError as e:
         logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
         return _http_error_payload(e)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     finally:

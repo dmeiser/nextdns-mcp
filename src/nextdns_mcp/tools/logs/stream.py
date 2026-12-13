@@ -22,7 +22,7 @@ import asyncio
 import codecs
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -114,7 +114,9 @@ async def _raise_for_streamed_status(response: httpx.Response) -> None:
         raise
 
 
-async def _stream_pieces(response: httpx.Response, decoder: codecs.IncrementalDecoder, needs_text: Callable[[], bool]):
+async def _stream_pieces(
+    response: httpx.Response, decoder: codecs.IncrementalDecoder, needs_text: Callable[[], bool]
+) -> AsyncIterator[tuple[bytes, str]]:
     """Yield ``(raw_bytes, decoded_text)`` per chunk, then the final decoded tail.
 
     One loop over this keeps the size cap, the disk write and the

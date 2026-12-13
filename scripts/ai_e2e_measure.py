@@ -72,12 +72,12 @@ class MeasureClient:
     async def rest_request(self, method: str, path: str, json_body: Any = None, params: Any = None) -> Any:
         try:
             r = await self.http.request(method, path, json=json_body, params=params)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return {"status": None, "ok": False, "body": f"{type(e).__name__}: {e}"}
         body: Any
         try:
             body = r.json()
-        except Exception:  # noqa: BLE001
+        except Exception:
             body = r.text
         return {"status": r.status_code, "ok": 200 <= r.status_code < 300, "body": body}
 

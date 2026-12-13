@@ -89,7 +89,8 @@ class CallLogMiddleware(Middleware):
         error = result_error(result)
         try:
             await self._record(name, args, ok=not error, error=error, result=result)
-        except Exception as exc:  # noqa: BLE001 - logging is optional and must never fail the call
+        # Logging is optional and must never fail the call.
+        except Exception as exc:
             logger.warning("call log recording failed: %s", exc)
         return result
 
@@ -101,7 +102,8 @@ class CallLogMiddleware(Middleware):
         """
         try:
             await self._record(name, args, ok=False, error=f"{type(exc).__name__}: {exc}")
-        except Exception as record_exc:  # noqa: BLE001 - logging is optional and must never fail the call
+        # Logging is optional and must never fail the call.
+        except Exception as record_exc:
             logger.warning("call log recording failed: %s", record_exc)
 
     def _record_row(self, tool: str, args: Any, ok: bool, error: str, result: Any) -> dict[str, Any]:

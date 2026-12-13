@@ -552,7 +552,7 @@ def test_deeply_nested_chart_under_tab_is_still_rejected():
 def _prelude_namespace() -> dict[str, Any]:
     """A namespace holding exactly what the sandbox prelude defines."""
     namespace: dict[str, Any] = {}
-    exec(SANDBOX_PRELUDE, namespace)  # noqa: S102
+    exec(SANDBOX_PRELUDE, namespace)
     return namespace
 
 
@@ -568,7 +568,7 @@ def test_prelude_defines_no_shadcn_tab_aliases():
 def test_prelude_native_tabs_nest_one_panel_per_tab():
     """The documented Tabs/Tab form keeps each panel inside its own Tab node."""
     namespace = _prelude_namespace()
-    exec(  # noqa: S102
+    exec(
         "with PrefabApp() as app:\n"
         "    with Tabs():\n"
         "        with Tab('General', value='general'):\n"
@@ -589,7 +589,7 @@ def test_prelude_native_tabs_nest_one_panel_per_tab():
 def test_prelude_data_table_keeps_rows_through_an_explicit_import():
     """An explicit DataTable import replaces the positional shim, so the docs name keyword arguments."""
     namespace = _prelude_namespace()
-    exec(  # noqa: S102
+    exec(
         "from prefab_ui.components import DataTable\n"
         "table = DataTable(columns=[{'key': 'zone', 'header': 'Zone'}], rows=[{'zone': 'a'}])\n",
         namespace,

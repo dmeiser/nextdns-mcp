@@ -58,7 +58,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 ```bash
 uv run ruff check --fix src/ tests/ scripts/
 uv run ruff format src/ tests/ scripts/
-uv run mypy src/
+uv run mypy src scripts tests
 uv run pytest tests/unit --cov=src/nextdns_mcp --cov-report=term-missing --cov-report=html
 uv run xenon --max-absolute A --max-modules A --max-average A src/ scripts/
 ```

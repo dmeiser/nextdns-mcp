@@ -729,7 +729,7 @@ async def _spawn_actor(
             # the actor can plausibly emit on one line.
             limit=16 * 1024 * 1024,
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         run.error = f"failed to spawn actor harness: {type(e).__name__}: {e}"
         run.duration_ms = int((time.monotonic() - started) * 1000)
         return None

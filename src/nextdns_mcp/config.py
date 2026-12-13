@@ -45,8 +45,8 @@ from .profile_access import (
     load_profile_access_control,
     parse_profile_list,
 )
-from .profile_access import BOOL_FALSE_TOKENS as BOOL_FALSE_TOKENS  # noqa: PLC0414
-from .profile_access import BOOL_TRUE_TOKENS as BOOL_TRUE_TOKENS  # noqa: PLC0414
+from .profile_access import BOOL_FALSE_TOKENS as BOOL_FALSE_TOKENS
+from .profile_access import BOOL_TRUE_TOKENS as BOOL_TRUE_TOKENS
 
 # The names this module owns, plus the profile-access names it re-exports so existing imports keep resolving.
 __all__ = [

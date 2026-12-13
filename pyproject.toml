@@ -54,12 +54,17 @@ target-version = "py312"
 extend-exclude = [".worktrees"]
 
 [tool.ruff.lint]
-extend-select = ["I"]
+select = ["E9", "F"]
+extend-select = ["I", "RUF100"]
 
 [tool.mypy]
 python_version = "3.12"
 files = ["src", "scripts", "tests"]
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["nextdns_mcp.*", "scripts.*"]
+disallow_untyped_defs = true
 
 [tool.uv]
 # Rolling 7-day dependency cooldown: ignore releases published within the
