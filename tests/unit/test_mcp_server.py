@@ -8,6 +8,7 @@ import pytest
 from fastmcp import Client, FastMCP
 
 from nextdns_mcp import client as client_module
+from nextdns_mcp import state
 from nextdns_mcp.lifespan import server_lifespan
 from nextdns_mcp.openapi import create_mcp_server
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
@@ -333,7 +334,7 @@ class TestServerLifespan:
         The teardown runs through ``ServerResources.aclose()``'s
         ``AsyncExitStack``: every close is attempted, the first failure is
         re-raised only after the last close has run, and the lifespan's
-        ``finally`` still resets the owner context vars.
+        ``finally`` still resets the ambient context var.
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
@@ -353,14 +354,16 @@ class TestServerLifespan:
                 api_client = resources.api_client.get()
                 doh_client = resources.doh_client.get()
                 redirect_client = resources.redirect_client.get()
-                assert client_module.api_client_owner.get() is resources.api_client
-                assert doh_module.doh_client_owner.get() is resources.doh_client
-                assert logs_module._download_registry.get() is resources.downloads
-                assert logs_module._redirect_client_owner.get() is resources.redirect_client
+                assert state.ambient_resources.get() is resources
+                assert client_module.api_client_owner.get() is None
+                assert doh_module.doh_client_owner.get() is None
+                assert logs_module._download_registry.get() is None
+                assert logs_module._redirect_client_owner.get() is ambient_redirect_owner
 
         assert api_client.is_closed, "the close before the failure must still have run"
         assert doh_client.is_closed, "a failed probe close skipped the DoH client close"
         assert redirect_client.is_closed, "a failed probe close skipped the redirect client close"
+        assert state.ambient_resources.get() is None
         assert client_module.api_client_owner.get() is None
         assert doh_module.doh_client_owner.get() is None
         assert logs_module._download_registry.get() is None

@@ -73,7 +73,7 @@ import; shutdown has exactly one owner — that server's lifespan.**
   attaching state to the third-party object. It owns the authenticated API client, raw
   probe transport, DoH client, persistent unauthenticated log-download redirect client,
   and download registry. `server_lifespan` resolves those resources and, in `finally`,
-  calls `ServerResources.aclose()` before resetting the context vars. `aclose()` attempts
+  calls `ServerResources.aclose()` before resetting the ambient context var. `aclose()` attempts
   every close even when one fails (issue #774). Any new long-lived client must gain the
   same explicit owner and shutdown path. The redirect client's bounded pool and
   per-download cookie isolation live in `src/nextdns_mcp/tools/logs/redirects.py`; its
@@ -82,9 +82,14 @@ import; shutdown has exactly one owner — that server's lifespan.**
   `PrefabGenerativeUI.lifespan()` before this lifespan unwinds, so one server's shutdown
   does not reach a sibling's subprocess.
 - **State that belongs to one server runtime is published per lifespan, not per process.**
-  `server_lifespan` publishes the registered owners both into the task context vars and
-  into the FastMCP lifespan context, because the lifespan task's context vars do not
-  propagate into request tasks. Shutdown reclaims only the downloads that server handed
+  `server_lifespan` publishes the one `ServerResources` owner both into the ambient
+  `nextdns_mcp.state.ambient_resources` context var for same-task callers and into the
+  FastMCP lifespan context, because the lifespan task's context vars do not propagate
+  into request tasks. It never writes the per-holder override vars (`*_owned()`):
+  `resolve_owner` resolves an explicit override first, then the serving request's
+  resources, then the ambient `ServerResources`, so a second server entered in the same
+  task cannot make the first server's requests resolve the second server's owners
+  (issue #954). Shutdown reclaims only the downloads that server handed
   out (issue #277), and the generative sandbox is owned by the provider that mounted it,
   not by a process-global set (issue #542).
 

@@ -14,8 +14,9 @@ The persistent client carries no credentials and no default headers, so the
 API key still never crosses to a redirect target. Its shared cookie jar is
 cleared on entry to and exit from every chain, under the lock, which is what
 keeps cookies from leaking between downloads the way a fresh client used to
-guarantee; the per-request timeout comes from the serving server's creation-time
-configuration on every chain.
+guarantee; the per-request timeout comes from the resolved owner's own config
+snapshot, which is the serving server's snapshot for served traffic and the
+caller's snapshot for a standalone owner (issue #954).
 
 The client is owned per server, not per process: a ``RedirectClientOwner``
 lives on the server's ``ServerResources`` (see ``nextdns_mcp.lifespan``), so
@@ -40,21 +41,15 @@ import httpx
 from ... import client
 from ...config import ServerConfig
 from ...errors import StateOwnershipError
-from ...state import current_server_config, request_resources
+from ...state import publish_owner, resolve_owner
 from . import guard, stream
 
 _MAX_DOWNLOAD_REDIRECTS = 5
 
 
 def _redirect_timeout(config: ServerConfig | None) -> float:
-    """Use the server snapshot timeout when one exists, otherwise the process environment."""
+    """Use the owner's snapshot timeout when it has one, otherwise the process environment."""
     return config.http_timeout if config is not None else client.get_http_timeout()
-
-
-def _current_redirect_timeout() -> float:
-    """The timeout for this call: the serving server's snapshot if one exists."""
-    config = current_server_config()
-    return client.get_http_timeout() if config is None else config.http_timeout
 
 
 class RedirectClientOwner:
@@ -70,9 +65,11 @@ class RedirectClientOwner:
     cannot close another owner's connections.
 
     The client carries no credentials and no default headers, so the API key
-    can never cross to a redirect target. Its timeout is taken from the
-    serving server's creation-time config snapshot when one exists, falling
-    back to the process environment for standalone owners. The cookie jar IS
+    can never cross to a redirect target. Its timeout is taken from this
+    owner's own config snapshot when it has one, falling back to the process
+    environment for an owner built without one - which for served traffic is
+    the serving server's snapshot, because the chain resolves the serving
+    server's owner (issue #954). The cookie jar IS
     shared, so ``_follow_redirects_to_tempfile`` clears it on entry to and
     exit from every chain - under ``guard._PIN_FETCH_LOCK``, so the clears are
     indivisible from the chain between them and cookies still cannot leak
@@ -119,40 +116,32 @@ _redirect_client_owner: contextvars.ContextVar[RedirectClientOwner | None] = con
 def current_redirect_client_owner() -> RedirectClientOwner:
     """Return the owner of the redirect-chain client state for the current context.
 
-    Resolution order: an owner published with :func:`redirect_client_owned`,
-    then the resources of the FastMCP server serving this request.
+    Resolution order - the shared :func:`resolve_owner`, never a hand-rolled
+    one (issue #954): an owner published with :func:`redirect_client_owned`,
+    then the resources of the FastMCP server serving this request, then the
+    resources of the server lifespan this task runs in.
 
     Raises:
         StateOwnershipError: When no owner is active. Code reached outside a
             server lifespan must publish one with :func:`redirect_client_owned`.
     """
-    owner = _redirect_client_owner.get()
-    if owner is None:
-        resources = request_resources()
-        if resources is not None:
-            owner = resources.redirect_client
-    if owner is None:
-        raise StateOwnershipError(
+    owner = resolve_owner(
+        _redirect_client_owner,
+        lambda resources: resources.redirect_client,
+        lambda: StateOwnershipError(
             "No redirect client owner is active in this context. Server code runs inside a server "
             "lifespan, which publishes one; standalone callers must wrap the work in "
             "`with redirects.redirect_client_owned(redirects.RedirectClientOwner()):`."
-        )
+        ),
+    )
     return owner
 
 
 @contextmanager
 def redirect_client_owned(owner: RedirectClientOwner) -> Iterator[RedirectClientOwner]:
     """Publish ``owner`` as the current context's redirect client owner for the block."""
-    token = _redirect_client_owner.set(owner)
-    try:
-        yield owner
-    finally:
-        _redirect_client_owner.reset(token)
-
-
-def _get_redirect_client() -> httpx.AsyncClient:
-    """Return the current owner's persistent redirect-chain client, creating it on first use."""
-    return current_redirect_client_owner().get()
+    with publish_owner(_redirect_client_owner, owner) as published:
+        yield published
 
 
 async def close_redirect_client() -> None:
@@ -185,15 +174,17 @@ async def _follow_redirects_to_tempfile(next_url: httpx.URL, path: str) -> dict[
     each chain starts from an empty jar and leaves one, exactly as a fresh
     per-download client used to guarantee. The clears bracket the chain, not
     its hops: a cookie one hop sets still reaches the next hop of the same
-    download. The client is fetched inside the lock for the same reason - a
-    chain that queued behind another never holds a client a concurrent
-    shutdown already closed.
+    download. The owner is resolved before the lock and its client is fetched
+    inside it for the same reason - a chain that queued behind another never
+    holds a client a concurrent shutdown already closed, and a closed owner
+    hands back a fresh client.
     """
     redirects = 0
-    timeout = _current_redirect_timeout()
+    owner = current_redirect_client_owner()
+    timeout = _redirect_timeout(owner.config)
     async with asyncio.timeout(timeout * (_MAX_DOWNLOAD_REDIRECTS + 1)):
         async with guard._PIN_FETCH_LOCK:
-            unauthenticated = _get_redirect_client()
+            unauthenticated = owner.get()
             # Clear the shared cookie jar on entry and exit so one download's
             # redirect cookies cannot leak into another.
             unauthenticated.cookies.clear()

@@ -203,7 +203,8 @@ def current_download_registry() -> DownloadRegistry:
     """The registry downloads register with now.
 
     Resolution order: a registry published with :func:`downloads_owned`, then
-    the resources of the FastMCP server serving this request.
+    the resources of the FastMCP server serving this request, then the
+    resources of the server lifespan this task runs in.
 
     Raises:
         MissingDownloadRegistryError: When no registry owner is active.
