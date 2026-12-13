@@ -32,7 +32,7 @@ SPDX-License-Identifier: MIT
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Iterable
+from collections.abc import Coroutine, Iterable
 from typing import Any
 
 import httpcore
@@ -110,9 +110,29 @@ async def _harvest_dials(
 
 
 async def _close_streams(streams: Iterable[httpcore.AsyncNetworkStream]) -> None:
-    """Close every stream acquired by a dial attempt that never reached httpcore."""
-    for stream in streams:
-        await stream.aclose()
+    """Close every stream in the batch, finishing the batch even if cancelled."""
+    batch = list(streams)
+    if not batch:
+        return
+    await _run_cleanup(_close_all(batch))
+
+
+async def _close_all(streams: list[httpcore.AsyncNetworkStream]) -> None:
+    """Close a batch of streams concurrently."""
+    async with asyncio.TaskGroup() as group:
+        for stream in streams:
+            group.create_task(stream.aclose())
+
+
+async def _run_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+    """Run a cleanup coroutine to completion before propagating caller cancellation."""
+    task = asyncio.create_task(cleanup)
+    try:
+        await asyncio.shield(task)
+    except BaseException:
+        if not task.done():
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+        raise
 
 
 async def _cancel_pending(tasks: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]]) -> None:
@@ -129,9 +149,19 @@ async def _abort_dials(
     winner: httpcore.AsyncNetworkStream | None,
 ) -> None:
     """Clean up every acquired stream when a connect never returns one."""
+    if winner is None:
+        await _cancel_pending(pending)
+        return
+    await _run_cleanup(_abort_all(pending, winner))
+
+
+async def _abort_all(
+    pending: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]],
+    winner: httpcore.AsyncNetworkStream,
+) -> None:
+    """Cancel remaining dials and close the selected stream."""
     await _cancel_pending(pending)
-    if winner is not None:
-        await winner.aclose()
+    await winner.aclose()
 
 
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):

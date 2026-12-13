@@ -549,11 +549,46 @@ class TestPinnedNetworkBackend:
         try:
             await asyncio.wait_for(loser_cleaning_up.wait(), timeout=2)
             connect.cancel()
+            await asyncio.sleep(0)
+            release_loser.set()
             with pytest.raises(asyncio.CancelledError):
                 await connect
         finally:
             release_loser.set()
         assert winner.closed is True
+
+    async def test_cancellation_during_first_surplus_close_closes_the_entire_batch(self):
+        """Cancelling at the first surplus close still closes every stream in the batch."""
+        first_close_started = asyncio.Event()
+        release_close = asyncio.Event()
+
+        class _SyncCloseStream(_FakeNetworkStream):
+            async def aclose(self) -> None:
+                if not first_close_started.is_set():
+                    first_close_started.set()
+                    await release_close.wait()
+                self.closed = True
+
+        streams = [_SyncCloseStream() for _ in range(3)]
+        tasks = [asyncio.create_task(asyncio.sleep(0, result=stream)) for stream in streams]
+        await asyncio.sleep(0.01)
+        harvest = asyncio.create_task(guard._harvest_dials(set(tasks)))
+        await asyncio.wait_for(first_close_started.wait(), timeout=2)
+        harvest.cancel()
+        await asyncio.sleep(0)
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await harvest
+        assert all(stream.closed for stream in streams)
+
+    async def test_run_cleanup_reraises_a_failed_cleanup_without_rewaiting(self):
+        """A cleanup coroutine that fails immediately is not awaited a second time."""
+
+        async def boom() -> None:
+            raise RuntimeError("cleanup failed")
+
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            await guard._run_cleanup(boom())
 
     async def test_an_empty_drain_raises_connect_error(self):
         """Draining no dials is an explicit ConnectError, even under python -O."""
