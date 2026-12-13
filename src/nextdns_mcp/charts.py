@@ -162,16 +162,19 @@ def _sum_query_bucket(values: list[int | float]) -> int | float:
     return total
 
 
-def _bucket_series_queries(queries: list[Any] | None, n: int, bucket_size: int) -> list[int | float]:
+def _bucket_series_queries(queries: list[Any] | None, point_count: int, bucket_size: int) -> list[int | float]:
     """Sum a single series' valid query counts into chunks of ``bucket_size``."""
-    q = [_finite_query_count(value) for value in (queries or [])]
-    return [_sum_query_bucket(q[start : min(start + bucket_size, n)]) for start in range(0, n, bucket_size)]
+    counts = [_finite_query_count(value) for value in (queries or [])]
+    return [
+        _sum_query_bucket(counts[start : min(start + bucket_size, point_count)])
+        for start in range(0, point_count, bucket_size)
+    ]
 
 
-def _bucket_single_series(series: dict[str, Any], n: int, bucket_size: int) -> dict[str, Any]:
+def _bucket_single_series(series: dict[str, Any], point_count: int, bucket_size: int) -> dict[str, Any]:
     """Return a copy of ``series`` with its query counts bucketed."""
     updated = dict(series)
-    updated["queries"] = _bucket_series_queries(series.get("queries"), n, bucket_size)
+    updated["queries"] = _bucket_series_queries(series.get("queries"), point_count, bucket_size)
     return updated
 
 
@@ -191,12 +194,12 @@ def downsample_chart_series(
     ``len(times)``, not the downsampled length: the chart was drawn with
     fewer points, but the series the caller asked for still had all of them.
     """
-    n = len(times)
-    if n <= max_points:
+    point_count = len(times)
+    if point_count <= max_points:
         return times, series_data
-    bucket_size = math.ceil(n / max_points)
-    new_times = [times[i] for i in range(0, n, bucket_size)]
-    new_series = [_bucket_single_series(s, n, bucket_size) for s in series_data]
+    bucket_size = math.ceil(point_count / max_points)
+    new_times = [times[i] for i in range(0, point_count, bucket_size)]
+    new_series = [_bucket_single_series(series, point_count, bucket_size) for series in series_data]
     return new_times, new_series
 
 

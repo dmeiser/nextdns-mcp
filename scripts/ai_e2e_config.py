@@ -101,7 +101,9 @@ def _expand_env_refs(env: dict[str, Any]) -> dict[str, str]:
     no config loader in front of it to expand them, so it gets the values here.
     """
     expanded = {str(k): str(v) for k, v in (env or {}).items()}
-    return {name: _ENV_REF.sub(lambda m: os.environ.get(m.group(1), ""), value) for name, value in expanded.items()}
+    return {
+        name: _ENV_REF.sub(lambda match: os.environ.get(match.group(1), ""), value) for name, value in expanded.items()
+    }
 
 
 def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
@@ -290,7 +292,7 @@ def _as_argv(value: Any) -> list[str]:
 
 def _expand_tokens(template: list[str], values: dict[str, str]) -> list[str]:
     pattern = re.compile("|".join(re.escape(key) for key in values)) if values else None
-    return [pattern.sub(lambda m: values[m.group(0)], tok) if pattern else tok for tok in template]
+    return [pattern.sub(lambda match: values[match.group(0)], tok) if pattern else tok for tok in template]
 
 
 def _is_dangling_flag(rendered: list[str], index: int) -> bool:

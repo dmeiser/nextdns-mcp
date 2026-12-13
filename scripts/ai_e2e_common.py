@@ -141,7 +141,7 @@ AGGREGATE_METRICS = [
     "devices",
     "destinations",
 ]
-SERIES_METRICS = [m for m in AGGREGATE_METRICS if m != "domains"]  # no series for domains
+SERIES_METRICS = [metric for metric in AGGREGATE_METRICS if metric != "domains"]  # no series for domains
 # The nine chartable metrics, read from the server's own typed literal — the very
 # set ``plotAnalytics`` validates its argument against — so the checklist cannot
 # drift from the surface it exercises. ``get_args`` keeps the literal's declaration

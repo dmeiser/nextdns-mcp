@@ -138,8 +138,8 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             variant_words(stripped, catalog.raw_names, exclude=catalog.name_shared | catalog.vocab_shared),
         )
         results = list(await super()._search(tools, scored) or [])
-        _removed = comparable_words(query) - comparable_words(stripped)
-        words = comparable_words(stripped) | (_removed & set(catalog.scope))
+        removed_words = comparable_words(query) - comparable_words(stripped)
+        words = comparable_words(stripped) | (removed_words & set(catalog.scope))
         named = named_tools(words, catalog)
         if not results:
             results = sorted(

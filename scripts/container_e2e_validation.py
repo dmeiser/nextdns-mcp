@@ -504,11 +504,11 @@ def _catalog_drift(served: set[str]) -> list[str]:
     return drift
 
 
-def _first_profile_id(res: Any) -> str:
+def _first_profile_id(result: Any) -> str:
     """The id of the first profile in a listProfiles answer, '' when there is none."""
-    if not isinstance(res, dict) or not res.get("data"):
+    if not isinstance(result, dict) or not result.get("data"):
         return ""
-    return _id_text(res["data"][0].get("id"))
+    return _id_text(result["data"][0].get("id"))
 
 
 def _document_reads(operations: dict[str, str]) -> list[str]:

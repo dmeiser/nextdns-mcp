@@ -8,12 +8,12 @@ from typing import Annotated
 from pydantic import BeforeValidator
 
 
-def _coerce_profile_id(v: object) -> object:
+def _coerce_profile_id(value: object) -> object:
     """Coerce int profile_id values to str; leave everything else as-is."""
     # bool is a subclass of int but is never a profile id; refuse to stringify it.
-    if isinstance(v, int) and not isinstance(v, bool):
-        return str(v)
-    return v
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return value
 
 
 _coerce_to_str = BeforeValidator(_coerce_profile_id)
