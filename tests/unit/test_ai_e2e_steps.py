@@ -238,6 +238,34 @@ class TestVerifyStepVerdicts:
         status, err, _, rest = asyncio.run(h._verify_step(broken, targets, "pid1", step, self._run(h)))
         assert status == "failed" and h.INDETERMINATE in rest["verdict"]
 
+    def test_logs_clear_reads_back_cleared_state_without_issuing_a_delete(self, h):
+        """The verifier must not clear the profile's logs itself to pass.
+
+        The actor's own `clearLogs` call is decided from the server call log;
+        the REST verifier only confirms the cleared state with a read.
+        """
+        targets = h.TaskTargets(profile_name="P", tag="tg")
+        step = self._step(h, "logs_clear")
+
+        cleared = _FakeClient(by_path={"/profiles/pid1/logs": {"ok": True, "body": {"data": []}}})
+        status, _, _, rest = asyncio.run(h._verify_step(cleared, targets, "pid1", step, self._run(h)))
+        assert status == "passed" and rest["verified_cleared"] is True
+        assert cleared.got == [("/profiles/pid1/logs", {"limit": 10})]
+        assert cleared.deleted == []
+
+        remaining = _FakeClient(
+            by_path={"/profiles/pid1/logs": {"ok": True, "body": {"data": [{"domain": "a.example.com"}]}}}
+        )
+        status, err, _, rest = asyncio.run(h._verify_step(remaining, targets, "pid1", step, self._run(h)))
+        assert status == "failed" and "not cleared" in err and rest["verdict"] == h.PRESENT
+        assert remaining.got == [("/profiles/pid1/logs", {"limit": 10})]
+        assert remaining.deleted == []
+
+        unreadable = _FakeClient(by_path={"/profiles/pid1/logs": {"status": 503, "ok": False, "body": "boom"}})
+        status, err, _, rest = asyncio.run(h._verify_step(unreadable, targets, "pid1", step, self._run(h)))
+        assert status == "failed" and h.INDETERMINATE in rest["verdict"]
+        assert unreadable.deleted == []
+
     def test_list_removal_needs_a_confirmed_absence(self, h):
 
         targets = h.TaskTargets(profile_name="P", tag="tg")

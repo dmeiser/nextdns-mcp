@@ -414,13 +414,35 @@ async def _logs_download_check(m: Any, pid: str) -> tuple[str, str, str, dict[st
 
 
 async def _logs_clear_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+    # Read-back only. The actor's own DELETE is proved by the server call log
+    # (the step expects `_endpoint("clearLogs")`, matched by `_expected_call_ok`),
+    # so the verifier's job is the cleared state. Its former live
+    # `DELETE {base}/logs` made the step pass on the verifier's own write even
+    # when the actor never cleared anything — and a typoed verifier name in an
+    # account-clearing step was indistinguishable from a real one.
     base_profile = _profile_base(pid)
-    rest = await m.rest_delete(f"{base_profile}/logs")
-    ok = _rest_ok(rest)
+    rest = await _get(m, f"{base_profile}/logs", params={"limit": 10})
+    rows = common._readable_rows(rest)
+    if rows is None:
+        verdict = (
+            f"{common.INDETERMINATE}: the logs read answered HTTP {common._resp_status(rest)!r} without a list body"
+        )
+        return _outcome(
+            False,
+            f"logs for profile {pid} not confirmed cleared ({verdict})",
+            {"endpoint": f"GET {base_profile}/logs", "verified_cleared": False, "verdict": verdict},
+        )
+    cleared = not rows
+    verdict = common.ABSENT if cleared else common.PRESENT
     return _outcome(
-        ok,
-        "REST DELETE logs not ok",
-        {"endpoint": f"DELETE {base_profile}/logs", "rest_status": common._resp_status(rest)},
+        cleared,
+        f"logs for profile {pid} were not cleared ({verdict}: {len(rows)} log entries remain)",
+        {
+            "endpoint": f"GET {base_profile}/logs",
+            "verified_cleared": cleared,
+            "verdict": verdict,
+            "entries": len(rows),
+        },
     )
 
 
