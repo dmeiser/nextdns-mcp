@@ -5,6 +5,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 ## Git and development workflow
 
 - Never push directly to `main`. Work on a feature branch and open a pull request.
+- Every pull request to `main` must carry exactly one release label: `bump-patch`, `bump-minor`, `bump-major`, or `no-release`. `Verify Release Labels` fails when none is present or when more than one is applied. Open a pull request that is not intended to ship a release — including a package-visible fix — with `no-release`; never open a pull request unlabelled. The repository owner alone applies `bump-patch`, `bump-minor`, or `bump-major` at review: a contributor or agent never adds a `bump-*` label, and never changes or removes a label that is already present.
 - Never approve or merge PRs; humans review, approve, and merge after GitHub Actions validates the change.
 - Keep changes minimal and self-contained. Ask the repository owner before making a large design change.
 - Preserve existing README and CI content. When adding a top-level file, update the README's run, test, or build instructions as applicable.
