@@ -81,7 +81,7 @@ class ServerResources:
         snapshot = config if config is not None else ServerConfig.from_env()
         self.config = snapshot
         self.api_client = ApiClientOwner(config=snapshot)
-        self.probe_client = ProbeClientOwner()
+        self.probe_client = ProbeClientOwner(config=snapshot)
         self.doh_client = DohClientOwner(config=snapshot)
         self.downloads = DownloadRegistry()
         self.redirect_client = RedirectClientOwner(config=snapshot)
