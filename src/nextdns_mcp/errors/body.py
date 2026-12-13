@@ -43,6 +43,7 @@ BODY_OMITTED_ITEMS_KEY = "_omitted_items"
 
 _BODY_BOUNDS = BoundSpec(
     max_string_chars=MAX_RESPONSE_BODY_CHARS,
+    max_number_chars=MAX_RESPONSE_BODY_CHARS,
     string_marker=TRUNCATION_MARKER,
     max_items=MAX_BODY_ITEMS,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
@@ -56,6 +57,7 @@ _BODY_BOUNDS = BoundSpec(
 # even a worst-case container under each essential key fits the cap.
 _ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
     max_string_chars=512,
+    max_number_chars=512,
     string_marker=TRUNCATION_MARKER,
     max_items=2,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
@@ -73,6 +75,7 @@ _ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
 # essentials budget.
 _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
     max_string_chars=32,
+    max_number_chars=32,
     string_marker=TRUNCATION_MARKER,
     max_items=1,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
@@ -95,52 +98,6 @@ _UTF8_MAX_CODEPOINT_BYTES = 4
 BODY_SLICE_BYTES = MAX_RESPONSE_BODY_CHARS * _UTF8_MAX_CODEPOINT_BYTES + _UTF8_MAX_CODEPOINT_BYTES
 
 
-def _bound_wide_numbers_in_mapping(value: dict[Any, Any], max_chars: int) -> tuple[dict[Any, Any], bool]:
-    """Cap wide numbers inside a mapping, recursively."""
-    bounded: dict[Any, Any] = {}
-    cut = False
-    for key, item in value.items():
-        bounded[key], item_cut = _bound_wide_numbers(item, max_chars)
-        cut = cut or item_cut
-    return bounded, cut
-
-
-def _bound_wide_numbers_in_sequence(value: list[Any], max_chars: int) -> tuple[list[Any], bool]:
-    """Cap wide numbers inside a sequence, recursively."""
-    bounded: list[Any] = []
-    cut = False
-    for item in value:
-        bounded_item, item_cut = _bound_wide_numbers(item, max_chars)
-        bounded.append(bounded_item)
-        cut = cut or item_cut
-    return bounded, cut
-
-
-def _bound_scalar_number(value: Any, max_chars: int) -> tuple[Any, bool]:
-    """Cap a JSON number wider than ``max_chars`` to a marked string."""
-    text = str(value)
-    if len(text) <= max_chars:
-        return value, False
-    return text[:max_chars] + TRUNCATION_MARKER, True
-
-
-def _bound_wide_numbers(value: Any, max_chars: int) -> tuple[Any, bool]:
-    """Cap JSON numbers wider than ``max_chars`` to a marked string, recursively.
-
-    The shared bounder passes scalars through unchanged; an upstream integer
-    with thousands of digits would otherwise survive every string pass intact.
-    """
-    if isinstance(value, bool):
-        return value, False
-    if isinstance(value, (int, float)):
-        return _bound_scalar_number(value, max_chars)
-    if isinstance(value, dict):
-        return _bound_wide_numbers_in_mapping(value, max_chars)
-    if isinstance(value, list):
-        return _bound_wide_numbers_in_sequence(value, max_chars)
-    return value, False
-
-
 def _bound_value(value: Any, spec: BoundSpec = _BODY_BOUNDS, depth: int = 1) -> tuple[Any, bool]:
     """Bound every free-form string and oversized number in a JSON value.
 
@@ -157,9 +114,7 @@ def _bound_value(value: Any, spec: BoundSpec = _BODY_BOUNDS, depth: int = 1) -> 
     Returns:
         A ``(bounded_value, truncated)`` pair.
     """
-    bounded, cut = bound_json(value, spec, depth=depth)
-    bounded_numbers, numbers_cut = _bound_wide_numbers(bounded, spec.max_string_chars)
-    return bounded_numbers, cut or numbers_cut
+    return bound_json(value, spec, depth=depth)
 
 
 def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:

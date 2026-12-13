@@ -24,7 +24,10 @@ class BoundSpec:
     """The caps and marks one caller applies while walking a JSON document.
 
     ``max_string_chars`` cuts every string, and ``string_marker`` is appended to
-    a string that was cut. ``max_items`` keeps that many leading list items and
+    a string that was cut. ``max_number_chars`` (when set) caps the decimal
+    text of an ``int``/``float`` scalar the same way; a number wider than the
+    cap is replaced by its truncated decimal text plus ``string_marker``.
+    ``max_items`` keeps that many leading list items and
     appends ``{omitted_key: dropped_count}``; setting ``max_items`` without
     ``omitted_key`` raises ``ValueError``, because a drop the reader cannot see
     is the failure the marker exists to prevent. ``max_keys`` keeps that many
@@ -45,6 +48,7 @@ class BoundSpec:
     """
 
     max_string_chars: int
+    max_number_chars: int | None = None
     string_marker: str = ""
     max_items: int | None = None
     omitted_key: str | None = None
@@ -71,6 +75,16 @@ class _Budget:
     def spend(self) -> None:
         if self.remaining is not None:
             self.remaining -= 1
+
+
+def _bound_number(value: int | float, spec: BoundSpec) -> tuple[Any, bool]:
+    """Cap a JSON number wider than ``spec.max_number_chars`` to a marked string."""
+    if spec.max_number_chars is None:
+        return value, False
+    text = str(value)
+    if len(text) <= spec.max_number_chars:
+        return value, False
+    return text[: spec.max_number_chars] + spec.string_marker, True
 
 
 def bound_json(value: Any, spec: BoundSpec, depth: int = 0) -> tuple[Any, bool]:
@@ -128,6 +142,8 @@ def _bound_scalar(value: Any, spec: BoundSpec) -> tuple[Any, bool]:
         # A normalized non-finite float is a string in the output, so the same
         # cap that holds for a string the document carried holds for it too.
         return _bound_string(safe, spec)
+    if isinstance(safe, (int, float)) and not isinstance(safe, bool):
+        return _bound_number(safe, spec)
     return safe, False
 
 
