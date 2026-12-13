@@ -164,7 +164,8 @@ async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | N
             absorbed = True
             _record_absorbed_cancellation(absorbed_sink)
             current = asyncio.current_task()
-            assert current is not None
+            if current is None:
+                raise RuntimeError("settle_task lost the calling task while waiting out a worker")
             current.uncancel()
     return (None if task.cancelled() else task.result(), absorbed)
 
