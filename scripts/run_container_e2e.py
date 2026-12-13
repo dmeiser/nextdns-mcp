@@ -32,7 +32,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 
 from mcp import ClientSession
 
-from scripts import ai_e2e_common
+from nextdns_mcp.private_fs import open_private_file
 from scripts.container_e2e_config import (
     ADAPTIVE_PACE_CAP_SECONDS,
     ADAPTIVE_PACE_MULTIPLIER,
@@ -411,7 +411,7 @@ class ContainerE2ERunner:
     async def run(self) -> int:
         """Initialize the run artifacts and execute the configured mode."""
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        with ai_e2e_common.private_open(self.report_file, "w"):
+        with open_private_file(self.report_file, "w"):
             pass
 
         log_info("================================")

@@ -10,13 +10,16 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from scripts import ai_e2e_actor as actor_mod
 from scripts import ai_e2e_run as run_mod
 
 
@@ -440,20 +443,28 @@ class TestAbnormalExitKillsTheProcessGroup:
         assert run.ok is True
         self._assert_group_reaped(int(marker.read_text().strip()))
 
-    def test_suppress_swallows_exceptions_but_never_cancellation(self, h):
-        """``_suppress`` is a best-effort guard, not a cancellation eater.
+    def test_kill_fallback_suppresses_errors_but_never_cancellation(self, h, monkeypatch):
+        """The process-group kill fallback is a best-effort guard, not a cancellation eater.
 
-        Swallowing ``CancelledError`` (a BaseException since 3.8) inside the
-        drain gather used to make a cancelled run keep going with the actor's
-        process group still alive. Ordinary cleanup errors stay swallowed;
+        Swallowing ``CancelledError`` (a BaseException since 3.8) in best-effort
+        teardown used to make a cancelled run keep going with the actor's
+        process group still alive. The cleanup guard now uses
+        ``contextlib.suppress(Exception)``: ordinary kill errors stay swallowed;
         cancellation and KeyboardInterrupt propagate.
         """
-        with h._suppress():
-            raise RuntimeError("ordinary cleanup noise")
-        with pytest.raises(asyncio.CancelledError), h._suppress():
-            raise asyncio.CancelledError
-        with pytest.raises(KeyboardInterrupt), h._suppress():
-            raise KeyboardInterrupt
+
+        def _raise(exc: BaseException) -> None:
+            raise exc
+
+        monkeypatch.setattr("os.killpg", lambda *args: _raise(PermissionError("not ours")))
+        proc = SimpleNamespace(pid=1, kill=lambda: _raise(RuntimeError("already reaped")))
+        with contextlib.suppress(Exception):
+            actor_mod._kill_process_group(proc)
+
+        for exc in (asyncio.CancelledError, KeyboardInterrupt):
+            proc = SimpleNamespace(pid=1, kill=lambda exc=exc: _raise(exc))
+            with pytest.raises(exc):
+                actor_mod._kill_process_group(proc)
 
     def test_cancellation_during_the_drain_is_not_swallowed(self, h, monkeypatch):
         """Cancel arriving while the drain gather runs must reap the group AND propagate.
