@@ -19,6 +19,7 @@ SPDX-License-Identifier: MIT
 
 import json
 import logging
+from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -217,12 +218,14 @@ def _answer_candidates(entries: Sequence[Any]) -> list[str]:
     reading the gate lets through (see
     :meth:`CallToolShapeMiddleware._refuse_ambiguous_write`). Levels are walked
     with a queue of their own, so caller-built depth cannot walk off the
-    interpreter's recursion limit here either.
+    interpreter's recursion limit here either, and the queue dequeues in
+    constant time: this runs synchronously in the request path ahead of tool
+    validation, so the walk stays linear in the size of what the caller sent.
     """
     names: list[str] = []
-    levels: list[Sequence[Any]] = [entries]
+    levels: deque[Sequence[Any]] = deque([entries])
     while levels:
-        level = levels.pop(0)
+        level = levels.popleft()
         names.extend(_named_entries(level))
         levels.extend(entry for entry in level if isinstance(entry, list))
     return names
