@@ -146,10 +146,11 @@ def test_settings_read_reports_the_rest_read(h: Any, ok: bool):
 @pytest.mark.parametrize(
     ("body", "ok", "expected"),
     [
-        ({"data": {"threatIntelligenceFeeds": True}}, {"threatIntelligenceFeeds": True}, "passed"),
-        ({"threatIntelligenceFeeds": True}, {"threatIntelligenceFeeds": True}, "passed"),
-        ({"data": {"threatIntelligenceFeeds": False}}, {"threatIntelligenceFeeds": True}, "failed"),
-        ({"data": {}}, {"threatIntelligenceFeeds": True}, "failed"),
+        ({"data": {"threatIntelligenceFeeds": True}}, True, "passed"),
+        ({"threatIntelligenceFeeds": True}, True, "passed"),
+        ({"data": {"threatIntelligenceFeeds": False}}, True, "failed"),
+        ({"data": {}}, True, "failed"),
+        ({"data": {"threatIntelligenceFeeds": True}}, False, "failed"),
     ],
 )
 def test_settings_update_matches_expected_fields(h: Any, body: dict, ok: bool, expected: str):
@@ -280,7 +281,9 @@ def test_rewrite_add_checks_the_record_name(h: Any, rows: list, expected: str):
     ],
 )
 def test_analytics_queries_the_metric_with_expected_params(h: Any, vdata: dict, path: str, params: dict):
-    client = _FakeClient(by_path={path: {"status": 200, "ok": True, "body": {"data": {}}}})
+    client = _FakeClient(
+        by_path={path: {"status": 200, "ok": True, "body": {"data": [{"domain": "example.com", "queries": 3}]}}}
+    )
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "analytics", vdata), _run(h)))
     assert status == "passed"
     assert client.got == [(path, params)]
@@ -343,7 +346,9 @@ def test_logs_download_passes_with_retained_logs_on_the_target_profile(h: Any, m
             "/profiles/pid1/logs": {
                 "status": 200,
                 "ok": True,
-                "body": {"data": [{"id": "abc", "queried": "example.com"}]},
+                "body": {
+                    "data": [{"domain": "example.com", "status": "allowed", "protocol": "DNS", "time": 1234567890}]
+                },
             }
         }
     )

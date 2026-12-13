@@ -189,9 +189,12 @@ def test_missing_api_key_with_stdout_report_writes_no_file(monkeypatch: Any, tmp
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_REPO_ROOT", tmp_path, raising=False)
+    run = AsyncMock()
+    monkeypatch.setattr(ai_e2e_run, "run_harness", run)
     assert cli.main(["--report", "-"]) == 0
     assert "SKIP: NEXTDNS_API_KEY is not set" in capsys.readouterr().out
     assert list(tmp_path.iterdir()) == []
+    run.assert_not_awaited()
 
 
 def test_invalid_config_file_exits_2(h: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
