@@ -38,12 +38,12 @@ SPDX-License-Identifier: MIT
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, Protocol
 
 from fastmcp.server.context import Context
 from fastmcp.server.dependencies import fastmcp_request_ctx, get_context
 
-from .config import ServerConfig
+from .config import ServerConfig, get_http_timeout
 
 RESOURCES_LIFESPAN_KEY = "nextdns_resources"
 
@@ -149,3 +149,64 @@ def publish_owner[OwnerT](var: ContextVar[OwnerT | None], owner: OwnerT) -> Iter
         yield owner
     finally:
         var.reset(token)
+
+
+class SupportsAclose(Protocol):
+    """The close contract every lazily owned async client implements."""
+
+    async def aclose(self) -> None: ...
+
+
+class LazyAsyncClientOwner[ClientT: SupportsAclose]:
+    """One async client built on first use and cleared before it is closed.
+
+    The shared lifecycle behind the per-server state holders (issue #1053): an
+    owner keeps a single client slot, creates its client lazily through the
+    factory it is given, and :meth:`aclose` takes the slot and empties it
+    *before* closing what it held, so a second close is a no-op and a later
+    :meth:`get` builds a fresh client (an adopted or a newly built one). The
+    config snapshot each holder is created with stays on the owner and is
+    handed to the factory on every rebuild; what creation means - an
+    authenticated API client, an ACL-free probe, a DoH transport - stays with
+    the holder that owns it, so two owners in one process never share a
+    client and one owner's shutdown cannot close another's connections.
+    """
+
+    def __init__(
+        self,
+        factory: Callable[[ServerConfig | None], ClientT],
+        config: ServerConfig | None = None,
+        client: ClientT | None = None,
+    ) -> None:
+        self.config = config
+        self._factory = factory
+        self._client: ClientT | None = client
+
+    def get(self) -> ClientT:
+        """Return this owner's client, creating it on first use."""
+        if self._client is None:
+            self._client = self._factory(self.config)
+        return self._client
+
+    def _detach_client(self) -> ClientT | None:
+        """Take this owner's client slot and clear it, so a later :meth:`get` rebuilds."""
+        client = self._client
+        self._client = None
+        return client
+
+    async def aclose(self) -> None:
+        """Close this owner's client if one exists; the next :meth:`get` rebuilds."""
+        client = self._detach_client()
+        if client is not None:
+            await client.aclose()
+
+
+def resolve_http_timeout(config: ServerConfig | None) -> float:
+    """The HTTP timeout for ``config``, or the process environment when there is none.
+
+    The one snapshot-versus-environment selection for clients built from an
+    owner's own config snapshot (issue #1053): a server-owned holder uses its
+    creation-time snapshot, a standalone holder keeps reading the process
+    environment at creation.
+    """
+    return config.http_timeout if config is not None else get_http_timeout()

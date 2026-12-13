@@ -39,15 +39,10 @@ import httpx
 from ... import client
 from ...config import ServerConfig
 from ...errors import StateOwnershipError
-from ...state import publish_owner, resolve_owner
+from ...state import publish_owner, resolve_http_timeout, resolve_owner
 from . import guard, stream
 
 _MAX_DOWNLOAD_REDIRECTS = 5
-
-
-def _redirect_timeout(config: ServerConfig | None) -> float:
-    """Use the owner's snapshot timeout when it has one, otherwise the process environment."""
-    return config.http_timeout if config is not None else client.get_http_timeout()
 
 
 class _PoolGeneration:
@@ -104,15 +99,18 @@ class RedirectClientOwner:
     def _transport(self) -> guard._PinnedTransport | None:
         return self._generation.transport if self._generation is not None else None
 
-    def _get_transport(self) -> guard._PinnedTransport:
+    def _ensure_generation(self) -> _PoolGeneration:
         if self._generation is None:
             self._generation = _PoolGeneration()
-        return self._generation.transport
+        return self._generation
+
+    def _get_transport(self) -> guard._PinnedTransport:
+        return self._ensure_generation().transport
 
     def _client_for(self, transport: guard._PinnedTransport) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             transport=guard._BorrowedTransport(transport),
-            timeout=_redirect_timeout(self.config),
+            timeout=resolve_http_timeout(self.config),
             follow_redirects=False,
         )
 
@@ -126,10 +124,9 @@ class RedirectClientOwner:
         return self._client_for(self._get_transport())
 
     def _chain_started(self) -> _PoolGeneration:
-        if self._generation is None:
-            self._generation = _PoolGeneration()
-        self._generation.chain_started()
-        return self._generation
+        generation = self._ensure_generation()
+        generation.chain_started()
+        return generation
 
     @asynccontextmanager
     async def open_chain(self) -> AsyncIterator[httpx.AsyncClient]:
@@ -230,7 +227,7 @@ async def _follow_redirects_to_tempfile(next_url: httpx.URL, path: str) -> dict[
     """
     redirects = 0
     owner = current_redirect_client_owner()
-    timeout = _redirect_timeout(owner.config)
+    timeout = resolve_http_timeout(owner.config)
     async with asyncio.timeout(timeout * (_MAX_DOWNLOAD_REDIRECTS + 1)):
         async with owner.open_chain() as unauthenticated:
             while True:

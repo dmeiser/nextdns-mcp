@@ -340,6 +340,40 @@ class TestDohClientOwnership:
         await owners[1].aclose()
 
 
+class TestSharedClientOwnerLifecycle:
+    """The three client-slot owners share one lazy-create and take-clear-close lifecycle (issue #1053)."""
+
+    def test_client_slot_owners_inherit_the_shared_lifecycle(self):
+        for owner_type in (client_module.ApiClientOwner, client_module.ProbeClientOwner, doh_module.DohClientOwner):
+            assert issubclass(owner_type, state_module.LazyAsyncClientOwner)
+
+    async def test_aclose_clears_the_slot_and_a_second_close_is_a_noop(self, monkeypatch, mock_api_key):
+        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+        owner = client_module.ApiClientOwner()
+        first = owner.get()
+
+        await owner.aclose()
+        await owner.aclose()
+
+        assert first.is_closed
+        second = owner.get()
+        assert second is not first
+        assert not second.is_closed
+        await owner.aclose()
+
+
+class TestResolveHttpTimeout:
+    """Snapshot-versus-environment timeout selection lives in one helper (issue #1053)."""
+
+    def test_a_config_snapshot_wins_over_the_environment(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "9.0")
+        assert state_module.resolve_http_timeout(ServerResources().config) == ServerResources().config.http_timeout
+
+    def test_a_standalone_owner_reads_the_environment(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "9.0")
+        assert state_module.resolve_http_timeout(None) == 9.0
+
+
 class TestServerResources:
     """The lifespan's resources owner closes only what it owns."""
 

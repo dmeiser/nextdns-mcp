@@ -26,6 +26,7 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import config
+from nextdns_mcp import state as state_module
 from nextdns_mcp.client import AccessDeniedError
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.tools import logs as logs_module
@@ -440,7 +441,7 @@ class TestDownloadTool:
             return made
 
         monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
-        monkeypatch.setattr(client_module, "get_http_timeout", lambda: 0.0)
+        monkeypatch.setattr(state_module, "get_http_timeout", lambda: 0.0)
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with owned_api_client(
