@@ -98,9 +98,11 @@ obligations down instead of assuming them.**
   external CSS (`_validate_generated_tree()` at `src/nextdns_mcp/generative.py`). What the
   host must add around it is documented, not implied
   ([docs/generative-ui.md](../generative-ui.md)).
-- The subprocess belongs to the provider that started it. It is created lazily, owned by
-  the provider's own FastMCP lifespan, stopped off the event loop so a slow teardown
-  cannot stall the rest of shutdown, and reset so teardown is idempotent
+- The subprocess belongs to the provider that started it. The provider's own FastMCP
+  lifespan pre-starts a small bounded pool of never-executed workers in the background,
+  assigns each to a single render (falling back to a request-path cold start when the
+  pool is empty), and cancels warm-up tasks and stops idle and in-flight workers off
+  the event loop so a slow teardown cannot stall the rest of shutdown
   (`src/nextdns_mcp/generative.py`).
 
 ## Consequences

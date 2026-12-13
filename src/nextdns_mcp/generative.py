@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import math
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from functools import cache
@@ -102,6 +103,9 @@ MAX_JSON_DEPTH = 100
 # Each render owns a worker; its permit must cover the blocking reap so this
 # bounds live Deno subprocesses, not just active executions (issue #793).
 MAX_CONCURRENT_SANDBOXES = 2
+# Pre-started, never-executed workers keep the Deno/Pyodide cold start off the
+# render path; each is still discarded after one render (issue #996).
+WORKER_POOL_SIZE = MAX_CONCURRENT_SANDBOXES
 
 _CHART_NAMES = ", ".join(CHART_COMPONENT_NAMES)
 _CHART_PLACEMENT_NOTE = f"\n\nNote: Place charts ({_CHART_NAMES}) outside Tabs so their container width is measurable."
@@ -1047,6 +1051,10 @@ class PrefabGenerativeUI(Provider):
             self._tools.append(_build_components_tool(components_tool_name))
         self._resources: list[TextResource] = [_build_renderer_resource(_renderer_csp())]
         self._active_workers: set[DenoPyodideSandbox] = set()
+        self._ready_workers: deque[DenoPyodideSandbox] = deque()
+        self._warm_tasks: set[asyncio.Task[None]] = set()
+        self._pool_open = False
+        self._pool_size = WORKER_POOL_SIZE if include_generate_tool else 0
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_SANDBOXES)
 
     async def _list_tools(self) -> Sequence[Tool]:
@@ -1065,10 +1073,48 @@ class PrefabGenerativeUI(Provider):
         a process-global set instead (issue #542) made one embedded server's
         shutdown kill the sandboxes of every live sibling.
         """
+        self._pool_open = True
+        self._fill_pool()
         try:
             yield
         finally:
+            self._pool_open = False
             await self._stop_workers()
+
+    def _fill_pool(self) -> None:
+        """Start background warm-up tasks up to the idle pool bound."""
+        if not self._pool_open:
+            return
+        self._warm_tasks = {task for task in self._warm_tasks if not task.done()}
+        missing = self._pool_size - len(self._ready_workers) - len(self._warm_tasks)
+        for _ in range(missing):
+            self._warm_tasks.add(asyncio.create_task(self._warm_worker()))
+
+    async def _warm_worker(self) -> None:
+        """Pre-start one worker for the idle pool, or discard it if boot fails or teardown begins."""
+        worker = self._new_worker()
+        try:
+            await _start_within_budget(worker)
+            if self._pool_open:
+                self._ready_workers.append(worker)
+                return
+        except (RuntimeError, OSError, TimeoutError) as exc:
+            logger.warning("Generative UI sandbox warm-up failed: %s", exc)
+        finally:
+            if worker not in self._ready_workers:
+                await self._discard_worker(worker)
+
+    def _checkout_worker(self) -> tuple[DenoPyodideSandbox, bool]:
+        """Return a ready pooled worker (already started) or a fresh one (needs cold start)."""
+        prestarted = bool(self._ready_workers)
+        worker = self._ready_workers.popleft() if prestarted else self._new_worker()
+        self._fill_pool()
+        return worker, prestarted
+
+    async def _discard_worker(self, worker: DenoPyodideSandbox) -> None:
+        """Drop one worker from tracking and reap it off the event loop."""
+        self._active_workers.discard(worker)
+        await asyncio.to_thread(worker.stop)
 
     def _new_worker(self) -> DenoPyodideSandbox:
         """Create a hardened, bounded Pyodide worker owned by exactly one render.
@@ -1081,7 +1127,7 @@ class PrefabGenerativeUI(Provider):
         return worker
 
     async def _stop_workers(self) -> None:
-        """Stop every worker this provider still owns, off the event loop.
+        """Cancel warm-up tasks and stop every worker this provider owns, off the event loop.
 
         ``DenoPyodideSandbox.stop`` terminates the process and waits up to 5s
         for it, which is blocking I/O: it runs in a worker thread so a slow
@@ -1089,6 +1135,12 @@ class PrefabGenerativeUI(Provider):
         closes a sandbox whose cold start is still in flight, so that start
         reclaims its own worker instead of leaving it running (#746).
         """
+        warm_tasks, self._warm_tasks = self._warm_tasks, set()
+        for task in warm_tasks:
+            task.cancel()
+        if warm_tasks:
+            await asyncio.gather(*warm_tasks, return_exceptions=True)
+        self._ready_workers.clear()
         workers, self._active_workers = self._active_workers, set()
         for worker in workers:
             try:
@@ -1097,21 +1149,21 @@ class PrefabGenerativeUI(Provider):
                 logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=True)
 
     async def _run_in_sandbox(self, code: str, data: dict[str, Any] | None) -> PrefabApp:
-        """Cold-start, execute, and discard a worker this call owns alone.
+        """Execute on a pooled pre-started worker or cold-start one, then discard it.
 
-        Cleanup for one render can then never stop another render's worker: the
-        worker this call stops is the only one this call has. The semaphore is
-        held through the reap, which bounds the live subprocess count while
+        A worker is never returned to the pool after its single render, so no
+        interpreter state survives a call (ADR 0002). The semaphore is held
+        through the reap, which bounds the live subprocess count while
         rendering itself stays concurrent (issue #793).
         """
         async with self._semaphore:
-            worker = self._new_worker()
+            worker, prestarted = self._checkout_worker()
             try:
-                await _start_within_budget(worker)
+                if not prestarted:
+                    await _start_within_budget(worker)
                 return await _execute_within_budget(code, data, worker)
             finally:
-                self._active_workers.discard(worker)
-                await asyncio.to_thread(worker.stop)
+                await self._discard_worker(worker)
 
 
 async def _run_guarded(

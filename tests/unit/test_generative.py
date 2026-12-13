@@ -8,6 +8,7 @@ generate_ui size limits and typed errors. Generated-tree validation lives in
 """
 
 import ast
+import asyncio
 import inspect
 import json
 import threading
@@ -29,6 +30,7 @@ from nextdns_mcp.generative import (
     MAX_DATA_BYTES,
     MAX_JSON_DEPTH,
     SANDBOX_PRELUDE,
+    WORKER_POOL_SIZE,
     PrefabGenerativeUI,
     _build_renderer_resource,
     _parse_ui_data,
@@ -715,9 +717,9 @@ async def _tool_map(gen_ui: PrefabGenerativeUI) -> dict[str, Any]:
     return {tool.name: tool for tool in await gen_ui.list_tools()}
 
 
-def _stub_worker() -> MagicMock:
+def _stub_worker(name: str = "worker") -> MagicMock:
     """A worker double exposing the lifecycle surface the provider calls."""
-    worker = MagicMock(name="worker")
+    worker = MagicMock(name=name)
     worker.start = AsyncMock()
     return worker
 
@@ -868,20 +870,34 @@ async def test_lifespan_teardown_stops_only_the_provider_it_was_entered_on():
     """
     host_a = PrefabGenerativeUI()
     host_b = PrefabGenerativeUI()
-    worker_a = MagicMock(name="worker-a")
-    worker_b = MagicMock(name="worker-b")
+    worker_a = _stub_worker("worker-a")
+    worker_b = _stub_worker("worker-b")
+    warm_a = [_stub_worker("warm-a-1"), _stub_worker("warm-a-2")]
+    warm_b = [_stub_worker("warm-b-1"), _stub_worker("warm-b-2")]
     host_a._active_workers = {worker_a}
     host_b._active_workers = {worker_b}
 
-    async with host_a.lifespan():
-        async with host_b.lifespan():
-            pass
-        worker_b.stop.assert_called_once()
-        worker_a.stop.assert_not_called()
-        assert host_b._active_workers == set()
-        assert host_a._active_workers == {worker_a}
+    def take_warm(host: PrefabGenerativeUI, workers: Any) -> MagicMock:
+        worker = next(workers)
+        host._active_workers.add(worker)
+        return worker
+
+    warm_a_iter, warm_b_iter = iter(warm_a), iter(warm_b)
+    with (
+        patch.object(host_a, "_new_worker", side_effect=lambda: take_warm(host_a, warm_a_iter)),
+        patch.object(host_b, "_new_worker", side_effect=lambda: take_warm(host_b, warm_b_iter)),
+    ):
+        async with host_a.lifespan():
+            async with host_b.lifespan():
+                pass
+            worker_b.stop.assert_called_once()
+            worker_a.stop.assert_not_called()
+            assert host_b._active_workers == set()
+            assert host_a._active_workers == {worker_a, *warm_a}
 
     worker_a.stop.assert_called_once()
+    for worker in warm_a:
+        worker.stop.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -981,6 +997,255 @@ async def test_lifespan_teardown_survives_a_failing_stop(caplog):
 
     assert gen_ui._active_workers == set()
     assert "Failed to stop the Generative UI sandbox" in caplog.text
+
+
+async def _wait_for_pool(gen_ui: PrefabGenerativeUI, size: int) -> None:
+    """Yield until the idle pool holds ``size`` pre-started workers."""
+    for _ in range(100):
+        if len(gen_ui._ready_workers) >= size:
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"Pool did not reach {size} ready workers")
+
+
+@pytest.mark.asyncio
+async def test_pooled_prestarted_worker_is_used_once_without_request_cold_start():
+    """A pre-started pooled worker serves a render with no request-path cold start, then is discarded."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    created: list[MagicMock] = []
+
+    def make_worker() -> MagicMock:
+        worker = _stub_worker(f"worker-{len(created)}")
+        gen_ui._active_workers.add(worker)
+        created.append(worker)
+        return worker
+
+    with (
+        patch.object(gen_ui, "_new_worker", side_effect=make_worker),
+        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch.object(
+            generative_module, "_start_within_budget", wraps=generative_module._start_within_budget
+        ) as start_spy,
+    ):
+        mock_exec.return_value = _passive_app()
+        async with gen_ui.lifespan():
+            await _wait_for_pool(gen_ui, WORKER_POOL_SIZE)
+            first_pooled, second_pooled = list(gen_ui._ready_workers)
+            assert len(created) == WORKER_POOL_SIZE
+            assert start_spy.await_count == WORKER_POOL_SIZE
+
+            start_spy.reset_mock()
+            assert await gen_tool.fn(code="print('hi')") is mock_exec.return_value
+            start_spy.assert_not_called()
+
+            assert mock_exec.call_args.kwargs["sandbox"] is first_pooled
+            first_pooled.start.assert_awaited_once()
+            first_pooled.stop.assert_called_once()
+            second_pooled.stop.assert_not_called()
+            assert first_pooled not in gen_ui._ready_workers
+            assert first_pooled not in gen_ui._active_workers
+
+            # The checkout schedules a background replacement, bounded by the pool size.
+            await _wait_for_pool(gen_ui, WORKER_POOL_SIZE)
+            assert second_pooled in gen_ui._ready_workers
+            assert len(gen_ui._ready_workers) == WORKER_POOL_SIZE
+            assert len(gen_ui._active_workers) == WORKER_POOL_SIZE
+
+    for worker in created:
+        worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_empty_pool_falls_back_to_request_cold_start():
+    """While background warm-up is still booting, a render cold-starts its own worker on the request path."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    created: list[MagicMock] = []
+    boot_gate = asyncio.Event()
+    boot_started = 0
+
+    def make_worker() -> MagicMock:
+        worker = _stub_worker(f"worker-{len(created)}")
+        gen_ui._active_workers.add(worker)
+        created.append(worker)
+        return worker
+
+    async def gated_start(worker: Any) -> None:
+        nonlocal boot_started
+        boot_started += 1
+        await boot_gate.wait()
+        await worker.start()
+
+    with (
+        patch.object(gen_ui, "_new_worker", side_effect=make_worker),
+        patch.object(generative_module, "_start_within_budget", side_effect=gated_start),
+        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+    ):
+        mock_exec.return_value = _passive_app()
+        async with gen_ui.lifespan():
+            await asyncio.sleep(0)
+            assert boot_started == WORKER_POOL_SIZE
+            assert len(gen_ui._ready_workers) == 0
+
+            render = asyncio.create_task(gen_tool.fn(code="print('hi')"))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert boot_started == WORKER_POOL_SIZE + 1
+            assert mock_exec.await_count == 0
+
+            boot_gate.set()
+            assert await render is mock_exec.return_value
+            fallback_worker = created[WORKER_POOL_SIZE]
+            assert mock_exec.call_args.kwargs["sandbox"] is fallback_worker
+            fallback_worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_pool_never_exceeds_its_bound():
+    """Repeated checkouts while warm-up is blocked never queue more than WORKER_POOL_SIZE warm-ups."""
+    gen_ui = PrefabGenerativeUI()
+    boot_gate = asyncio.Event()
+    created: list[MagicMock] = []
+
+    def make_worker() -> MagicMock:
+        worker = _stub_worker(f"worker-{len(created)}")
+        gen_ui._active_workers.add(worker)
+        created.append(worker)
+        return worker
+
+    async def gated_start(worker: Any) -> None:
+        await boot_gate.wait()
+        await worker.start()
+
+    with (
+        patch.object(gen_ui, "_new_worker", side_effect=make_worker),
+        patch.object(generative_module, "_start_within_budget", side_effect=gated_start),
+    ):
+        async with gen_ui.lifespan():
+            await asyncio.sleep(0)
+            assert len(created) == WORKER_POOL_SIZE
+            for _ in range(WORKER_POOL_SIZE + 3):
+                _, prestarted = gen_ui._checkout_worker()
+                assert not prestarted
+                assert len(gen_ui._ready_workers) + len(gen_ui._warm_tasks) <= WORKER_POOL_SIZE
+            assert len(gen_ui._warm_tasks) == WORKER_POOL_SIZE
+
+    for worker in created:
+        worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_exit_cancels_inflight_warmup_and_reaps_idle_workers_off_loop():
+    """Shutdown cancels a pending warm-up, reaps its partial worker, and stops idle pooled workers off-loop."""
+    gen_ui = PrefabGenerativeUI()
+    stopped_on: list[threading.Thread] = []
+    boot_gate = asyncio.Event()
+    warm_started = asyncio.Event()
+    warm_calls = 0
+    created: list[MagicMock] = []
+
+    def make_worker() -> MagicMock:
+        worker = _stub_worker(f"worker-{len(created)}")
+        worker.stop.side_effect = lambda: stopped_on.append(threading.current_thread())
+        gen_ui._active_workers.add(worker)
+        created.append(worker)
+        return worker
+
+    async def gated_start(worker: Any) -> None:
+        nonlocal warm_calls
+        warm_calls += 1
+        if warm_calls <= WORKER_POOL_SIZE:
+            await worker.start()
+            return
+        warm_started.set()
+        await boot_gate.wait()
+
+    with (
+        patch.object(gen_ui, "_new_worker", side_effect=make_worker),
+        patch.object(generative_module, "_start_within_budget", side_effect=gated_start),
+    ):
+        async with gen_ui.lifespan():
+            await _wait_for_pool(gen_ui, WORKER_POOL_SIZE)
+            gen_ui._checkout_worker()
+            await asyncio.wait_for(warm_started.wait(), timeout=5)
+            inflight_task = next(iter(gen_ui._warm_tasks))
+            assert not inflight_task.done()
+
+    assert inflight_task.cancelled()
+    assert len(gen_ui._ready_workers) == 0
+    assert gen_ui._warm_tasks == set()
+    assert gen_ui._active_workers == set()
+    for worker in created:
+        worker.stop.assert_called_once()
+    assert len(stopped_on) == len(created)
+    assert all(thread is not threading.current_thread() for thread in stopped_on)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("no deno"), TimeoutError("boot timed out"), OSError("spawn failed")])
+async def test_warmup_failure_is_discarded_and_render_cold_starts(error: Exception, caplog):
+    """A failed background warm-up reaps its worker and leaves the pool empty for request-path fallback."""
+    import logging
+
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    bad_workers = [_stub_worker("bad-1"), _stub_worker("bad-2")]
+    for bad in bad_workers:
+        bad.start.side_effect = error
+    good_worker = _stub_worker("good")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        patch.object(gen_ui, "_new_worker", side_effect=[*bad_workers, good_worker]),
+        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+    ):
+        mock_exec.return_value = _passive_app()
+        async with gen_ui.lifespan():
+            await asyncio.gather(*gen_ui._warm_tasks)
+            for bad in bad_workers:
+                bad.stop.assert_called_once()
+            assert len(gen_ui._ready_workers) == 0
+            assert len(gen_ui._active_workers) == 0
+
+            assert await gen_tool.fn(code="print('hi')") is mock_exec.return_value
+            assert mock_exec.call_args.kwargs["sandbox"] is good_worker
+            good_worker.start.assert_awaited_once()
+            good_worker.stop.assert_called_once()
+
+    assert "Generative UI sandbox warm-up failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_warmup_finishing_after_pool_closes_is_discarded():
+    """A warm-up that completes once the pool is closed discards its worker instead of pooling it."""
+    gen_ui = PrefabGenerativeUI()
+    workers = [_stub_worker("late-1"), _stub_worker("late-2")]
+
+    async def close_pool_during_boot(started: Any) -> None:
+        gen_ui._pool_open = False
+        await started.start()
+
+    with (
+        patch.object(gen_ui, "_new_worker", side_effect=workers),
+        patch.object(generative_module, "_start_within_budget", side_effect=close_pool_during_boot),
+    ):
+        async with gen_ui.lifespan():
+            await asyncio.gather(*gen_ui._warm_tasks)
+            assert len(gen_ui._ready_workers) == 0
+            for worker in workers:
+                worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_components_only_provider_does_not_prewarm_workers():
+    """A provider without generate_prefab_ui (read-only mode) never spawns pool workers."""
+    gen_ui = PrefabGenerativeUI(include_generate_tool=False)
+    with patch.object(gen_ui, "_new_worker") as new_worker:
+        async with gen_ui.lifespan():
+            pass
+    new_worker.assert_not_called()
+    assert len(gen_ui._ready_workers) == 0
 
 
 def test_lifespan_has_no_generative_dependency():
