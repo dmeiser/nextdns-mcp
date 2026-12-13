@@ -240,10 +240,13 @@ class TestNoProcessGlobalFallback:
     def test_download_registry_accessor(self):
         token = logs_module._download_registry.set(None)
         try:
-            with pytest.raises(logs_module.MissingDownloadRegistryError):
+            with pytest.raises(StateOwnershipError):
                 logs_module.current_download_registry()
         finally:
             logs_module._download_registry.reset(token)
+
+    def test_missing_download_registry_error_is_a_state_ownership_error(self):
+        assert issubclass(logs_module.MissingDownloadRegistryError, StateOwnershipError)
 
     def test_redirect_client_accessor(self):
         token = logs_module._redirect_client_owner.set(None)
