@@ -34,7 +34,7 @@ import random
 import string
 import time
 from dataclasses import dataclass, field
-from typing import Any, get_args
+from typing import Any, Literal, get_args
 
 from nextdns_mcp.config import get_api_base
 from nextdns_mcp.payload import error_field_text
@@ -220,7 +220,7 @@ def write_private_text(path: Any, text: str) -> None:
 
 
 @contextlib.contextmanager
-def private_open(path: Any, mode: str = "w"):
+def private_open(path: Any, mode: Literal["w", "a"] = "w"):
     """Open a harness artifact 0600, creating or tightening it.
 
     The report records tool names with profile ids and call payloads; the

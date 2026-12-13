@@ -11,7 +11,7 @@ call-log file contract stays importable without a server.
 import errno
 import os
 import stat
-from typing import Any, BinaryIO, TextIO, cast
+from typing import BinaryIO, Literal, TextIO, cast, overload
 
 
 def _private_fd(path: str | os.PathLike[str], append: bool, truncate: bool) -> int:
@@ -30,7 +30,15 @@ def _private_fd(path: str | os.PathLike[str], append: bool, truncate: bool) -> i
     return fd
 
 
-def open_private_file(path: str | os.PathLike[str], mode: str = "w") -> Any:
+@overload
+def open_private_file(path: str | os.PathLike[str], mode: Literal["w", "a"] = "w") -> TextIO: ...
+
+
+@overload
+def open_private_file(path: str | os.PathLike[str], mode: Literal["wb", "ab"]) -> BinaryIO: ...
+
+
+def open_private_file(path: str | os.PathLike[str], mode: Literal["w", "a", "wb", "ab"] = "w") -> TextIO | BinaryIO:
     """Open ``path`` for writing with its permissions guaranteed 0600, or raise.
 
     ``open(..., "w")`` applies the process umask (often ``0022``) at creation;

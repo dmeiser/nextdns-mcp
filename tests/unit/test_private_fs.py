@@ -18,7 +18,7 @@ from nextdns_mcp.private_fs import open_private_file
 @pytest.mark.parametrize("mode", ["r", "r+", "a+", "x", "rb", "w+", ""])
 def test_unsupported_modes_are_refused_before_touching_the_file(tmp_path, mode: str):
     with pytest.raises(ValueError, match="supports only"):
-        open_private_file(tmp_path / "artifact.jsonl", mode)
+        open_private_file(tmp_path / "artifact.jsonl", mode)  # type: ignore[call-overload]
     assert not (tmp_path / "artifact.jsonl").exists()
 
 

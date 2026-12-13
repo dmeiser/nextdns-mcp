@@ -652,6 +652,7 @@ async def _record_event_stream(
     # where did the model stop? - was the one the report could not answer.
     spool_path = workdir / "actor-streams" / f"actor-stream-{time.monotonic_ns()}.jsonl"
     spool = _open_spool(spool_path, run)
+    opened = spool is not None
     try:
         capture, timed_out = await _collect_streams(proc, timeout_s, spool)
     finally:
@@ -665,7 +666,7 @@ async def _record_event_stream(
         _kill_process_group(proc)
         run.spool_error = run.spool_error or _close_spool(spool)
 
-    _apply_capture(run, capture, spool_path)
+    _apply_capture(run, capture, spool_path, opened)
     run.duration_ms = int((time.monotonic() - started) * 1000)
     if timed_out:
         timeout_note = f"actor harness timed out after {timeout_s:.0f}s"
@@ -694,10 +695,10 @@ def _close_spool(spool: BinaryIO | None) -> str:
     return ""
 
 
-def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> None:
+def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path, opened: bool) -> None:
     """Copy the bounded capture results onto the attempt's ActorRun."""
     run.raw_log_path = str(spool_path) if capture.spool_bytes else ""
-    if not capture.spool_bytes:
+    if opened and not capture.spool_bytes:
         spool_path.unlink(missing_ok=True)
     run.stderr = bytes(capture.err_tail).decode("utf-8", errors="replace").strip()
     run.raw_lines = [line for _, line in capture.lines]

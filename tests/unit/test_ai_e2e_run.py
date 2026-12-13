@@ -551,6 +551,17 @@ class TestActorStreamCollection:
         assert run.output_truncated is True
         assert os.path.getsize(run.raw_log_path) > 300000
 
+    async def test_spool_open_failure_degrades_to_bounded_capture(self, h, tmp_path):
+        """A spool parent that cannot be a directory must not abort the attempt."""
+        (tmp_path / "actor-streams").write_text("not a dir")
+        script = "import json; print(json.dumps({'type':'text','part':{'text':'hi'}}))"
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.raw_log_path == ""
+        assert run.spool_error != ""
+        assert run.output_truncated is True
+        assert run.final_text == "hi"
+
     async def test_a_run_with_no_output_leaves_no_empty_spool(self, h, tmp_path):
         cfg = self._config(h, "pass", timeout_s=30)
         run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
