@@ -144,6 +144,12 @@ jobs:
           ACTIONLINT_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
         run: |
           set -euo pipefail
+          # actionlint is published for linux/amd64 only; this required job runs
+          # on ubuntu-latest (x86_64). Fail self-explanatorily on any other arch.
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "actionlint step requires x86_64 (got $(uname -m))" >&2
+            exit 1
+          fi
           archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
@@ -152,10 +158,19 @@ jobs:
             -o "$tmpdir/$archive"
           echo "${ACTIONLINT_SHA256}  $tmpdir/$archive" | sha256sum -c -
           tar -xzf "$tmpdir/$archive" -C "$tmpdir" actionlint
-          # Picks up .github/actionlint.yaml from the repository root. Local
-          # actions checked out at runtime (version-bumper.yml's ./main-ref/…)
-          # are validated by actionlint only when present on disk at lint time.
-          "$tmpdir/actionlint" -shellcheck= .github/workflows/*.yml
+          # Picks up .github/actionlint.yaml from the repository root. actionlint
+          # only reads local-action metadata when the directory exists on disk at
+          # lint time (rhysd/actionlint#25/#40); verified against the actual CI
+          # runs on this PR (49080208443, 49119920246), where the
+          # version-bumper.yml ./main-ref/... reference passes with exit 0.
+          # Lint both .yml and .yaml so neither extension bypasses the gate.
+          shopt -s nullglob
+          workflow_files=(.github/workflows/*.yml .github/workflows/*.yaml)
+          if [ "${#workflow_files[@]}" -eq 0 ]; then
+            echo "no workflow files found" >&2
+            exit 1
+          fi
+          "$tmpdir/actionlint" -shellcheck= "${workflow_files[@]}"
 
       - name: Check workflow security invariants
         run: |
@@ -189,7 +204,8 @@ jobs:
                   raise ValueError("gate condition must not negate conjuncts")
               return {term.lstrip("(").rstrip(")").strip() for term in terms}
 
-          for path in sorted(root.rglob("*.yml")):
+          docker_publish_seen = False
+          for path in sorted((*root.rglob("*.yml"), *root.rglob("*.yaml"))):
               node = yaml.compose(path.read_text(encoding="utf-8"))
               if node is None:
                   continue
@@ -223,6 +239,7 @@ jobs:
                       line = top["permissions"].start_mark.line + 1 if "permissions" in top else 1
                       actual = contents.value if contents is not None else "missing contents: read"
                       errors.append(f"{path}:{line}: docker-publish top-level permissions.contents: {actual!r}")
+                  docker_publish_seen = True
                   gate = as_map(as_map(top.get("jobs")).get("gate"))
                   condition = gate.get("if")
                   normalized = " ".join(condition.value.split()) if condition is not None else ""
@@ -234,6 +251,30 @@ jobs:
                       line = condition.start_mark.line + 1 if condition is not None else 1
                       actual = condition.value if condition is not None else "missing gate if"
                       errors.append(f"{path}:{line}: docker-publish gate requires {required!r} in {actual!r}")
+
+                  # The gate job only decides is_release; the job holding registry
+                  # credentials must keep requiring that output to stay reachable.
+                  publish = as_map(as_map(top.get("jobs")).get("docker-publish"))
+                  publish_needs = publish.get("needs")
+                  if isinstance(publish_needs, yaml.SequenceNode):
+                      needs_values = {n.value for n in publish_needs.value if isinstance(n, yaml.ScalarNode)}
+                  elif isinstance(publish_needs, yaml.ScalarNode):
+                      needs_values = {publish_needs.value}
+                  else:
+                      needs_values = set()
+                  if not {"quality", "gate"} <= needs_values:
+                      line = publish_needs.start_mark.line + 1 if publish_needs is not None else 1
+                      actual = publish_needs.value if publish_needs is not None else "missing needs"
+                      errors.append(f"{path}:{line}: docker-publish job needs must include quality and gate: {actual!r}")
+                  publish_if = publish.get("if")
+                  publish_condition = " ".join(publish_if.value.split()) if publish_if is not None else ""
+                  if "needs.gate.outputs.is_release == 'true'" not in publish_condition:
+                      line = publish_if.start_mark.line + 1 if publish_if is not None else 1
+                      actual = publish_condition if publish_condition else "missing if"
+                      errors.append(f"{path}:{line}: docker-publish job must gate on needs.gate.outputs.is_release == 'true': {actual!r}")
+
+          if not docker_publish_seen:
+              errors.append(f"{root / 'workflows' / 'docker-publish.yml'}:1: docker-publish.yml is missing; fork-gate invariant cannot be verified")
 
           if errors:
               print("\n".join(errors), file=sys.stderr)
