@@ -1,13 +1,14 @@
-"""Shared doubles and fixtures for the three log-download guard suites.
+"""Shared doubles and fixtures for the five log-download guard suites.
 
 ``test_log_download_guard.py``, ``test_log_download_guard_streaming.py``,
-and ``test_log_download_guard_download.py`` (plus the retention/registry
-siblings it feeds) exercise different halves of the download path but
-share the same scripted HTTP doubles and the same fixture wiring: the
-fake-DNS autouse fixture, the unauthenticated-redirect-client installer,
-and the owning-API-client publisher. Keeping one copy here means a
-behaviour change in a fake lands in all three suites at once instead of
-drifting between three hand-copied blocks.
+``test_log_download_guard_download.py``, ``test_log_download_guard_retention.py``,
+and ``test_log_download_guard_registry.py`` exercise different halves of
+the download path but share the same scripted HTTP doubles and the same
+fixture wiring: the fake-DNS autouse fixture, the
+unauthenticated-redirect-client installer, and the owning-API-client
+publisher. Keeping one copy here means a behaviour change in a fake
+lands in all five suites at once instead of drifting between three
+hand-copied blocks.
 
 SPDX-License-Identifier: MIT
 """
@@ -52,7 +53,11 @@ class FakeResponse:
     ) -> None:
         self.request = httpx.Request("GET", url)
         self.status_code = status_code
-        headers = {"location": location} if location else {} | ({"content-type": content_type} if content_type else {})
+        headers: dict[str, str] = {}
+        if location:
+            headers["location"] = location
+        if content_type:
+            headers["content-type"] = content_type
         if set_cookie:
             # A target's ``Set-Cookie`` is what the shared cookie jar has to
             # survive: see the isolation test on the persistent redirect client.
