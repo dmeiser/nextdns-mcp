@@ -200,6 +200,7 @@ class TestExactNamedToolPrecedence:
         from nextdns_mcp.tool_search_rank import exact_named_tools
 
         flat_lookup = {
+            "clearlogs": "clearLogs",
             "deleterewrite": "deleteRewrite",
             "getanalyticsips": "getAnalyticsIPs",
             "getanalyticsipsseries": "getAnalyticsIPsSeries",
@@ -216,6 +217,40 @@ class TestExactNamedToolPrecedence:
         assert exact_named_tools("rewrite delete", flat_lookup, 5) == set()
         assert exact_named_tools("deleteRewrite", {}, 0) == set()
         assert exact_named_tools("... ---", flat_lookup, 5) == set()
+
+    def test_exact_name_matching_ignores_fragments_of_longer_identifiers(self):
+        from nextdns_mcp.tool_search_rank import exact_named_tools
+
+        flat_lookup = {
+            "clearlogs": "clearLogs",
+            "deleterewrite": "deleteRewrite",
+            "getanalyticsips": "getAnalyticsIPs",
+        }
+        # A name spelled only as a prefix or suffix inside one longer camelCase
+        # identifier is not spelled at all: the boundary falls inside the word,
+        # so the fragment must not earn the exact-name exemption.
+        assert exact_named_tools("clearLogsBackup", flat_lookup, 5) == set()
+        assert exact_named_tools("previewClearLogs", flat_lookup, 5) == set()
+        assert exact_named_tools("deleteRewriteBackup", flat_lookup, 5) == set()
+        assert exact_named_tools("getAnalyticsIPsBackup", flat_lookup, 5) == set()
+        assert exact_named_tools("call deleteRewriteBackup now", flat_lookup, 5) == set()
+        assert exact_named_tools("preview clearLogs", flat_lookup, 5) == {"clearLogs"}
+        assert exact_named_tools("clearLogs backup", flat_lookup, 5) == {"clearLogs"}
+        assert exact_named_tools("delete rewrite backup", flat_lookup, 5) == {"deleteRewrite"}
+
+    @pytest.mark.asyncio
+    async def test_embedded_names_get_ordinary_ranked_treatment(self, monkeypatch):
+        from fastmcp import Client
+
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        query = " ".join(f"{name}Backup" for name in SEVEN_NAMED_TOOLS)
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": query}, raise_on_error=False)
+
+        names = [tool.get("name") for tool in found.data]
+        assert len(names) <= ts.CATALOG_MAX_RESULTS
+        answer_bytes = len(json.dumps(found.data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        assert answer_bytes <= ts.SEARCH_ANSWER_MAX_BYTES
 
     def test_exact_named_entries_keep_only_the_remaining_ranked_byte_budget(self):
         from nextdns_mcp.tool_search_answer import _fit_with_exact_names

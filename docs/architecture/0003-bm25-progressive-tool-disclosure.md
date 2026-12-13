@@ -68,8 +68,11 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
      tool's **full name** (case-insensitively, in camelCase or its snake_case /
      space-separated spelling) puts that tool ahead of every non-exact result in its
      existing relative order, exempt from the top-6 count slice and the 8 KB ranked byte
-     budget up to the 128 KB fallback ceiling. Word-overlap matches that do not spell a
-     full tool name fill the remaining 6-entry / 8 KB ranked budget.
+     budget up to the 128 KB fallback ceiling. The spelling must stand at identifier
+     boundaries — a complete identifier, or a complete run of words the caller separated
+     — so a name that only appears inside a longer identifier (`clearLogsBackup`,
+     `previewClearLogs`) earns no exemption. Word-overlap matches, embedded names included,
+     fill the remaining 6-entry / 8 KB ranked budget.
 - Read/write ordering in the fallback is a fact, not a name shape. Classification comes
   from the endpoint map built from the shipped document's routes; a name the map does not
   carry — the three composites and the generative-UI pair — is classified from its own
