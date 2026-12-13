@@ -437,7 +437,7 @@ jobs:
               if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" 2>&1); then
                 case "$out" in
                   *"Reference does not exist"*|*"Not Found"*) : ;;
-                  *) echo "⚠️ Failed to delete ${VALIDATE_REF}: $out" >&2 ;;
+                  *) echo "::warning::Failed to delete ${VALIDATE_REF}: $out"; echo "⚠️ Failed to delete ${VALIDATE_REF}: $out" >&2 ;;
                 esac
               fi
             fi

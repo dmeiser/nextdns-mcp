@@ -7,15 +7,17 @@ on:
     branches: [main, "post-merge-validate/*"]
 
 concurrency:
-  # Serialize per tested commit: a re-run of the validation ref's E2E, or a
-  # main push landing mid-release, can otherwise make both jobs pass the
-  # getReleaseByTag check and the loser fail red on 422 already_exists.
-  group: auto-release-${{ github.event.workflow_run.head_sha }}
+  # Serialize all releases: keying on head_sha would not serialize a
+  # validation-ref release against a main-push release landing mid-release
+  # (different SHAs), so both could pass getReleaseByTag and the loser fail red
+  # on 422 already_exists. Releases are infrequent, so one shared group is fine.
+  group: auto-release
   cancel-in-progress: false
 
 permissions:
   contents: write
   pull-requests: read
+  actions: read
 
 jobs:
   release:
@@ -57,11 +59,18 @@ jobs:
           # mypy, ruff and complexity as separate jobs, so polling only the
           # "unit-tests" job would let a red sibling job through (OCR).
           deadline=$((SECONDS + 1800))  # 30-minute bound
+          no_run_polls=0
           conclusion=""
           while [ "$SECONDS" -lt "$deadline" ]; do
-            run_json=$(gh api "repos/${REPO}/actions/workflows/unit-tests.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
-              --jq '[.workflow_runs[] | select(.head_sha == "'"$HEAD_SHA"'")] | .[0]' 2>/dev/null || echo "")
+            # Keep query errors visible: a hard error (bad workflow id, revoked
+            # token, rate limit) must not masquerade as "run not created yet".
+            if ! run_json=$(gh api "repos/${REPO}/actions/workflows/unit-tests.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
+              --jq '[.workflow_runs[] | select(.head_sha == "'"$HEAD_SHA"'")] | .[0]' 2>&1); then
+              echo "⚠️ Unit Tests run query failed for $HEAD_SHA: ${run_json}; waiting 30s..." >&2
+              run_json=""
+            fi
             if [ -n "$run_json" ] && [ "$run_json" != "null" ]; then
+              no_run_polls=0
               status=$(echo "$run_json" | jq -r '.status // empty')
               conclusion=$(echo "$run_json" | jq -r '.conclusion // empty')
               if [ -n "$conclusion" ] && [ "$conclusion" != "null" ]; then
@@ -69,7 +78,15 @@ jobs:
               fi
               echo "⏳ Unit Tests run status='${status:-none}' conclusion='${conclusion:-none}' for $HEAD_SHA; waiting 30s..."
             else
-              echo "⏳ No Unit Tests workflow run found yet for $HEAD_SHA; waiting 30s..."
+              no_run_polls=$((no_run_polls + 1))
+              # Fail fast if no run ever appears (e.g. the unit-tests dispatch
+              # failed and its ERR trap kept the ref alive): polling the full
+              # 30-minute deadline would just hide that behind a timeout.
+              if [ "$no_run_polls" -ge 10 ]; then
+                echo "❌ No Unit Tests workflow run appeared for $HEAD_SHA after ~5 minutes; refusing to release." >&2
+                exit 1
+              fi
+              echo "⏳ No Unit Tests workflow run found yet for $HEAD_SHA (poll $no_run_polls); waiting 30s..."
             fi
             conclusion=""
             sleep 30
@@ -205,7 +222,7 @@ jobs:
             if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}" 2>&1); then
               case "$out" in
                 *"Reference does not exist"*|*"Not Found"*) : ;; # already gone
-                *) echo "⚠️ Failed to delete ${HEAD_BRANCH}: $out" >&2 ;;
+                *) echo "::warning::Failed to delete ${HEAD_BRANCH}: $out" ; echo "⚠️ Failed to delete ${HEAD_BRANCH}: $out" >&2 ;;
               esac
             fi
           fi
