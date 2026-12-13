@@ -36,9 +36,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checks, kept `/health` failure class and reason out of the unauthenticated
   response body, and kept middleware notes out of the `$prefab` wire document.
 - Pinned Docker base images by digest and dropped build-time distro upgrades,
-  validated the API base URL and bounded startup stderr, floored
-  `opentelemetry-api>=1.45.2` to exclude CVE-2026-126360, and added a
-  `pip-audit` dependency CVE scan against `uv.lock`.
+  validated the API base URL and bounded retained sandbox startup stderr,
+  floored `opentelemetry-api>=1.45.2` to exclude CVE-2026-126360, and added
+  a `pip-audit` dependency CVE scan against `uv.lock`.
 
 ### Fixed
 
@@ -78,9 +78,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   floats in limit and interval validators, and used native Prefab tabs while
   keeping the typed JSON error contract and aligned UI interfaces across
   layers.
-- Widened the `prefab-ui` pin to `>=0.21.1,<0.22`, locked `fastmcp` 4.2.1,
-  and bumped `cyclopts`, `cachetools`, `python-multipart`, `httpx2`,
-  `pyyaml`, and `librt`.
+- Widened the `prefab-ui` pin to `>=0.21.1,<0.22`, bumped the locked
+  `fastmcp` from 4.2.0 to 4.2.1 (keeping the `>=4.1.8` floor), and bumped
+  `cyclopts`, `cachetools`, `python-multipart`, `httpx2`, `pyyaml`, and
+  `librt`.
 - Split the large server, config, errors, OpenAPI, spec-tools, logs, call-log,
   generative-UI, and AI E2E harness modules into focused modules, gave the
   five process-global singletons explicit owners, and centralized shared
