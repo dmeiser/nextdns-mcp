@@ -52,7 +52,7 @@ from .spec_tools import (
     spec_routes,
     spec_tool_names,
 )
-from .state import publish_owner
+from .state import publish_owner, resolve_state_attribute
 from .tools import logs as _logs
 from .transport import is_error_payload
 from .typed_error_tool import TypedArgumentTool
@@ -359,11 +359,14 @@ def __getattr__(name: str) -> Any:
     attributes through the eager imports, and ``server.plotAnalytics`` (and
     siblings) is read that way. Resolving them here keeps that surface without
     pulling the Prefab UI component tree into every catalog read (issue #780).
+
+    An absent owner answers as an absent attribute so ``hasattr()`` and
+    ``getattr(..., default)`` stay ordinary probes (issue #1049).
     """
     if name in ("mcp_server", "mcp"):
-        return get_mcp_server()
+        return resolve_state_attribute(get_mcp_server, name, __name__)
     if name == "api_client":
-        return get_api_client()
+        return resolve_state_attribute(get_api_client, name, __name__)
     return _composite_tool_attr(name)
 
 

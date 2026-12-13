@@ -24,7 +24,7 @@ from .config import (
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
 from .errors import ErrorCode, StateOwnershipError, error_payload
-from .state import LazyAsyncClientOwner, publish_owner, resolve_owner
+from .state import LazyAsyncClientOwner, publish_owner, resolve_owner, resolve_state_attribute
 
 logger = logging.getLogger(__name__)
 
@@ -904,7 +904,11 @@ async def close_api_client() -> None:
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily expose the ``api_client`` client for backward compatibility."""
+    """Lazily expose the ``api_client`` client for backward compatibility.
+
+    An absent owner answers as an absent attribute so ``hasattr()`` and
+    ``getattr(..., default)`` stay ordinary probes (issue #1049).
+    """
     if name == "api_client":
-        return get_api_client()
+        return resolve_state_attribute(get_api_client, name, __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

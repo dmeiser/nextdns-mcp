@@ -47,6 +47,7 @@ from .exceptions import (
     NextDNSRateLimitError,
     NextDNSResponseTooLargeError,
     NextDNSServerError,
+    StateOwnershipAttributeError,
     StateOwnershipError,
 )
 from .http import http_error_payload
@@ -64,6 +65,7 @@ __all__ = [
     "NextDNSRateLimitError",
     "NextDNSResponseTooLargeError",
     "NextDNSServerError",
+    "StateOwnershipAttributeError",
     "StateOwnershipError",
     "cap_with_marker",
     "error_payload",

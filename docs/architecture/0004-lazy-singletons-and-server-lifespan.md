@@ -67,7 +67,12 @@ import; shutdown has exactly one owner — that server's lifespan.**
 - **Legacy spellings keep working without an import-time object.** `client.api_client` and
   `server.mcp_server`/`server.mcp` are served through module `__getattr__` and resolve
   through the current context's owner accessors (`src/nextdns_mcp/client.py`,
-  `src/nextdns_mcp/server.py`).
+  `src/nextdns_mcp/server.py`). When no owner is active, the `__getattr__` shim raises
+  `StateOwnershipAttributeError`, which is both a `StateOwnershipError` (a plain attribute
+  read stays loud) and an `AttributeError`, so `hasattr()` and `getattr(..., default)`
+  answer `False`/default instead of propagating the ownership failure; the explicit
+  `get_*()` accessors keep their plain `StateOwnershipError` (`src/nextdns_mcp/state.py`,
+  `src/nextdns_mcp/errors/exceptions.py`, issue #1049).
 - **One shutdown point per server.** `create_mcp_server()` registers one
   `ServerResources` for each `FastMCP` instance in a weak-key registry rather than
   attaching state to the third-party object. It owns the authenticated API client, raw
