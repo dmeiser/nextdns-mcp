@@ -21,7 +21,15 @@ shift 3
 
 ENV_ARGS=()
 for assignment in "$@"; do
-  ENV_ARGS+=(-e "$assignment")
+  # A bare NAME reaching docker makes it inherit that variable from the
+  # client's environment instead of the intended KEY=VALUE.
+  case "$assignment" in
+    *=*) ENV_ARGS+=(-e "$assignment") ;;
+    *)
+      echo "error: expected KEY=VALUE, got '$assignment'" >&2
+      exit 2
+      ;;
+  esac
 done
 
 # ${arr[@]+"${arr[@]}"} idiom: expanding an empty array under `set -u`

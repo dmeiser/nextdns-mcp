@@ -670,14 +670,19 @@ class TestStartContainerScript:
     SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "start_container.sh"
 
     def _run_start_script(
-        self, tmp_path: Path, extra_args: list[str], *, docker_exit: int = 0
+        self,
+        tmp_path: Path,
+        extra_args: list[str],
+        *,
+        docker_exit: int = 0,
+        curl_body: str = "#!/usr/bin/env bash\nprintf '200'\nexit 0\n",
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """Run the helper with stubbed ``docker``/``curl``/``sleep`` recording argv."""
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         stubs = {
             "docker": (f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$STUB_DIR/docker_args"\nexit {docker_exit}\n'),
-            "curl": "#!/usr/bin/env bash\nprintf '200'\nexit 0\n",
+            "curl": curl_body,
             "sleep": "#!/usr/bin/env bash\nexit 0\n",
         }
         for name, body in stubs.items():
@@ -697,7 +702,8 @@ class TestStartContainerScript:
             text=True,
             timeout=60,
         )
-        docker_args = (tmp_path / "docker_args").read_text(encoding="utf-8").splitlines()
+        docker_args_path = tmp_path / "docker_args"
+        docker_args = docker_args_path.read_text(encoding="utf-8").splitlines() if docker_args_path.exists() else []
         return result, docker_args
 
     def test_docker_run_gets_name_port_mapping_env_and_image(self, tmp_path: Path):
@@ -740,6 +746,21 @@ class TestStartContainerScript:
         assert result.returncode == 125
         assert docker_args
         assert "Container is ready" not in result.stdout
+
+    def test_a_container_that_never_answers_fails_the_helper(self, tmp_path: Path):
+        """If the readiness wait fails, the helper must exit non-zero, never swallow it."""
+        result, docker_args = self._run_start_script(tmp_path, [], curl_body="#!/usr/bin/env bash\nexit 7\n")
+        assert result.returncode == 1
+        assert docker_args
+        assert "Container is ready" not in result.stdout
+        assert "Container failed to respond" in result.stdout
+
+    def test_an_assignment_without_a_value_is_rejected_before_docker_runs(self, tmp_path: Path):
+        """A bare name would make docker inherit that name from the job env; refuse it."""
+        result, docker_args = self._run_start_script(tmp_path, ["NEXTDNS_API_KEY"])
+        assert result.returncode == 2
+        assert "expected KEY=VALUE" in result.stderr
+        assert docker_args == []
 
 
 class TestE2EWorkflowLiveSerialization:
