@@ -18,9 +18,31 @@ from scripts import ai_e2e_common
 from scripts.run_container_e2e import (
     WRITE_CASES,
     ContainerE2ERunner,
+    ContainerTarget,
+    PacingConfig,
+    RunMode,
+    RunnerConfig,
     check_health_endpoint,
     parse_args,
 )
+
+
+def _make_config(
+    tmp_path: Path,
+    *,
+    mode: RunMode = RunMode.SUITE,
+    allow_live_writes: bool = False,
+    plot_profile: str = "",
+    pacing: PacingConfig | None = None,
+) -> RunnerConfig:
+    """Build a grouped RunnerConfig with pacing off for deterministic tests."""
+    return RunnerConfig(
+        target=ContainerTarget(endpoint="http://127.0.0.1:8000/mcp", variant="slim", artifacts_dir=tmp_path),
+        mode=mode,
+        allow_live_writes=allow_live_writes,
+        plot_profile=plot_profile,
+        pacing=pacing or PacingConfig(rate_limit_backoff=(0.0,), read_delay=0.0, write_delay=0.0, phase_cooldown=0.0),
+    )
 
 
 @pytest.fixture
@@ -31,17 +53,7 @@ def runner(tmp_path: Path) -> ContainerE2ERunner:
     behaviour, not elapsed time, and a suite of ~127 calls must not spend
     minutes waiting for a wall clock it is not testing.
     """
-    return ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        rate_limit_backoff=(0.0,),
-        read_delay=0.0,
-        write_delay=0.0,
-        phase_cooldown=0.0,
-    )
+    return ContainerE2ERunner(_make_config(tmp_path))
 
 
 def _health_response(status_code: int, payload: str) -> MagicMock:
@@ -59,7 +71,7 @@ API_KEY = "e2e-invalid-key-not-real"
 
 def test_check_health_endpoint_accepts_ready_200():
     """A healthy probe returning exactly {"status": "ok"} passes."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(200, '{"status": "ok"}')
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
@@ -69,7 +81,7 @@ def test_check_health_endpoint_accepts_ready_200():
 
 def test_check_health_endpoint_rejects_health_body_with_extra_fields():
     """A 200 carrying anything beyond {"status": "ok"} is not the documented shape."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(200, '{"status": "ok", "extra": 1}')
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
@@ -80,7 +92,7 @@ def test_check_health_endpoint_rejects_health_body_with_extra_fields():
 def test_check_health_endpoint_requires_200_when_credentials_are_expected_usable():
     """Expecting readiness but getting 503 is a contract failure, not a pass."""
     body = '{"status": "error"}'
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(503, body)
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
@@ -90,7 +102,7 @@ def test_check_health_endpoint_requires_200_when_credentials_are_expected_usable
 
 def test_check_health_endpoint_accepts_503_with_the_minimal_body():
     """A 503 carrying exactly {"status": "error"} is the documented failure shape."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(503, '{"status": "error"}')
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
@@ -113,7 +125,7 @@ def test_check_health_endpoint_rejects_503_that_discloses_the_failure_class(fail
     keeps the failure detail off an unauthenticated route.
     """
     payload = json.dumps({"status": "error", "class": failure_class, "reason": reason})
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(503, payload)
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
@@ -123,7 +135,7 @@ def test_check_health_endpoint_rejects_503_that_discloses_the_failure_class(fail
 
 def test_check_health_endpoint_rejects_503_with_extra_fields():
     """Any extra key in the 503 body is outside the documented minimal shape."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(503, '{"status": "error", "detail": "ConnectError"}')
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
@@ -134,7 +146,7 @@ def test_check_health_endpoint_rejects_503_with_extra_fields():
 def test_check_health_endpoint_rejects_503_with_wrong_status_field():
     """A 503 that is not shaped as an error payload is a failure."""
     payload = '{"status": "ok"}'
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(503, payload)
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
@@ -144,7 +156,7 @@ def test_check_health_endpoint_rejects_503_with_wrong_status_field():
 
 def test_check_health_endpoint_rejects_200_when_failure_is_expected():
     """A 200 on the invalid-credential server means the probe stopped being real."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(200, '{"status": "ok"}')
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
@@ -155,7 +167,7 @@ def test_check_health_endpoint_rejects_200_when_failure_is_expected():
 def test_check_health_endpoint_fails_when_the_response_leaks_the_key():
     """A body echoing the API key back is a hard failure, not a pass."""
     payload = json.dumps({"status": "error", "class": "auth", "reason": f"bad key {API_KEY}"})
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = _health_response(503, payload)
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
@@ -170,7 +182,7 @@ def test_check_health_endpoint_rejects_non_json_body():
     response.text = "<html>nginx</html>"
     response.json.side_effect = ValueError("not json")
 
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.return_value = response
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
@@ -180,7 +192,7 @@ def test_check_health_endpoint_rejects_non_json_body():
 
 def test_check_health_endpoint_reports_transport_failure():
     """An unreachable server is reported rather than raised."""
-    with patch("scripts.run_container_e2e.httpx.get") as mock_get:
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
         mock_get.side_effect = httpx.ConnectError("connection refused")
         passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
@@ -195,13 +207,17 @@ def test_runner_health_url_is_derived_from_the_mcp_endpoint(runner):
 
 def test_runner_health_url_honors_explicit_override(tmp_path):
     """An explicit health URL overrides the derived one."""
+    config = _make_config(tmp_path)
     runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        health_url="http://127.0.0.1:8001/health",
+        RunnerConfig(
+            target=ContainerTarget(
+                endpoint=config.target.endpoint,
+                variant=config.target.variant,
+                artifacts_dir=tmp_path,
+                health_url="http://127.0.0.1:8001/health",
+            ),
+            pacing=config.pacing,
+        )
     )
 
     assert runner.health_url == "http://127.0.0.1:8001/health"
@@ -225,14 +241,7 @@ def test_runner_check_health_reports_success(runner):
 
 async def test_health_only_mode_skips_the_mcp_tool_suite(tmp_path):
     """--health-only validates /health and returns without running the tool suite."""
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        health_only=True,
-    )
+    runner = ContainerE2ERunner(_make_config(tmp_path, mode=RunMode.HEALTH_ONLY))
 
     with (
         patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, "ok")) as mock_check,
@@ -271,7 +280,7 @@ async def test_health_failure_aborts_the_mcp_tool_suite(runner):
     with (
         patch("scripts.run_container_e2e.check_health_endpoint", return_value=(False, "boom")),
         patch.object(runner, "check_endpoint_readiness", return_value=True) as mock_ready,
-        patch("scripts.run_container_e2e.streamable_http_client") as mock_client,
+        patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
     ):
         exit_code = await runner.run()
 
@@ -290,7 +299,7 @@ def test_parse_args_health_defaults(monkeypatch):
         args = parse_args()
         assert args.health_url == ""
         assert args.expect_health == "ok"
-        assert args.health_only is False
+        assert args.mode is RunMode.SUITE
 
 
 def test_parse_args_health_overrides(monkeypatch):
@@ -302,7 +311,7 @@ def test_parse_args_health_overrides(monkeypatch):
     with patch("sys.argv", ["run_container_e2e.py", "--expect-health", "ok"]):
         args = parse_args()
         assert args.health_url == "http://env:8000/health"
-        assert args.health_only is True
+        assert args.mode is RunMode.HEALTH_ONLY
         assert args.expect_health == "ok"
 
 
@@ -318,13 +327,7 @@ def test_runner_startup_fails_when_the_document_and_the_catalog_disagree(tmp_pat
     monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", empty_spec)
 
     with pytest.raises(ValueError, match="published tools that name no operation"):
-        ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-        )
+        ContainerE2ERunner(_make_config(tmp_path))
 
 
 def test_runner_startup_fails_when_a_published_read_has_no_response_schema(tmp_path: Path, monkeypatch):
@@ -342,13 +345,7 @@ def test_runner_startup_fails_when_a_published_read_has_no_response_schema(tmp_p
     monkeypatch.setattr("scripts.run_container_e2e.EXPECTED_TOOLS", ["getLogs"])
 
     with pytest.raises(ValueError, match="published reads that resolve to no response schema"):
-        ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-        )
+        ContainerE2ERunner(_make_config(tmp_path))
 
 
 class TestExecutionCoverageIsClosed:

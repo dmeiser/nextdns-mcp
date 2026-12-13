@@ -4,7 +4,7 @@ This directory contains helper scripts and validation prompts for the NextDNS MC
 
 ## Overview
 
-- **`run_container_e2e.py`** - Executes the full NextDNS MCP tool suite against a running MCP server container over MCP (HTTP streamable transport), with response schema validation. It also validates the container's `/health` readiness probe over real HTTP.
+- **`run_container_e2e.py`** - Orchestrates the container E2E run modes against a running MCP server container over MCP (HTTP streamable transport), backed by focused sibling modules: `container_e2e_config.py` (grouped config, `RunMode`, pacing), `container_e2e_validation.py` (`/health`, catalog/spec, response, Prefab, and schema checks), `container_e2e_transport.py` (MCP sessions, retries/pacing, call reporting), and `container_e2e_phases.py` (preflight, profile lifecycle, and suite/generative-UI sweeps).
 - **`validate_schema.py`** - Validates tool responses against OpenAPI response schemas (see [Schema Validation](#schema-validation) below) and fails the E2E run when the served catalog drifts from the spec. The schema check is advisory: it reports drift, it does not enforce a strict response contract.
 
 ## Usage
@@ -24,7 +24,10 @@ Options:
 - `--health-url`: `/health` URL to validate (default: derived from `--endpoint`)
 - `--api-key`: Credential the server was configured with; only used to assert it never appears in a `/health` response
 - `--expect-health`: Assert `/health` returns `200` (`ok`) or `503` with exactly `{"status": "error"}` (`not-ok`) (default: `ok`)
-- `--health-only`: Validate only the `/health` endpoint and skip the MCP tool suite (default: `false`)
+- `--health-only`: Validate only the `/health` endpoint and skip the MCP tool suite (default: `false`, env `HEALTH_ONLY`)
+- `--generative-ui-only`: Run only the enabled-container generative-UI check (`tools/list` plus a real call to each generative-UI tool) (default: `false`, env `GENERATIVE_UI_ONLY`)
+
+`--health-only` and `--generative-ui-only` are mutually exclusive: passing both flags, or setting both `HEALTH_ONLY=true` and `GENERATIVE_UI_ONLY=true`, exits with an error.
 #### Live-run rate limits
 
 NextDNS enforces quotas per account. The `E2E Container` workflow serializes live runs with the
