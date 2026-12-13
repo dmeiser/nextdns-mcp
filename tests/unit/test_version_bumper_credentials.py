@@ -1,5 +1,6 @@
 """PR-controlled lock resolution must not run with write credentials (#964)."""
 
+import re
 from pathlib import Path
 
 import yaml
@@ -57,8 +58,12 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
             )
 
     runs = "\n".join(str(step.get("run", "")) for step in _steps(job))
-    for forbidden in ("uv ", "pip ", "python3 scripts/", "./main-ref/"):
+    for forbidden in ("uv ", "pip ", "python3 scripts/"):
         assert forbidden not in runs, f"{name} must not execute PR-supplied code ({forbidden!r})"
+    for python_call in re.findall(r"python3\s+([^\s]+)", runs):
+        assert python_call == "main-ref/scripts/version_sync.py", (
+            f"{name} may only run the trusted baseline version script, never PR code ({python_call!r})"
+        )
     assert "git apply" in runs, f"{name} must apply the patch produced by the read-only leg"
     assert "EXPECTED_HEAD_SHA" in runs, f"{name} must refuse to push onto a head that moved under the patch"
 
@@ -68,11 +73,17 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
         f"{name} must capture staged paths without rename detection in its own command "
         "so a failing git diff aborts under set -e and a rename source cannot hide behind its destination"
     )
-    assert 'for file in $VERSION_BUMP_FILES; do ALLOW_ARGS+=(-e "$file"); done' in runs, (
+    assert 'for file in "${BUMP_FILES[@]}"; do ALLOW_ARGS+=(-e "$file"); done' in runs, (
         f"{name} must build its allowlist from the workflow-level VERSION_BUMP_FILES"
     )
     assert "|| true" not in runs, f"{name} must tolerate only grep's 'no match' exit, not swallow other failures"
-    assert "BAD_LINES=$(" in runs, f"{name} must re-assert that version files change only version lines"
+    assert (
+        'git checkout HEAD -- "${VERSION_FILES[@]}"' in runs and "python3 main-ref/scripts/version_sync.py bump" in runs
+    ), f"{name} must regenerate the version files from the trusted baseline script rather than trust patch content"
+    assert "MODE_CHANGES=$(git diff --cached --summary)" in runs, f"{name} must reject staged mode changes"
+    assert "STAGED_VERSION=$(python3 main-ref/scripts/version_sync.py get --root .)" in runs, (
+        f"{name} must bind the staged version to NEXT_VERSION"
+    )
     assert "http.https://github.com/.extraheader" in runs, f"{name} must authenticate only the push call"
 
     push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
@@ -93,7 +104,7 @@ def test_allowlist_and_concurrency_stay_in_sync() -> None:
     assert workflow.get("env", {}).get("VERSION_BUMP_FILES", "").split() == [v.path for v in VERSION_FILES] + [
         "uv.lock"
     ], "VERSION_BUMP_FILES must equal version_sync.VERSION_FILES plus uv.lock"
-    assert "git add $VERSION_BUMP_FILES" in str(workflow["jobs"]["compute-bump"]), (
+    assert 'git add -- "${BUMP_FILES[@]}"' in str(workflow["jobs"]["compute-bump"]), (
         "compute-bump must stage from VERSION_BUMP_FILES"
     )
     concurrency = workflow.get("concurrency", {})

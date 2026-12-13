@@ -83,7 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          git add $VERSION_BUMP_FILES
+          read -r -a BUMP_FILES <<< "$VERSION_BUMP_FILES"
+          git add -- "${BUMP_FILES[@]}"
 
           # Check if there are any staged changes before handing a patch over.
           if git diff --cached --quiet; then
@@ -104,7 +105,8 @@ jobs:
           if-no-files-found: error
 
   # Trusted leg: the only job with contents: write. It applies the patch the
-  # unprivileged leg produced and pushes it; it installs nothing from the tree,
+  # unprivileged leg produced, regenerates the four version files from the
+  # trusted baseline script, and pushes it; it installs nothing from the tree,
   # so no PR-supplied build backend runs while a write token exists.
   apply-bump:
     needs: compute-bump
@@ -121,6 +123,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # The baseline script is the trusted owner of the four version files;
+      # only its output (and the PR's own uv.lock) may enter the bump commit.
+      - name: Checkout Main (Baseline)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: main-ref
+          persist-credentials: false
+
       - name: Download Bump Patch
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -131,6 +142,7 @@ jobs:
         env:
           EXPECTED_HEAD_SHA: ${{ needs.compute-bump.outputs.head_sha }}
           NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}
+          BUMP_LABEL: ${{ github.event.label.name }}
         run: |
           set -euo pipefail
           HEAD_SHA=$(git rev-parse HEAD)
@@ -151,8 +163,9 @@ jobs:
 
           # Trust is not transitive: re-assert the allowlist in the privileged leg.
           # --no-renames lists both sides of a rename so a rename source outside the allowlist cannot hide.
+          read -r -a BUMP_FILES <<< "$VERSION_BUMP_FILES"
           ALLOW_ARGS=()
-          for file in $VERSION_BUMP_FILES; do ALLOW_ARGS+=(-e "$file"); done
+          for file in "${BUMP_FILES[@]}"; do ALLOW_ARGS+=(-e "$file"); done
           STAGED=$(git diff --cached --no-renames --name-only)
           STATUS=0
           UNEXPECTED=$(printf '%s\n' "$STAGED" | grep -vxF "${ALLOW_ARGS[@]}" | grep -v '^$') || STATUS=$?
@@ -166,20 +179,32 @@ jobs:
             exit 1
           fi
 
-          # Content check: the four version files may only change the version lines
-          # owned by VERSION_FILES in scripts/version_sync.py.
-          VERSION_LINE_RE='^[-+](version|__version__) = "[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*"$'
-          LABEL_LINE_RE='^[-+]LABEL org\.opencontainers\.image\.version="[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*"$'
-          VERSION_DIFF=$(git diff --cached --no-renames --unified=0 -- pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine)
-          STATUS=0
-          BAD_LINES=$(printf '%s\n' "$VERSION_DIFF" | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | grep -vE "$VERSION_LINE_RE|$LABEL_LINE_RE") || STATUS=$?
-          if [ "$STATUS" -gt 1 ]; then
-            echo "Version-line check could not run (exit $STATUS); refusing to push." >&2
+          # Mode and binary hunks carry no version lines to inspect; reject them
+          # before regenerating the four version files from trusted code.
+          MODE_CHANGES=$(git diff --cached --summary)
+          if [ -n "$MODE_CHANGES" ]; then
+            echo "Patch contains file mode changes:" >&2
+            echo "$MODE_CHANGES" >&2
             exit 1
           fi
-          if [ -n "$BAD_LINES" ]; then
-            echo "Patch modifies lines other than the version lines in the four version files:" >&2
-            echo "$BAD_LINES" >&2
+          LOCK_NUMSTAT=$(git diff --cached --numstat -- uv.lock)
+          if [[ "$LOCK_NUMSTAT" == -*$'\t'-* ]]; then
+            echo "Patch contains a binary hunk on uv.lock; refusing to push." >&2
+            exit 1
+          fi
+
+          # Do not trust the four version files' content from the untrusted patch:
+          # reset them to the PR head and let the trusted baseline script rewrite
+          # only their version lines for NEXT_VERSION (closes injected lines,
+          # binary/mode hunks, wrong-version edits and unnormalised old lines).
+          VERSION_FILES=("${BUMP_FILES[@]:0:${#BUMP_FILES[@]}-1}")
+          git checkout HEAD -- "${VERSION_FILES[@]}"
+          python3 main-ref/scripts/version_sync.py bump --root . --label "$BUMP_LABEL" --baseline main-ref
+          git add -- "${VERSION_FILES[@]}"
+
+          STAGED_VERSION=$(python3 main-ref/scripts/version_sync.py get --root .)
+          if [ "$STAGED_VERSION" != "$NEXT_VERSION" ]; then
+            echo "Staged version ($STAGED_VERSION) disagrees with computed version ($NEXT_VERSION); refusing to push." >&2
             exit 1
           fi
 
