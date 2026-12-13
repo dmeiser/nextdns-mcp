@@ -319,6 +319,14 @@ jobs:
                 | select([ .[]
                            | select(.name == $name and .status == "completed")
                          ] | length > 0)
+                # Do not fast-fail while a queued or in-progress instance of the
+                # same required name is still running: GitHub re-runs Version
+                # Guard (and others) on label edits without changing the commit,
+                # so a completed skipped instance can coexist with an active
+                # replacement that may still report success.
+                | select([ .[]
+                           | select(.name == $name and .status != "completed")
+                         ] | length == 0)
                 | "\($name): \([.[] | select(.name == $name and .status == "completed") | .conclusion] | unique | join("/"))"
               ] | join(", ")')
 

@@ -1,5 +1,7 @@
 """The weekly maintenance gate must audit upgrades, name the checks it waits on, and bind the merge."""
 
+import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +91,75 @@ def test_wait_checks_exports_the_verified_head() -> None:
     assert outputs["head_sha"] == "${{ steps.poll.outputs.head_sha }}"
     poll = "\n".join(_step_scripts("wait-checks"))
     assert 'echo "head_sha=$HEAD_SHA"' in poll
+
+
+def _jq_program(variable: str) -> str:
+    poll = _step_scripts("wait-checks")[0]
+    marker = f'{variable}=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" \''
+    assert marker in poll, f"the {variable} jq program was not found in the poll"
+    remainder = poll.split(marker, 1)[1]
+    return remainder[: remainder.index("')")]
+
+
+def _run_gate_jq(variable: str, required: list[str], omitted: dict[str, Any] | None = None) -> str:
+    """Evaluate one of the poll's jq filters over synthetic check-run data.
+
+    Every required name is succeeded except Verify Version Sync, which carries
+    the `omitted` replacement instance; when `omitted` is given, a completed
+    `skipped` instance of that name is added alongside it.
+    """
+    checks = [
+        {"name": name, "status": "completed", "conclusion": "success"}
+        for name in REQUIRED_CHECK_NAMES
+        if name != "Verify Version Sync"
+    ]
+    if omitted is None:
+        replacement: dict[str, Any] = {
+            "name": "Verify Version Sync",
+            "status": "completed",
+            "conclusion": "success",
+        }
+    else:
+        replacement = {"name": "Verify Version Sync", **omitted}
+    checks.append(replacement)
+    if omitted is not None:
+        checks.append({"name": "Verify Version Sync", "status": "completed", "conclusion": "skipped"})
+    result = subprocess.run(
+        ["jq", "-r", "--argjson", "required", json.dumps(required), _jq_program(variable)],
+        input=json.dumps(checks),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def test_wait_checks_keeps_polling_while_a_replacement_required_check_runs() -> None:
+    """A skipped instance must not fast-fail while a replacement run for the same name is live."""
+    # Version Guard re-runs on a label edit without changing the head, so a
+    # completed skipped instance can sit next to an active queued/in-progress
+    # replacement. NON_SUCCESS must stay empty until no active instance remains.
+    assert _run_gate_jq("NON_SUCCESS", REQUIRED_CHECK_NAMES, {"status": "in_progress", "conclusion": None}) == ""
+    assert _run_gate_jq("NON_SUCCESS", REQUIRED_CHECK_NAMES, {"status": "queued", "conclusion": None}) == ""
+    # MISSING keeps polling for the same reason: the name is still outstanding.
+    assert "Verify Version Sync" in _run_gate_jq(
+        "MISSING", REQUIRED_CHECK_NAMES, {"status": "in_progress", "conclusion": None}
+    )
+    # With a live replacement that later succeeds, neither set reports the name.
+    assert _run_gate_jq("NON_SUCCESS", REQUIRED_CHECK_NAMES) == ""
+    assert _run_gate_jq("MISSING", REQUIRED_CHECK_NAMES) == ""
+    # A succeeded replacement clears both sets even alongside the skipped instance.
+    succeeded = _run_gate_jq("NON_SUCCESS", REQUIRED_CHECK_NAMES, {"status": "completed", "conclusion": "success"})
+    assert succeeded == ""
+    # When no active instance remains, a concluded-without-success name reports.
+    completed_skipped = _run_gate_jq(
+        "NON_SUCCESS", REQUIRED_CHECK_NAMES, {"status": "completed", "conclusion": "skipped"}
+    )
+    assert completed_skipped.startswith("Verify Version Sync: skipped"), completed_skipped
+    # Other names missing at the same time are still reported by MISSING.
+    assert "Verify Version Sync" in _run_gate_jq(
+        "MISSING", REQUIRED_CHECK_NAMES, {"status": "completed", "conclusion": "skipped"}
+    )
 
 
 def test_wait_checks_fails_visibly_when_a_required_check_is_unsatisfiable() -> None:
