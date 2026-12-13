@@ -533,6 +533,76 @@ class TestRawProbeTransportEnforcesSchemeAndHost:
         assert len(seen) == 1
         assert seen[0].url.scheme == "http"
 
+    async def test_raw_probe_loopback_authority_url_on_cleartext_base_is_refused(self) -> None:
+        """The pre-fix exploit: //127.0.0.1 on an http base is sent to the base host in cleartext.
+
+        httpx merges an authority-bearing relative URL onto the base, so the
+        loopback exception must be judged against the outgoing host, not the
+        URL's own authority. This fails at the pre-fix head, which sent the
+        request with X-Api-Key attached to http://api.nextdns.io/profiles.
+        """
+        raw, seen = self._probe("http://api.nextdns.io")
+        async with raw:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await raw.request("GET", "//127.0.0.1:8080/profiles")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mailto:user@example.com",
+            "data:text/plain,hello",
+        ],
+    )
+    async def test_raw_probe_refuses_url_supplying_a_non_http_scheme(self, url: str) -> None:
+        """httpx merges a scheme-without-authority URL onto the base; the guard refuses it instead."""
+        raw, seen = self._probe(API_BASE)
+        async with raw:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await raw.request("GET", url)
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+
+class TestRefusalMessages:
+    """A refusal names its real cause, and never the URL, path, query, or credential."""
+
+    async def test_cleartext_refusal_names_the_scheme_not_a_non_nextdns_host(self, recorder: Recorder) -> None:
+        client, seen = recorder(base_url="http://api.nextdns.io")
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", "/profiles/abc123/settings?token=secret-cursor")
+
+        message = str(exc_info.value)
+        assert "http" in message
+        assert "api.nextdns.io" in message
+        assert "non-NextDNS host" not in message
+        assert "secret-cursor" not in message
+        assert "/profiles/" not in message
+        assert API_KEY not in message
+        assert seen == []
+
+    async def test_empty_host_refusal_names_no_destination_host(self) -> None:
+        with pytest.raises(AccessDeniedError) as exc_info:
+            client_module._check_destination(httpx.AsyncClient(), "GET", "/profiles")
+
+        assert "destination host" in str(exc_info.value)
+
+    async def test_off_site_host_keeps_the_documented_host_message(self, recorder: Recorder) -> None:
+        """docs/safety.md and callers branch on this exact wording for host refusals."""
+        client, seen = recorder()
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", "https://evil.example/profiles/abc123/settings")
+
+        assert str(exc_info.value) == "Blocked request to non-NextDNS host: evil.example"
+        assert seen == []
+
 
 class TestRawPathKeepsTheDestinationAllowList:
     """The probe transport skips the profile ACL, never the destination allow-list.

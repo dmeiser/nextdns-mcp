@@ -273,19 +273,27 @@ def _unmatchable_profile_url(request_path: str | None) -> bool:
     return not _is_profiles_collection_path(request_path)
 
 
+_HTTP_SCHEMES = frozenset({"http", "https"})
+
+
 def _outgoing_destination(client: httpx.AsyncClient, method: str, url: Any) -> tuple[str, str]:
     """Return the ``(host, scheme)`` of the request ``client`` will actually send.
 
     Building the request with the client's own ``build_request`` resolves
     relative and authority-bearing URLs (such as ``//host/path``) exactly as
-    the send path does. An empty host or unparseable URL yields ``("", "")``
-    so the caller fails closed rather than sending to an unvalidated
-    destination (issue #747).
+    the send path does. A URL that supplies any other scheme is reported with
+    that scheme even though httpx would merge its path onto the base, so the
+    guard refuses it instead of silently rewriting it (issue #969). An empty
+    host or unparseable URL yields ``("", "")`` so the caller fails closed
+    (issue #747).
     """
     try:
+        supplied = httpx.URL(str(url))
         outgoing = client.build_request(method, url).url
     except httpx.InvalidURL:
         return "", ""
+    if supplied.scheme and supplied.scheme not in _HTTP_SCHEMES:
+        return _normalized_host(supplied.host), supplied.scheme
     return _normalized_host(outgoing.host), outgoing.scheme
 
 
@@ -296,23 +304,32 @@ def _is_allowed_scheme(host: str, scheme: str) -> bool:
     return scheme == "http" and host in LOOPBACK_HOSTS
 
 
+def _refusal_message(host: str, scheme: str) -> str:
+    """Name why a destination was refused, without quoting the URL or any credential."""
+    if not host:
+        return "Blocked request with no destination host"
+    if not _is_allowed_scheme(host, scheme):
+        return f"Blocked request to {host} over scheme {scheme or 'none'}: only https is approved outside loopback"
+    return f"Blocked request to non-NextDNS host: {host}"
+
+
 def _check_destination(client: httpx.AsyncClient, method: str, url: Any, configured_base: str = "") -> None:
     """Refuse a request whose outgoing destination host or scheme is not approved.
 
     Runs before the request is sent, so nothing leaves the process and the
     X-Api-Key header is never transmitted in cleartext. Only ``https`` may
     reach a non-loopback host, and an empty host, empty scheme, or
-    non-``http(s)`` scheme is refused. The message carries the host only -
-    never the URL (which may hold query-string PII) and never any credential.
-    ``configured_base`` is the API base this client resolved when it was
-    created; see :func:`_allowed_destination_hosts` for why it is passed in
-    rather than re-read here.
+    non-``http(s)`` scheme is refused. The message names the host or scheme
+    cause only - never the URL (which may hold query-string PII) and never
+    any credential. ``configured_base`` is the API base this client resolved
+    when it was created; see :func:`_allowed_destination_hosts` for why it is
+    passed in rather than re-read here.
     """
     host, scheme = _outgoing_destination(client, method, url)
     if host and _is_allowed_scheme(host, scheme) and host in _allowed_destination_hosts(configured_base):
         return
 
-    error_msg = f"Blocked request to non-NextDNS host: {host}"
+    error_msg = _refusal_message(host, scheme)
     logger.warning(error_msg)
     raise AccessDeniedError(error_msg, code=ErrorCode.ACCESS_DENIED)
 
