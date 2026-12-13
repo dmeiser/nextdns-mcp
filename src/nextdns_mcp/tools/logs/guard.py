@@ -93,17 +93,26 @@ async def _harvest_dials(
     done: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]],
 ) -> tuple[httpcore.AsyncNetworkStream | None, Exception | None]:
     """Return the first connected stream in ``done``, closing any surplus ones."""
-    stream: httpcore.AsyncNetworkStream | None = None
+    streams: list[httpcore.AsyncNetworkStream] = []
     last_error: Exception | None = None
     for finished in done:
         result = finished.result()
         if isinstance(result, Exception):
             last_error = result
-        elif stream is None:
-            stream = result
         else:
-            await result.aclose()
-    return stream, last_error
+            streams.append(result)
+    try:
+        await _close_streams(streams[1:])
+    except BaseException:
+        await _close_streams(streams[:1])
+        raise
+    return (streams[0] if streams else None), last_error
+
+
+async def _close_streams(streams: Iterable[httpcore.AsyncNetworkStream]) -> None:
+    """Close every stream acquired by a dial attempt that never reached httpcore."""
+    for stream in streams:
+        await stream.aclose()
 
 
 async def _cancel_pending(tasks: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]]) -> None:
@@ -112,9 +121,17 @@ async def _cancel_pending(tasks: set[asyncio.Task[httpcore.AsyncNetworkStream | 
         if not task.done():
             task.cancel()
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    for result in results:
-        if isinstance(result, httpcore.AsyncNetworkStream):
-            await result.aclose()
+    await _close_streams(result for result in results if isinstance(result, httpcore.AsyncNetworkStream))
+
+
+async def _abort_dials(
+    pending: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]],
+    winner: httpcore.AsyncNetworkStream | None,
+) -> None:
+    """Clean up every acquired stream when a connect never returns one."""
+    await _cancel_pending(pending)
+    if winner is not None:
+        await winner.aclose()
 
 
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
@@ -181,6 +198,7 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         socket_options: Iterable[tuple[Any, ...]] | None,
     ) -> httpcore.AsyncNetworkStream:
         pending = {asyncio.create_task(self._dial_address(addresses[0], port, timeout, local_address, socket_options))}
+        winner: httpcore.AsyncNetworkStream | None = None
         try:
             for address in addresses[1:]:
                 done, _ = await asyncio.wait(
@@ -189,13 +207,18 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
                 pending.difference_update(done)
                 stream, _ = await _harvest_dials(done)
                 if stream is not None:
-                    return stream
+                    winner = stream
+                    break
                 pending.add(
                     asyncio.create_task(self._dial_address(address, port, timeout, local_address, socket_options))
                 )
-            return await self._drain_dials(pending)
-        finally:
+            if winner is None:
+                winner = await self._drain_dials(pending)
             await _cancel_pending(pending)
+            return winner
+        except BaseException:
+            await _abort_dials(pending, winner)
+            raise
 
     @staticmethod
     async def _drain_dials(

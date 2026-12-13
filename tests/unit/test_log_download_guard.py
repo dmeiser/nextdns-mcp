@@ -18,6 +18,7 @@ import socket
 import ssl
 from collections.abc import AsyncIterator
 from typing import Any, Self, cast
+from unittest.mock import AsyncMock
 
 import httpcore
 import httpx
@@ -510,10 +511,71 @@ class TestPinnedNetworkBackend:
         assert winner.closed is False
         assert loser.closed is True
 
+    async def test_cancellation_during_loser_cleanup_closes_the_selected_stream(self, monkeypatch):
+        """Cancelling after a dial wins but before loser cleanup finishes leaks nothing."""
+        first_ip = "2606:4700:4700::1111"
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (first_ip, port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port)),
+            ],
+        )
+        loser_cleaning_up = asyncio.Event()
+        release_loser = asyncio.Event()
+        winner = _FakeNetworkStream()
+
+        class _CleanupDelegate(_RecordingNetworkBackend):
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> Any:
+                if host == first_ip:
+                    try:
+                        await asyncio.sleep(30)
+                    except asyncio.CancelledError:
+                        loser_cleaning_up.set()
+                        await release_loser.wait()
+                        raise
+                return winner
+
+        backend = guard._PinnedNetworkBackend(_CleanupDelegate())
+        connect = asyncio.create_task(backend.connect_tcp("cdn.example", 443, timeout=5.0))
+        try:
+            await asyncio.wait_for(loser_cleaning_up.wait(), timeout=2)
+            connect.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connect
+        finally:
+            release_loser.set()
+        assert winner.closed is True
+
     async def test_an_empty_drain_raises_connect_error(self):
         """Draining no dials is an explicit ConnectError, even under python -O."""
         with pytest.raises(httpcore.ConnectError, match="No vetted address could be dialed"):
             await guard._PinnedNetworkBackend._drain_dials(set())
+
+    async def test_harvest_closes_the_winner_if_closing_a_surplus_stream_fails(self, monkeypatch):
+        """An error while closing a surplus stream never leaks the selected stream."""
+        first, second = _FakeNetworkStream(), _FakeNetworkStream()
+        t1 = asyncio.create_task(asyncio.sleep(0, result=first))
+        t2 = asyncio.create_task(asyncio.sleep(0, result=second))
+        await asyncio.sleep(0.01)
+        close_mock = AsyncMock(side_effect=[RuntimeError("surplus close failed"), None])
+        with (
+            monkeypatch.context() as patcher,
+            pytest.raises(RuntimeError, match="surplus close failed"),
+        ):
+            patcher.setattr(guard, "_close_streams", close_mock)
+            await guard._harvest_dials({t1, t2})
+        closed_batches = [list(call.args[0]) for call in close_mock.await_args_list]
+        assert len(closed_batches) == 2
+        assert set().union(*closed_batches) == {first, second}
 
     async def test_cancel_pending_closes_streams_from_tasks_that_already_finished(self):
         """A dial finishing between harvest and cleanup must not leak its socket."""
