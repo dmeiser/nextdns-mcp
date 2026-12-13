@@ -45,9 +45,7 @@ from .utils import schema_required, tool_properties
 logger = logging.getLogger("nextdns_mcp.tool_search")
 
 
-def _closest_tools(
-    name: str, tools: Sequence[Tool], limit: int = 3, catalog: CatalogWords | None = None
-) -> list[Tool]:
+def _closest_tools(name: str, tools: Sequence[Tool], limit: int = 3, catalog: CatalogWords | None = None) -> list[Tool]:
     """The tools a typed name's words come closest to, ranked as search_tools ranks them.
 
     A caller that types ``denylists.updateDenylistEntry`` or "generate analytics

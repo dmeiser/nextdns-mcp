@@ -1166,7 +1166,12 @@ class TestAGetRouteAnnotatedAsAWriteIsStillAWrite:
             annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True),
         )
         assert is_write_tool("getLogs", {"getLogs": ("GET", "/profiles/{profile_id}/logs")}, tool) is False
-        assert is_write_tool("downloadLogs", {"downloadLogs": ("GET", "/profiles/{profile_id}/logs")}, self._download_logs()) is True
+        assert (
+            is_write_tool(
+                "downloadLogs", {"downloadLogs": ("GET", "/profiles/{profile_id}/logs")}, self._download_logs()
+            )
+            is True
+        )
 
 
 def test_the_fallback_sorts_a_write_off_the_map_with_the_writes():
