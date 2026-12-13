@@ -168,16 +168,26 @@ jobs:
 
           root = Path(".github")
           pinned_uses = re.compile(r"^(?:\./\S+|[^@\s]+@[0-9a-fA-F]{40})$")
-          required_gate_conditions = (
+          required_gate_conjuncts = {
+              "github.event_name == 'workflow_run'",
               "github.event.workflow_run.event == 'push'",
               "github.event.workflow_run.head_repository.full_name == github.repository",
-          )
+          }
           errors: list[str] = []
 
           def as_map(node: yaml.Node | None) -> dict[str, yaml.Node]:
               if not isinstance(node, yaml.MappingNode):
                   return {}
               return {key.value: value for key, value in node.value}
+
+          def gate_conjuncts(expression: str) -> set[str]:
+              # Fork checks must stay mandatory: '||' or negation could make them optional.
+              if "||" in expression:
+                  raise ValueError("gate condition must not use '||' to make fork checks optional")
+              terms = [term.strip() for term in expression.split("&&")]
+              if any(term.lstrip("(").strip().startswith("!") for term in terms):
+                  raise ValueError("gate condition must not negate conjuncts")
+              return {term.lstrip("(").rstrip(")").strip() for term in terms}
 
           for path in sorted(root.rglob("*.yml")):
               node = yaml.compose(path.read_text(encoding="utf-8"))
@@ -216,11 +226,14 @@ jobs:
                   gate = as_map(as_map(top.get("jobs")).get("gate"))
                   condition = gate.get("if")
                   normalized = " ".join(condition.value.split()) if condition is not None else ""
-                  for required in required_gate_conditions:
-                      if required not in normalized:
-                          line = condition.start_mark.line + 1 if condition is not None else 1
-                          actual = condition.value if condition is not None else "missing gate if"
-                          errors.append(f"{path}:{line}: docker-publish gate missing {required!r} in {actual!r}")
+                  try:
+                      missing = sorted(required_gate_conjuncts - gate_conjuncts(normalized))
+                  except ValueError as error:
+                      missing = [str(error)]
+                  for required in missing:
+                      line = condition.start_mark.line + 1 if condition is not None else 1
+                      actual = condition.value if condition is not None else "missing gate if"
+                      errors.append(f"{path}:{line}: docker-publish gate requires {required!r} in {actual!r}")
 
           if errors:
               print("\n".join(errors), file=sys.stderr)
