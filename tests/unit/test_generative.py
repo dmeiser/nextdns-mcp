@@ -32,6 +32,7 @@ from nextdns_mcp.generative import (
     SANDBOX_PRELUDE,
     WORKER_POOL_SIZE,
     PrefabGenerativeUI,
+    RenderedApp,
     _build_renderer_resource,
     _parse_ui_data,
 )
@@ -1036,7 +1037,9 @@ async def test_pooled_prestarted_worker_is_used_once_without_request_cold_start(
             assert start_spy.await_count == WORKER_POOL_SIZE
 
             start_spy.reset_mock()
-            assert await gen_tool.fn(code="print('hi')") is mock_exec.return_value
+            rendered = await gen_tool.fn(code="print('hi')")
+            assert isinstance(rendered, RenderedApp)
+            assert rendered.to_json() == mock_exec.return_value.to_json()
             start_spy.assert_not_called()
 
             assert mock_exec.call_args.kwargs["sandbox"] is first_pooled
@@ -1095,7 +1098,9 @@ async def test_empty_pool_falls_back_to_request_cold_start():
             assert mock_exec.await_count == 0
 
             boot_gate.set()
-            assert await render is mock_exec.return_value
+            rendered = await render
+            assert isinstance(rendered, RenderedApp)
+            assert rendered.to_json() == mock_exec.return_value.to_json()
             fallback_worker = created[WORKER_POOL_SIZE]
             assert mock_exec.call_args.kwargs["sandbox"] is fallback_worker
             fallback_worker.stop.assert_called_once()
@@ -1208,12 +1213,41 @@ async def test_warmup_failure_is_discarded_and_render_cold_starts(error: Excepti
             assert len(gen_ui._ready_workers) == 0
             assert len(gen_ui._active_workers) == 0
 
-            assert await gen_tool.fn(code="print('hi')") is mock_exec.return_value
+            rendered = await gen_tool.fn(code="print('hi')")
+            assert isinstance(rendered, RenderedApp)
+            assert rendered.to_json() == mock_exec.return_value.to_json()
             assert mock_exec.call_args.kwargs["sandbox"] is good_worker
             good_worker.start.assert_awaited_once()
             good_worker.stop.assert_called_once()
 
     assert "Generative UI sandbox warm-up failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fill_pool_logs_and_prunes_a_failed_warmup_cleanup(caplog):
+    """A warm-up whose cleanup raises is logged and pruned instead of leaking 'exception never retrieved'."""
+    import logging
+
+    gen_ui = PrefabGenerativeUI()
+    bad_worker = _stub_worker("bad-cleanup")
+    bad_worker.start.side_effect = RuntimeError("boot failed")
+    bad_worker.stop.side_effect = OSError("reap failed")
+    good_workers = [_stub_worker("good-1"), _stub_worker("good-2")]
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        patch.object(gen_ui, "_new_worker", side_effect=[bad_worker, *good_workers]),
+    ):
+        async with gen_ui.lifespan():
+            bad_task, good_task = tuple(gen_ui._warm_tasks)
+            results = await asyncio.gather(bad_task, good_task, return_exceptions=True)
+            assert any(isinstance(result, OSError) for result in results)
+            assert gen_ui._pending_warm_tasks() == set()
+            assert "Generative UI sandbox warm-up task failed" in caplog.text
+
+            gen_ui._fill_pool()
+            assert bad_task not in gen_ui._warm_tasks
+            assert len(gen_ui._ready_workers) + len(gen_ui._warm_tasks) <= WORKER_POOL_SIZE
 
 
 @pytest.mark.asyncio

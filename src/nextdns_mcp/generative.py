@@ -101,7 +101,9 @@ MAX_CODE_BYTES = 32 * 1024
 MAX_DATA_BYTES = 128 * 1024
 MAX_JSON_DEPTH = 100
 # Each render owns a worker; its permit must cover the blocking reap so this
-# bounds live Deno subprocesses, not just active executions (issue #793).
+# bounds concurrent renders (issue #793). Idle pre-started workers wait outside
+# the semaphore, so peak live Deno subprocesses per provider is
+# WORKER_POOL_SIZE + MAX_CONCURRENT_SANDBOXES (issue #996).
 MAX_CONCURRENT_SANDBOXES = 2
 # Pre-started, never-executed workers keep the Deno/Pyodide cold start off the
 # render path; each is still discarded after one render (issue #996).
@@ -1085,10 +1087,20 @@ class PrefabGenerativeUI(Provider):
         """Start background warm-up tasks up to the idle pool bound."""
         if not self._pool_open:
             return
-        self._warm_tasks = {task for task in self._warm_tasks if not task.done()}
+        self._warm_tasks = self._pending_warm_tasks()
         missing = self._pool_size - len(self._ready_workers) - len(self._warm_tasks)
         for _ in range(missing):
             self._warm_tasks.add(asyncio.create_task(self._warm_worker()))
+
+    def _pending_warm_tasks(self) -> set[asyncio.Task[None]]:
+        """Return unfinished warm-up tasks, logging any failure a finished task left unretrieved."""
+        pending: set[asyncio.Task[None]] = set()
+        for task in self._warm_tasks:
+            if not task.done():
+                pending.add(task)
+            elif not task.cancelled() and task.exception() is not None:
+                logger.warning("Generative UI sandbox warm-up task failed", exc_info=task.exception())
+        return pending
 
     async def _warm_worker(self) -> None:
         """Pre-start one worker for the idle pool, or discard it if boot fails or teardown begins."""
@@ -1153,8 +1165,9 @@ class PrefabGenerativeUI(Provider):
 
         A worker is never returned to the pool after its single render, so no
         interpreter state survives a call (ADR 0002). The semaphore is held
-        through the reap, which bounds the live subprocess count while
-        rendering itself stays concurrent (issue #793).
+        through the reap, bounding concurrent renders while up to
+        ``WORKER_POOL_SIZE`` idle pre-started workers wait outside it (peak
+        ``WORKER_POOL_SIZE + MAX_CONCURRENT_SANDBOXES`` live processes).
         """
         async with self._semaphore:
             worker, prestarted = self._checkout_worker()
