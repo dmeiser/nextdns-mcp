@@ -1,4 +1,4 @@
-"""Unit tests for MCP server creation (openapi.py create_mcp_server)."""
+"""Unit tests for MCP server creation (server_factory.py create_mcp_server)."""
 
 import logging
 from unittest.mock import AsyncMock, Mock
@@ -10,8 +10,8 @@ from fastmcp import Client, FastMCP
 from nextdns_mcp import client as client_module
 from nextdns_mcp import state
 from nextdns_mcp.lifespan import server_lifespan
-from nextdns_mcp.openapi import create_mcp_server
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
+from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 
