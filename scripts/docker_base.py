@@ -288,9 +288,7 @@ def _lookup_variant(name: str, dockerfile: str, arg: str) -> Variant:
             f"--dockerfile {dockerfile!r} is not the Dockerfile of variant {name!r} ({variant.dockerfile})"
         )
     if arg != variant.base_arg:
-        raise BaseConfigError(
-            f"--arg {arg!r} is not the pin ARG of variant {name!r} ({variant.base_arg})"
-        )
+        raise BaseConfigError(f"--arg {arg!r} is not the pin ARG of variant {name!r} ({variant.base_arg})")
     return variant
 
 
