@@ -152,7 +152,9 @@ jobs:
             -o "$tmpdir/$archive"
           echo "${ACTIONLINT_SHA256}  $tmpdir/$archive" | sha256sum -c -
           tar -xzf "$tmpdir/$archive" -C "$tmpdir" actionlint
-          # Picks up .github/actionlint.yaml from the repository root.
+          # Picks up .github/actionlint.yaml from the repository root. Local
+          # actions checked out at runtime (version-bumper.yml's ./main-ref/…)
+          # are validated by actionlint only when present on disk at lint time.
           "$tmpdir/actionlint" -shellcheck= .github/workflows/*.yml
 
       - name: Check workflow security invariants
