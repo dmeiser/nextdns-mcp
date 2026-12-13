@@ -266,12 +266,32 @@ def cmd_matrix(args: argparse.Namespace) -> int:
     return 0
 
 
-def _lookup_variant(name: str) -> Variant:
+def _find_variant(name: str) -> Variant:
+    """Return the manifest entry for ``name`` or raise ``BaseConfigError``."""
     for variant in VARIANTS:
         if variant.variant == name:
             return variant
     known = ", ".join(v.variant for v in VARIANTS)
     raise BaseConfigError(f"unknown variant {name!r}; known variants: {known}")
+
+
+def _lookup_variant(name: str, dockerfile: str, arg: str) -> Variant:
+    """Look a variant up in the manifest and reject inputs disagreeing with it.
+
+    The workflow's matrix rows come from ``VARIANTS`` too, so a disagreement can
+    only come from a hand-written caller; refusing it keeps ``--dockerfile`` and
+    ``--arg`` from naming a file and pin ARG that the variant does not use.
+    """
+    variant = _find_variant(name)
+    if dockerfile != variant.dockerfile:
+        raise BaseConfigError(
+            f"--dockerfile {dockerfile!r} is not the Dockerfile of variant {name!r} ({variant.dockerfile})"
+        )
+    if arg != variant.base_arg:
+        raise BaseConfigError(
+            f"--arg {arg!r} is not the pin ARG of variant {name!r} ({variant.base_arg})"
+        )
+    return variant
 
 
 def cmd_resolve(args: argparse.Namespace) -> int:
@@ -282,7 +302,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     malformed Dockerfile fails the leg before anything is pushed.
     """
     try:
-        variant = _lookup_variant(args.variant)
+        variant = _lookup_variant(args.variant, args.dockerfile, args.arg)
         pin = parse_pinned_base(Path(args.dockerfile).read_text(encoding="utf-8"), variant)
     except (OSError, BaseConfigError) as exc:
         print(f"::error::{exc}")
