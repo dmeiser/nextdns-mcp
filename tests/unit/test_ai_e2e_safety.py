@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import ai_e2e_actor as actor_mod
+from scripts import ai_e2e_config as cfg_mod
 from scripts import ai_e2e_run as run_mod
 
 
@@ -48,7 +49,7 @@ def _load_and_probe(h) -> None:
     ``HarnessConfig.load`` is pure (no network I/O); the probe runs on the
     run entrypoint (``run_harness``), so a probe test calls it directly.
     """
-    h._profile_protection_probe(h.HarnessConfig.load(None))
+    cfg_mod._profile_protection_probe(h.HarnessConfig.load(None))
 
 
 class TestSecretHandling:
@@ -173,7 +174,7 @@ class TestEffectiveChildEnvironment:
         cfg = h.HarnessConfig.load(None)
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-child"
         cfg.server["env"]["NEXTDNS_API_BASE"] = "https://child.example"
-        h._profile_protection_probe(cfg)
+        cfg_mod._profile_protection_probe(cfg)
         assert calls == [("https://child.example/profiles", "sk-child")]
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "childprofile"
 
@@ -184,7 +185,7 @@ class TestEffectiveChildEnvironment:
         cfg = h.HarnessConfig.load(None)
         cfg.server["env"]["NEXTDNS_API_BASE"] = "http://plain.example.test"
         with pytest.raises(ValueError, match="https://"):
-            h._profile_protection_probe(cfg)
+            cfg_mod._profile_protection_probe(cfg)
         assert calls == []
 
     def test_run_harness_probes_before_the_run_starts(self, h, monkeypatch, tmp_path):
@@ -198,7 +199,7 @@ class TestEffectiveChildEnvironment:
 
         monkeypatch.setattr("httpx.get", _timeout)
         prepared: list[str] = []
-        monkeypatch.setattr(h, "_prepare_scratch_dir", lambda: prepared.append("scratch"))
+        monkeypatch.setattr(run_mod, "_prepare_scratch_dir", lambda: prepared.append("scratch"))
         cfg = h.HarnessConfig.load(None)
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
             asyncio.run(h.run_harness("sk-test", cfg))
@@ -224,8 +225,8 @@ class TestEffectiveChildEnvironment:
         def _probe(config):
             seen["probe_env"] = config.effective_env()
 
-        monkeypatch.setattr(h, "_profile_protection_probe", _probe)
-        monkeypatch.setattr(h, "MeasureClient", _StubClient)
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", _probe)
+        monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
         cfg = h.HarnessConfig()
@@ -246,6 +247,73 @@ class TestEffectiveChildEnvironment:
         assert seen["probe_env"]["NEXTDNS_API_BASE"] == "https://child.example"
         assert seen["api_key"] == "sk-child"
         assert seen["api_base"] == "https://child.example"
+
+    def test_run_actor_resolves_the_config_key_reference_to_the_probed_account(self, h, monkeypatch, tmp_path):
+        """The {env:NEXTDNS_API_KEY} reference in opencode.json expands in the actor's env.
+
+        With an ambient key and a config-file key override, the probe and
+        MeasureClient used the override while the actor expanded the
+        reference to the ambient key — protecting account A on a server
+        running as account B.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child", "NEXTDNS_API_BASE": "https://child.example"}
+        marker = tmp_path / "actor-key"
+        cfg.command = ["sh", "-c", f'printf %s "$NEXTDNS_API_KEY" > {marker}; exit 0']
+        h.write_mcp_config(cfg, tmp_path)
+
+        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        assert run.exit_code == 0
+        assert marker.read_text(encoding="utf-8") == "sk-child"
+        # The file still carries only the reference, and the argv never holds the key.
+        doc = (tmp_path / "opencode.json").read_text(encoding="utf-8")
+        assert "sk-child" not in doc
+        assert h.ENV_REF_API_KEY in doc
+        assert "sk-child" not in " ".join(run.command)
+
+    def test_actor_key_matches_probe_for_reference_and_empty_overrides(self, h, monkeypatch):
+        """A {env:OTHER} override resolves identically for probe and actor; an empty key stays empty."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        monkeypatch.setenv("CHILD_KEY", "sk-via-other-name")
+        seen: dict = {}
+        monkeypatch.setattr(
+            run_mod,
+            "_profile_protection_probe",
+            lambda cfg: seen.update(probe=cfg.effective_env().get("NEXTDNS_API_KEY")),
+        )
+
+        class _StopRun(Exception):
+            pass
+
+        class _StubClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                seen["client"] = api_key
+
+            async def __aenter__(self):
+                raise _StopRun
+
+            async def __aexit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
+        had_tmpdir = "TMPDIR" in os.environ
+        old_tmpdir = os.environ.get("TMPDIR")
+        try:
+            for override, expected in (("{env:CHILD_KEY}", "sk-via-other-name"), ("", "")):
+                cfg = h.HarnessConfig()
+                cfg.server["env"] = {"NEXTDNS_API_KEY": override}
+                try:
+                    asyncio.run(h.run_harness(expected, cfg))
+                except _StopRun:
+                    pass
+                assert seen["probe"] == expected
+                assert seen["client"] == expected
+        finally:
+            if had_tmpdir:
+                os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
+            else:
+                os.environ.pop("TMPDIR", None)
 
     def test_allowed_tools_is_not_cached_across_environment_changes(self, h, monkeypatch):
         monkeypatch.delenv("NEXTDNS_GENERATIVE_UI", raising=False)
@@ -292,7 +360,7 @@ class TestHttpsBaseRequired:
 
         monkeypatch.setattr("httpx.get", _get)
         cfg = h.HarnessConfig.load(None)
-        h._profile_protection_probe(cfg)
+        cfg_mod._profile_protection_probe(cfg)
         assert calls == ["https://api.example.test/profiles"]
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "pre22"
 
@@ -390,7 +458,7 @@ class TestProtectionProbeFollowsPagination:
             ],
         )
         cfg = h.HarnessConfig.load(None)
-        h._profile_protection_probe(cfg)
+        cfg_mod._profile_protection_probe(cfg)
         assert calls[0].get("cursor") is None
         assert calls[1].get("cursor") == "c2"
         protected = cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
@@ -816,7 +884,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
         # The probe now runs before the scratch window; stub it so the
         # plaintext-base abort still fires inside the window under test.
-        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
         sentinel = str(tmp_path / "explicit-tempdir")
         prior = tempfile.tempdir
         had_tmpdir = "TMPDIR" in os.environ
@@ -850,7 +918,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
         # Abort inside the scratch window, not in the pre-scratch probe.
-        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
         entered = threading.Event()
         release = threading.Event()
         windows: list[str] = []
@@ -922,7 +990,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
         # Abort inside the scratch window, not in the pre-scratch probe.
-        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
         created: dict[str, Path] = {}
         real_prepare = run_mod._prepare_scratch_dir
 

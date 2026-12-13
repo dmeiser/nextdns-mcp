@@ -200,7 +200,7 @@ class TestStepRangeCli:
             seen["tool_search"] = config.server["env"].get("NEXTDNS_TOOL_SEARCH")
             return h.Report(started_at=1.0, finished_at=2.0)
 
-        monkeypatch.setattr(h, "run_harness", fake_run)
+        monkeypatch.setattr(run_mod, "run_harness", fake_run)
         assert h.main(["--tool-search", "off", "--report", str(tmp_path / "r.jsonl"), "--quiet"]) == 0
         assert seen["tool_search"] == "off"
         assert "NEXTDNS_TOOL_SEARCH" not in os.environ
@@ -219,7 +219,7 @@ class TestInProcessEnvironmentIsolation:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
-        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
 
         prompts: list[str] = []
         active: dict[str, bool] = {"first": True}
@@ -263,10 +263,10 @@ class TestInProcessEnvironmentIsolation:
             prompts.append(prompt)
             return h.ActorRun(command=["fake"])
 
-        monkeypatch.setattr(h, "MeasureClient", _FakeMeasureClient)
-        monkeypatch.setattr(h, "_harness_provision_profile", _provision)
-        monkeypatch.setattr(h, "_harness_delete_profile", _delete)
-        monkeypatch.setattr(h, "run_actor", _actor)
+        monkeypatch.setattr(run_mod, "MeasureClient", _FakeMeasureClient)
+        monkeypatch.setattr(run_mod, "_harness_provision_profile", _provision)
+        monkeypatch.setattr(run_mod, "_harness_delete_profile", _delete)
+        monkeypatch.setattr(run_mod, "run_actor", _actor)
 
         had_tmpdir = "TMPDIR" in os.environ
         old_tmpdir = os.environ.get("TMPDIR")

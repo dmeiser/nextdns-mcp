@@ -413,9 +413,17 @@ def _argv_values(config: HarnessConfig, prompt: str, workdir: Path) -> dict[str,
     }
 
 
-def _child_env(workdir: Path) -> dict[str, str]:
+def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("NO_COLOR", "1")
+    # The generated opencode.json carries the API key only as the
+    # {env:NEXTDNS_API_KEY} reference, which the client expands from THIS
+    # process's environment (SEC-4). When the config overrides the key —
+    # directly or through another {env:...} name — the actor must carry the
+    # same effective value, or the child server authenticates as the ambient
+    # account while the protection probe and MeasureClient guard another.
+    if api_key := config.effective_env().get("NEXTDNS_API_KEY"):
+        env["NEXTDNS_API_KEY"] = api_key
     # asyncio's cwd= sets the child's working directory but NOT the $PWD env
     # var; opencode resolves its project config from $PWD. Without this it
     # reads the harness's directory, finds no opencode.json, and never mounts
@@ -433,7 +441,7 @@ async def run_actor(config: HarnessConfig, prompt: str, workdir: Path, retries: 
     connection does not doom the whole run.
     """
     argv = config.render_argv(_argv_values(config, prompt, workdir))
-    env = _child_env(workdir)
+    env = _child_env(workdir, config)
     for attempt in range(retries + 1):
         run, retryable = await _actor_attempt(argv, env, workdir, config.timeout_s)
         if not retryable or attempt >= retries:
