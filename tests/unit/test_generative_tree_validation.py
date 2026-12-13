@@ -778,7 +778,7 @@ def test_validate_generated_tree_covers_a_let_aliased_row_source(row: dict[str, 
 def test_validate_generated_tree_keeps_rejected_values_out_of_the_log(caplog: pytest.LogCaptureFixture):
     """The caller sees the value it sent; the warning log carries only the static rule."""
     secret = "s3cr3t-credential"
-    payloads = [
+    payloads: list[dict[str, Any]] = [
         {
             "view": {
                 "type": "Button",
