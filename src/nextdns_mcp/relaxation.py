@@ -97,12 +97,17 @@ def _render_owner_hint(base: str, grouped: dict[str, list[str]], unowned: list[s
 
 
 def _split_time_aliases(ignored: list[str], own_params: Collection[str]) -> tuple[dict[str, str], list[str]]:
-    """Split dropped args the called tool spells with a ``_time`` suffix from the rest.
+    """Split dropped args that are the called tool's own parameters from the rest.
 
     ``from`` and ``to`` belong to the generated series tools, so the owner
     index cannot name one owner for them; the UI tools declare the same window
     as ``from_time``/``to_time``. That is the correction a caller needs, and no
-    cross-tool guess can produce it.
+    cross-tool guess can produce it. A dropped name the tool declares outright
+    is the same case at the identity spelling: on a ``call_tool`` wrapper it is
+    the duplicate of a parameter the call already carried inside ``arguments``
+    (the shape repair lifts a flat key only when ``arguments`` does not hold
+    it), so it is this tool's argument sent at the wrong level — never another
+    tool's, and it never reaches the owner index.
     """
     aliases: dict[str, str] = {}
     rest: list[str] = []
@@ -110,15 +115,21 @@ def _split_time_aliases(ignored: list[str], own_params: Collection[str]) -> tupl
         alias = f"{arg}_time"
         if alias in own_params:
             aliases[arg] = alias
+        elif arg in own_params:
+            aliases[arg] = arg
         else:
             rest.append(arg)
     return aliases, rest
 
 
 def _render_time_alias_note(aliases: dict[str, str]) -> str:
-    """Say which dropped argument the called tool spells with a ``_time`` suffix."""
-    named = "; ".join(f"{arg} is this tool's `{alias}` parameter" for arg, alias in sorted(aliases.items()))
-    return f"{named} — resend under that name"
+    """Say which dropped argument is this tool's own parameter, under what spelling."""
+    return "; ".join(
+        f"{arg} is this tool's own parameter — send it inside the `arguments` object"
+        if arg == alias
+        else f"{arg} is this tool's `{alias}` parameter — resend under that name"
+        for arg, alias in sorted(aliases.items())
+    )
 
 
 def _owner_hint(
@@ -136,7 +147,9 @@ def _owner_hint(
     tool turns the ignored-arguments annotation into a correction the caller
     can act on; arguments no single other tool declares stay a generic note.
     A dropped ``from``/``to`` that this tool declares as ``from_time``/``to_time``
-    is an alias of its own window, not another tool's argument.
+    is an alias of its own window, not another tool's argument; a dropped name
+    the tool declares outright is that argument at the wrong level, still not
+    another tool's.
     """
     aliases, rest = _split_time_aliases(ignored, own_params)
     grouped, unowned = _group_owners(rest, tool_name, index)

@@ -547,6 +547,16 @@ class TestIgnoredArgumentOwnerHint:
         assert "from_time" not in hint
         assert "check the tool's parameter list" in hint
 
+    def test_a_dropped_name_the_tool_declares_outright_is_its_own(self):
+        """A duplicate sent beside ``name`` while ``arguments`` carries it is never another tool's."""
+        from nextdns_mcp.relaxation import _owner_hint
+
+        index = {"to_time": ("plotAnalytics", "overviewDashboard")}
+        hint = _owner_hint(["to_time"], "plotAnalytics", index, ("metric", "profile_id", "to_time"))
+        assert "overviewDashboard" not in hint
+        assert "to_time is this tool's own parameter" in hint
+        assert "check the tool's parameter list" not in hint
+
 
 class TestOwnPropertyNames:
     """The alias lookup reads the called tool's cached schema; an unknown tool has none."""
@@ -925,6 +935,45 @@ class TestCallToolAnnotationTarget:
         hint = structured.get("ignored_arguments_hint", "")
         assert "disguisedTrackers are parameters of updatePrivacySettings" in hint
         assert "from_time" not in hint
+
+    async def test_outer_copy_of_a_target_parameter_keeps_the_nested_one(self, monkeypatch):
+        """The same parameter at both wrapper levels: the nested value runs, no tool switch is named.
+
+        ``_lift_flat_arguments`` leaves a flat key in place when ``arguments``
+        already carries it, so the outer duplicate is dropped. Rendered against
+        the target tool it must not be blamed on another tool declaring the
+        same name.
+        """
+        sent: dict[str, object] = {}
+
+        async def recording_request(method, url, params=None, **kwargs):
+            sent["url"] = url
+            sent["params"] = params
+            return {"data": []}
+
+        monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", recording_request)
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool(
+                "call_tool",
+                {
+                    "name": "plotAnalytics",
+                    "arguments": {
+                        "profile_id": "abc123",
+                        "metric": "status",
+                        "from_time": "2026-01-01T00:00:00Z",
+                        "to_time": "2026-01-02T00:00:00Z",
+                    },
+                    "to_time": "2026-01-03T00:00:00Z",
+                },
+                raise_on_error=False,
+            )
+        structured = found.structured_content or {}
+        assert structured.get("ignored_arguments") == ["to_time"]
+        assert sent["url"] == "/profiles/abc123/analytics/status;series"
+        assert sent["params"]["to"] == "2026-01-02T00:00:00Z", "the nested value must win"
+        hint = structured.get("ignored_arguments_hint", "")
+        assert "overviewDashboard" not in hint, hint
+        assert "to_time is this tool's own parameter" in hint
 
     @pytest.mark.parametrize(
         "arguments",
