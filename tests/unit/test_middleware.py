@@ -556,8 +556,8 @@ class TestIgnoredArgumentOwnerHint:
         assert "overviewDashboard" not in hint
         assert "to_time is this tool's own parameter" in hint
         assert "not parameters of this tool" not in hint
-        assert "the value inside the `arguments` object was used" in hint
-        assert "drop the redundant top-level key" in hint
+        assert "send it inside the `arguments` object (the nested copy wins)" in hint
+        assert "the value inside the `arguments` object was used" not in hint
         assert "check the tool's parameter list" not in hint
 
     def test_a_duplicate_alongside_an_unknown_argument_keeps_a_truthful_base(self):
@@ -987,7 +987,7 @@ class TestCallToolAnnotationTarget:
         assert "overviewDashboard" not in hint, hint
         assert "to_time is this tool's own parameter" in hint
         assert "not parameters of this tool" not in hint
-        assert "the value inside the `arguments` object was used" in hint
+        assert "send it inside the `arguments` object (the nested copy wins)" in hint
 
     @pytest.mark.parametrize(
         "arguments",

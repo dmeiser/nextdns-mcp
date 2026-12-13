@@ -125,8 +125,7 @@ def _split_time_aliases(ignored: list[str], own_params: Collection[str]) -> tupl
 def _render_time_alias_note(aliases: dict[str, str]) -> str:
     """Say which dropped argument is this tool's own parameter, under what spelling."""
     return "; ".join(
-        f"{arg} is this tool's own parameter — the value inside the `arguments` object was used; "
-        "drop the redundant top-level key"
+        f"{arg} is this tool's own parameter — send it inside the `arguments` object (the nested copy wins)"
         if arg == alias
         else f"{arg} is this tool's `{alias}` parameter — resend under that name"
         for arg, alias in sorted(aliases.items())
