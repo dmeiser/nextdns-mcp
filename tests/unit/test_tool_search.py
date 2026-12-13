@@ -979,3 +979,37 @@ class TestPreferSeries:
             "getAnalyticsIPsSeries",
             "getAnalyticsStatusSeries",
         ]
+
+
+class TestPartition:
+    """The stable single-pass partition every reordering in tool_search shares."""
+
+    def test_groups_keep_the_order_the_items_arrived_in(self):
+        from nextdns_mcp.tool_search import _partition
+
+        matched, rest = _partition(["b", "a", "d", "c"], lambda name: name in {"a", "c"})
+        assert matched == ["a", "c"]
+        assert rest == ["b", "d"]
+
+    def test_empty_input_answers_two_empty_groups(self):
+        from nextdns_mcp.tool_search import _partition
+
+        assert _partition([], lambda name: name in {"a", "b"}) == ([], [])
+
+    def test_all_match_and_none_match_keep_everything_in_the_first_group(self):
+        from nextdns_mcp.tool_search import _partition
+
+        assert _partition(["a", "b"], lambda name: name in {"a", "b"}) == (["a", "b"], [])
+        assert _partition(["c", "d"], lambda name: name in {"a", "b"}) == ([], ["c", "d"])
+
+    def test_the_predicate_runs_once_per_item(self):
+        from nextdns_mcp.tool_search import _partition
+
+        seen = []
+
+        def is_pick(name):
+            seen.append(name)
+            return name == "b"
+
+        assert _partition(["a", "b", "c"], is_pick) == (["b"], ["a", "c"])
+        assert seen == ["a", "b", "c"]

@@ -28,13 +28,20 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
 
 from .constants import SYNTHETIC_TOOL_NAMES, escape_control_chars
-from .utils import BARE_NEGATIVE_RE, NOW_OFFSET_RE, is_float_shaped, is_integer_shaped
+from .utils import (
+    BARE_NEGATIVE_RE,
+    NOW_OFFSET_RE,
+    is_float_shaped,
+    is_integer_shaped,
+    parameters_properties,
+    tool_properties,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _tool_property_names(tool: Any) -> list[str]:
-    return [str(prop) for prop in (tool.parameters or {}).get("properties") or {}]
+    return [str(prop) for prop in tool_properties(tool)]
 
 
 async def _catalog_argument_index(fastmcp_server: FastMCP, tool_names: Sequence[str]) -> dict[str, tuple[str, ...]]:
@@ -508,7 +515,7 @@ class StripExtraFieldsMiddleware(Middleware):
         losing them silently: silently dropping e.g. a `disguisedTrackers` field
         from an updateSettings call leaves the model believing it acted.
         """
-        properties = parameters.get("properties", {})
+        properties = parameters_properties(parameters)
         known_params = set(properties.keys())
         filtered_args = {k: v for k, v in arguments.items() if k in known_params}
         stripped_keys = set(arguments) - known_params
@@ -576,6 +583,4 @@ class StripExtraFieldsMiddleware(Middleware):
     async def _own_property_names(self, server: FastMCP, tool_name: str) -> tuple[str, ...]:
         """The called tool's own parameter names, read from its cached schema."""
         parameters = await self._tool_parameters(server, tool_name)
-        if not parameters:
-            return ()
-        return tuple((parameters.get("properties") or {}).keys())
+        return tuple(parameters_properties(parameters))

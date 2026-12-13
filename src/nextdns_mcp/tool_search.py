@@ -317,13 +317,24 @@ def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tu
     return [*reads, *writes] if wants_read else [*writes, *reads]
 
 
+def _partition[ItemT](items: Sequence[ItemT], predicate: Callable[[ItemT], bool]) -> tuple[list[ItemT], list[ItemT]]:
+    """Stable single-pass partition: the items the predicate matches, then the ones it doesn't.
+
+    Order inside each group is the order in ``items``, and each predicate runs
+    once per item, so a match cannot disagree with itself between two passes.
+    """
+    matched: list[ItemT] = []
+    rest: list[ItemT] = []
+    for item in items:
+        (matched if predicate(item) else rest).append(item)
+    return matched, rest
+
+
 def _split_reads_writes(
     ranked: Sequence[Tool], endpoints: Mapping[str, tuple[str, str]] | None
 ) -> tuple[list[Tool], list[Tool]]:
     """Stable partition of ranked tools into reads and writes, order kept inside each."""
-    reads = [tool for tool in ranked if not is_write_tool(tool.name, endpoints, tool)]
-    writes = [tool for tool in ranked if is_write_tool(tool.name, endpoints, tool)]
-    return reads, writes
+    return _partition(ranked, lambda tool: not is_write_tool(tool.name, endpoints, tool))
 
 
 def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
@@ -355,18 +366,7 @@ def _wants_series(query: str) -> bool:
 
 def _split_series(ranked: Sequence[Tool]) -> tuple[list[Tool], list[Tool]]:
     """Stable partition of ranked tools into series tools and the rest, order kept inside each."""
-    series = [tool for tool in ranked if "series" in tool.name.casefold()]
-    rest = [tool for tool in ranked if "series" not in tool.name.casefold()]
-    return series, rest
-
-
-def _partition_named(results: Sequence[Tool], named: set[str]) -> tuple[list[Tool], list[Tool]]:
-    """Split ranked results into the ones the caller named and the ones it didn't."""
-    picked: list[Tool] = []
-    rest: list[Tool] = []
-    for tool in results:
-        (picked if tool.name in named else rest).append(tool)
-    return picked, rest
+    return _partition(ranked, lambda tool: "series" in tool.name.casefold())
 
 
 def _merge_named_results(results: Sequence[Tool], tools: Sequence[Tool], named: set[str]) -> list[Tool]:
@@ -378,7 +378,7 @@ def _merge_named_results(results: Sequence[Tool], tools: Sequence[Tool], named: 
     the tools happen to be registered in. So: named-and-ranked first, then
     named-but-unranked, then everything else in ranked order.
     """
-    picked, rest = _partition_named(results, named)
+    picked, rest = _partition(results, lambda tool: tool.name in named)
     ranked_names = {tool.name for tool in results}
     missing = [tool for tool in tools if tool.name in named and tool.name not in ranked_names]
     return picked + missing + rest

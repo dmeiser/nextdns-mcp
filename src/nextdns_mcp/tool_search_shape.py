@@ -35,11 +35,10 @@ from .tool_search_rank import (
     _CatalogWordMemos,
     _CatalogWords,
     _flat_key,
-    _tool_properties,
     _word_scorer,
     _words,
 )
-from .utils import schema_required
+from .utils import schema_required, tool_properties
 
 # Keep this logger name stable: deployed filters key shape-repair warnings to it.
 logger = logging.getLogger("nextdns_mcp.tool_search")
@@ -556,7 +555,7 @@ class CallToolShapeMiddleware(Middleware):
         already inside ``arguments``. Anything else is left where it is for the
         filter to report.
         """
-        properties = _tool_properties(tool)
+        properties = tool_properties(tool)
         nested = _dict_or_empty(arguments.get("arguments"))
         taken = {"name", "arguments"} | set(nested)
         moved = [key for key in arguments if key in properties and key not in taken]
