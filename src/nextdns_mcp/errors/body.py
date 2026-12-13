@@ -64,20 +64,23 @@ _ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
     bound_keys=True,
 )
 
-# JSON escapes control characters up to sixfold (``\uXXXX``), so the essential
-# pass above can still serialize past the cap when keys or values hold control
-# characters. Applied when the serialized essentials exceed
-# ``MAX_ESSENTIAL_PAYLOAD_CHARS``; depth-1 strings/dicts of 128 characters per
-# essential key keep even a fully escaped result under the total payload cap.
+# ASCII JSON escapes a control character to 6 characters and a non-BMP code
+# point to a 12-character surrogate pair (``\uXXXX\uXXXX``), so the essential
+# pass above can still serialize past the cap when keys or values hold them.
+# Applied per essential value at depth 1, so ``max_keys`` caps only nested
+# containers and never drops a root essential key; 32 characters per
+# key/string bounds even a fully surrogate-escaped result under the 4 KiB
+# essentials budget.
 _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
-    max_string_chars=128,
+    max_string_chars=32,
     string_marker=TRUNCATION_MARKER,
     max_items=1,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
-    max_keys=len(_ESSENTIAL_PAYLOAD_FIELDS),
+    max_keys=1,
     max_depth=1,
     bound_keys=True,
 )
+
 
 # Headroom reserved while fitting optional fields for the truncation metadata
 # added afterwards (``response_body_truncated`` and ``omitted_fields``).
@@ -92,22 +95,71 @@ _UTF8_MAX_CODEPOINT_BYTES = 4
 BODY_SLICE_BYTES = MAX_RESPONSE_BODY_CHARS * _UTF8_MAX_CODEPOINT_BYTES + _UTF8_MAX_CODEPOINT_BYTES
 
 
-def _bound_value(value: Any) -> tuple[Any, bool]:
-    """Bound every free-form string in a JSON value, at any depth.
+def _bound_wide_numbers_in_mapping(value: dict[Any, Any], max_chars: int) -> tuple[dict[Any, Any], bool]:
+    """Cap wide numbers inside a mapping, recursively."""
+    bounded: dict[Any, Any] = {}
+    cut = False
+    for key, item in value.items():
+        bounded[key], item_cut = _bound_wide_numbers(item, max_chars)
+        cut = cut or item_cut
+    return bounded, cut
 
-    Strings are capped at ``MAX_RESPONSE_BODY_CHARS`` and cut values carry
-    ``TRUNCATION_MARKER``; dicts and lists are rebuilt with their elements
-    bounded. Other scalars pass through unchanged.
+
+def _bound_wide_numbers_in_sequence(value: list[Any], max_chars: int) -> tuple[list[Any], bool]:
+    """Cap wide numbers inside a sequence, recursively."""
+    bounded: list[Any] = []
+    cut = False
+    for item in value:
+        bounded_item, item_cut = _bound_wide_numbers(item, max_chars)
+        bounded.append(bounded_item)
+        cut = cut or item_cut
+    return bounded, cut
+
+
+def _bound_scalar_number(value: Any, max_chars: int) -> tuple[Any, bool]:
+    """Cap a JSON number wider than ``max_chars`` to a marked string."""
+    text = str(value)
+    if len(text) <= max_chars:
+        return value, False
+    return text[:max_chars] + TRUNCATION_MARKER, True
+
+
+def _bound_wide_numbers(value: Any, max_chars: int) -> tuple[Any, bool]:
+    """Cap JSON numbers wider than ``max_chars`` to a marked string, recursively.
+
+    The shared bounder passes scalars through unchanged; an upstream integer
+    with thousands of digits would otherwise survive every string pass intact.
+    """
+    if isinstance(value, bool):
+        return value, False
+    if isinstance(value, (int, float)):
+        return _bound_scalar_number(value, max_chars)
+    if isinstance(value, dict):
+        return _bound_wide_numbers_in_mapping(value, max_chars)
+    if isinstance(value, list):
+        return _bound_wide_numbers_in_sequence(value, max_chars)
+    return value, False
+
+
+def _bound_value(value: Any, spec: BoundSpec = _BODY_BOUNDS, depth: int = 1) -> tuple[Any, bool]:
+    """Bound every free-form string and oversized number in a JSON value.
+
+    Strings and numbers are capped at ``spec.max_string_chars`` (at most
+    ``MAX_RESPONSE_BODY_CHARS``) and cut values carry ``TRUNCATION_MARKER``;
+    dicts and lists are rebuilt with their elements bounded.
 
     Args:
         value: Any JSON-decoded value.
+        spec: The bounds to apply; defaults to the document field spec.
+        depth: The level of ``value`` in the document (1 by default: the value
+            sits one level below the document root).
 
     Returns:
         A ``(bounded_value, truncated)`` pair.
     """
-    # The value sits one level below the document root, so the walk starts at
-    # depth 1: the depth cap counts from the document, not from the field.
-    return bound_json(value, _BODY_BOUNDS, depth=1)
+    bounded, cut = bound_json(value, spec, depth=depth)
+    bounded_numbers, numbers_cut = _bound_wide_numbers(bounded, spec.max_string_chars)
+    return bounded_numbers, cut or numbers_cut
 
 
 def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -242,15 +294,29 @@ def _payload_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload, default=str))
 
 
+def _bound_essentials(essential: dict[str, Any], spec: BoundSpec) -> dict[str, Any]:
+    """Bound each essential value separately so nested key caps keep every root essential key."""
+    return {key: _bound_value(value, spec)[0] for key, value in essential.items()}
+
+
+def _extract_essentials(payload: dict[str, Any]) -> dict[str, Any]:
+    """The typed fields callers branch on, present in ``payload``."""
+    result: dict[str, Any] = {}
+    for key in _ESSENTIAL_PAYLOAD_FIELDS:
+        if key in payload:
+            result[key] = payload[key]
+    return result
+
+
 def _essential_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """The typed fields callers branch on, left intact while their serialized size fits."""
-    essential = {key: payload[key] for key in _ESSENTIAL_PAYLOAD_FIELDS if key in payload}
+    """The typed fields callers branch on, verified by serialized size."""
+    essential = _extract_essentials(payload)
     if _payload_size(essential) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
         return essential
-    bounded, _ = bound_json(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
+    bounded = _bound_essentials(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
     if _payload_size(bounded) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
         return bounded
-    tightened, _ = bound_json(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
+    tightened = _bound_essentials(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
     return tightened
 
 

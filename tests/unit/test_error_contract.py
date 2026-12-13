@@ -1054,6 +1054,48 @@ class TestUpstreamAndPayloadBounds:
         assert payload["status_code"] == 400
         assert payload["omitted_fields"] > 0
 
+    def test_final_payload_cap_bounds_non_bmp_nested_essentials(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        emoji = "\U0001f600"
+        nested_error = {(emoji * 2047) + str(index): emoji * 2047 for index in range(3)}
+        document = {
+            "error": nested_error,
+            "code": emoji * 2048,
+            "status_code": emoji * 2048,
+            "upstream_code": emoji * 2048,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":{}}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert all(key in payload for key in ("error", "code", "status_code", "upstream_code"))
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["response_body_truncated"] is True
+
+    def test_final_payload_cap_bounds_wide_integer_essentials(self):
+        import sys
+
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        sys.set_int_max_str_digits(100000)
+        huge = int("9" * 16000)
+        document = {
+            "error": huge,
+            "code": huge,
+            "status_code": huge,
+            "upstream_code": huge,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":"bad"}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert all(key in payload for key in ("error", "code", "status_code", "upstream_code"))
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["response_body_truncated"] is True
+
     def test_nested_container_under_typed_error_is_tightly_bounded_when_over_cap(self):
         from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS
 
