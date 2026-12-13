@@ -208,6 +208,26 @@ def _named_entries(entries: Sequence[Any]) -> list[str]:
     return names
 
 
+def _answer_candidates(entries: Sequence[Any]) -> list[str]:
+    """Every name the caller's answer carries, at any nesting, shallowest first.
+
+    The write gate counts what the caller sent, not what the resolver agrees
+    to read: a name wrapped in an extra list still counts toward the
+    multi-result refusal, so nesting cannot cut a write down to the single
+    reading the gate lets through (see
+    :meth:`CallToolShapeMiddleware._refuse_ambiguous_write`). Levels are walked
+    with a queue of their own, so caller-built depth cannot walk off the
+    interpreter's recursion limit here either.
+    """
+    names: list[str] = []
+    levels: list[Sequence[Any]] = [entries]
+    while levels:
+        level = levels.pop(0)
+        names.extend(_named_entries(level))
+        levels.extend(entry for entry in level if isinstance(entry, list))
+    return names
+
+
 def _name_from_search_answer(value: Any) -> str:
     """The tool name a caller meant, when it sent the search answer instead.
 
@@ -503,10 +523,15 @@ class CallToolShapeMiddleware(Middleware):
         never singled out - live, a piped "delete profile" answer would run
         whatever BM25 ranked first. The refusal names the candidates so the
         caller re-sends one name explicitly.
+
+        The count is the whole answer, nests included, while the name the call
+        would use is read one level: an answer that buries siblings under a
+        list is malformed, and a write at its head is refused rather than
+        dispatched on the strength of the one entry still visible.
         """
         if not isinstance(supplied, list):
             return
-        candidates = _named_entries(supplied)
+        candidates = _answer_candidates(supplied)
         head = candidates[0] if candidates else ""
         if len(candidates) > 1 and is_write_tool(head, self._endpoints, by_name.get(head)):
             raise ToolError(_ambiguous_write_message(candidates))

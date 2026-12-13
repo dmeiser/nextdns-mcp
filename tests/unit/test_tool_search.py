@@ -628,13 +628,14 @@ class TestSearchAnswerAsName:
         assert "/profiles" in json.dumps(getattr(result, "structured_content", None) or {})
 
 
-class TestANestedListIsNotAnAnswer:
-    """A list inside a search answer is not another answer.
+class TestANestedSearchAnswerIsRefusedNotResolved:
+    """A list inside a search answer is not another answer the server will read.
 
     The answer this server renders is a flat list of tool objects, so the name
-    walk reads one level. A caller-built nest cannot walk off the recursion
-    limit, and a name buried under a double wrap resolves to nothing instead of
-    becoming the single candidate the write gate lets through.
+    a call uses is read one level: a caller-built nest cannot walk off the
+    recursion limit, and no name buried under a wrap becomes the name the call
+    runs. What the write gate counts is the whole answer, nests included, so
+    wrapping siblings in a list cannot cut a write down to one candidate.
     """
 
     @staticmethod
@@ -647,13 +648,20 @@ class TestANestedListIsNotAnAnswer:
     def test_a_deep_nest_reads_as_no_name_at_all(self):
         assert search_shape._name_from_search_answer(self._nested(500)) == ""
         assert search_shape._named_entries(self._nested(500)) == []
+        assert search_shape._answer_candidates(self._nested(500)) == []
 
-    def test_a_double_wrapped_answer_carries_no_candidates(self):
+    def test_a_double_wrapped_answer_resolves_to_no_name(self):
         answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
         assert search_shape._named_entries(answer) == []
         assert search_shape._name_from_search_answer(answer) == ""
 
-    def test_a_nested_entry_is_not_a_candidate_beside_a_flat_one(self):
+    def test_the_write_gate_counts_every_name_the_answer_carries(self):
+        double_wrapped = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
+        mixed = [{"name": "deleteProfile"}, [{"name": "getProfile"}]]
+        assert search_shape._answer_candidates(double_wrapped) == ["deleteProfile", "getProfile"]
+        assert search_shape._answer_candidates(mixed) == ["deleteProfile", "getProfile"]
+
+    def test_a_nested_entry_is_not_a_name_beside_a_flat_one(self):
         answer = [[{"name": "deleteProfile"}], {"name": "listProfiles"}, "getProfile"]
         assert search_shape._named_entries(answer) == ["listProfiles", "getProfile"]
 
