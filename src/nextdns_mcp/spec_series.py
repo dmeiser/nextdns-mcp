@@ -220,7 +220,7 @@ def _series_ceiling_payload(operation_id: str, response_bytes: int | None) -> di
     if response_bytes is not None:
         extra["response_bytes"] = response_bytes
     return error_payload(
-        ErrorCode.INVALID_ARGUMENT,
+        ErrorCode.RESPONSE_TOO_LARGE,
         f"{operation_id} answered {answered}, more than the "
         f"{MAX_SERIES_RESPONSE_BYTES}-byte series response ceiling; the range/interval produced "
         "more data than this server returns in one tool result",
