@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from prefab_ui.app import PrefabApp
+from prefab_ui.components import Histogram
 from prefab_ui.components.base import Component
 
 from nextdns_mcp import generative as generative_module
@@ -23,6 +24,7 @@ from nextdns_mcp.generative import (
     _ALLOWED_COMPONENT_TYPES,
     SANDBOX_PRELUDE,
     PrefabGenerativeUI,
+    _is_action_property,
     _validate_generated_tree,
 )
 
@@ -177,6 +179,26 @@ def test_validate_generated_tree_rejects_a_non_action_in_an_action_property():
         _validate_generated_tree(_wire_app(wire))
 
 
+@pytest.mark.parametrize("slot", ["onPointerDown", "onRowDoubleClick", "actions"])
+def test_validate_generated_tree_rejects_an_action_in_any_action_slot(slot: str):
+    """Action slots are recognized by name, not by a fixed list of nine.
+
+    The renderer dispatches every ``on``+camelCase slot and ``actions``, so an action the
+    pinned prefab_ui adds later is checked the same way ``onClick`` already was.
+    """
+    wire = {"view": {"type": "Button", "label": "go", slot: {"action": "toolCall", "tool": "deleteProfile"}}}
+    with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("chain", [["setState"], ["{{ a }}"], [{"action": "openLink", "url": "https://x"}, "fetch"]])
+def test_validate_generated_tree_rejects_a_scalar_in_an_action_chain(chain: list[Any]):
+    """A chain entry the action walk cannot inspect is refused, as the top level already is."""
+    wire = {"view": {"type": "Button", "label": "go", "onClick": chain}}
+    with pytest.raises(ValueError, match="is not an action object"):
+        _validate_generated_tree(_wire_app(wire))
+
+
 def test_validate_generated_tree_rejects_a_chained_action_outside_the_allowlist():
     """onSuccess/onError chains are action positions too, so the chain is checked."""
     wire = {
@@ -300,6 +322,20 @@ def test_validate_generated_tree_checks_defs_and_row_details():
     bad_detail = {"view": {"type": "DataTable", "rows": [{"type": "A", "detail": {"type": "Embed"}}]}}
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
         _validate_generated_tree(_wire_app(bad_detail))
+    media_detail = {
+        "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": {"type": "Image", "src": "http://e/x"}}]}
+    }
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_wire_app(media_detail))
+    styled_detail = {
+        "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": {"type": "Div", "style": {"a": "b"}}}]}
+    }
+    with pytest.raises(ValueError, match="Div per-node inline style is not allowed"):
+        _validate_generated_tree(_wire_app(styled_detail))
+    empty_rows = {"view": {"type": "DataTable", "rows": []}}
+    _validate_generated_tree(_wire_app(empty_rows))
+    mixed_rows = {"view": {"type": "DataTable", "rows": ["summary", {"domain": "x", "detail": {"type": "Text"}}]}}
+    _validate_generated_tree(_wire_app(mixed_rows))
     non_object = {"view": {"type": "Column", "children": ["not-an-object"]}}
     with pytest.raises(ValueError, match="every component in a generated UI must be an object"):
         _validate_generated_tree(_wire_app(non_object))
@@ -375,6 +411,26 @@ def test_validate_generated_tree_accepts_a_passive_dashboard():
         "state": {"total": 1234, "blocked": True, "rows": [{"type": "A"}]},
     }
     _validate_generated_tree(_wire_app(wire))
+
+
+def test_histogram_is_a_python_shim_not_an_allowlist_gap():
+    """The prelude exports ``Histogram``, which ships a BarChart payload.
+
+    It is deliberately absent from ``_ALLOWED_COMPONENT_TYPES``: the renderer never sees a
+    ``Histogram`` type, so a generated view that uses it still passes the gate.
+    """
+    wire_node = Histogram(values=[1, 2, 2, 3, 4]).to_json()
+    assert wire_node["type"] == "BarChart"
+    _validate_generated_tree(_wire_app({"view": {"type": "Column", "children": [wire_node]}}))
+
+
+def test_action_slots_are_recognized_by_name():
+    """``on``+camelCase and ``actions`` are action slots; a data ``action`` column is not."""
+    assert _is_action_property(1) is False
+    assert _is_action_property("on") is False
+    assert _is_action_property("action") is False
+    assert _is_action_property("onClick") is True
+    assert _is_action_property("actions") is True
 
 
 def test_validate_generated_tree_accepts_a_tree_the_prelude_builds():

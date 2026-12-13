@@ -542,6 +542,10 @@ _ALLOWED_COMPONENT_TYPES = frozenset(
 # recursive component renderer, and DropZone opens a host file picker. They are named
 # apart from the allowlist because they are refused everywhere in the tree, not only in
 # component position: a poisoned tree hides them in ``state`` or a ``let`` binding.
+#
+# A prelude name that is a Python-side shim rather than a wire type is absent here on
+# purpose: ``Histogram`` bins its values in Python and ships a standard ``BarChart``
+# payload, so the renderer never sees a ``Histogram`` type.
 _ACTIVE_COMPONENT_TYPES = frozenset({"Embed", "Slot", "DropZone"})
 
 # The renderer resolves ``{{ ... }}`` over every property before it dispatches an action,
@@ -558,31 +562,29 @@ _INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href
 _ALLOWED_ACTIONS = frozenset({"openLink", "showToast", "closeOverlay"})
 _OPEN_LINK_ACTION = "openLink"
 
-# The properties whose value the renderer parses as an action or a chain of actions:
-# ``Component.onMount``, ``Button.onClick``, every control's ``onChange``, ``Form.onSubmit``,
-# ``DataTable.onRowClick``, ``Action.onSuccess``/``onError``, and ``SetInterval``'s
-# ``onTick``/``onComplete`` (the action-bearing fields of the pinned ``prefab_ui``).
-# Position matters because a data row may legitimately carry an ``action`` column.
-_ACTION_PROPERTY_NAMES = frozenset(
-    {
-        "onMount",
-        "onClick",
-        "onChange",
-        "onSubmit",
-        "onRowClick",
-        "onSuccess",
-        "onError",
-        "onTick",
-        "onComplete",
-    }
-)
+
+# The renderer parses a property as an action, or a chain of actions, by property name:
+# every ``on``+camelCase slot (``onMount``, ``onClick``, ``onChange``, ``onSubmit``,
+# ``onRowClick``, ``onSuccess``/``onError``, ``onTick``/``onComplete``) plus ``actions``.
+# Name-based is what keeps a data column called ``action`` from being read as one, and it
+# is the same convention the call-log walker uses (``_is_action_key``,
+# ``src/nextdns_mcp/call_log/evidence.py``), so a slot the pinned ``prefab_ui`` adds later
+# cannot slip past the action allowlist.
+def _is_action_property(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    if key == "actions":
+        return True
+    return len(key) > 2 and key.startswith("on") and key[2].isupper()
+
 
 # Media components fetch their bytes in the host renderer, so their source is held to the
 # same rule as a link target.
 _MEDIA_COMPONENT_TYPES = frozenset({"Image", "Audio", "Video"})
 
 # Where a serialized component keeps its children: ``children``, the ``else`` and per-case
-# lists an If/Elif/Else chain becomes, and ``ExpandableRow``'s detail tree.
+# lists an If/Elif/Else chain becomes, and a node's own ``detail`` tree (a row's detail
+# lives on the row dict and is reached by ``_extend_row_details``).
 _COMPONENT_CHILD_KEYS = ("children", "else", "detail")
 _LINK_COMPONENT_TYPE = "Link"
 _RESERVED_STATE_PREFIX = "$"
@@ -671,12 +673,16 @@ def _check_action_node(node: dict[str, Any]) -> None:
     _reject_reserved_key(node.get("key"), f"{action} action state key")
 
 
+def _check_action_property_value(key: str, value: Any) -> None:
+    if value is not None and not isinstance(value, (dict, list, tuple)):
+        _reject_tree(f"{key} is not an action object")
+
+
 def _check_action_property_values(node: dict[str, Any]) -> None:
     """Refuse an action property holding something the action walk cannot check."""
-    for name in _ACTION_PROPERTY_NAMES:
-        value = node.get(name)
-        if value is not None and not isinstance(value, (dict, list, tuple)):
-            _reject_tree(f"{name} is not an action object")
+    for key, value in node.items():
+        if _is_action_property(key):
+            _check_action_property_value(key, value)
 
 
 def _check_wire_node(node: dict[str, Any]) -> None:
@@ -691,7 +697,15 @@ def _check_wire_node(node: dict[str, Any]) -> None:
 
 def _extend_wire_stack(stack: list[tuple[Any, bool]], node: dict[str, Any], in_action: bool) -> None:
     for key, value in node.items():
-        stack.append((value, in_action or key in _ACTION_PROPERTY_NAMES))
+        stack.append((value, in_action or _is_action_property(key)))
+
+
+def _extend_wire_children(stack: list[tuple[Any, bool]], node: Any, in_action: bool) -> None:
+    """Push a container's children; inside an action chain every entry must be an object."""
+    for child in node:
+        if in_action and not isinstance(child, (dict, list, tuple)):
+            _reject_tree(f"action chain entry {child!r} is not an action object")
+        stack.append((child, in_action))
 
 
 def _visit_wire_node(stack: list[tuple[Any, bool]], node: Any, in_action: bool) -> None:
@@ -702,15 +716,15 @@ def _visit_wire_node(stack: list[tuple[Any, bool]], node: Any, in_action: bool) 
             _check_action_node(node)
         _extend_wire_stack(stack, node, in_action)
     elif isinstance(node, (list, tuple)):
-        stack.extend((child, in_action) for child in node)
+        _extend_wire_children(stack, node, in_action)
 
 
 def _walk_wire_tree(wire: dict[str, Any]) -> None:
     """Visit every dict/list in the wire tree iteratively (no recursion).
 
-    ``in_action`` marks a node reached through one of ``_ACTION_PROPERTY_NAMES``, which is
-    how an action chain is allowlist-checked while a data row carrying an ``action``
-    column is left alone.
+    ``in_action`` marks a node reached through an action property (``_is_action_property``),
+    which is how an action chain is allowlist-checked while a data row carrying an
+    ``action`` column is left alone.
     """
     stack: list[tuple[Any, bool]] = [(wire, False)]
     while stack:
@@ -751,6 +765,20 @@ def _extend_component_stack(stack: list[Any], value: Any) -> None:
         stack.extend(value)
 
 
+def _extend_row_details(stack: list[Any], node: dict[str, Any]) -> None:
+    """An ``ExpandableRow`` keeps its detail tree on the row dict, not in ``children``.
+
+    Rows are data and are never component nodes themselves, but the tree hung off one is
+    rendered by the host, so it gets the component checks the view tree gets.
+    """
+    rows = node.get("rows")
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if isinstance(row, dict):
+            _extend_component_stack(stack, row.get("detail"))
+
+
 def _extend_condition_cases(stack: list[Any], node: dict[str, Any]) -> None:
     """An If/Elif/Else chain serializes to a ``Condition`` node whose bodies sit in ``cases``."""
     cases = node.get("cases")
@@ -785,6 +813,7 @@ def _walk_component_tree(wire: dict[str, Any]) -> None:
         _check_component_node(node)
         for key in _COMPONENT_CHILD_KEYS:
             _extend_component_stack(stack, node.get(key))
+        _extend_row_details(stack, node)
         _extend_condition_cases(stack, node)
 
 
