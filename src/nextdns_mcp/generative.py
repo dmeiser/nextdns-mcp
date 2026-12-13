@@ -698,7 +698,7 @@ _POS_COMPONENT = "component"
 _POS_ACTION = "action"
 _POS_ROW = "row"
 _POS_DATA = "data"
-_INTERPOLATION_BLOCK = re.compile(r"\{\{(.*?)\}\}")
+_INTERPOLATION_BLOCK = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
 _BINDING_IDENT = re.compile(r"[A-Za-z0-9_]+")
 
 
@@ -714,11 +714,11 @@ def _binding_identifiers(value: Any) -> set[str]:
 
 
 def _extend_binding_scan(stack: list[Any], node: dict[str, Any], names: set[str]) -> None:
+    """Every value is still scanned: a ``rows`` list can nest a table with its own binding."""
     for key, value in node.items():
         if key == "rows":
             names.update(_binding_identifiers(value))
-        else:
-            stack.append(value)
+        stack.append(value)
 
 
 def _row_binding_names(wire: dict[str, Any]) -> set[str]:

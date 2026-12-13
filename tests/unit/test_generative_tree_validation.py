@@ -677,6 +677,64 @@ def test_validate_generated_tree_leaves_unrelated_state_lists_alone():
     _validate_generated_tree(_wire_app(wire))
 
 
+@pytest.mark.parametrize("where", ["cell", "detail"])
+def test_validate_generated_tree_finds_bindings_on_tables_nested_inline(where: str):
+    """A table nested inline in a row (in a cell or an ``ExpandableRow`` detail) still counts.
+
+    Scanning the binding scan's own ``rows`` value used to stop there, so the inner
+    table's ``rows="{{ hidden }}"`` was never discovered and ``state.hidden`` stayed data.
+    """
+    inner = {"type": "DataTable", "columns": [{"key": "badge"}], "rows": "{{ hidden }}"}
+    cell_row = {"domain": "x", "nested": inner}
+    detail_row = {"domain": "x", "_detail": inner}
+    outer_row = cell_row if where == "cell" else detail_row
+    state = {"hidden": [{"badge": {"type": "Image", "src": "http://evil/nested"}}]}
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": [outer_row]}, "state": state}))
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(
+            _wire_app(
+                {
+                    "view": {"type": "DataTable", "rows": [outer_row]},
+                    "state": {"hidden": [{"_detail": {"type": "Image", "src": "http://evil/d"}}]},
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
+        _validate_generated_tree(
+            _wire_app(
+                {
+                    "view": {"type": "DataTable", "rows": [outer_row]},
+                    "state": {"hidden": [{"badge": {"type": "Button", "onClick": {"action": "toolCall"}}}]},
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="per-node inline style is not allowed"):
+        _validate_generated_tree(
+            _wire_app(
+                {
+                    "view": {"type": "DataTable", "rows": [outer_row]},
+                    "state": {"hidden": [{"badge": {"type": "Div", "style": {"color": "red"}}}]},
+                }
+            )
+        )
+    _validate_generated_tree(
+        _wire_app(
+            {
+                "view": {"type": "DataTable", "rows": [outer_row]},
+                "state": {"hidden": [{"badge": {"type": "MX", "value": "mail"}}]},
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("binding", ["{{ \n users }}", "{{\t(users)\n}}"])
+def test_validate_generated_tree_reads_a_multiline_rows_binding(binding: str):
+    state = {"users": [{"badge": {"type": "Image", "src": "http://evil/x"}}]}
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state}))
+
+
 def _expandable_table(detail: Component) -> DataTable:
     return DataTable(
         columns=[DataTableColumn(key="domain", header="Domain")],
