@@ -344,6 +344,172 @@ class TestNonApprovedDestinationsRefused:
         assert seen == []
 
 
+class TestInsecureOrUnapprovedSchemesRefused:
+    """Only https may leave for a non-loopback host; other schemes fail closed (issue #969)."""
+
+    CLEARTEXT_URLS: ClassVar[list[str]] = [
+        "http://api.nextdns.io/profiles/abc123/settings",
+        "HTTP://API.NEXTDNS.IO/profiles/abc123/settings",
+        "http://dns.nextdns.io/abc123/dns-query",
+    ]
+    NON_HTTP_SCHEMES: ClassVar[list[str]] = [
+        "ftp://api.nextdns.io/profiles/abc123/settings",
+        "ftp://127.0.0.1/profiles/abc123/settings",
+        "gopher://localhost/profiles/abc123/settings",
+        "ws://api.nextdns.io/profiles/abc123/settings",
+        "mailto:user@api.nextdns.io",
+    ]
+
+    @pytest.mark.parametrize("url", CLEARTEXT_URLS)
+    async def test_cleartext_request_refused_without_network_call(self, url: str, recorder: Recorder) -> None:
+        client, seen = recorder()
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", url)
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    @pytest.mark.parametrize("url", CLEARTEXT_URLS)
+    async def test_cleartext_stream_refused_without_network_call(self, url: str, recorder: Recorder) -> None:
+        client, seen = recorder()
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                async with client.stream("GET", url):
+                    pass
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    async def test_cleartext_client_base_url_refused_for_relative_request(self, recorder: Recorder) -> None:
+        client, seen = recorder(base_url="http://api.nextdns.io")
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", "/profiles/abc123/settings")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    @pytest.mark.parametrize("url", NON_HTTP_SCHEMES)
+    async def test_non_http_scheme_refused_even_on_loopback(self, url: str, recorder: Recorder) -> None:
+        client, seen = recorder(base_url="http://127.0.0.1:8080")
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", url)
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    async def test_scheme_refusal_message_never_leaks_key_path_or_query(self, recorder: Recorder) -> None:
+        client, seen = recorder()
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", "http://api.nextdns.io/profiles/abc123/settings?token=secret-cursor")
+
+        error = exc_info.value
+        assert API_KEY not in str(error)
+        assert "secret-cursor" not in str(error)
+        assert "/profiles/" not in str(error)
+        assert seen == []
+
+    def test_scheme_relative_url_inherits_scheme_from_base(self) -> None:
+        client_module._check_destination("https://api.nextdns.io", "GET", "//api.nextdns.io/profiles")
+        with pytest.raises(AccessDeniedError) as exc_info:
+            client_module._check_destination("http://api.nextdns.io", "GET", "//api.nextdns.io/profiles")
+
+        assert exc_info.value.code == "access_denied"
+
+
+class TestEmptyOrUnparseableDestinationRefused:
+    """An empty host or a URL httpx cannot parse must never fail open."""
+
+    def test_check_destination_without_base_or_host_fails_closed(self) -> None:
+        with pytest.raises(AccessDeniedError) as exc_info:
+            client_module._check_destination("", "GET", "/profiles")
+
+        assert exc_info.value.code == "access_denied"
+
+    async def test_acl_client_without_base_url_refuses_relative_request(self) -> None:
+        seen: list[httpx.Request] = []
+        client = AccessControlledClient(
+            transport=httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)),  # type: ignore[func-returns-value]
+            headers={"X-Api-Key": API_KEY},
+        )
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", "/profiles/abc123/settings")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://[::1",
+            "https://api.nextdns.io:badport/profiles",
+        ],
+    )
+    async def test_malformed_url_fails_closed_without_network_call(self, url: str, recorder: Recorder) -> None:
+        client, seen = recorder()
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", url)
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+
+class TestRawProbeTransportEnforcesSchemeAndHost:
+    """The ACL-free probe path refuses cleartext and unvalidated destinations too."""
+
+    @staticmethod
+    def _probe(base_url: str | None = None) -> tuple[RawProbeTransport, list[httpx.Request]]:
+        seen: list[httpx.Request] = []
+        kwargs: dict[str, object] = {
+            "transport": httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)),  # type: ignore[func-returns-value]
+            "headers": {"X-Api-Key": API_KEY},
+        }
+        if base_url is not None:
+            kwargs["base_url"] = base_url
+        return RawProbeTransport(**kwargs), seen
+
+    async def test_raw_probe_refuses_cleartext_absolute_url(self) -> None:
+        raw, seen = self._probe(API_BASE)
+        async with raw:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await raw.request("GET", "http://api.nextdns.io/profiles")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    async def test_raw_probe_refuses_cleartext_base_url(self) -> None:
+        raw, seen = self._probe("http://api.nextdns.io")
+        async with raw:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await raw.request("GET", "/profiles")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    async def test_raw_probe_refuses_relative_url_without_base(self) -> None:
+        raw, seen = self._probe()
+        async with raw:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await raw.request("GET", "/profiles")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
+    async def test_raw_probe_allows_loopback_http(self) -> None:
+        raw, seen = self._probe("http://127.0.0.1:8080")
+        async with raw:
+            response = await raw.request("GET", "/health")
+
+        assert response.status_code == 200
+        assert len(seen) == 1
+        assert seen[0].url.scheme == "http"
+
+
 class TestRawPathKeepsTheDestinationAllowList:
     """The probe transport skips the profile ACL, never the destination allow-list.
 

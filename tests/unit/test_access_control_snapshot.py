@@ -42,7 +42,7 @@ def clean_env(monkeypatch):
 
 @pytest.fixture
 def acl_client():
-    return client_module.AccessControlledClient()
+    return client_module.AccessControlledClient(base_url="https://api.nextdns.io")
 
 
 def _counted_getenv(monkeypatch) -> dict[str, int]:

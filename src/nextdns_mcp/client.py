@@ -273,40 +273,45 @@ def _unmatchable_profile_url(request_path: str | None) -> bool:
     return not _is_profiles_collection_path(request_path)
 
 
-def _destination_host(base_url: Any, url: Any) -> str:
-    """Return the host a request would actually be sent to.
+def _destination(base_url: Any, url: Any) -> tuple[str, str]:
+    """Return the ``(host, scheme)`` a request would actually be sent to.
 
-    Relative URLs resolve against the client's ``base_url``, exactly as
-    httpx merges them, so a client built on a non-NextDNS base is caught
-    here too. A relative URL on a client with no base URL yields "", and so
-    does a URL httpx cannot parse: there is no destination to allow, and the
-    access-controlled client still denies the unclassifiable request (issue
-    #747). The ACL-free probe client hands such a URL to httpx, which rejects
-    it before any I/O.
+    Relative URLs resolve against the client's ``base_url``, and a
+    scheme-relative URL (``//host/path``) inherits its scheme from that base.
+    An empty host or unparseable URL yields ``("", "")`` so the caller fails
+    closed rather than handing an unvalidated destination to httpx (issue #747).
     """
     try:
         parsed = httpx.URL(str(url))
+        if parsed.scheme:
+            return _normalized_host(parsed.host), parsed.scheme
+        base = httpx.URL(str(base_url))
+        return _normalized_host(parsed.host or base.host), base.scheme
     except httpx.InvalidURL:
-        return ""
-    if parsed.is_absolute_url or parsed.scheme or parsed.host:
-        return _normalized_host(parsed.host)
-    return _normalized_host(httpx.URL(str(base_url)).host)
+        return "", ""
+
+
+def _is_allowed_scheme(host: str, scheme: str) -> bool:
+    """Return True for https to any host, or plain http only to a loopback test double."""
+    if scheme == "https":
+        return True
+    return scheme == "http" and host in LOOPBACK_HOSTS
 
 
 def _check_destination(base_url: Any, method: str, url: Any, configured_base: str = "") -> None:
-    """Refuse a request whose destination host is not an approved NextDNS host.
+    """Refuse a request whose destination host or scheme is not approved.
 
     Runs before the request is handed to httpx, so nothing is sent and the
-    X-Api-Key header never leaves the process. The message carries the host
-    only - never the URL (which may hold query-string PII) and never any
-    credential. ``configured_base`` is the API base this client resolved when
-    it was created; see :func:`_allowed_destination_hosts` for why it is passed
-    in rather than re-read here.
+    X-Api-Key header never leaves the process. Only ``https`` may reach a
+    non-loopback host, and an empty host, empty scheme, or non-``http(s)``
+    scheme is refused. The message carries the host only - never the URL
+    (which may hold query-string PII) and never any credential.
+    ``configured_base`` is the API base this client resolved when it was
+    created; see :func:`_allowed_destination_hosts` for why it is passed in
+    rather than re-read here.
     """
-    host = _destination_host(base_url, url)
-    if not host:
-        return
-    if host in _allowed_destination_hosts(configured_base):
+    host, scheme = _destination(base_url, url)
+    if host and _is_allowed_scheme(host, scheme) and host in _allowed_destination_hosts(configured_base):
         return
 
     error_msg = f"Blocked request to non-NextDNS host: {host}"
