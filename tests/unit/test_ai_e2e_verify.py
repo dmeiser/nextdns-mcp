@@ -211,7 +211,7 @@ def test_list_add_checks_only_this_steps_entry(h: Any):
     missing = _FakeClient(by_path={"/profiles/pid1/denylist": {"status": 200, "ok": True, "body": {"data": []}}})
     status, err, _, rest = asyncio.run(h._verify_step(missing, _targets(h), "pid1", step, _run(h)))
     assert status == "failed" and rest["verified"] is False
-    assert "new.example.com" in err
+    assert err == "list denylist does not contain the entry this step asked to add: 'new.example.com'"
 
 
 @pytest.mark.parametrize(
