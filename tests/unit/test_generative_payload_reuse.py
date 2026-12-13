@@ -211,10 +211,13 @@ def test_rendered_app_copies_fields_without_mutating_the_input_and_hands_on_anyt
 async def test_result_cap_boundary_holds_for_a_rendered_app(delta: int, accepted: bool):
     """The shared payload does not move MAX_RESULT_BYTES: at the cap passes, one byte over fails."""
     probe = PrefabApp.from_json({"view": {"type": "Text", "props": {"text": "x"}}})
-    overhead = len(json.dumps(probe.to_json(), ensure_ascii=False).encode("utf-8")) - 1
+    # Measured in wire bytes (compact separators), which is what the ceiling now counts.
+    overhead = len(json.dumps(probe.to_json(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")) - 1
     text = "x" * (MAX_RESULT_BYTES - overhead + delta)
     app = PrefabApp.from_json({"view": {"type": "Text", "props": {"text": text}}})
-    assert len(json.dumps(app.to_json(), ensure_ascii=False).encode("utf-8")) == MAX_RESULT_BYTES + delta
+    assert len(json.dumps(app.to_json(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")) == (
+        MAX_RESULT_BYTES + delta
+    )
 
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]

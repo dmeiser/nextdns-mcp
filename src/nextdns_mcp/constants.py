@@ -18,9 +18,17 @@ vocabulary (``VALID_DNS_RECORD_TYPES``, ``DNS_STATUS_CODES``) lives here for the
 same reason: ``config`` publishes those names to its callers and must never
 reach up into the tool layer to spell them, and this module imports nothing from
 the package, so the edge cannot close a cycle.
+
+The ceiling on one tool result (``MAX_RESULT_BYTES``) and the serialization its
+measurement uses (``WIRE_SEPARATORS``, :func:`json_wire_bytes`) live here for
+the same reason: the generative render and the hand-written chart surfaces each
+enforced their own copy of the limit, measured with their own separators, and
+could only drift.
 """
 
+import json
 import re
+from typing import Any
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -73,6 +81,33 @@ DNS_STATUS_CODES = {
 
 
 CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f]")
+
+# The ceiling on one tool result, in bytes. The render path
+# (``generative.generate_prefab_ui``), the hand-written chart and dashboard
+# surfaces (``chart_ui.bounded_app_result``) and the sandbox's bounded stdout
+# read (``generative_sandbox``, which derives its wire-line cap from it) all
+# measure against this one number. It was written out separately in the render
+# and chart layers, which is how the two ceilings came to measure the same
+# payload differently.
+MAX_RESULT_BYTES = 256 * 1024
+
+# The separators the MCP wire uses for a JSON payload. The stdio transport
+# writes the tool result with pydantic's ``model_dump_json``, which puts no
+# space after ``:`` or ``,``; ``json.dumps`` defaults do, so measuring with the
+# defaults charges bytes the client never receives.
+WIRE_SEPARATORS: tuple[str, str] = (",", ":")
+
+
+def json_wire_bytes(value: Any) -> int:
+    """Return the size in bytes of ``value`` as the MCP wire would carry it.
+
+    Every result-size ceiling measures with this one call, so the ceiling a
+    response is refused against and the bytes the client receives are the same
+    measure. Non-ASCII stays raw UTF-8 (``ensure_ascii=False``): escaping it to
+    ``\\uXXXX`` charges up to six bytes per character and would refuse a
+    response the wire carries.
+    """
+    return len(json.dumps(value, ensure_ascii=False, separators=WIRE_SEPARATORS).encode("utf-8"))
 
 
 def _escape_one_control_char(match: re.Match[str]) -> str:

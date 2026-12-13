@@ -688,9 +688,10 @@ async def test_result_size_bytes_model_dump_json():
 
 
 def test_result_size_bytes_counts_utf8_without_ascii_escaping():
+    r"""Raw UTF-8 in the wire's compact form: no ``\uXXXX``, no separator padding."""
     text = "é" * 50_000
-    expected = len(json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"))
-    assert expected == 100_012
+    expected = len(json.dumps({"text": text}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert expected == 100_011
     assert expected < MAX_RESULT_BYTES
 
     class UnicodeApp:
@@ -1047,7 +1048,7 @@ def test_reap_process_terminates_and_closes_every_pipe():
     sandbox_module._reap_process(proc)
 
     proc.terminate.assert_called_once()
-    proc.wait.assert_called_once_with(timeout=5)
+    proc.wait.assert_called_once_with(timeout=sandbox_module.SANDBOX_REAP_TIMEOUT)
     proc.kill.assert_not_called()
     proc.communicate.assert_not_called()
     for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -1060,20 +1061,20 @@ def test_reap_process_leaves_an_exited_worker_unterminated():
     sandbox_module._reap_process(proc)
 
     proc.terminate.assert_not_called()
-    proc.wait.assert_called_once_with(timeout=5)
+    proc.wait.assert_called_once_with(timeout=sandbox_module.SANDBOX_REAP_TIMEOUT)
 
 
 def test_reap_process_kills_a_worker_that_ignores_terminate():
     proc = _reap_mock(value=None)
     proc.wait.side_effect = [
-        subprocess.TimeoutExpired(cmd="deno", timeout=5),
+        subprocess.TimeoutExpired(cmd="deno", timeout=sandbox_module.SANDBOX_REAP_TIMEOUT),
         None,
     ]
 
     sandbox_module._reap_process(proc)
 
     proc.kill.assert_called_once()
-    proc.wait.assert_has_calls([call(timeout=5), call()])
+    proc.wait.assert_has_calls([call(timeout=sandbox_module.SANDBOX_REAP_TIMEOUT), call()])
     assert proc.wait.call_count == 2
     proc.communicate.assert_not_called()
 

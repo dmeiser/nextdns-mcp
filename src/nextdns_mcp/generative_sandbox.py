@@ -31,13 +31,26 @@ from uuid import uuid4
 
 from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
 
+from .constants import MAX_RESULT_BYTES
+
 logger = logging.getLogger(__name__)
 
-MAX_RESULT_BYTES = 256 * 1024
 MAX_SANDBOX_WRITE_BYTES = 64 * 1024 * 1024
 EXECUTION_TIMEOUT = 10.0
 SANDBOX_START_TIMEOUT = 60.0
 SANDBOX_V8_HEAP_MB = 1024
+
+# How long a terminated worker gets to exit on its own before the reap escalates
+# to ``kill``. It is a reap, not a request budget: a worker that ignores
+# ``terminate`` is killed rather than waited on further.
+SANDBOX_REAP_TIMEOUT = 5.0
+
+# The startup failure report carries at most this many stderr characters; past
+# it the report keeps this many leading and trailing characters, so the first
+# error line and the last one both survive and the middle of a traceback does
+# not decide what a caller is told.
+MAX_STARTUP_ERROR_CHARS = 2000
+STARTUP_ERROR_EDGE_CHARS = 1000
 
 WIRE_LINE_SLACK = 4096
 MAX_WIRE_LINE_BYTES = MAX_RESULT_BYTES + WIRE_LINE_SLACK
@@ -347,19 +360,19 @@ def _close_pipe(stream: Any) -> None:
 def _reap_process(process: subprocess.Popen[bytes]) -> None:
     """Terminate the worker, escalate to kill if it ignores that, and close its pipes.
 
-    Blocking: waits up to 5s for the worker to exit without draining its pipes
-    into host memory — buffering a dead worker's unread stdout/stderr here would
-    defeat the wire cap on teardown — then escalates to ``kill`` and waits
-    unbounded on the killed process. Event-loop callers must offload it to a
-    worker thread (``asyncio.to_thread`` / ``run_in_executor``); the call sites
-    below do.
+    Blocking: waits up to ``SANDBOX_REAP_TIMEOUT`` for the worker to exit
+    without draining its pipes into host memory — buffering a dead worker's
+    unread stdout/stderr here would defeat the wire cap on teardown — then
+    escalates to ``kill`` and waits unbounded on the killed process. Event-loop
+    callers must offload it to a worker thread (``asyncio.to_thread`` /
+    ``run_in_executor``); the call sites below do.
     """
     if process.poll() is None:
         process.terminate()
     try:
-        process.wait(timeout=5)
+        process.wait(timeout=SANDBOX_REAP_TIMEOUT)
     except subprocess.TimeoutExpired:
-        logger.warning("Generative UI sandbox worker ignored terminate for 5s; it was killed")
+        logger.warning("Generative UI sandbox worker ignored terminate for %.0fs; it was killed", SANDBOX_REAP_TIMEOUT)
         process.kill()
         process.wait()
     finally:
@@ -393,8 +406,9 @@ async def _reap_cancelled_startup(starting: "asyncio.Future[subprocess.Popen[byt
 
 def _startup_error(stderr_lines: list[str]) -> RuntimeError:
     err = "\n".join(stderr_lines)
-    if len(err) > 2000:
-        err = f"{err[:1000]}\n...\n{err[-1000:]}"
+    if len(err) > MAX_STARTUP_ERROR_CHARS:
+        edge = STARTUP_ERROR_EDGE_CHARS
+        err = f"{err[:edge]}\n...\n{err[-edge:]}"
     return RuntimeError(f"Pyodide sandbox failed to start:\n{err}")
 
 
