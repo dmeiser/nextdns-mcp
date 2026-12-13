@@ -313,11 +313,17 @@ async def _close_offloaded(close: Callable[[], None]) -> None:
     otherwise interrupt the await: the close still runs on the worker thread,
     but the caller can finish before it does. ``settle_task`` is what keeps the
     wait alive through that — it clears each cancellation and waits again, so a
-    level-triggered source cannot get the caller past the close either — and its
-    flag is what lets the cancellation be re-raised only once the close
-    finished.
+    level-triggered source cannot get the caller past the close either. The sink
+    records an absorbed cancellation even when the close itself fails, so that
+    failure is logged and the cancellation still wins.
     """
     close_task = asyncio.ensure_future(asyncio.to_thread(close))
-    _, absorbed = await settle_task(close_task)
-    if absorbed:
-        raise asyncio.CancelledError
+    absorbed_sink: list[bool] = []
+    try:
+        await settle_task(close_task, absorbed_sink)
+    except Exception:
+        if not absorbed_sink:
+            raise
+        logger.debug("Closing the offloaded log CSV failed", exc_info=True)
+    if absorbed_sink:
+        raise asyncio.CancelledError()
