@@ -247,14 +247,26 @@ class SpecApiTool(Tool):
         characters are already refused by the guard ``run`` applies before
         dispatch.
         """
+        resolved = self._resolve_delegated_profile(arguments)
+        if resolved[1] is not None:
+            return resolved[1]
+        payload = await handler(resolved[0])
+        return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
+
+    def _resolve_delegated_profile(self, arguments: dict[str, Any]) -> tuple[str, None] | tuple[None, ToolResult]:
+        """Resolve a delegated operation's profile id, or the typed refusal that stopped it."""
         profile_id = arguments.get("profile_id")
         resolved, error = resolve_profile_id("" if profile_id is None else str(profile_id).strip(), allow_default=False)
-        if error is not None and error.get("code") == ErrorCode.MISSING_PROFILE_ID:
-            return ToolResult(structured_content=self._missing_payload(["profile_id"]), is_error=True)
         if error is not None:
-            return ToolResult(structured_content=error, is_error=True)
-        payload = await handler(str(resolved))
-        return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
+            if error.get("code") == ErrorCode.MISSING_PROFILE_ID:
+                return None, ToolResult(structured_content=self._missing_payload(["profile_id"]), is_error=True)
+            return None, ToolResult(structured_content=error, is_error=True)
+        if resolved is None:
+            return None, ToolResult(
+                structured_content=error_payload(ErrorCode.INTERNAL_ERROR, "Profile resolution failed"),
+                is_error=True,
+            )
+        return resolved, None
 
     def _unsafe_path_payload(self, names: list[str]) -> dict[str, Any]:
         """A typed error refusing to put an id-shaped argument anywhere but a path segment."""
