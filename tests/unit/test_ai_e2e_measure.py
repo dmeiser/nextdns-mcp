@@ -25,6 +25,35 @@ def _stub_probe_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
     install_probe_httpx_stub(monkeypatch)
 
 
+class _TimedPlotClient(_FakeClient):
+    """Tracks in-flight `/analytics/status` probes so batching is observable."""
+
+    def __init__(self, profiles: list[dict], responses: dict, delay_turns: dict[str, int] | None = None):
+        super().__init__(profiles=profiles)
+        self._responses = responses
+        self._delay_turns = delay_turns or {}
+        self.active = 0
+        self.peak_active = 0
+        self.probed: list[str] = []
+
+    async def rest_get(self, path, params=None):
+        if not path.endswith("/analytics/status"):
+            return await super().rest_get(path, params)
+        candidate = path.split("/")[2]
+        self.probed.append(candidate)
+        self.active += 1
+        self.peak_active = max(self.peak_active, self.active)
+        try:
+            for _ in range(self._delay_turns.get(candidate, 1)):
+                await asyncio.sleep(0)
+            answer = self._responses[path]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        finally:
+            self.active -= 1
+
+
 class TestMeasureState:
     def test_profile_gone_logic(self, h):
         t = h.TaskTargets(profile_name="P", tag="abc")
@@ -1281,6 +1310,69 @@ class TestPlotProfileFallback:
         assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "data-starved" in note
+
+    def test_discovery_probes_concurrently_and_stops_after_the_first_hit_batch(self, h, monkeypatch):
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        profiles = [{"id": "testpid", "name": "Test"}] + [{"id": f"cand{i}", "name": f"Cand {i}"} for i in range(10)]
+        no_data = {"ok": True, "body": {"data": []}}
+        has_data = {"ok": True, "body": {"data": [{"queries": 1}]}}
+        m = _TimedPlotClient(
+            profiles,
+            {
+                **{f"/profiles/cand{i}/analytics/status": no_data for i in range(7)},
+                "/profiles/cand7/analytics/status": has_data,
+            },
+            # cand6 answers before cand7, but cand7 is the earlier hit.
+            delay_turns={"cand7": 2},
+        )
+
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+
+        assert chosen == "cand7"
+        assert "cand7" in note
+        assert 1 < m.peak_active <= 4
+        assert m.probed == [f"cand{i}" for i in range(8)]
+
+    def test_discovery_batches_skip_exclusions_and_probe_every_empty_candidate(self, h, monkeypatch):
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "PROTECT1")
+        profiles = [
+            {"id": "testpid", "name": "Test"},
+            {"id": "protect1", "name": "Protected"},
+            *[{"id": f"cand{i}", "name": f"Cand {i}"} for i in range(7)],
+        ]
+        m = _TimedPlotClient(
+            profiles,
+            {f"/profiles/cand{i}/analytics/status": {"ok": True, "body": {"data": []}} for i in range(7)},
+        )
+
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+
+        assert chosen == ""
+        assert "NEXTDNS_PLOT_PROFILE" not in os.environ
+        assert "data-starved" in note
+        assert 1 < m.peak_active <= 4
+        assert m.probed == [f"cand{i}" for i in range(7)]
+
+    def test_discovery_settles_the_batch_before_raising_a_probe_error(self, h, monkeypatch):
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        profiles = [{"id": f"cand{i}", "name": f"Cand {i}"} for i in range(3)]
+        m = _TimedPlotClient(
+            profiles,
+            {
+                "/profiles/cand0/analytics/status": {"ok": True, "body": {"data": []}},
+                "/profiles/cand1/analytics/status": RuntimeError("boom"),
+                "/profiles/cand2/analytics/status": {"ok": True, "body": {"data": [{"queries": 1}]}},
+            },
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(h._ensure_plot_profile(m, "testpid"))
+
+        assert m.probed == ["cand0", "cand1", "cand2"]
+        assert m.active == 0
 
 
 class TestDashboardSectionAnsweredByItsOwnEndpoint:
