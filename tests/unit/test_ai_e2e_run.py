@@ -199,6 +199,9 @@ class TestCliConfigOverrides:
         cfg_file.write_text(
             json.dumps(
                 {
+                    "command": ["custom-actor", "--standalone"],
+                    "model": "custom/model",
+                    "profile_name": "custom-profile",
                     "steps": "profiles.delete",
                     "start_step": "logs.get",
                     "end_step": "99",
@@ -220,6 +223,9 @@ class TestCliConfigOverrides:
             seen["end"] = config.end_step
             seen["timeout_s"] = config.timeout_s
             seen["step_timeout_s"] = config.step_timeout_s
+            seen["command"] = config.command
+            seen["model"] = config.model
+            seen["profile_name"] = config.profile_name
             return h.Report(started_at=1.0, finished_at=2.0)
 
         monkeypatch.setattr(run_mod, "run_harness", fake_run)
@@ -251,6 +257,9 @@ class TestCliConfigOverrides:
             "end": "99",
             "timeout_s": 0.0,
             "step_timeout_s": 0.0,
+            "command": ["custom-actor", "--standalone"],
+            "model": "custom/model",
+            "profile_name": "custom-profile",
         }
 
     def test_partial_cli_overrides_keep_unspecified_config_fields(self, h, monkeypatch, tmp_path):
@@ -279,7 +288,58 @@ class TestCliConfigOverrides:
             "end": "99",
             "timeout_s": 10.0,
             "step_timeout_s": 45.0,
+            "command": ["custom-actor", "--standalone"],
+            "model": "custom/model",
+            "profile_name": "custom-profile",
         }
+
+    def test_empty_actor_string_flags_keep_configured_actor(self, h, monkeypatch, tmp_path):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--harness-cmd",
+                    "",
+                    "--model",
+                    "",
+                    "--profile-name",
+                    "",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["command"] == ["custom-actor", "--standalone"]
+        assert seen["model"] == "custom/model"
+        assert seen["profile_name"] == "custom-profile"
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--harness-cmd",
+                    "other-actor --print",
+                    "--model",
+                    "other/model",
+                    "--profile-name",
+                    "other-profile",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["command"] == ["other-actor", "--print"]
+        assert seen["model"] == "other/model"
+        assert seen["profile_name"] == "other-profile"
 
 
 class TestFailureModeSummary:

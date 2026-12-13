@@ -158,16 +158,21 @@ _ARG_OVERRIDES = (
     ("harness_cmd", "command", "argv"),
     ("model", "model", None),
     ("profile_name", "profile_name", None),
-    ("budget", "timeout_s", None),
-    ("step_timeout", "step_timeout_s", None),
+    ("budget", "timeout_s", "number"),
+    ("step_timeout", "step_timeout_s", "number"),
 )
+
+
+def _overrides_config(value: Any, kind: str | None) -> bool:
+    """Omitted flags and empty string flags keep the config's values; numbers allow 0."""
+    return value is not None and (kind == "number" or value != "")
 
 
 def _apply_cli_overrides(config: Any, args: Any) -> None:
     """Apply the CLI arguments that override a field of the loaded config."""
     for arg_name, config_attr, kind in _ARG_OVERRIDES:
         value = getattr(args, arg_name)
-        if value is not None:
+        if _overrides_config(value, kind):
             setattr(config, config_attr, _as_argv(value) if kind == "argv" else value)
 
 
