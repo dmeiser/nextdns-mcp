@@ -696,6 +696,67 @@ class TestServerCallEvidence:
         assert not any("SERVER" in ln for ln in h._feedback_block(step, run, "failed", "err", "", {}))
 
 
+class TestDashboardAnswer:
+    """Dashboard `same_answer` metadata stays Prefab-free and uses the cached spec routes (issue #993)."""
+
+    def test_dashboard_answer_matches_card_dispatch_and_uses_cached_routes(self, h, monkeypatch):
+        """Every section's answer matches the card recipe without re-parsing the OpenAPI YAML.
+
+        Counts the ``yaml`` parse calls rather than one module's ``load_spec``
+        binding: ``spec_routes.load_spec`` and its re-export ``spec_tools.load_spec``
+        are the same function calling into ``yaml``, so restoring
+        ``spec_routes(load_spec())`` in either spelling is caught.
+        """
+        from functools import partial
+
+        import yaml
+
+        from nextdns_mcp import spec_tools
+        from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+        from scripts import ai_e2e_steps as steps
+
+        parses = 0
+
+        def counting_parse(original):
+            def wrapped(*args, **kwargs):
+                nonlocal parses
+                parses += 1
+                return original(*args, **kwargs)
+
+            return wrapped
+
+        monkeypatch.setattr(yaml, "load", counting_parse(yaml.load))
+        monkeypatch.setattr(yaml, "safe_load", counting_parse(yaml.safe_load))
+        routes = spec_tools.spec_routes()
+        for _, section, _ in steps._DASHBOARD_SPECS:
+            handler = _WIDGET_DISPATCH.get(section)
+            if isinstance(handler, partial):
+                endpoint = handler.args[0].endpoint
+                expected = steps._answer_routes(f"/profiles/{{profile_id}}/analytics/{endpoint}", routes)
+            else:
+                expected = ()
+            assert steps._dashboard_answer(section) == expected, section
+        assert parses <= 1
+
+    def test_build_steps_keeps_prefab_and_dashboard_tool_out_of_sys_modules(self, h):
+        """Building the checklist resolves dashboard answers without importing the render path."""
+        import subprocess
+        import sys
+
+        code = "import sys\n"
+        code += "from scripts import ai_e2e_harness as h\n"
+        code += "steps = h.build_steps(h.TaskTargets(profile_name='P', tag='t0'))\n"
+        code += "dash = [s for s in steps if s.section == 'dashboard']\n"
+        code += "assert len(dash) == 11\n"
+        code += "assert any(s.expect.get('same_answer') for s in dash)\n"
+        code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
+        code += "assert 'nextdns_mcp.tools.dashboard.tool' not in sys.modules\n"
+        code += "print('ok')\n"
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+
+
 class TestStepPrompts:
     """Prompts state the task unambiguously, and never say how to do it."""
 
