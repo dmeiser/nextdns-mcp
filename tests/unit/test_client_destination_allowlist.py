@@ -412,12 +412,36 @@ class TestInsecureOrUnapprovedSchemesRefused:
         assert "/profiles/" not in str(error)
         assert seen == []
 
-    def test_scheme_relative_url_inherits_scheme_from_base(self) -> None:
-        client_module._check_destination("https://api.nextdns.io", "GET", "//api.nextdns.io/profiles")
-        with pytest.raises(AccessDeniedError) as exc_info:
-            client_module._check_destination("http://api.nextdns.io", "GET", "//api.nextdns.io/profiles")
+    async def test_scheme_relative_url_is_judged_by_the_outgoing_httpx_url(self) -> None:
+        """HTTPX merges //host/path onto the base authority; the guard must judge that result."""
+        seen: list[httpx.Request] = []
+        transport = httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200))  # type: ignore[func-returns-value]
+        raw = RawProbeTransport(base_url="https://api.nextdns.io", transport=transport)
+        async with raw:
+            response = await raw.request("GET", "//api.nextdns.io/profiles")
+
+        assert response.status_code == 200
+        assert len(seen) == 1
+        assert seen[0].url.scheme == "https"
+        assert seen[0].url.host == "api.nextdns.io"
+
+        cleartext = RawProbeTransport(base_url="http://api.nextdns.io", transport=transport)
+        async with cleartext:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await cleartext.request("GET", "//api.nextdns.io/profiles")
 
         assert exc_info.value.code == "access_denied"
+        assert len(seen) == 1
+
+    async def test_loopback_authority_url_on_cleartext_base_cannot_smuggle_http(self, recorder: Recorder) -> None:
+        """A loopback URL authority still resolves to the non-loopback HTTP base in HTTPX."""
+        client, seen = recorder(base_url="http://api.nextdns.io")
+        async with client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", "//127.0.0.1:8080/profiles/abc123/settings")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
 
 
 class TestEmptyOrUnparseableDestinationRefused:
@@ -425,7 +449,7 @@ class TestEmptyOrUnparseableDestinationRefused:
 
     def test_check_destination_without_base_or_host_fails_closed(self) -> None:
         with pytest.raises(AccessDeniedError) as exc_info:
-            client_module._check_destination("", "GET", "/profiles")
+            client_module._check_destination(httpx.AsyncClient(), "GET", "/profiles")
 
         assert exc_info.value.code == "access_denied"
 
