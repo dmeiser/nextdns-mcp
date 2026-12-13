@@ -88,6 +88,13 @@ class RedirectClientOwner:
     Its timeout is taken from this owner's own config snapshot when it has
     one, falling back to the process environment for an owner built without
     one (issue #954).
+
+    Clients are built with ``trust_env=False`` on purpose: the pool dials the
+    address it vetted, and ambient ``HTTPS_PROXY``/``ALL_PROXY`` settings must
+    not become download egress behind the owner's back. Reading the
+    environment would also pick up ``.netrc`` credentials, and this client
+    must stay unauthenticated. Proxy egress for download redirects is
+    therefore not supported (see ``docs/safety.md``).
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
@@ -112,6 +119,7 @@ class RedirectClientOwner:
             transport=guard._BorrowedTransport(transport),
             timeout=resolve_http_timeout(self.config),
             follow_redirects=False,
+            trust_env=False,
         )
 
     def get(self) -> httpx.AsyncClient:

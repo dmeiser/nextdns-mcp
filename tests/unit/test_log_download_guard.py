@@ -779,6 +779,23 @@ class TestUnauthenticatedFollowUp:
             await first.aclose()
             await second.aclose()
 
+    async def test_an_ambient_proxy_does_not_take_over_the_redirect_client(self, monkeypatch):
+        """``HTTPS_PROXY``/``ALL_PROXY`` must not become download egress behind
+        the owner's back (issue #971): a proxy resolves and dials the host
+        itself, outside the vetted-address dial in ``guard._PinnedTransport``.
+        The client is built with ``trust_env=False`` - no proxy mount, and no
+        ``.netrc`` credentials."""
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+        monkeypatch.setenv("ALL_PROXY", "http://proxy.example:8080")
+        owner = redirects.RedirectClientOwner()
+        http_client = owner.get()
+        try:
+            assert http_client.trust_env is False
+            assert not [p.pattern for p in http_client._mounts if "proxy.example" in str(p.pattern)]
+        finally:
+            await http_client.aclose()
+            await owner.aclose()
+
     async def test_a_cookie_from_one_download_does_not_reach_the_next(self, tmp_path, unauthenticated):
         """Each chain gets a fresh client with an empty cookie jar, so a target's
         cookie never rides on the next download's request."""

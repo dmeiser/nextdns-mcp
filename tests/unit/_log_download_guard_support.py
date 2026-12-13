@@ -213,6 +213,7 @@ def unauthenticated(monkeypatch: pytest.MonkeyPatch):
             # built with no headers, because the API key belongs to the first
             # request only. The bounded pool lives on the owner's transport.
             assert kwargs.get("follow_redirects") is False
+            assert kwargs.get("trust_env") is False, "the chain must not read ambient proxy/credential settings"
             assert not kwargs.get("headers")
             assert isinstance(kwargs.get("transport"), guard._BorrowedTransport)
             client = FakeUnauthenticatedClient(shared)
