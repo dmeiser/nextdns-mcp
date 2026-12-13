@@ -35,6 +35,7 @@ SHARED_PRIMITIVES = (
     (charts, "analytics_range_error"),
     (charts, "build_chart_data"),
     (charts, "downsample_chart_series"),
+    (charts, "prepare_chart_series"),
     (charts, "resolve_time_point"),
     (charts, "series_budget_error"),
     (charts, "extract_series_fields"),

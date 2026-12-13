@@ -17,11 +17,10 @@ from ..chart_ui import (
     build_timeseries_area_chart,
 )
 from ..charts import (
-    build_chart_data,
-    cap_chart_series,
-    downsample_chart_series,
     extract_series_fields,
+    prepare_chart_series,
     series_budget_error,
+    series_total_queries,
 )
 from ..coercion import OptionalProfileId
 from ..constants import escape_control_chars
@@ -61,10 +60,8 @@ def _build_series_chart(
     series are kept and the rest are summed interval by interval into one
     ``Other`` series, so the plotted totals still match the summary (issue #789).
     """
-    total_queries = sum(sum(series.get("queries") or []) for series in series_data)
-    series_data = cap_chart_series(series_data)
-    chart_times, chart_series_data = downsample_chart_series(times, series_data)
-    chart_data = build_chart_data(chart_times, chart_series_data)
+    total_queries = series_total_queries(series_data)
+    chart_data, chart_series_data = prepare_chart_series(times, series_data)
     chart_series = build_chart_series(chart_series_data)
 
     with Column(gap=4, css_class="p-4") as view:

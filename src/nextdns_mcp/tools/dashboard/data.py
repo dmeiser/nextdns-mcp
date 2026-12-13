@@ -16,11 +16,9 @@ from itertools import islice
 from typing import Any, NamedTuple
 
 from ...charts import (
-    build_chart_data,
-    cap_chart_series,
     current_time,
-    downsample_chart_series,
     extract_series_fields,
+    prepare_chart_series,
     resolve_time_point,
     series_budget_error,
 )
@@ -234,9 +232,7 @@ def prepare_queries_series(series_payload: dict[str, Any]) -> tuple[list[dict[st
         times, series_data = extract_series_fields(series_payload)
         if not times or not series_data:
             return None
-        series_data = cap_chart_series(series_data)
-        chart_times, chart_series_data = downsample_chart_series(times, series_data)
-        chart_data = build_chart_data(chart_times, chart_series_data)
+        chart_data, chart_series_data = prepare_chart_series(times, series_data)
     except (ValueError, TypeError, KeyError, AttributeError):
         logger.warning("Error preparing queries series data")
         return None
