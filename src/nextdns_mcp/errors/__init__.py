@@ -52,7 +52,6 @@ from .exceptions import (
     StateOwnershipAttributeError,
     StateOwnershipError,
 )
-
 if TYPE_CHECKING:
     from .body import (
         BODY_SLICE_BYTES,
@@ -62,7 +61,7 @@ if TYPE_CHECKING:
         response_body_text,
     )
     from .http import http_error_payload
-    from .upstream import upstream_error_codes, upstream_error_details
+    from .upstream import has_upstream_error, upstream_error_codes, upstream_error_details
 
 __all__ = [
     "BODY_SLICE_BYTES",
@@ -80,6 +79,7 @@ __all__ = [
     "StateOwnershipError",
     "cap_with_marker",
     "error_payload",
+    "has_upstream_error",
     "http_error_payload",
     "response_body_text",
     "upstream_error_codes",
@@ -103,6 +103,7 @@ def __getattr__(name: str) -> Any:
         "cap_with_marker": "body",
         "response_body_text": "body",
         "http_error_payload": "http",
+        "has_upstream_error": "upstream",
         "upstream_error_codes": "upstream",
         "upstream_error_details": "upstream",
     }

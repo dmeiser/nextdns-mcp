@@ -26,6 +26,7 @@ from ..json_bounds import BoundSpec, bound_json, bound_key
 MAX_RESPONSE_BODY_CHARS = 2048
 
 MAX_ERROR_PAYLOAD_CHARS = 16 * 1024
+MAX_ESSENTIAL_PAYLOAD_CHARS = 4 * 1024
 
 TRUNCATION_MARKER = "... [truncated]"
 
@@ -60,6 +61,25 @@ _ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
     max_depth=2,
     bound_keys=True,
 )
+
+# JSON escapes control characters up to sixfold (``\uXXXX``), so the essential
+# pass above can still serialize past the cap when keys or values hold control
+# characters. Applied when the serialized essentials exceed
+# ``MAX_ESSENTIAL_PAYLOAD_CHARS``; at most two depth-1 strings/dicts of 128
+# characters per essential key keeps even a fully escaped result under ~7 KB.
+_TIGHT_ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
+    max_string_chars=128,
+    string_marker=TRUNCATION_MARKER,
+    max_items=1,
+    omitted_key=BODY_OMITTED_ITEMS_KEY,
+    max_keys=2,
+    max_depth=1,
+    bound_keys=True,
+)
+
+# Headroom reserved while fitting optional fields for the truncation metadata
+# added afterwards (``response_body_truncated`` and ``omitted_fields``).
+_TRUNCATION_METADATA_RESERVE = 64
 
 # A UTF-8 codepoint spans at most four bytes; this is the slack kept past the
 # character cap so a decode slice ends near a whole codepoint (a trailing
@@ -221,10 +241,13 @@ def _payload_size(payload: dict[str, Any]) -> int:
 
 
 def _essential_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """The typed fields callers branch on, tightly bounded in case a container hid under one."""
+    """The typed fields callers branch on, checked by serialized size and tightly bounded."""
     essential = {key: payload[key] for key in _ESSENTIAL_PAYLOAD_FIELDS if key in payload}
     bounded, _ = bound_json(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
-    return bounded
+    if _payload_size(bounded) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
+        return bounded
+    tightened, _ = bound_json(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
+    return tightened
 
 
 def _fit_payload_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -234,7 +257,8 @@ def _fit_payload_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
     for key, value in payload.items():
         if key in kept:
             continue
-        if _payload_size({**kept, key: value}) <= MAX_ERROR_PAYLOAD_CHARS:
+        candidate_size = _payload_size({**kept, key: value})
+        if candidate_size + _TRUNCATION_METADATA_RESERVE <= MAX_ERROR_PAYLOAD_CHARS:
             kept[key] = value
         else:
             dropped += 1

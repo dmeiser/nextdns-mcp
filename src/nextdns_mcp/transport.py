@@ -29,9 +29,9 @@ from .errors import (
     NextDNSResponseTooLargeError,
     NextDNSServerError,
     error_payload,
+    has_upstream_error,
     http_error_payload,
     response_body_text,
-    upstream_error_codes,
 )
 from .payload import has_error_field
 from .state import current_server_config
@@ -562,7 +562,7 @@ def _reject_error_document(method: str, url: str, response: httpx.Response, data
     ``http_error_payload`` from the body, so this message only has to say that
     the status lied.
     """
-    if not (upstream_error_codes(data) and "data" not in data):
+    if not (has_upstream_error(data) and "data" not in data):
         return
     raise NextDNSError(
         f"HTTP error in {method} {url}: upstream answered {response.status_code} "

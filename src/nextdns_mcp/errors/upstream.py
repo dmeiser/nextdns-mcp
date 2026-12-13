@@ -43,6 +43,22 @@ def _upstream_error_items(body: Any) -> list[dict[str, Any]]:
     return [item for item in islice(items, MAX_UPSTREAM_CODES) if isinstance(item, dict)]
 
 
+def has_upstream_error(body: Any) -> bool:
+    """Whether a decoded body carries a coded entry in an upstream ``errors`` list.
+
+    Used by the transport to classify a 2xx error document independently of
+    the diagnostic output caps: a code appearing after ``MAX_UPSTREAM_CODES``
+    detail-only entries still marks the response as a failure. Short-circuits
+    on the first coded entry without copying any strings.
+    """
+    if not isinstance(body, dict):
+        return False
+    items = body.get("errors")
+    if not isinstance(items, list):
+        return False
+    return any(isinstance(item, dict) and isinstance(item.get("code"), str) for item in items)
+
+
 def upstream_error_codes(body: Any) -> list[str]:
     """Extract the NextDNS upstream error codes from a decoded response body.
 

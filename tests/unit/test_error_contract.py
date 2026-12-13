@@ -687,6 +687,36 @@ class TestUpstreamErrorDocument:
         assert upstream_error_codes({"errors": "nope"}) == []
         assert upstream_error_codes(None) == []
 
+    def test_has_upstream_error_scans_past_the_diagnostic_cap(self):
+        from nextdns_mcp.errors import has_upstream_error
+
+        detail_only = {"errors": [{"detail": f"d{index}"} for index in range(25)]}
+        coded_after_cap = {"errors": [*detail_only["errors"], {"code": "duplicate"}]}
+        assert has_upstream_error(detail_only) is False
+        assert has_upstream_error(coded_after_cap) is True
+        assert has_upstream_error({"errors": []}) is False
+        assert has_upstream_error({"errors": "nope"}) is False
+        assert has_upstream_error(None) is False
+
+    @pytest.mark.asyncio
+    async def test_2xx_error_code_past_the_cap_is_not_returned_as_data(self, mock_api_client, spec_call):
+        """Error detection must not stop at the 20-entry diagnostic output cap."""
+        document = {"errors": [{"detail": f"d{index}"} for index in range(20)] + [{"code": "duplicate"}]}
+        response = MagicMock()
+        response.status_code = 200
+        response.content = json.dumps(document).encode()
+        response.json.return_value = document
+        response.text = json.dumps(document)
+        mock_api_client.request.return_value = response
+
+        result = await spec_call("getProfile", profile_id="abc123")
+
+        _assert_error_contract(result)
+        assert is_error_payload(result) is True
+        assert result["code"] == ErrorCode.HTTP_ERROR
+        assert result["status_code"] == 200
+        response.json.assert_called_once()
+
     def test_http_error_payload_surfaces_codes(self):
         exc = httpx.HTTPError("dup")
         body = '{"errors":[{"code":"duplicate"}]}'
@@ -943,12 +973,53 @@ class TestUpstreamAndPayloadBounds:
 
         payload = http_error_payload("msg", exc)
 
-        assert len(json.dumps(payload)) <= MAX_ERROR_PAYLOAD_CHARS + 64
+        assert len(json.dumps(payload)) <= MAX_ERROR_PAYLOAD_CHARS
         assert payload["error"] == "bad"
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] == 400
         assert payload["response_body_truncated"] is True
         assert payload["omitted_fields"] > 0
+
+    def test_final_payload_cap_reserves_room_for_truncation_metadata(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        # The fitter lands just under the cap before adding response_body_truncated
+        # and omitted_fields; without reserving room for those keys it exceeds it.
+        document = {
+            "error": "\x00" * 2048,
+            "code": "\x00" * 2048,
+            "a": "\x00" * 1685,
+            "b": "\x00" * 1685,
+            "c": "\x00" * 100,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":"bad"}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert payload["response_body_truncated"] is True
+        assert "omitted_fields" in payload
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+
+    def test_final_payload_cap_bounds_json_escaped_essential_containers(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        # Control characters in both keys and values serialize sixfold (\uXXXX),
+        # pushing the bounded essentials past the cap unless their serialized
+        # size is checked and tightened.
+        nested_error = {("\x00" * 511) + str(index): "\x00" * 512 for index in range(3)}
+        document = {
+            "error": nested_error,
+            "code": "\x00" * 2048,
+            "status_code": "\x00" * 2048,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":{}}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert payload["response_body_truncated"] is True
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
 
     def test_nested_container_under_typed_error_is_tightly_bounded_when_over_cap(self):
         from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS
