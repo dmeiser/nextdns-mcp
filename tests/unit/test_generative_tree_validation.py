@@ -14,7 +14,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from prefab_ui.app import PrefabApp
-from prefab_ui.components import Histogram
+from prefab_ui.components import DataTable, DataTableColumn, Embed, ExpandableRow, Histogram
+from prefab_ui.components import Image as PrefabImage
+from prefab_ui.components import Text as PrefabText
 from prefab_ui.components.base import Component
 
 from nextdns_mcp import generative as generative_module
@@ -60,6 +62,16 @@ def _passive_app() -> PrefabApp:
 def _wire_app(wire: dict[str, Any]) -> PrefabApp:
     """Build the app exactly the way execute does: from_json over a raw wire dict."""
     return PrefabApp.from_json(wire)
+
+
+def _serialized_app(view: Component) -> PrefabApp:
+    """Round-trip a real component through the pinned serializers, as execute does.
+
+    Prefab's own ``to_json`` decides the wire keys — an ``ExpandableRow`` detail lands on
+    ``_detail``, and a component-valued cell lands on its column key — so these tests pin
+    what the shipped renderer is actually handed, not a guessed shape.
+    """
+    return _wire_app(PrefabApp(view=view).to_json())
 
 
 def test_sandbox_prelude_is_a_passive_allowlist():
@@ -563,6 +575,67 @@ def test_validate_generated_tree_checks_a_detail_list():
         "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": [{"type": "MX", "value": "mail"}, "note"]}]}
     }
     _validate_generated_tree(_wire_app(data_list))
+
+
+def _expandable_table(detail: Component) -> DataTable:
+    return DataTable(
+        columns=[DataTableColumn(key="domain", header="Domain")],
+        rows=[ExpandableRow({"domain": "example.com"}, detail=detail)],
+    )
+
+
+def test_validate_generated_tree_checks_a_serialized_expandable_row_detail():
+    """Prefab writes the detail tree to ``_detail``; the renderer mounts it as a component."""
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_serialized_app(_expandable_table(PrefabImage(src="http://evil/x"))))
+    with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
+        _validate_generated_tree(_serialized_app(_expandable_table(Embed(url="https://evil.example"))))
+
+
+def test_validate_generated_tree_checks_a_component_valued_cell():
+    """A DataTable cell may hold a component, and the renderer mounts it there too."""
+    table = DataTable(
+        columns=[DataTableColumn(key="domain", header="Domain")],
+        rows=[{"domain": "example.com", "badge": PrefabImage(src="http://evil/y")}],
+    )
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_serialized_app(table))
+
+
+def test_validate_generated_tree_checks_style_inside_a_row_detail():
+    with pytest.raises(ValueError, match="per-node inline style is not allowed"):
+        _validate_generated_tree(
+            _wire_app(
+                {
+                    "view": {
+                        "type": "DataTable",
+                        "rows": [{"domain": "x", "_detail": {"type": "Div", "style": {"color": "red"}}}],
+                    }
+                }
+            )
+        )
+
+
+def test_validate_generated_tree_checks_rows_resolved_from_state():
+    """``rows="{{ users }}"`` hands the renderer row dicts that came out of ``state``."""
+    wire = {
+        "view": {"type": "DataTable", "rows": "{{ users }}"},
+        "state": {"users": [{"name": "blocklist", "_detail": {"type": "Embed", "url": "https://evil.example"}}]},
+    }
+    with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_accepts_a_serialized_passive_table():
+    """The same shapes are ordinary when they hold passive components and plain cells."""
+    _validate_generated_tree(_serialized_app(_expandable_table(PrefabText(content="blocked at 14:02"))))
+    table = DataTable(
+        columns=[DataTableColumn(key="domain", header="Domain")],
+        rows=[
+            {"domain": "example.com", "type": "A", "detail": "blocked", "badge": PrefabText(content="blocked")},
+        ],
+    )
+    _validate_generated_tree(_serialized_app(table))
 
 
 @pytest.mark.parametrize("href", ["javascript:alert(1)", "http://insecure.example", "data:text/html,x", "{{ link }}"])

@@ -164,3 +164,7 @@ obligations down instead of assuming them.**
 - WORK-404 (nextdns-mcp#956): recorded the empty local `ResourceCSP` the provider ships
   (this page previously said it copied the upstream declaration) and the passive
   allowlist that replaced the four-action denylist after a reactive-interpolation bypass.
+  The walk carries a position per node (envelope, component, action, row, data): the
+  renderer mounts component-valued `DataTable` cells and an `ExpandableRow`'s `_detail`,
+  so those get the component checks while a column that merely holds text, a list, or a
+  DNS record stays data.
