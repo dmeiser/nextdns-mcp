@@ -561,11 +561,14 @@ class TestE2EWorkflowSecretHandling:
 
 
 class TestE2EWorkflowReadinessWait:
-    """The three container-start steps share one parameterized readiness loop.
+    """All three container starts delegate startup and readiness to one helper.
 
-    The loop used to be copy-pasted into each start step, varying only by port
-    and container name; it now lives in scripts/wait_for_container_ready.sh so
-    the 000-status curl guard and the 30s budget cannot drift between copies.
+    The ``docker run`` block and its readiness wait were copy-pasted into
+    each start step (WORK-508), varying only by image, name, port, and env;
+    both now live in ``scripts/start_container.sh`` so the detach, port
+    mapping, and readiness handling cannot drift between copies. The wait
+    itself is ``scripts/wait_for_container_ready.sh`` (its 000-status curl
+    guard and 30s budget are covered below).
     """
 
     WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "e2e-container.yml"
@@ -576,17 +579,52 @@ class TestE2EWorkflowReadinessWait:
         doc = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
         return {step.get("name", ""): step for step in doc["jobs"]["e2e"]["steps"]}
 
-    def test_each_container_start_calls_the_shared_wait_script(self):
+    def test_each_container_start_calls_the_shared_start_helper(self):
         expected = {
-            "Start MCP Server Container": ("8000", "nextdns-container-e2e"),
-            "Start container with an invalid credential": ("8001", "nextdns-container-e2e-health"),
-            "Start container with generative UI enabled": ("8002", "nextdns-container-e2e-prefab"),
+            "Start MCP Server Container": (
+                "nextdns-container-e2e 8000",
+                [
+                    "NEXTDNS_API_KEY=${NEXTDNS_API_KEY}",
+                    'NEXTDNS_READABLE_PROFILES="ALL"',
+                    'NEXTDNS_WRITABLE_PROFILES="ALL"',
+                    'NEXTDNS_TOOL_SEARCH="off"',
+                    'MCP_TRANSPORT="http"',
+                    'MCP_HOST="0.0.0.0"',
+                    'MCP_PORT="8000"',
+                ],
+            ),
+            "Start container with an invalid credential": (
+                "nextdns-container-e2e-health 8001",
+                [
+                    "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
+                    'NEXTDNS_READABLE_PROFILES="ALL"',
+                    'MCP_TRANSPORT="http"',
+                    'MCP_HOST="0.0.0.0"',
+                    'MCP_PORT="8000"',
+                ],
+            ),
+            "Start container with generative UI enabled": (
+                "nextdns-container-e2e-prefab 8002",
+                [
+                    "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
+                    'NEXTDNS_GENERATIVE_UI="on"',
+                    'NEXTDNS_TOOL_SEARCH="off"',
+                    'MCP_TRANSPORT="http"',
+                    'MCP_HOST="0.0.0.0"',
+                    'MCP_PORT="8000"',
+                ],
+            ),
         }
         steps = self._steps()
-        for prefix, (port, container) in expected.items():
+        for prefix, (name_and_port, env_assignments) in expected.items():
             step = next(s for name, s in steps.items() if name.startswith(prefix))
-            assert f"bash scripts/wait_for_container_ready.sh {port} {container}" in step["run"]
-            assert "seq 1 30" not in step["run"], f"{prefix} still carries its own readiness loop"
+            assert "bash scripts/start_container.sh" in step["run"], f"{prefix} does not use the shared start helper"
+            assert '"nextdns-mcp:${{ matrix.variant }}"' in step["run"], f"{prefix} lost the matrix image"
+            assert name_and_port in step["run"], f"{prefix} lost its container name/port {name_and_port!r}"
+            for assignment in env_assignments:
+                assert assignment in step["run"], f"{prefix} lost env assignment {assignment!r}"
+            assert "docker run" not in step["run"], f"{prefix} still carries its own docker run block"
+            assert "wait_for_container_ready" not in step["run"], f"{prefix} still waits outside the helper"
 
     @staticmethod
     def _run_wait_script(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str]:
@@ -624,6 +662,84 @@ class TestE2EWorkflowReadinessWait:
         result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nprintf '200'\nexit 0\n")
         assert "Container is ready (HTTP 200" in result.stdout
         assert result.returncode == 0
+
+
+class TestStartContainerScript:
+    """The shared container-start helper must pass env flags verbatim and wait."""
+
+    SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "start_container.sh"
+
+    def _run_start_script(
+        self, tmp_path: Path, extra_args: list[str], *, docker_exit: int = 0
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        """Run the helper with stubbed ``docker``/``curl``/``sleep`` recording argv."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stubs = {
+            "docker": (f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$STUB_DIR/docker_args"\nexit {docker_exit}\n'),
+            "curl": "#!/usr/bin/env bash\nprintf '200'\nexit 0\n",
+            "sleep": "#!/usr/bin/env bash\nexit 0\n",
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "STUB_DIR": str(tmp_path),
+        }
+        result = subprocess.run(
+            ["bash", str(self.SCRIPT), "nextdns-mcp:slim", "my-container", "8001", *extra_args],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        docker_args = (tmp_path / "docker_args").read_text(encoding="utf-8").splitlines()
+        return result, docker_args
+
+    def test_docker_run_gets_name_port_mapping_env_and_image(self, tmp_path: Path):
+        result, docker_args = self._run_start_script(
+            tmp_path,
+            ['NEXTDNS_API_KEY=secret with "quotes"', "MCP_PORT=8000"],
+        )
+        assert result.returncode == 0, result.stderr
+        assert docker_args == [
+            "run",
+            "-d",
+            "--name",
+            "my-container",
+            "-p",
+            "8001:8000",
+            "-e",
+            'NEXTDNS_API_KEY=secret with "quotes"',
+            "-e",
+            "MCP_PORT=8000",
+            "nextdns-mcp:slim",
+        ]
+        assert "Container is ready (HTTP 200" in result.stdout
+
+    def test_no_env_assignments_still_starts_and_waits(self, tmp_path: Path):
+        result, docker_args = self._run_start_script(tmp_path, [])
+        assert result.returncode == 0, result.stderr
+        assert docker_args == [
+            "run",
+            "-d",
+            "--name",
+            "my-container",
+            "-p",
+            "8001:8000",
+            "nextdns-mcp:slim",
+        ]
+        assert "Container is ready" in result.stdout
+
+    def test_failed_docker_run_skips_readiness_wait(self, tmp_path: Path):
+        result, docker_args = self._run_start_script(tmp_path, [], docker_exit=125)
+        assert result.returncode == 125
+        assert docker_args
+        assert "Container is ready" not in result.stdout
 
 
 class TestE2EWorkflowLiveSerialization:
