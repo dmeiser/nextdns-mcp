@@ -22,6 +22,11 @@ REQUIRED_CHECK_NAMES = (
     "Container build (arm64 alpine)",
     "E2E Container (slim)",
     "E2E Container (alpine)",
+    # The CodeQL results check is reported by github-advanced-security after the
+    # two analysis jobs, and both Version Guard checks are required on main.
+    "CodeQL",
+    "Verify Release Labels",
+    "Verify Version Sync",
 )
 
 
@@ -84,3 +89,26 @@ def test_merge_binds_to_the_verified_head() -> None:
     env = next(step["env"] for step in merge_steps if "gh pr merge" in str(step.get("run", "")))
     assert env["HEAD_SHA"] == "${{ needs.wait-checks.outputs.head_sha }}"
     assert 'if [ -z "$HEAD_SHA" ]' in merge_script, "a missing verified head must fail the merge, not widen it"
+
+
+def test_pr_api_calls_supply_the_repository() -> None:
+    """Scheduled jobs run without a checkout, so bare `gh pr` calls have no remote to resolve."""
+    for job_name in ("wait-checks", "merge"):
+        scripts = [s for s in _step_scripts(job_name) if "gh pr " in s]
+        assert scripts, f"{job_name} must query the pull request"
+        for script in scripts:
+            for line in script.splitlines():
+                if "gh pr " in line and not line.lstrip().startswith("#"):
+                    assert "--repo" in line or "GH_REPO" in line, (
+                        f"{job_name} calls gh pr without repository context: {line.strip()}"
+                    )
+
+
+def test_check_run_fetch_discards_partial_pages_on_failure() -> None:
+    """bash -e without pipefail lets jq succeed on a truncated --paginate stream."""
+    poll = "\n".join(_step_scripts("wait-checks"))
+    fetch_lines = [line for line in poll.splitlines() if "gh api --paginate" in line]
+    assert fetch_lines, "wait-checks must read check runs"
+    assert "if CHECK_RUN_PAGES=$(gh api --paginate" in poll, "the fetch must check gh's exit status before parsing"
+    assert 'CHECKS_JSON="[]"' in poll, "a failed fetch must discard partial pages"
+    assert '|| echo "[]"' not in poll, "a failed fetch must not rely on pipeline || echo under bash -e"

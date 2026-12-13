@@ -256,6 +256,9 @@ jobs:
             "Container build (arm64 alpine)"
             "E2E Container (slim)"
             "E2E Container (alpine)"
+            "CodeQL"
+            "Verify Release Labels"
+            "Verify Version Sync"
           )
           REQUIRED_CHECKS_JSON=$(printf '%s\n' "${REQUIRED_CHECKS[@]}" | jq -R . | jq -s .)
 
@@ -268,7 +271,7 @@ jobs:
           while [ "$(date +%s)" -lt "$DEADLINE_SECONDS" ]; do
             ATTEMPT=$((ATTEMPT + 1))
 
-            HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
+            HEAD_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
             if [ -z "$HEAD_SHA" ]; then
               echo "Could not resolve HEAD SHA — retrying..."
               sleep 60
@@ -277,9 +280,16 @@ jobs:
 
             # Fetch all check runs for the head commit, paging past the first 100
             # so a required check can never sit on a page this gate never reads.
-            CHECKS_JSON=$(gh api --paginate \
-              "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" 2>/dev/null \
-              | jq -s '[.[].check_runs[] | {name, status, conclusion}]' || echo "[]")
+            # The default shell is bash -e without pipefail: if a later page fails,
+            # a downstream jq would succeed on the earlier pages and mask the error.
+            # Check the fetch's own exit status and discard any partial output.
+            if CHECK_RUN_PAGES=$(gh api --paginate \
+              "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" 2>/dev/null); then
+              CHECKS_JSON=$(printf '%s\n' "$CHECK_RUN_PAGES" | jq -s '[.[].check_runs[] | {name, status, conclusion}]')
+            else
+              echo "⚠️ Could not fetch all check runs for $HEAD_SHA — discarding partial pages and retrying"
+              CHECKS_JSON="[]"
+            fi
 
             TOTAL=$(   echo "$CHECKS_JSON" | jq 'length')
             COMPLETE=$(echo "$CHECKS_JSON" | jq '[.[] | select(.status == "completed")] | length')
@@ -432,6 +442,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           HEAD_SHA: ${{ needs.wait-checks.outputs.head_sha }}
+          REPO: ${{ github.repository }}
         run: |
           echo "Merging PR #$PR_NUMBER at the verified head ${HEAD_SHA:-<none>}..."
 
@@ -447,11 +458,11 @@ jobs:
           # --match-head-commit makes GitHub reject the merge itself if the head moved
           # after wait-checks read its checks, which closes the window between the
           # poll, the Copilot review scan, and this call (#968).
-          gh pr merge "$PR_NUMBER" --merge --match-head-commit "$HEAD_SHA"
+          gh pr merge "$PR_NUMBER" --repo "$REPO" --merge --match-head-commit "$HEAD_SHA"
 
           echo "Waiting for merge to complete (max 10 min)..."
           for i in $(seq 1 20); do
-            STATE=$(gh pr view "$PR_NUMBER" --json state --jq '.state' 2>/dev/null || echo "UNKNOWN")
+            STATE=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state --jq '.state' 2>/dev/null || echo "UNKNOWN")
             echo "Attempt $i/20 — state: $STATE"
             if [ "$STATE" = "MERGED" ]; then
               echo "✅ PR #$PR_NUMBER merged"
