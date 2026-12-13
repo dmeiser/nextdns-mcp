@@ -182,6 +182,26 @@ class TestResolveProfileIdMandatory:
         assert error is not None
         assert error["code"] == ErrorCode.MISSING_PROFILE_ID
 
+    @pytest.mark.parametrize("falsy_id", [0, False], ids=["zero", "false"])
+    def test_reports_falsy_non_blank_values_as_invalid_even_if_default_profile_is_configured(self, falsy_id, clean_env):
+        clean_env("NEXTDNS_DEFAULT_PROFILE", "def456")
+        resolved, error = resolve_profile_id(falsy_id, allow_default=False)
+        assert resolved is None
+        assert error is not None
+        assert error["code"] == ErrorCode.INVALID_PROFILE_ID
+        assert error["error"] == f"Invalid profile_id format: {falsy_id}"
+
+    @pytest.mark.parametrize("blank_id", ["   ", "\t\n"], ids=["spaces", "tabs-and-newline"])
+    def test_reports_whitespace_only_as_missing_even_if_default_profile_is_configured(self, blank_id, clean_env):
+        clean_env("NEXTDNS_DEFAULT_PROFILE", "def456")
+        resolved, error = resolve_profile_id(blank_id, allow_default=False)
+        assert resolved is None
+        assert error is not None
+        assert error["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert error["error"] == (
+            "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation"
+        )
+
     @pytest.mark.parametrize(
         "invalid_id",
         [
