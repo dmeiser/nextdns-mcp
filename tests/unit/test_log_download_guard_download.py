@@ -1458,6 +1458,32 @@ class TestSettlingThroughCancellation:
             await closing_task
         assert closed, "a cancellation skipped the abandoned handle's close"
 
+    async def test_close_offloaded_survives_a_level_triggered_cancellation(self):
+        from nextdns_mcp.tools.logs import stream
+
+        closing = threading.Event()
+        release = threading.Event()
+        closed: list[bool] = []
+
+        def parked_close() -> None:
+            closing.set()
+            release.wait(_RELEASE_SECONDS)
+            closed.append(True)
+
+        closing_task = asyncio.create_task(stream._close_offloaded(parked_close))
+        assert await asyncio.to_thread(closing.wait, _WRITE_START_SECONDS)
+        closing_task.cancel()
+        await asyncio.sleep(0.01)
+        loop = asyncio.get_running_loop()
+        for _ in range(3):  # a level-based source fires again at every await
+            loop.call_soon(closing_task.cancel)
+        await asyncio.sleep(0.05)
+        assert not closing_task.done(), "the caller returned before the offloaded close finished"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing_task
+        assert closed, "a repeated cancellation skipped the offloaded close"
+
     async def test_a_failing_close_does_not_mask_the_cancellation(self, tmp_path, monkeypatch):
         path = str(tmp_path / "download.csv")
         entered = threading.Event()

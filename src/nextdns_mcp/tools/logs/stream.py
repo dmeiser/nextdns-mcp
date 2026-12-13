@@ -311,13 +311,13 @@ async def _close_offloaded(close: Callable[[], None]) -> None:
 
     A second ``cancel()`` arriving while ``await``-ing the offloaded close would
     otherwise interrupt the await: the close still runs on the worker thread,
-    but the caller can finish before it does. The close is shielded and, if a
-    cancellation arrives, awaited to completion before it is re-raised, so a
-    second cancellation never skips the abandoned handle's close.
+    but the caller can finish before it does. ``settle_task`` is what keeps the
+    wait alive through that — it clears each cancellation and waits again, so a
+    level-triggered source cannot get the caller past the close either — and its
+    flag is what lets the cancellation be re-raised only once the close
+    finished.
     """
     close_task = asyncio.ensure_future(asyncio.to_thread(close))
-    try:
-        await asyncio.shield(close_task)
-    except asyncio.CancelledError:
-        await close_task
-        raise
+    _, absorbed = await settle_task(close_task)
+    if absorbed:
+        raise asyncio.CancelledError
