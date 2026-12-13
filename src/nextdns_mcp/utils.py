@@ -312,7 +312,10 @@ def _normalize_time_text(value: Any) -> Any:
     text = str(value).strip()
     match = NOW_OFFSET_RE.match(text)
     if match:
-        return "now" if match.group(1) is None else f"-{match.group(1).replace(' ', '')}"
+        # ``NOW_OFFSET_RE`` matches any whitespace between amount and unit, so
+        # the rewrite strips all of it - an ASCII-space-only replace left
+        # "now - 1\td" as the "-1\td" the API refuses (issue #979).
+        return "now" if match.group(1) is None else f"-{re.sub(r'\s+', '', match.group(1))}"
     if BARE_NEGATIVE_RE.match(text):
         return f"{text}s"
     return value
