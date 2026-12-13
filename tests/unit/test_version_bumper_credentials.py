@@ -68,8 +68,11 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
         f"{name} must capture staged paths without rename detection in its own command "
         "so a failing git diff aborts under set -e and a rename source cannot hide behind its destination"
     )
-    for allowed in ("pyproject", "src/nextdns_mcp/__init__", "Dockerfile", "Dockerfile.alpine", "uv.lock"):
-        assert allowed in runs, f"{name} lost {allowed} from the version-bump allowlist"
+    assert 'for file in $VERSION_BUMP_FILES; do ALLOW_ARGS+=(-e "$file"); done' in runs, (
+        f"{name} must build its allowlist from the workflow-level VERSION_BUMP_FILES"
+    )
+    assert "|| true" not in runs, f"{name} must tolerate only grep's 'no match' exit, not swallow other failures"
+    assert "BAD_LINES=$(" in runs, f"{name} must re-assert that version files change only version lines"
     assert "http.https://github.com/.extraheader" in runs, f"{name} must authenticate only the push call"
 
     push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
@@ -80,3 +83,19 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
             assert "GH_TOKEN" not in step.get("env", {}), (
                 f"step {step.get('name', '?')} must not expose the write token to patch/commit commands"
             )
+
+
+def test_allowlist_and_concurrency_stay_in_sync() -> None:
+    """VERSION_BUMP_FILES is the single source for staging and validation, and runs serialise per PR."""
+    from scripts.version_sync import VERSION_FILES
+
+    workflow = _workflow()
+    assert workflow.get("env", {}).get("VERSION_BUMP_FILES", "").split() == [v.path for v in VERSION_FILES] + [
+        "uv.lock"
+    ], "VERSION_BUMP_FILES must equal version_sync.VERSION_FILES plus uv.lock"
+    assert "git add $VERSION_BUMP_FILES" in str(workflow["jobs"]["compute-bump"]), (
+        "compute-bump must stage from VERSION_BUMP_FILES"
+    )
+    concurrency = workflow.get("concurrency", {})
+    assert concurrency.get("group") == "version-bumper-${{ github.event.pull_request.number }}"
+    assert concurrency.get("cancel-in-progress") is False, "do not cancel a run in the middle of its push"

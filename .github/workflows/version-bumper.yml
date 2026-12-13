@@ -4,10 +4,19 @@ on:
   pull_request:
     types: [labeled]
 
+concurrency:
+  # Serialise bump runs per PR; do not cancel, the write leg pushes a commit.
+  group: version-bumper-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 # Least privilege for the whole workflow: only `apply-bump` asks for write, and
 # that job runs no PR-controlled code (#964).
 permissions:
   contents: read
+
+env:
+  # Keep in sync with VERSION_FILES in scripts/version_sync.py plus uv.lock.
+  VERSION_BUMP_FILES: pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock
 
 jobs:
   # Unprivileged leg: everything that touches PR-supplied files, including
@@ -74,8 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # Keep in sync with VERSION_FILES in main-ref/scripts/version_sync.py plus uv.lock.
-          git add pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock
+          git add $VERSION_BUMP_FILES
 
           # Check if there are any staged changes before handing a patch over.
           if git diff --cached --quiet; then
@@ -143,12 +151,35 @@ jobs:
 
           # Trust is not transitive: re-assert the allowlist in the privileged leg.
           # --no-renames lists both sides of a rename so a rename source outside the allowlist cannot hide.
-          # Keep in sync with VERSION_FILES in main-ref/scripts/version_sync.py plus uv.lock.
+          ALLOW_ARGS=()
+          for file in $VERSION_BUMP_FILES; do ALLOW_ARGS+=(-e "$file"); done
           STAGED=$(git diff --cached --no-renames --name-only)
-          UNEXPECTED=$(printf '%s\n' "$STAGED" | grep -vxF -e pyproject.toml -e src/nextdns_mcp/__init__.py -e Dockerfile -e Dockerfile.alpine -e uv.lock | grep -v '^$' || true)
+          STATUS=0
+          UNEXPECTED=$(printf '%s\n' "$STAGED" | grep -vxF "${ALLOW_ARGS[@]}" | grep -v '^$') || STATUS=$?
+          if [ "$STATUS" -gt 1 ]; then
+            echo "Allowlist check could not run (exit $STATUS); refusing to push." >&2
+            exit 1
+          fi
           if [ -n "$UNEXPECTED" ]; then
             echo "Patch touches files outside the version-bump allowlist:" >&2
             echo "$UNEXPECTED" >&2
+            exit 1
+          fi
+
+          # Content check: the four version files may only change the version lines
+          # owned by VERSION_FILES in scripts/version_sync.py.
+          VERSION_LINE_RE='^[-+](version|__version__) = "[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*"$'
+          LABEL_LINE_RE='^[-+]LABEL org\.opencontainers\.image\.version="[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*"$'
+          VERSION_DIFF=$(git diff --cached --no-renames --unified=0 -- pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine)
+          STATUS=0
+          BAD_LINES=$(printf '%s\n' "$VERSION_DIFF" | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | grep -vE "$VERSION_LINE_RE|$LABEL_LINE_RE") || STATUS=$?
+          if [ "$STATUS" -gt 1 ]; then
+            echo "Version-line check could not run (exit $STATUS); refusing to push." >&2
+            exit 1
+          fi
+          if [ -n "$BAD_LINES" ]; then
+            echo "Patch modifies lines other than the version lines in the four version files:" >&2
+            echo "$BAD_LINES" >&2
             exit 1
           fi
 
