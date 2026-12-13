@@ -28,6 +28,7 @@ from nextdns_mcp.generative import (
     SANDBOX_PRELUDE,
     PrefabGenerativeUI,
     _is_action_property,
+    _is_component_shaped,
     _validate_generated_tree,
 )
 
@@ -438,6 +439,7 @@ def test_histogram_is_a_python_shim_not_an_allowlist_gap():
 
 
 def test_action_slots_are_recognized_by_name():
+    assert not _is_component_shaped(["not", "a", "dict"])
     """``on``+camelCase and ``actions`` are action slots; a data ``action`` column is not."""
     assert _is_action_property(1) is False
     assert _is_action_property("on") is False
@@ -800,6 +802,48 @@ def test_validate_generated_tree_keeps_rejected_values_out_of_the_log(caplog: py
             _validate_generated_tree(_wire_app(wire))
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert secret not in logged
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        pytest.param({"type": "Text", "content": "ok"}, None, id="passive_payload"),
+        pytest.param(
+            {"type": "Text", "content": "x", "style": {"position": "fixed"}},
+            "per-node inline style is not allowed",
+            id="payload_style",
+        ),
+        pytest.param(
+            {"type": "Image", "src": "http://evil/payload"},
+            "Image src must be an https:// URL",
+            id="payload_media",
+        ),
+    ],
+)
+def test_validate_generated_tree_classifies_a_direct_payload_dict(payload: dict[str, Any], match: str | None):
+    """A component-shaped dictionary directly inside an action payload is a component.
+
+    Classification belongs at the visit, not only at the parent's push: the action's
+    own position used to leave the payload dict in data position, so only its children
+    were inspected.
+    """
+    wire = {"view": {"type": "Text", "content": "x"}, "onMount": [{"action": "showToast", "payload": payload}]}
+    app = SimpleNamespace(to_json=lambda wire=wire: wire)
+    if match is None:
+        _validate_generated_tree(app)
+    else:
+        with pytest.raises(ValueError, match=match):
+            _validate_generated_tree(app)
+
+
+def test_validate_generated_tree_checks_both_roles_of_a_component_shaped_action():
+    """An action-slot object naming a wire component gets the component check too."""
+    wire = {
+        "view": {"type": "Text", "content": "x"},
+        "onMount": [{"action": "showToast", "type": "Div", "style": {"color": "red"}}],
+    }
+    with pytest.raises(ValueError, match="per-node inline style is not allowed"):
+        _validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
 
 
 def _expandable_table(detail: Component) -> DataTable:

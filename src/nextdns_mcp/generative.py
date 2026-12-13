@@ -750,11 +750,20 @@ def _check_wire_node(node: dict[str, Any]) -> None:
     _check_let_bindings(node)
 
 
+def _needs_component_check(node: dict[str, Any], position: str) -> bool:
+    """Whether this node is checked against the component rules as well as its slot's."""
+    return position == _POS_COMPONENT or (position == _POS_ACTION and _is_component_shaped(node))
+
+
 def _check_positioned_node(node: dict[str, Any], position: str) -> None:
-    """The checks that only the renderer's component and action slots carry."""
+    """The checks that only the renderer's component and action slots carry.
+
+    A node in an action slot that also names a wire component gets both checks: it
+    is not mistaken for an action to lose the component rules, or vice versa.
+    """
     if position in (_POS_ENVELOPE, _POS_COMPONENT, _POS_ACTION):
         _check_action_property_values(node)
-    if position == _POS_COMPONENT:
+    if _needs_component_check(node, position):
         _check_component_node(node)
     if position == _POS_ACTION:
         _check_action_node(node)
@@ -789,11 +798,6 @@ def _component_child_position(key: Any) -> str:
     return _POS_COMPONENT if key in _COMPONENT_CHILD_KEYS else _POS_DATA
 
 
-def _data_child_position(value: Any) -> str:
-    """Any component-shaped object in data position is checked as the component it is."""
-    return _POS_COMPONENT if _is_component_shaped(value) else _POS_DATA
-
-
 def _action_child_position(key: Any, value: Any) -> str:
     return _POS_ACTION if _is_action_property(key) else _POS_DATA
 
@@ -802,7 +806,7 @@ _CHILD_POSITIONS: dict[str, Callable[[Any, Any], str]] = {
     _POS_ENVELOPE: lambda key, value: _envelope_child_position(key),
     _POS_COMPONENT: lambda key, value: _component_child_position(key),
     _POS_ACTION: _action_child_position,
-    _POS_DATA: lambda key, value: _data_child_position(value),
+    _POS_DATA: lambda key, value: _POS_DATA,
 }
 
 
@@ -837,9 +841,13 @@ def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) 
             stack.append((children, _POS_COMPONENT))
 
 
-def _data_element_position(value: Any, position: str) -> str:
-    """A component-shaped member of a data list (such as a table's rows) is a component."""
-    if position == _POS_DATA and _is_component_shaped(value):
+def _effective_position(node: dict[str, Any], position: str) -> str:
+    """A component-shaped object in data position is a component wherever it sits.
+
+    Classifying at the visit — rather than only when a parent pushes a child — covers
+    a payload dictionary directly inside an action as well as a table cell or a list.
+    """
+    if position == _POS_DATA and _is_component_shaped(node):
         return _POS_COMPONENT
     return position
 
@@ -847,13 +855,14 @@ def _data_element_position(value: Any, position: str) -> str:
 def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str) -> None:
     """Check one node at its position and push its children at theirs."""
     if isinstance(node, dict):
+        position = _effective_position(node, position)
         _check_wire_node(node)
         _check_positioned_node(node, position)
         if position == _POS_COMPONENT:
             _extend_condition_cases(stack, node)
         _extend_wire_stack(stack, node, position)
     elif isinstance(node, (list, tuple)):
-        stack.extend((child, _data_element_position(child, position)) for child in node)
+        stack.extend((child, position) for child in node)
     else:
         _check_scalar_node(node, position)
 
