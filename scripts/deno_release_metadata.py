@@ -12,9 +12,19 @@ archive and failing at the checksum comparison.
 from __future__ import annotations
 
 import argparse
-import json
 import re
+import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+if TYPE_CHECKING:
+    from scripts import release_json
+else:
+    import release_json
 
 _EXACT_VERSION = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -32,18 +42,8 @@ def _read_version(version_file: Path) -> str:
     return version
 
 
-def _read_release_file(release_file: Path) -> dict[str, object]:
-    try:
-        documents = json.loads(release_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"cannot read Deno release metadata {release_file}: {error}") from error
-    if not isinstance(documents, dict):
-        raise SystemExit(f"invalid Deno release metadata in {release_file}: expected a JSON object")
-    return documents
-
-
 def _release_for_version(release_file: Path, version: str) -> dict[str, object]:
-    releases = _read_release_file(release_file).get("releases")
+    releases = release_json.load_release_object(release_file, "Deno").get("releases")
     release = releases.get(version) if isinstance(releases, dict) else None
     if not isinstance(release, dict):
         raise SystemExit(f"missing Deno release metadata for version {version} in {release_file}")

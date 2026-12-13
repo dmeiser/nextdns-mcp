@@ -38,6 +38,7 @@ ARG FLOATING_CHANNEL
 RUN --mount=type=bind,source=.dvmrc,target=/tmp/deno-build/.dvmrc \
     --mount=type=bind,source=.deno-release.json,target=/tmp/deno-build/.deno-release.json \
     --mount=type=bind,source=scripts/deno_release_metadata.py,target=/tmp/deno-build/scripts/deno_release_metadata.py \
+    --mount=type=bind,source=scripts/release_json.py,target=/tmp/deno-build/scripts/release_json.py \
     if [ "$FLOATING_CHANNEL" = "true" ]; then \
         apk upgrade --no-cache \
         && apk add --no-cache deno; \

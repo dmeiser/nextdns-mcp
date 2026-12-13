@@ -37,22 +37,14 @@ runs:
           # The manifest lives beside the action, not necessarily in the job's
           # workspace. version-bumper.yml loads this action from a side baseline
           # checkout precisely so the trusted uv pin comes from main rather than
-          # the PR head.
-          MANIFEST="$GITHUB_ACTION_PATH/../../../.uv-release.json"
-          UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/resolve_uv_version.py" "$MANIFEST" || true)"
+          # the PR head. uv_release_sync.py validates both version and digest
+          # with the standard library only, so it runs before uv is installed.
+          UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/../../../scripts/uv_release_sync.py" --print-version || true)"
           if [ -z "$UV_VERSION_VALUE" ]; then
-            echo "Could not resolve a valid uv version from $MANIFEST" >&2
+            echo "Could not resolve a valid uv version" >&2
             exit 1
           fi
           echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"
-        fi
-
-    - name: Refuse an unpinned uv install
-      shell: bash
-      run: |
-        if [[ ! "${UV_VERSION:-}" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
-          echo "UV_VERSION was not resolved; refusing to install an unpinned uv" >&2
-          exit 1
         fi
 
     - name: Install uv
