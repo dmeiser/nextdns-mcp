@@ -418,14 +418,25 @@ jobs:
           # at the merge commit so both checks run on this exact SHA even if
           # main advances before or between the two dispatches. Auto Release
           # deletes the ref once E2E finishes.
-          MERGE_SHA=$(gh pr view "$PR_NUMBER" --json mergeCommit --jq '.mergeCommit.oid')
+          MERGE_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')
           if ! [[ "$MERGE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "❌ Could not resolve merge commit SHA for PR #$PR_NUMBER (got '$MERGE_SHA')." >&2
             exit 1
           fi
 
           VALIDATE_REF="post-merge-validate/${MERGE_SHA}"
-          trap 'gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" >/dev/null 2>&1 || true' ERR
+          E2E_DISPATCHED=false
+          cleanup_ref() {
+            # Once the release-gating E2E run is in flight, Auto Release owns
+            # the ref: deleting it here would pull the checkout out from under
+            # a queued run. Also runs on INT/TERM so a cancelled job cannot
+            # leave the ref behind.
+            if [ "$E2E_DISPATCHED" != "true" ]; then
+              gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_ref ERR
+          trap 'cleanup_ref; exit 1' INT TERM
 
           if ! gh api --method POST "repos/${REPO}/git/refs" \
             -f "ref=refs/heads/${VALIDATE_REF}" \
@@ -437,6 +448,9 @@ jobs:
             fi
           fi
 
-          gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"
+          # E2E first: it is the release gate, so a failure here leaves no
+          # dispatched run behind for the trap to race with.
           gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true
-          echo "✅ Dispatched Unit Tests and E2E Container on ${VALIDATE_REF} (${MERGE_SHA})"
+          E2E_DISPATCHED=true
+          gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"
+          echo "✅ Dispatched E2E Container and Unit Tests on ${VALIDATE_REF} (${MERGE_SHA})"

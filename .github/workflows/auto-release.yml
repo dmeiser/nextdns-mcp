@@ -15,8 +15,7 @@ jobs:
     if: |
       (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_branch == 'main' &&
-        (github.event.workflow_run.event == 'push' ||
-          github.event.workflow_run.event == 'workflow_dispatch')) ||
+        github.event.workflow_run.event == 'push') ||
       (github.event.workflow_run.event == 'workflow_dispatch' &&
         startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))
     runs-on: ubuntu-latest
@@ -31,8 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$CONCLUSION" != "success" ]; then
-            echo "E2E Container concluded '$CONCLUSION'; skipping release."
-            exit 0
+            echo "❌ E2E Container concluded '$CONCLUSION'; refusing to release."
+            exit 1
           fi
           # A weekly-maintenance validation ref is only releasable once its
           # commit is reachable from main.
@@ -151,12 +150,13 @@ jobs:
                 // Not found, proceed
               }
 
-              // 2. Generate the release notes
+              // 2. Generate the release notes against the tested commit, so
+              // notes never list changes outside the published tag.
               const { data: notes } = await github.rest.repos.generateReleaseNotes({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 tag_name: tagName,
-                target_commitish: 'main'
+                target_commitish: headSha
               });
 
               // 3. Create the GitHub release
@@ -187,5 +187,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$HEAD_BRANCH" == post-merge-validate/* ]]; then
-            gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}"
+            # The ref may already be gone (a re-run, or the weekly ERR trap);
+            # a missing ref is not a release failure.
+            gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}" 2>/dev/null || true
           fi

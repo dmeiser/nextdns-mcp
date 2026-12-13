@@ -18,6 +18,7 @@ NEW_MAIN_SHA = "1111111111111111111111111111111111111111"
 GH_STUB = """#!/usr/bin/env python3
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -29,12 +30,19 @@ with log_path.open("a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
 
 if args[:2] == ["pr", "view"]:
+    if "--repo" not in args:
+        sys.exit(2)  # no checkout in the merge job: repo must be explicit
     print(state["merge_sha"])
 elif args[:2] == ["workflow", "run"]:
-    if args[2] == "unit-tests.yml" and state.get("move_main_after_first"):
-        state["main_sha"] = state["new_main_sha"]
-        state_path.write_text(json.dumps(state))
-    if args[2] == "e2e-container.yml" and state.get("fail_e2e"):
+    if args[2] == "e2e-container.yml":
+        if state.get("fail_e2e"):
+            sys.exit(1)
+        if state.get("terminate_after_e2e"):
+            os.kill(os.getppid(), signal.SIGTERM)
+        if state.get("move_main_after_first"):
+            state["main_sha"] = state["new_main_sha"]
+            state_path.write_text(json.dumps(state))
+    elif args[2] == "unit-tests.yml" and state.get("fail_unit"):
         sys.exit(1)
 elif args[:2] == ["api", "--method"]:
     method = args[2]
@@ -70,53 +78,58 @@ def _workflow(name: str) -> dict[str, Any]:
     return doc
 
 
-def _dispatch_step_script() -> str:
-    merge = _workflow("weekly-maintenance.yml")["jobs"]["merge"]
-    step = next(s for s in merge["steps"] if s.get("name", "").startswith("Dispatch post-merge checks"))
+def _step_script(workflow: dict[str, Any], job_name: str, step_prefix: str) -> str:
+    step = next(s for s in workflow["jobs"][job_name]["steps"] if str(s.get("name", "")).startswith(step_prefix))
     script: str = step["run"]
     return script
 
 
-def _run_dispatch(
-    tmp_path: Path,
-    merge_sha: str = MERGE_SHA,
-    *,
-    move_main_after_first: bool = False,
-    fail_e2e: bool = False,
-    existing_ref: bool = False,
-) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, Any]]:
+def _dispatch_env(tmp_path: Path, state: dict[str, Any]) -> tuple[dict[str, str], Path]:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
     gh.write_text(GH_STUB, encoding="utf-8")
     gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
 
-    ref = f"refs/heads/post-merge-validate/{MERGE_SHA}"
-    state = {
-        "merge_sha": merge_sha,
-        "main_sha": MERGE_SHA,
-        "new_main_sha": NEW_MAIN_SHA,
-        "refs": {ref: MERGE_SHA} if existing_ref else {},
-        "move_main_after_first": move_main_after_first,
-        "fail_e2e": fail_e2e,
-    }
     state_path = tmp_path / "state.json"
     state_path.write_text(json.dumps(state), encoding="utf-8")
     log_path = tmp_path / "calls.jsonl"
     log_path.write_text("", encoding="utf-8")
-
     env = {
         **os.environ,
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "GH_STATE": str(state_path),
         "GH_CALLS_LOG": str(log_path),
         "GH_TOKEN": "stub-token",
         "PR_NUMBER": "1101",
         "REPO": "dmeiser/nextdns-mcp",
     }
+    return env, state_path
+
+
+def _base_state(merge_sha: str = MERGE_SHA, **flags: bool) -> dict[str, Any]:
+    return {
+        "merge_sha": merge_sha,
+        "main_sha": MERGE_SHA,
+        "new_main_sha": NEW_MAIN_SHA,
+        "refs": {},
+        **flags,
+    }
+
+
+def _run_dispatch(
+    tmp_path: Path,
+    state: dict[str, Any],
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, Any]]:
+    env, state_path = _dispatch_env(tmp_path, state)
     result = subprocess.run(
-        ["bash", "-c", _dispatch_step_script()], check=False, env=env, capture_output=True, text=True
+        ["bash", "-c", _step_script(_workflow("weekly-maintenance.yml"), "merge", "Dispatch post-merge checks")],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
     )
+    log_path = tmp_path / "calls.jsonl"
     calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     return result, calls, json.loads(state_path.read_text(encoding="utf-8"))
 
@@ -140,9 +153,10 @@ def test_weekly_maintenance_dispatches_post_merge_checks_after_token_merge() -> 
     )
     dispatch_scripts = [step.get("run", "") for step in merge["steps"][merge_step_index + 1 :]]
     script = "\n".join(dispatch_scripts)
+    assert 'gh pr view "$PR_NUMBER" --repo "$REPO"' in script
     assert 'VALIDATE_REF="post-merge-validate/${MERGE_SHA}"' in script
-    assert 'gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"' in script
     assert 'gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true' in script
+    assert 'gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"' in script
     assert "--ref main" not in script
 
 
@@ -151,12 +165,12 @@ def test_dispatch_pins_both_checks_to_the_merge_sha_even_if_main_moves(
     tmp_path: Path, move_main_after_first: bool
 ) -> None:
     """Both dispatches must target the immutable merge ref, never the moving main tip."""
-    result, calls, state = _run_dispatch(tmp_path, move_main_after_first=move_main_after_first)
+    result, calls, state = _run_dispatch(tmp_path, _base_state(move_main_after_first=move_main_after_first))
     assert result.returncode == 0, result.stderr
 
     expected_ref = f"post-merge-validate/{MERGE_SHA}"
     dispatches = [call for call in calls if call[:2] == ["workflow", "run"]]
-    assert [call[2] for call in dispatches] == ["unit-tests.yml", "e2e-container.yml"]
+    assert [call[2] for call in dispatches] == ["e2e-container.yml", "unit-tests.yml"]
     for call in dispatches:
         assert call[call.index("--ref") + 1] == expected_ref
     if move_main_after_first:
@@ -165,7 +179,7 @@ def test_dispatch_pins_both_checks_to_the_merge_sha_even_if_main_moves(
 
 
 def test_dispatch_fails_closed_on_invalid_merge_sha(tmp_path: Path) -> None:
-    result, calls, state = _run_dispatch(tmp_path, merge_sha="not-a-sha")
+    result, calls, state = _run_dispatch(tmp_path, _base_state(merge_sha="not-a-sha"))
     assert result.returncode != 0
     assert "Could not resolve merge commit SHA" in result.stderr
     assert not any(call[:2] == ["workflow", "run"] for call in calls)
@@ -173,36 +187,66 @@ def test_dispatch_fails_closed_on_invalid_merge_sha(tmp_path: Path) -> None:
 
 
 def test_dispatch_reuses_existing_merge_ref_on_retry(tmp_path: Path) -> None:
-    result, calls, _ = _run_dispatch(tmp_path, existing_ref=True)
+    state = _base_state()
+    state["refs"][f"refs/heads/post-merge-validate/{MERGE_SHA}"] = MERGE_SHA
+    result, calls, _ = _run_dispatch(tmp_path, state)
     assert result.returncode == 0, result.stderr
-    dispatches = [call for call in calls if call[:2] == ["workflow", "run"]]
-    assert len(dispatches) == 2
+    assert len([call for call in calls if call[:2] == ["workflow", "run"]]) == 2
 
 
-def test_dispatch_cleans_up_validation_ref_when_a_dispatch_fails(tmp_path: Path) -> None:
-    result, _, state = _run_dispatch(tmp_path, fail_e2e=True)
+def test_dispatch_cleans_up_ref_when_the_gate_dispatch_fails(tmp_path: Path) -> None:
+    result, _, state = _run_dispatch(tmp_path, _base_state(fail_e2e=True))
     assert result.returncode != 0
     assert state["refs"] == {}
 
 
-def test_auto_release_accepts_main_and_validation_branch_e2e_runs() -> None:
-    """Main pushes/dispatches and weekly-maintenance validation refs reach the release gate."""
+def test_dispatch_keeps_ref_when_unit_tests_dispatch_fails_after_e2e(tmp_path: Path) -> None:
+    """Auto Release owns the ref once the release-gating E2E run is in flight."""
+    result, calls, state = _run_dispatch(tmp_path, _base_state(fail_unit=True))
+    assert result.returncode != 0
+    dispatches = [call for call in calls if call[:2] == ["workflow", "run"]]
+    assert [call[2] for call in dispatches] == ["e2e-container.yml", "unit-tests.yml"]
+    assert state["refs"] == {f"refs/heads/post-merge-validate/{MERGE_SHA}": MERGE_SHA}
+
+
+def test_dispatch_cleans_up_ref_when_cancelled(tmp_path: Path) -> None:
+    env, state_path = _dispatch_env(tmp_path, _base_state(terminate_after_e2e=True))
+    process = subprocess.Popen(
+        ["bash", "-c", _step_script(_workflow("weekly-maintenance.yml"), "merge", "Dispatch post-merge checks")],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    process.wait(timeout=30)
+    assert process.returncode != 0
+    assert json.loads(state_path.read_text(encoding="utf-8"))["refs"] == {}
+
+
+def test_auto_release_main_gate_stays_push_only() -> None:
+    """Main releases stay gated on push runs; workflow_dispatch is only for validation refs."""
     auto = _workflow("auto-release.yml")
     trigger = auto["on"]["workflow_run"]["branches"]
     assert "main" in trigger
     assert "post-merge-validate/*" in trigger
 
-    job = auto["jobs"]["release"]
-    condition = job["if"]
-    assert "github.event.workflow_run.event == 'push'" in condition
-    assert "github.event.workflow_run.event == 'workflow_dispatch'" in condition
-    assert "startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')" in condition
+    condition = auto["jobs"]["release"]["if"]
+    main_clause, validation_clause = condition.split("||", 1)
+    assert "github.event.workflow_run.event == 'push'" in main_clause
+    assert "workflow_dispatch" not in main_clause
+    assert "github.event.workflow_run.event == 'workflow_dispatch'" in validation_clause
+    assert "startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')" in validation_clause
 
+
+def test_auto_release_fails_on_failed_validation_and_tolerates_missing_ref() -> None:
+    """A failed post-merge validation must surface as red; cleanup must not 404 the job."""
+    job = _workflow("auto-release.yml")["jobs"]["release"]
     gate_script = job["steps"][0]["run"]
+    assert "refusing to release" in gate_script
     assert "compare/${HEAD_SHA}...main" in gate_script
+
     cleanup = next(s for s in job["steps"] if s.get("name") == "Delete post-merge validation ref")
     assert "always()" in cleanup["if"]
-    assert "post-merge-validate/" in cleanup["if"]
+    assert "|| true" in cleanup["run"]
 
 
 def test_auto_release_is_the_single_idempotent_sha_targeted_creator() -> None:
@@ -210,8 +254,7 @@ def test_auto_release_is_the_single_idempotent_sha_targeted_creator() -> None:
     steps = _workflow("auto-release.yml")["jobs"]["release"]["steps"]
     create_step = next(s for s in steps if s.get("name") == "Generate Release Notes and Create Release")
     script = create_step["with"]["script"]
-    create_call = script.split("createRelease", 1)[1]
 
     assert "getReleaseByTag" in script
-    assert "target_commitish: headSha" in create_call
-    assert "target_commitish: 'main'" not in create_call
+    assert "target_commitish: headSha" in script
+    assert "target_commitish: 'main'" not in script
