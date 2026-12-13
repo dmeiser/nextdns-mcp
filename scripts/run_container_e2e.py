@@ -2,24 +2,27 @@
 """Run E2E validation against a NextDNS MCP server container over MCP.
 
 SPDX-License-Identifier: MIT
+
+Orchestration state machine and CLI for the container E2E suite. The work is
+split across focused sibling modules, whose public names are re-exported here
+so existing imports keep working:
+
+* ``container_e2e_config`` — grouped run configuration, ``RunMode``, pacing, logging;
+* ``container_e2e_validation`` — /health, catalog/spec, response, Prefab, schema checks;
+* ``container_e2e_transport`` — MCP sessions, readiness, retries/pacing, call reporting;
+* ``container_e2e_phases`` — preflight, profile lifecycle, suite sweeps, generative UI.
 """
+
+from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import sys
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-from mcp.types import ImageContent, TextContent
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -27,488 +30,143 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from nextdns_mcp.constants import is_write_operation
-from nextdns_mcp.payload import has_error_field
-from nextdns_mcp.server import (
-    generative_ui_content_tool_names,
-    generative_ui_data_tool_names,
-    generative_ui_tool_names,
+from mcp import ClientSession
+
+from scripts import ai_e2e_common
+from scripts.container_e2e_config import (
+    ADAPTIVE_PACE_CAP_SECONDS,
+    ADAPTIVE_PACE_MULTIPLIER,
+    DEFAULT_MAX_RETRIES,
+    MAX_ADVERTISED_RETRY_AFTER_SECONDS,
+    PHASE_COOLDOWN_SECONDS,
+    PROJECT_ROOT,
+    RATE_LIMIT_BACKOFF,
+    RATE_LIMIT_STATUS,
+    RATE_LIMIT_UPSTREAM_CODE,
+    READ_PACE_SECONDS,
+    WRITE_PACE_SECONDS,
+    ContainerTarget,
+    PacingConfig,
+    RunMode,
+    RunnerConfig,
+    log_error,
+    log_info,
+    log_success,
+    log_warn,
 )
-from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
-from scripts import ai_e2e_common, validate_schema
-from scripts.validate_schema import (
+from scripts.container_e2e_phases import (
+    SECURITY_TOGGLE_KEYS,
+    cleanup_profile,
+    preflight,
+    preflight_generative_ui,
+    provision_profile,
+    read_arguments,
+    run_dashboard_sweep,
+    run_generative_ui_check,
+    run_plot_sweep,
+    run_read_checks,
+    run_write_checks,
+    substitute,
+    verify_security_toggles,
+)
+from scripts.container_e2e_transport import (
+    CallStats,
+    PaceController,
+    ToolExecutor,
+    check_endpoint_readiness,
+    open_session,
+)
+from scripts.container_e2e_validation import (
+    DENO_SANDBOX_ERROR,
+    EXPECTED_TOOLS,
+    GENERATIVE_UI_CONTENT_TOOLS,
+    GENERATIVE_UI_DATA_TOOLS,
+    GENERATIVE_UI_TOOLS,
+    PREFAB_UI_TOOL,
+    PREFAB_VIEW_CODE,
+    READ_ARGUMENT_DEFAULTS,
+    SEARCH_COMPONENTS_QUERY,
+    SEARCH_COMPONENTS_TOOL,
+    SPEC_PATH,
+    UNEXERCISED_WRITE_OPERATIONS,
+    WRITE_CASES,
+    WRITE_TAIL_OPERATIONS,
+    _generative_ui_failure,
+    _load_spec_once,
+    _missing_generative_ui_tools,
+    _search_components_failure,
+    _spec_write_operations,
     assert_operation_coverage,
-    load_openapi_spec,
-    validate_tool_response,
+    check_health_endpoint,
+    expected_tools,
+    is_rate_limited,
+    uncovered_write_operations,
 )
 
-RATE_LIMIT_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0)
-DEFAULT_MAX_RETRIES: int = len(RATE_LIMIT_BACKOFF) + 1
-# This run holds the repo-wide nextdns-live-api concurrency lock while sleeping;
-# an extreme upstream Retry-After would otherwise stall every queued suite.
-MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = RATE_LIMIT_BACKOFF[-1] * 2
-READ_PACE_SECONDS: float = 0.15
-WRITE_PACE_SECONDS: float = 0.35
-PHASE_COOLDOWN_SECONDS: float = 3.0
-ADAPTIVE_PACE_MULTIPLIER: float = 2.0
-ADAPTIVE_PACE_CAP_SECONDS: float = 2.0
-
-RATE_LIMIT_STATUS = 429
-RATE_LIMIT_UPSTREAM_CODE = "rateLimit"
-
-
-def _assert_health_ok(body: Any, health_url: str) -> tuple[bool, str]:
-    """Assert the 200 side of the contract: exactly ``{"status": "ok"}``."""
-    if body != {"status": "ok"}:
-        return False, f'expected {{"status": "ok"}} from {health_url}, got {body}'
-    return True, f'GET {health_url} -> 200 {{"status": "ok"}}'
-
-
-def _assert_health_failure(body: dict[str, Any], health_url: str) -> tuple[bool, str]:
-    """Assert the 503 side: exactly ``{"status": "error"}``.
-
-    The body once carried a failure class and a reason, which turned an
-    unauthenticated route into an oracle for whether the configured API key is
-    accepted (issue #603). Those fields are now part of the contract by
-    absence: a 503 that carries them fails this check, it is not a bonus.
-    """
-    if body != {"status": "error"}:
-        return False, f'expected {{"status": "error"}} from {health_url}, got {body}'
-    return True, f'GET {health_url} -> 503 {{"status": "error"}}'
-
-
-def _leaks_key(body_text: str, api_key: str) -> bool:
-    """True when the configured key literally appears in a response body."""
-    return bool(api_key) and api_key in body_text
-
-
-def check_health_endpoint(health_url: str, api_key: str, expect_ok: bool, timeout: float = 15.0) -> tuple[bool, str]:
-    """Validate the served ``/health`` readiness endpoint over real HTTP.
-
-    ``/health`` is a readiness probe, not a liveness constant, so this asserts the
-    contract a client actually receives. ``expect_ok`` selects which side to
-    assert: ``True`` for a server whose configured credentials work (200 with
-    exactly ``{"status": "ok"}``), ``False`` for one whose credentials do not
-    (503 with exactly ``{"status": "error"}`` — a body that names the failure
-    class or the reason is a contract violation, because this transport is
-    unauthenticated). Either way the response body must not contain the API key.
-
-    Args:
-        health_url: Absolute URL of the ``/health`` route to GET.
-        api_key: The credential the server was configured with; used only to
-            assert it never appears in the response.
-        expect_ok: True to require 200, False to require 503.
-        timeout: Seconds to wait for the HTTP response.
-
-    Returns:
-        A (passed, detail) pair; ``detail`` states what was observed or why the
-        contract was not met.
-    """
-    try:
-        response = httpx.get(health_url, timeout=timeout)
-    except httpx.HTTPError as exc:
-        return False, f"GET {health_url} failed: {type(exc).__name__}"
-
-    if _leaks_key(response.text, api_key):
-        return False, f"GET {health_url} leaked the API key in the response body"
-
-    try:
-        body = response.json()
-    except ValueError:
-        return False, f"GET {health_url} returned a non-JSON body (HTTP {response.status_code})"
-
-    if expect_ok:
-        return _health_expect_ok(response, body, health_url)
-    return _health_expect_unavailable(response, body, health_url)
-
-
-def _health_expect_ok(response: httpx.Response, body: Any, health_url: str) -> tuple[bool, str]:
-    """The 200 side: exactly {"status": "ok"}, or a contract violation naming what was seen."""
-    if response.status_code != 200:
-        return False, f"expected HTTP 200 from {health_url}, got {response.status_code}: {body}"
-    return _assert_health_ok(body, health_url)
-
-
-def _health_expect_unavailable(response: httpx.Response, body: Any, health_url: str) -> tuple[bool, str]:
-    """The 503 side: exactly {"status": "error"}, or a contract violation naming what was seen."""
-    if response.status_code != 503:
-        return False, f"expected HTTP 503 from {health_url}, got {response.status_code}: {body}"
-    if not isinstance(body, dict) or body.get("status") != "error":
-        return False, f'expected status "error" in the {health_url} 503 body, got {body}'
-    return _assert_health_failure(body, health_url)
-
-
-RED = "\033[0;31m"
-GREEN = "\033[0;32m"
-YELLOW = "\033[1;33m"
-BLUE = "\033[0;34m"
-NC = "\033[0m"
-
-
-def log_info(msg: str) -> None:
-    print(f"{BLUE}[INFO]{NC} {msg}", file=sys.stderr)
-
-
-def log_success(msg: str) -> None:
-    print(f"{GREEN}[SUCCESS]{NC} {msg}", file=sys.stderr)
-
-
-def log_warn(msg: str) -> None:
-    print(f"{YELLOW}[WARN]{NC} {msg}", file=sys.stderr)
-
-
-def log_error(msg: str) -> None:
-    print(f"{RED}[ERROR]{NC} {msg}", file=sys.stderr)
-
-
-def expected_tools(spec: dict[str, Any]) -> list[str]:
-    """The catalog a container built from this spec has to advertise.
-
-    Every operation in the document, under its own ``operationId``, except the ones
-    withheld because the transport cannot carry them; plus the operations the server
-    performs itself, which no endpoint describes. The spec is the source, so a
-    container built from a different document fails the preflight instead of quietly
-    testing a different surface. The unit test for this script pins the result to the
-    server's own ``published_tool_names()``.
-    """
-    operations = set(validate_schema.spec_operations(spec)) - validate_schema.WITHHELD_OPERATIONS
-    return sorted(operations | set(validate_schema.local_tool_names()))
-
-
-READ_ARGUMENT_DEFAULTS: dict[str, Any] = {"from": "-1d", "to": "now", "limit": 10, "type": "countries"}
-
-
-_SETTINGS_WRITE_TOOLS: dict[str, str] = {
-    "general": "updateSettings",
-    "logs": "updateLogsSettings",
-    "blockpage": "updateBlockPageSettings",
-    "performance": "updatePerformanceSettings",
-    "privacy": "updatePrivacySettings",
-    "security": "updateSecuritySettings",
-    "parental": "updateParentalControlSettings",
-}
-_SETTINGS_WRITE_ORDER: tuple[str, ...] = (
-    "general",
-    "logs",
-    "blockpage",
-    "performance",
-    "privacy",
-    "security",
-    "parental",
-)
-
-
-def _settings_write_cases() -> list[tuple[str, dict[str, Any]]]:
-    """The settings write cases, payloads taken from SETTINGS_CATEGORIES."""
-    return [
-        (_SETTINGS_WRITE_TOOLS[cat], {"profile_id": "{profile}", **ai_e2e_common.SETTINGS_CATEGORIES[cat]["set"]})
-        for cat in _SETTINGS_WRITE_ORDER
-    ]
-
-
-WRITE_CASES: list[tuple[str, dict[str, Any]]] = [
-    ("updateProfile", {"profile_id": "{profile}", "name": "Updated E2E Profile {ts}"}),
-    *_settings_write_cases(),
-    ("addToDenylist", {"profile_id": "{profile}", "id": "e2e-{ts}-deny.example.com"}),
-    ("updateDenylistEntry", {"profile_id": "{profile}", "entry_id": "e2e-{ts}-deny.example.com", "active": True}),
-    ("removeFromDenylist", {"profile_id": "{profile}", "entry_id": "e2e-{ts}-deny.example.com"}),
-    ("addToAllowlist", {"profile_id": "{profile}", "id": "e2e-{ts}-allow.example.com"}),
-    ("updateAllowlistEntry", {"profile_id": "{profile}", "entry_id": "e2e-{ts}-allow.example.com", "active": True}),
-    ("removeFromAllowlist", {"profile_id": "{profile}", "entry_id": "e2e-{ts}-allow.example.com"}),
-    ("addSecurityTLD", {"profile_id": "{profile}", "id": "zip"}),
-    ("removeSecurityTLD", {"profile_id": "{profile}", "entry_id": "zip"}),
-    ("addPrivacyNative", {"profile_id": "{profile}", "id": "apple"}),
-    ("removePrivacyNative", {"profile_id": "{profile}", "entry_id": "apple"}),
-    ("addToParentalControlCategories", {"profile_id": "{profile}", "id": "gambling"}),
-    ("updateParentalControlCategoryEntry", {"profile_id": "{profile}", "id": "gambling", "active": True}),
-    ("removeFromParentalControlCategories", {"profile_id": "{profile}", "id": "gambling"}),
-    ("addToParentalControlServices", {"profile_id": "{profile}", "id": "tiktok"}),
-    ("updateParentalControlServiceEntry", {"profile_id": "{profile}", "id": "tiktok", "active": True}),
-    ("removeFromParentalControlServices", {"profile_id": "{profile}", "id": "tiktok"}),
-    ("addPrivacyBlocklist", {"profile_id": "{profile}", "id": "nextdns-recommended"}),
-    ("removePrivacyBlocklist", {"profile_id": "{profile}", "entry_id": "nextdns-recommended"}),
-    ("replaceDenylist", {"profile_id": "{profile}", "body": [{"id": "e2e-{ts}-replace.example.com"}]}),
-    ("replaceDenylist", {"profile_id": "{profile}", "body": []}),
-    ("replaceAllowlist", {"profile_id": "{profile}", "body": [{"id": "e2e-{ts}-replace-allow.example.com"}]}),
-    ("replaceAllowlist", {"profile_id": "{profile}", "body": []}),
-    ("replaceSecurityTLDs", {"profile_id": "{profile}", "body": [{"id": "zip"}]}),
-    ("replaceSecurityTLDs", {"profile_id": "{profile}", "body": []}),
-    ("replacePrivacyNatives", {"profile_id": "{profile}", "body": [{"id": "apple"}]}),
-    ("replacePrivacyNatives", {"profile_id": "{profile}", "body": []}),
-    ("replacePrivacyBlocklists", {"profile_id": "{profile}", "body": [{"id": "nextdns-recommended"}]}),
-    ("replacePrivacyBlocklists", {"profile_id": "{profile}", "body": []}),
-    ("replaceParentalControlCategories", {"profile_id": "{profile}", "body": [{"id": "gambling"}]}),
-    ("replaceParentalControlCategories", {"profile_id": "{profile}", "body": []}),
-    ("replaceParentalControlServices", {"profile_id": "{profile}", "body": [{"id": "tiktok"}]}),
-    ("replaceParentalControlServices", {"profile_id": "{profile}", "body": []}),
+__all__ = [
+    "ADAPTIVE_PACE_CAP_SECONDS",
+    "ADAPTIVE_PACE_MULTIPLIER",
+    "DEFAULT_MAX_RETRIES",
+    "DENO_SANDBOX_ERROR",
+    "EXPECTED_TOOLS",
+    "GENERATIVE_UI_CONTENT_TOOLS",
+    "GENERATIVE_UI_DATA_TOOLS",
+    "GENERATIVE_UI_TOOLS",
+    "MAX_ADVERTISED_RETRY_AFTER_SECONDS",
+    "PHASE_COOLDOWN_SECONDS",
+    "PREFAB_UI_TOOL",
+    "PREFAB_VIEW_CODE",
+    "PROJECT_ROOT",
+    "RATE_LIMIT_BACKOFF",
+    "RATE_LIMIT_STATUS",
+    "RATE_LIMIT_UPSTREAM_CODE",
+    "READ_ARGUMENT_DEFAULTS",
+    "READ_PACE_SECONDS",
+    "SEARCH_COMPONENTS_QUERY",
+    "SEARCH_COMPONENTS_TOOL",
+    "SECURITY_TOGGLE_KEYS",
+    "SPEC_PATH",
+    "UNEXERCISED_WRITE_OPERATIONS",
+    "WRITE_CASES",
+    "WRITE_PACE_SECONDS",
+    "WRITE_TAIL_OPERATIONS",
+    "ContainerE2ERunner",
+    "ContainerTarget",
+    "PacingConfig",
+    "RunMode",
+    "RunnerConfig",
+    "_generative_ui_failure",
+    "_load_spec_once",
+    "_missing_generative_ui_tools",
+    "_search_components_failure",
+    "_spec_write_operations",
+    "check_health_endpoint",
+    "expected_tools",
+    "main",
+    "parse_args",
+    "uncovered_write_operations",
 ]
-
-UNEXERCISED_WRITE_OPERATIONS: dict[str, str] = {
-    "createProfile": "the profile lifecycle is this script's own setup; it provisions the disposable profile over REST",
-    "deleteProfile": "the same lifecycle: deleting the profile is the run's teardown, not a case to verify mid-run",
-}
-
-WRITE_TAIL_OPERATIONS: tuple[str, ...] = ("addRewrite", "deleteRewrite", "clearLogs")
-
-
-def _write_operation_id(method: str, op: Any) -> str | None:
-    """The operationId when (method, op) is a published write operation; None otherwise."""
-    if not isinstance(op, dict) or not is_write_operation(method):
-        return None
-    op_id = op.get("operationId")
-    return str(op_id) if op_id else None
-
-
-def _spec_write_operations(spec: dict[str, Any]) -> set[str]:
-    """operationIds of every state-changing operation in a parsed document."""
-    found: set[str] = set()
-    for method, op in validate_schema._iter_spec_operations(spec):
-        if op_id := _write_operation_id(method, op):
-            found.add(op_id)
-    return found
-
-
-def uncovered_write_operations() -> list[str]:
-    """Published write operations neither exercised nor excluded - the ARCH-3 gate."""
-    exercised = {tool for tool, _ in WRITE_CASES} | set(WRITE_TAIL_OPERATIONS)
-    return sorted(_spec_write_operations(_load_spec_once(SPEC_PATH)) - exercised - set(UNEXERCISED_WRITE_OPERATIONS))
-
-
-SPEC_PATH = PROJECT_ROOT / "src" / "nextdns_mcp" / "nextdns-openapi.yaml"
-
-# Key the memo by path so a monkeypatched SPEC_PATH cannot reuse a stale document.
-_SPEC_MEMO: tuple[Path, dict[str, Any]] | None = None
-
-
-def _load_spec_once(path: Path) -> dict[str, Any]:
-    """Parse the OpenAPI document once per path (see ``_SPEC_MEMO``)."""
-    global _SPEC_MEMO
-    if _SPEC_MEMO is not None and _SPEC_MEMO[0] == path:
-        return _SPEC_MEMO[1]
-    spec = load_openapi_spec(str(path))
-    _SPEC_MEMO = (path, spec)
-    return spec
-
-
-_unwrap_id = ai_e2e_common._unwrap_id
-_id_text = ai_e2e_common._id_text
-_content_blocks = ai_e2e_common._content_blocks
-_content_block_text = ai_e2e_common._content_block_text
-
-# Early-access security toggles reported from the NextDNS dashboard but not
-# listed in the official API docs. This E2E verifies whether the API actually
-# accepts them via PATCH /profiles/:id/security.
-SECURITY_TOGGLE_KEYS = [
-    "dnsDataExfiltration",
-    "dnsPayloadDelivery",
-    "fastFluxNetworks",
-    "highRiskTlds",
-    "newlyActiveDomains",
-]
-
-EXPECTED_TOOLS = expected_tools(_load_spec_once(SPEC_PATH)) if SPEC_PATH.exists() else []
-
-GENERATIVE_UI_CONTENT_TOOLS = generative_ui_content_tool_names()
-GENERATIVE_UI_DATA_TOOLS = generative_ui_data_tool_names()
-GENERATIVE_UI_TOOLS = generative_ui_tool_names()
-PREFAB_UI_TOOL = GENERATIVE_UI_CONTENT_TOOLS[0]
-SEARCH_COMPONENTS_TOOL = GENERATIVE_UI_DATA_TOOLS[0]
-SEARCH_COMPONENTS_QUERY = "Card"
-
-# Prefab's sandbox bootstrap failure signature (issue #400): its presence in any
-# answer means the image has no runnable Deno, whatever else the answer carried.
-DENO_SANDBOX_ERROR = "Deno is required"
-
-PREFAB_VIEW_CODE = 'with Column(gap=4) as view:\n    Text("hello")\napp = PrefabApp(view=view)'
-
-
-def _sandbox_reports_missing_deno(response_text: str) -> bool:
-    """True when the answer carries Prefab's sandbox bootstrap failure.
-
-    The message arrives as plain text or inside an error payload, so both forms
-    are read. It is the one failure this check exists to catch: an image whose
-    Deno runtime is missing, unpinned, off PATH, or built for the wrong libc.
-    """
-    return DENO_SANDBOX_ERROR in response_text or DENO_SANDBOX_ERROR in json.dumps(
-        _parse_json_text(response_text) or {}
-    )
-
-
-def _generative_ui_failure(result: Any, response_text: str) -> str:
-    """Why a generate_prefab_ui answer is not an executed Prefab UI document; '' when it is.
-
-    A container without a runnable Deno answers with the sandbox RuntimeError
-    instead of a ``$prefab`` document, which is the regression this check exists
-    for; it is named explicitly so the CI log says so rather than "no payload".
-    """
-    if _sandbox_reports_missing_deno(response_text):
-        return f"container sandbox reported {DENO_SANDBOX_ERROR!r}: the image has no runnable Deno"
-    if getattr(result, "is_error", False):
-        return f"{PREFAB_UI_TOOL} returned an error result"
-    if not ContainerE2ERunner._is_prefab_payload(result, response_text):
-        return f"{PREFAB_UI_TOOL} returned no $prefab payload"
-    return ""
-
-
-def _view_rule_failure(tool_name: str, is_error: bool, result: Any, has_image: bool, response_text: str) -> str:
-    """How a visual tool's answer fell short; '' when it carries its expected content.
-
-    ``generate_prefab_ui`` is judged by its own rule rather than the generic
-    missing-view one, so an image with an unusable Deno is reported as the image
-    regression it is instead of as unexplained missing content. Non-Prefab
-    visual tools fail when they succeed without returning their chart content.
-    """
-    if tool_name == PREFAB_UI_TOOL:
-        return _generative_ui_failure(result, response_text)
-    if is_error:
-        return ""
-    if ContainerE2ERunner._content_missing_view(tool_name, False, result, has_image, response_text):
-        return f"{tool_name} did not return interactive Prefab UI content"
-    return ""
-
-
-def _missing_generative_ui_tools(served: set[str]) -> list[str]:
-    """Generative-UI tools absent from a container started with NEXTDNS_GENERATIVE_UI=on."""
-    return sorted(set(GENERATIVE_UI_TOOLS) - served)
-
-
-def _structured_payload(result: Any) -> Any:
-    """The structured content a tool result carries, under either SDK attribute name.
-
-    The MCP SDK renamed ``structuredContent`` to ``structured_content``, and a
-    container can be built on either side of that rename, so both are read here —
-    the same dual read ``_prefab_candidates`` makes.
-    """
-    payload = getattr(result, "structured_content", None)
-    if payload is not None:
-        return payload
-    return getattr(result, "structuredContent", None)
-
-
-def _search_components_failure(result: Any) -> str:
-    """Why a search_prefab_components answer fell short; '' when a structured payload arrived.
-
-    The tool is judged on the payload the schema pin describes: FastMCP wraps its
-    markdown answer as ``{"result": <markdown>}`` (``x-fastmcp-wrap-result``), so an
-    error result or a missing structured payload is a container regression. Whether
-    the payload matches the pin is the runner's ``_validate_against_schema``.
-    """
-    if getattr(result, "is_error", False):
-        return f"{SEARCH_COMPONENTS_TOOL} returned an error result"
-    if _structured_payload(result) is None:
-        return f"{SEARCH_COMPONENTS_TOOL} returned no structured payload"
-    return ""
-
-
-def _input_schema(tool: Any) -> dict[str, Any]:
-    """A served tool's published input schema, under whichever name the SDK calls it.
-
-    The MCP SDK renamed ``inputSchema`` to ``input_schema``, and a container can be
-    built on either side of that rename. Reading one name alone fails with an
-    AttributeError that looks like a server fault rather than a version skew, so both
-    are read here.
-    """
-    schema = getattr(tool, "input_schema", None)
-    if schema is not None:
-        return schema
-    return getattr(tool, "inputSchema", None) or {}
-
-
-def _parse_json_text(text: str) -> Any:
-    """The decoded JSON payload, the raw text when it is not JSON, None when empty."""
-    if not text:
-        return None
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return text
-
-
-def _is_text_content(block: Any) -> bool:
-    """The container's SDK-object boundary: a TextContent, or a block whose type says text.
-
-    Dict-shaped blocks are not admitted — a live tool result's blocks are SDK
-    objects, and the field of an admitted block is read by the shared
-    implementation rather than by a second copy here.
-    """
-    return isinstance(block, TextContent) or getattr(block, "type", "") == "text"
-
-
-def _skips_schema_validation(spec: dict[str, Any], parsed_json: Any) -> bool:
-    """Nothing to validate: no spec loaded, no payload, or an empty-success answer."""
-    return not spec or parsed_json is None or parsed_json == {"success": True}
-
-
-def _catalog_drift(served: set[str]) -> list[str]:
-    """Error lines for tools the container failed to serve, and tools it should not."""
-    missing = sorted(set(EXPECTED_TOOLS) - served)
-    extra = sorted(served - set(EXPECTED_TOOLS))
-    drift = [f"Missing expected tools: {missing}"] if missing else []
-    drift += [f"Tools the shipped spec does not describe: {extra}"] if extra else []
-    return drift
-
-
-def _first_profile_id(res: Any) -> str:
-    """The id of the first profile in a listProfiles answer, '' when there is none."""
-    if not isinstance(res, dict) or not res.get("data"):
-        return ""
-    return _id_text(res["data"][0].get("id"))
-
-
-def _document_reads(operations: dict[str, str]) -> list[str]:
-    """The GET operations the document describes that the container must publish."""
-    return sorted(
-        name
-        for name, method in operations.items()
-        if method == "get" and name not in validate_schema.WITHHELD_OPERATIONS
-    )
 
 
 class ContainerE2ERunner:
-    """Orchestrates E2E testing of the NextDNS MCP container over MCP."""
+    """Orchestration state machine for one configured mode of the container E2E."""
 
-    def __init__(
-        self,
-        endpoint: str,
-        variant: str,
-        allow_live_writes: bool,
-        plot_profile: str,
-        artifacts_dir: Path,
-        health_url: str = "",
-        api_key: str = "",
-        expect_health_ok: bool = True,
-        health_only: bool = False,
-        generative_ui_only: bool = False,
-        rate_limit_backoff: tuple[float, ...] = RATE_LIMIT_BACKOFF,
-        read_delay: float = READ_PACE_SECONDS,
-        write_delay: float = WRITE_PACE_SECONDS,
-        phase_cooldown: float = PHASE_COOLDOWN_SECONDS,
-    ) -> None:
-        self.endpoint = endpoint
-        self.variant = variant
-        self.allow_live_writes = allow_live_writes
-        self.plot_profile = plot_profile
-        self.artifacts_dir = artifacts_dir
-        self.health_url = health_url or f"{endpoint.rsplit('/', 1)[0]}/health"
-        self.api_key = api_key
-        self.expect_health_ok = expect_health_ok
-        self.health_only = health_only
-        self.generative_ui_only = generative_ui_only
-        self.report_file = artifacts_dir / f"tools_report_{variant}.jsonl"
+    def __init__(self, config: RunnerConfig) -> None:
+        self.config = config
+        self.mode = RunMode(config.mode)
+        self.endpoint = config.target.endpoint
+        self.variant = config.target.variant
+        self.allow_live_writes = config.allow_live_writes
+        self.plot_profile = config.plot_profile
+        self.artifacts_dir = config.target.artifacts_dir
+        self.health_url = config.target.resolved_health_url
+        self.api_key = config.target.api_key
+        self.expect_health_ok = config.target.expect_health_ok
+        self.report_file = self.artifacts_dir / f"tools_report_{self.variant}.jsonl"
 
-        self.rate_limit_backoff = rate_limit_backoff
-        self.read_delay = read_delay
-        self.write_delay = write_delay
-        self.phase_cooldown = phase_cooldown
-        self._pace_seconds = read_delay
-        self._has_executed_call = False
-
+        self.pacing = PaceController(config.pacing)
+        self.stats = CallStats()
         self.tool_schemas: dict[str, dict[str, Any]] = {}
-
-        self.executed_count = 0
-        self.failed_count = 0
-        self.skipped_count = 0
-        self.schema_errors = 0
 
         self.spec: dict[str, Any] = {}
         if SPEC_PATH.exists():
@@ -516,6 +174,32 @@ class ContainerE2ERunner:
             assert_operation_coverage(self.spec, EXPECTED_TOOLS)
         else:
             log_warn(f"OpenAPI spec not found at {SPEC_PATH}; schema validation disabled")
+        self.executor = ToolExecutor(self.spec, self.report_file, self.pacing, self.stats)
+
+    @property
+    def executed_count(self) -> int:
+        """Successful tool calls recorded so far."""
+        return self.stats.executed
+
+    @property
+    def failed_count(self) -> int:
+        """Failed tool calls recorded so far."""
+        return self.stats.failed
+
+    @property
+    def skipped_count(self) -> int:
+        """Skipped tool calls recorded so far."""
+        return self.stats.skipped
+
+    @property
+    def schema_errors(self) -> int:
+        """Schema-invalid payloads recorded so far."""
+        return self.stats.schema_errors
+
+    @property
+    def _pace_seconds(self) -> float:
+        """Current inter-call delay (delegates to the pacing controller)."""
+        return self.pacing.pace_seconds
 
     def record_result(
         self,
@@ -527,236 +211,33 @@ class ContainerE2ERunner:
         duration: float = 0.0,
         error_msg: str = "",
     ) -> None:
-        """Write call result to jsonl report and update counters."""
-        record: dict[str, Any] = {
-            "tool": tool,
-            "status": status,
-            "schema_validation": schema_status,
-            "schema_error": schema_error,
-            "args": args,
-            "duration": f"{duration:.2f}s",
-            "timestamp": datetime.now(UTC).isoformat(),
-        }
-        if error_msg:
-            record["error"] = error_msg
-
-        with ai_e2e_common.private_open(self.report_file, "a") as f:
-            f.write(json.dumps(record) + "\n")
+        """Write call result to the JSONL report."""
+        self.executor.record_result(tool, status, schema_status, schema_error, args, duration, error_msg)
 
     def record_skip(self, tool: str, reason: str) -> None:
         """Record a skipped tool call."""
-        record = {
-            "tool": tool,
-            "status": "SKIPPED",
-            "reason": reason,
-            "timestamp": datetime.now(UTC).isoformat(),
-        }
-        with ai_e2e_common.private_open(self.report_file, "a") as f:
-            f.write(json.dumps(record) + "\n")
-        self.skipped_count += 1
+        self.executor.record_skip(tool, reason)
 
-    def _parse_response_content(self, result: Any) -> tuple[str, bool, Any]:
-        """Split a tool result into (response_text, has_image, parsed_json)."""
-        response_text = ""
-        has_image = False
-
-        for content_block in getattr(result, "content", []):
-            if isinstance(content_block, ImageContent) or getattr(content_block, "type", "") == "image":
-                has_image = True
-                continue
-            if _is_text_content(content_block):
-                response_text = _content_block_text(content_block)
-
-        parsed_json = _parse_json_text(response_text)
-
-        return response_text, has_image, parsed_json
-
-    @staticmethod
-    def _payload_error(parsed_json: Any) -> str | None:
-        """Return the error message carried by a JSON payload, or None when there is none."""
-        if has_error_field(parsed_json):
-            return str(parsed_json["error"])
-        return None
-
-    @staticmethod
-    def _prefab_candidates(result: Any, response_text: str = "") -> list[Any]:
-        """Gather the structured payloads that may carry a Prefab document."""
-        candidates = [
-            getattr(result, "structured_content", None),
-            getattr(result, "structuredContent", None),
-        ]
-        parsed = _parse_json_text(response_text)
-        if isinstance(parsed, (dict, list)):
-            candidates.append(parsed)
-        return candidates
-
-    @staticmethod
-    def _is_prefab_payload(result: Any, response_text: str = "") -> bool:
-        """True when the result carries a Prefab UI document.
-
-        The document may arrive as ``structured_content`` on the result or as a
-        JSON body in the text content, so both are checked.
-        """
-        return any(
-            isinstance(c, dict) and "$prefab" in c for c in ContainerE2ERunner._prefab_candidates(result, response_text)
-        )
-
-    @classmethod
-    def _has_chart_content(cls, result: Any, has_image: bool, response_text: str, tool_name: str = "") -> bool:
-        """True when the response carries an image block, structured Prefab UI, or chart/dashboard summary."""
-        if has_image:
-            return True
-        if tool_name == PREFAB_UI_TOOL:
-            return cls._is_prefab_payload(result, response_text)
-        return ContainerE2ERunner._has_view_payload(ContainerE2ERunner._prefab_candidates(result, response_text))
-
-    @staticmethod
-    def _has_view_payload(candidates: list[Any]) -> bool:
-        """True when any candidate carries a Prefab document with a top-level view."""
-        for candidate in candidates:
-            if not isinstance(candidate, dict):
-                continue
-            if "$prefab" in candidate and "view" in candidate:
-                return True
-        return False
-
-    @classmethod
-    def _content_missing_view(
-        cls, tool_name: str, is_error: bool, result: Any, has_image: bool, response_text: str
-    ) -> bool:
-        """True when an interactive visual tool succeeded without returning Prefab UI view or summary."""
-        if tool_name not in validate_schema.CONTENT_TOOLS or is_error:
-            return False
-        return not cls._has_chart_content(result, has_image, response_text, tool_name)
-
-    def _validate_against_schema(self, tool_name: str, parsed_json: Any) -> tuple[str, str]:
-        """Validate a parsed payload against the OpenAPI spec.
-
-        Returns a (status, error) pair, where status is SKIPPED when no spec is
-        loaded or the payload is not schema-validated.
-        """
-        if _skips_schema_validation(self.spec, parsed_json):
-            return "SKIPPED", ""
-        status, err_lines = validate_tool_response(tool_name, parsed_json, self.spec)
-        if status == "INVALID":
-            return self._record_invalid_schema(err_lines)
-        if status == "VALID":
-            return "VALID", ""
-        return status, ""
-
-    def _record_invalid_schema(self, err_lines: list[str]) -> tuple[str, str]:
-        """Report and count a schema-invalid payload; returns its (status, error) pair."""
-        log_warn(f"  Schema validation failed: {'; '.join(err_lines)}")
-        self.schema_errors += 1
-        return "INVALID", "; ".join(err_lines)
+    def _call_failure(self, result: Any, tool_name: str) -> tuple[str, str, Any] | None:
+        """Classify a returned result; None when it is a plain success."""
+        return self.executor._call_failure(result, tool_name)
 
     @staticmethod
     def _is_rate_limited(payload: Any) -> bool:
-        """True when a tool payload reports an upstream 429 rather than a real failure.
-
-        The server reports over-quota as a normal result whose payload carries
-        ``status_code: 429`` (and usually ``upstream_code: "rateLimit"``), not
-        as an exception - which is why the exception retry alone let the first
-        429 fail the whole run. This is the same condition, read from the
-        payload.
-        """
-        if not isinstance(payload, dict):
-            return False
-        return (
-            payload.get("status_code") == RATE_LIMIT_STATUS or payload.get("upstream_code") == RATE_LIMIT_UPSTREAM_CODE
-        )
+        """True when a tool payload reports an upstream 429 rather than a real failure."""
+        return is_rate_limited(payload)
 
     def _rate_limit_delay(self, payload: dict[str, Any], attempt: int) -> float:
-        """Seconds to wait before retrying a rate-limited call.
-
-        A payload that advertises its own ``retry_after`` (in seconds) is
-        obeyed up to ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run holds
-        the repo-wide live-API concurrency lock while it sleeps, so an
-        extreme value is a stall, not a hint; otherwise the bounded
-        ``rate_limit_backoff`` table is walked, holding its last entry once
-        attempts outrun the table.
-        """
-        advertised = payload.get("retry_after")
-        if isinstance(advertised, (int, float)) and advertised > 0:
-            return min(float(advertised), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
-        return self.rate_limit_backoff[min(attempt - 1, len(self.rate_limit_backoff) - 1)]
-
-    async def _call_with_retries(
-        self,
-        session: ClientSession,
-        tool_name: str,
-        args: dict[str, Any],
-        max_retries: int,
-        retry_delay: float,
-    ) -> tuple[float, str, Any]:
-        """Call the tool, retrying transient failures.
-
-        Two failures are transient and retried: a call that raised, and a call
-        that came back carrying an upstream 429. The second is the one this
-        suite actually meets - the quota is account-level, so a neighbouring
-        run can exhaust it mid-suite.
-
-        Returns:
-            A (duration, last_error, result) triple; ``result`` is None when every
-            attempt failed.
-        """
-        start_time = time.time()
-        attempt = 1
-        last_error = ""
-        result = None
-
-        while attempt <= max_retries:
-            try:
-                result = await session.call_tool(tool_name, arguments=args)
-                last_error = ""
-            except Exception as e:  # noqa: BLE001
-                last_error = str(e)
-                if attempt < max_retries:
-                    log_warn(f"  Error on attempt {attempt}/{max_retries}: {e}; retrying in {retry_delay}s...")
-                    await asyncio.sleep(retry_delay)
-                    attempt += 1
-                    continue
-                break
-            if not await self._retry_if_rate_limited(tool_name, result, attempt, max_retries):
-                break
-            attempt += 1
-
-        return time.time() - start_time, last_error, result
-
-    async def _pace_call(self) -> None:
-        """Space sequential tool calls after the first to avoid burst rate limits."""
-        if self._has_executed_call and self._pace_seconds > 0:
-            await asyncio.sleep(self._pace_seconds)
-        self._has_executed_call = True
+        """Seconds to wait before retrying a rate-limited call."""
+        return self.pacing.rate_limit_delay(payload, attempt)
 
     def _bump_pace(self) -> None:
         """Double inter-call pacing (capped) after observing an upstream 429."""
-        if self._pace_seconds > 0:
-            self._pace_seconds = min(self._pace_seconds * ADAPTIVE_PACE_MULTIPLIER, ADAPTIVE_PACE_CAP_SECONDS)
+        self.pacing.bump_pace()
 
     async def _enter_write_phase(self) -> None:
         """Pause briefly after reads/dashboards and adopt the slower write pace."""
-        self._pace_seconds = max(self._pace_seconds, self.write_delay)
-        if self.phase_cooldown > 0:
-            log_info(f"Cooling down {self.phase_cooldown:.1f}s before write operations...")
-            await asyncio.sleep(self.phase_cooldown)
-
-    async def _retry_if_rate_limited(self, tool_name: str, result: Any, attempt: int, max_retries: int) -> bool:
-        """True when this result was an upstream 429 that the caller should retry.
-
-        Waits the advertised or tabulated delay before returning True. On the
-        last attempt it returns False and leaves the payload in place, so
-        ``_call_failure`` records the honest upstream message instead of a
-        retry loop that reports success it never got.
-        """
-        _text, _has_image, parsed = self._parse_response_content(result)
-        if not self._is_rate_limited(parsed) or attempt >= max_retries:
-            return False
-        self._bump_pace()
-        delay = self._rate_limit_delay(parsed, attempt)
-        log_warn(f"  {tool_name}: upstream 429 on attempt {attempt}/{max_retries}; waiting {delay:.0f}s...")
-        await asyncio.sleep(delay)
-        return True
+        await self.pacing.enter_write_phase()
 
     async def execute_call(
         self,
@@ -767,99 +248,11 @@ class ContainerE2ERunner:
         retry_delay: float = 5.0,
     ) -> tuple[bool, Any]:
         """Execute a single tool call with retries and schema validation."""
-        args_str = " ".join(f"{k}={v}" for k, v in args.items())
-        log_info(f"Executing: {tool_name} {args_str}")
-
-        await self._pace_call()
-        duration, last_error, result = await self._call_with_retries(session, tool_name, args, max_retries, retry_delay)
-
-        if last_error or result is None:
-            return self._fail_call(tool_name, args_str, duration, last_error)
-
-        failure = self._call_failure(result, tool_name)
-        if failure is not None:
-            return self._fail_payload(tool_name, args_str, duration, failure)
-
-        return self._succeeded(tool_name, args_str, duration, result)
-
-    def _fail_call(self, tool_name: str, args_str: str, duration: float, last_error: str) -> tuple[bool, None]:
-        """Record a call that never got a result back from the server."""
-        log_error(f"{tool_name}: FAILED (call failed: {last_error})")
-        self.record_result(tool_name, "FAILED", args=args_str, duration=duration, error_msg=last_error or "No response")
-        self.failed_count += 1
-        return False, None
-
-    def _fail_payload(
-        self, tool_name: str, args_str: str, duration: float, failure: tuple[str, str, Any]
-    ) -> tuple[bool, Any]:
-        """Record a result that _call_failure classified as errored."""
-        last_error, response_text, parsed_json = failure
-        log_error(f"{tool_name}: FAILED ({last_error or 'server returned error'})")
-        self.record_result(
-            tool_name, "FAILED", args=args_str, duration=duration, error_msg=last_error or response_text[:200]
-        )
-        self.failed_count += 1
-        return False, parsed_json
-
-    def _call_failure(self, result: Any, tool_name: str) -> tuple[str, str, Any] | None:
-        """Classify a returned result; None when it is a plain success.
-
-        Returns (last_error, response_text, parsed_json) for an errored result:
-        last_error is empty when the server flagged is_error without naming a
-        reason. A plotAnalytics answer carrying its image only in the text is a
-        success, so it yields None.
-        """
-        is_error = getattr(result, "is_error", False)
-        response_text, has_image, parsed_json = self._parse_response_content(result)
-
-        payload_error = self._payload_error(parsed_json)
-        if payload_error is not None:
-            is_error = True
-        last_error = payload_error or ""
-
-        view_failure = _view_rule_failure(tool_name, is_error, result, has_image, response_text)
-        if view_failure:
-            last_error = view_failure
-            is_error = True
-
-        if not is_error:
-            return None
-        return last_error, response_text, parsed_json
-
-    def _succeeded(self, tool_name: str, args_str: str, duration: float, result: Any) -> tuple[bool, Any]:
-        """Validate a successful call's payload against the spec and record it."""
-        _response_text, _has_image, parsed_json = self._parse_response_content(result)
-        schema_status, schema_error = self._validate_against_schema(tool_name, parsed_json)
-        log_success(f"{tool_name}: OK")
-        self.record_result(
-            tool_name,
-            "OK",
-            schema_status=schema_status,
-            schema_error=schema_error,
-            args=args_str,
-            duration=duration,
-        )
-        self.executed_count += 1
-        return True, parsed_json
+        return await self.executor.execute_call(session, tool_name, args, max_retries, retry_delay)
 
     async def check_endpoint_readiness(self, max_attempts: int = 30) -> bool:
         """Wait for MCP HTTP endpoint to become responsive."""
-        log_info("Checking MCP endpoint readiness...")
-        for attempt in range(1, max_attempts + 1):
-            try:
-                async with httpx.AsyncClient(timeout=2.0) as client:
-                    resp = await client.get(self.endpoint)
-                    if resp.status_code in (200, 400, 405):
-                        log_success(f"MCP endpoint ready (HTTP {resp.status_code} on attempt {attempt})")
-                        return True
-            except Exception:  # noqa: BLE001, S110
-                pass
-
-            if attempt < max_attempts:
-                await asyncio.sleep(1.0)
-
-        log_error(f"MCP endpoint at {self.endpoint} did not become ready after {max_attempts}s")
-        return False
+        return await check_endpoint_readiness(self.endpoint, max_attempts)
 
     def check_health(self) -> bool:
         """Validate the served /health readiness endpoint; True when it conforms."""
@@ -871,356 +264,41 @@ class ContainerE2ERunner:
         return passed
 
     async def _preflight(self, session: ClientSession) -> bool:
-        """Enumerate the served tools and require them to be exactly the expected catalog.
-
-        An extra tool is as much drift as a missing one: the container is either
-        advertising something the shipped document does not describe, or holding back
-        something it does. The schemas the same answer carries are what the read sweep
-        below builds its arguments from, which is why they are kept.
-        """
-        log_info("Performing preflight checks...")
-        tools_result = await session.list_tools()
-        served = {tool.name for tool in tools_result.tools}
-        self.tool_schemas = {tool.name: _input_schema(tool) for tool in tools_result.tools}
-
-        drift = _catalog_drift(served)
-        if drift:
-            for message in drift:
-                log_error(message)
-            return False
-
-        log_success(f"Found {len(served)} tools; the served catalog matches the shipped spec")
-        return True
-
-    async def _create_profile(self, session: ClientSession) -> str:
-        """Create a test profile for live writes; empty when creation failed."""
-        log_info("Step 1: Creating test profile for live writes...")
-        ts = int(time.time())
-        p_name = f"E2E Test Profile {ts}"
-        ok, res = await self.execute_call(session, "createProfile", {"name": p_name})
-        created_profile_id = _unwrap_id(res) if ok else ""
-        if created_profile_id:
-            with ai_e2e_common.private_open(self.artifacts_dir / "test_profile_id.txt", "w") as f:
-                f.write(created_profile_id)
-            log_success(f"Created test profile: {created_profile_id}")
-        else:
-            log_error("Failed to create test profile")
-        return created_profile_id
-
-    async def _fetch_existing_profile(self, session: ClientSession) -> str:
-        """Fetch an existing profile for read-only tests; empty when none is available."""
-        log_info("Step 1: Fetching existing profile for read-only tests...")
-        ok, res = await self.execute_call(session, "listProfiles", {})
-        profile_id = _first_profile_id(res) if ok else ""
-        if profile_id:
-            log_success(f"Using existing profile: {profile_id}")
-            return profile_id
-        log_error("No existing profile available for read-only tests")
-        return ""
+        """Require the served tool catalog to match the shipped spec exactly."""
+        return await preflight(self, session)
 
     async def _provision_profile(self, session: ClientSession) -> tuple[str, str]:
-        """Create (live writes) or fetch (read-only) the test profile.
-
-        Returns:
-            A (profile_id, created_profile_id) pair; ``profile_id`` is empty when
-            provisioning failed. ``created_profile_id`` is non-empty only when this
-            run created the profile and must clean it up.
-        """
-        if self.allow_live_writes:
-            created_profile_id = await self._create_profile(session)
-            return created_profile_id, created_profile_id
-        profile_id = await self._fetch_existing_profile(session)
-        return profile_id, ""
+        """Create (live writes) or fetch (read-only) the test profile."""
+        return await provision_profile(self, session)
 
     def _read_arguments(self, tool_name: str, profile_id: str) -> tuple[dict[str, Any], list[str]]:
-        """The smallest call that satisfies one read's own published schema.
+        """Build the smallest call satisfying a read's published schema."""
+        return read_arguments(self.tool_schemas, tool_name, profile_id)
 
-        Arguments are read from the schema the server advertises for the tool rather
-        than from a table kept beside this script: the schema is the contract a client
-        sees, and a sweep that invents its own argument list would test the invention.
-        Optional arguments are left alone, because each has a server-side default.
-
-        Returns:
-            A (arguments, unfilled) pair. ``unfilled`` names a required argument with
-            no value to send; the caller records that as a skip instead of guessing,
-            so the run says which endpoint it could not call.
-        """
-        schema = self.tool_schemas.get(tool_name, {})
-        arguments: dict[str, Any] = {}
-        unfilled: list[str] = []
-        for name in schema.get("required", []):
-            if name == "profile_id":
-                arguments[name] = profile_id
-            elif name in READ_ARGUMENT_DEFAULTS:
-                arguments[name] = READ_ARGUMENT_DEFAULTS[name]
-            else:
-                unfilled.append(name)
-        return arguments, unfilled
-
-    async def _run_read_checks(
-        self,
-        session: ClientSession,
-        profile_id: str,
-        plot_profile_id: str,
-    ) -> None:
-        """Call every read the shipped document describes, on the provisioned profile.
-
-        The list comes from the document, not from a table maintained here: an
-        operation added to the spec is exercised by the next run without this script
-        changing, and an operation the container does not publish shows up as a
-        preflight failure rather than as a silent gap.
-
-        Analytics reads use the plot profile when one is configured, because those
-        endpoints answer empty for a profile with no traffic and an empty answer looks
-        like a working endpoint either way.
-        """
-        operations = validate_schema.spec_operations(self.spec)
-        reads = _document_reads(operations)
-        log_info(f"Step 2: Testing {len(reads)} read operations against profile {profile_id}...")
-
-        analytics_profile = plot_profile_id or profile_id
-        for operation_id in reads:
-            await self._run_one_read(session, operation_id, profile_id, analytics_profile)
-
-        await self.execute_call(
-            session,
-            "dohLookup",
-            {"domain": "example.com", "profile_id": profile_id, "record_type": "A"},
-        )
-
-    async def _run_one_read(
-        self, session: ClientSession, operation_id: str, profile_id: str, analytics_profile: str
-    ) -> None:
-        """Call one read, or record the reason this run cannot call it."""
-        if operation_id not in self.tool_schemas:
-            self.record_skip(operation_id, "not published by the served container")
-            return
-        profile = analytics_profile if operation_id.startswith("getAnalytics") else profile_id
-        arguments, unfilled = self._read_arguments(operation_id, profile)
-        if unfilled:
-            self.record_skip(operation_id, f"required arguments with no value to send: {unfilled}")
-            return
-        await self.execute_call(session, operation_id, arguments)
+    async def _run_read_checks(self, session: ClientSession, profile_id: str, plot_profile_id: str) -> None:
+        """Call every read the shipped document describes."""
+        await run_read_checks(self, session, profile_id, plot_profile_id)
 
     async def _run_plot_sweep(self, session: ClientSession, plot_profile_id: str) -> None:
-        """Exercise plotAnalytics for each metric, or record skips when no plot profile is set."""
-        plot_metrics = ai_e2e_common.PLOT_METRICS
-        profile = plot_profile_id or self.plot_profile
-        if profile:
-            for metric in plot_metrics:
-                await self.execute_call(
-                    session,
-                    "plotAnalytics",
-                    {"metric": metric, "profile_id": profile, "from_time": "-1d"},
-                )
-        else:
-            log_warn("NEXTDNS_PLOT_PROFILE not set; skipping plotAnalytics tools")
-            for metric in plot_metrics:
-                self.record_skip("plotAnalytics", f"metric={metric}: NEXTDNS_PLOT_PROFILE not set")
+        """Exercise plotAnalytics across all chart metrics."""
+        await run_plot_sweep(self, session, plot_profile_id)
 
     async def _run_dashboard_sweep(self, session: ClientSession, plot_profile_id: str) -> None:
-        """Exercise overviewDashboard across all section options."""
-        dashboard_sections = DASHBOARD_SECTIONS
-        profile = plot_profile_id or self.plot_profile
-        if profile:
-            for section in dashboard_sections:
-                await self.execute_call(
-                    session,
-                    "overviewDashboard",
-                    {"profile_id": profile, "from_time": "-30d", "section": section},
-                )
-        else:
-            log_warn("NEXTDNS_PLOT_PROFILE not set; skipping dashboard tools")
-            self.record_skip("overviewDashboard", "NEXTDNS_PLOT_PROFILE not set")
-
-    @staticmethod
-    def _fill(value: Any, profile_id: str, ts: int) -> Any:
-        """Substitute the placeholders in one argument value, at any depth."""
-        if isinstance(value, str):
-            return value.format(profile=profile_id, ts=ts)
-        if isinstance(value, list):
-            return [ContainerE2ERunner._fill(item, profile_id, ts) for item in value]
-        if isinstance(value, dict):
-            return ContainerE2ERunner._fill_mapping(value, profile_id, ts)
-        return value
-
-    @staticmethod
-    def _fill_mapping(mapping: dict[str, Any], profile_id: str, ts: int) -> dict[str, Any]:
-        """Fill every value of a nested body object (its keys name fields, never placeholders)."""
-        return {key: ContainerE2ERunner._fill(item, profile_id, ts) for key, item in mapping.items()}
+        """Exercise overviewDashboard across all sections."""
+        await run_dashboard_sweep(self, session, plot_profile_id)
 
     @staticmethod
     def _substitute(template: dict[str, Any], profile_id: str, ts: int) -> dict[str, Any]:
-        """Fill ``{profile}`` and ``{ts}`` in one write case's arguments, at any depth.
-
-        The timestamp makes an entry unique per run, which is what lets a repeated run
-        exercise a real add instead of the answer to adding something that is already
-        there. Whole-array replacements carry their entries inside a list of objects,
-        so the fill recurses: a top-level-only pass sent the literal
-        ``e2e-{ts}-replace.example.com`` upstream, and the API answered ``invalid``
-        for the braces (proven live by the first run that carried nested bodies).
-        """
-        return ContainerE2ERunner._fill(template, profile_id, ts)
+        """Fill ``{profile}`` and ``{ts}`` in one write case's arguments, at any depth."""
+        return substitute(template, profile_id, ts)
 
     async def _run_write_checks(self, session: ClientSession, profile_id: str) -> None:
-        """Exercise every write this surface offers, and leave the profile as it was found.
-
-        The settings writes are one per settings endpoint, because that is what the
-        document says the settings are: there is no single settings call. Each list
-        case adds an entry, changes it where the entry has its own endpoint, and removes
-        it again.
-        """
-        log_info(f"Step 3: Running {len(WRITE_CASES)} live write cases against profile {profile_id}...")
-        await self._enter_write_phase()
-        ts = int(time.time())
-
-        for tool_name, template in WRITE_CASES:
-            await self.execute_call(session, tool_name, self._substitute(template, profile_id, ts))
-
-        await self._add_and_delete_rewrite(session, profile_id, ts)
-
-        await self.execute_call(session, "clearLogs", {"profile_id": profile_id})
-
-    async def _add_and_delete_rewrite(self, session: ClientSession, profile_id: str, ts: int) -> None:
-        """Add a rewrite, read its id out of the answer, delete it; skip the delete when no id came back."""
-        ok, rw_res = await self.execute_call(
-            session,
-            "addRewrite",
-            {"profile_id": profile_id, "name": f"e2e-{ts}.example.com", "content": "192.0.2.1"},
-        )
-        rewrite_id = _unwrap_id(rw_res) if ok else ""
-        if rewrite_id:
-            await self.execute_call(session, "deleteRewrite", {"profile_id": profile_id, "entry_id": rewrite_id})
-        else:
-            self.record_skip("deleteRewrite", "the rewrite add returned no id to delete")
-
-    async def _get_security_settings(self, session: ClientSession, profile_id: str) -> dict[str, Any] | None:
-        """GET the security settings object; None on failure.
-
-        The generated tool answers with the API's document; the settings may sit
-        at the top level or under ``data``, so both shapes are unwrapped.
-        """
-        ok, res = await self.execute_call(
-            session,
-            "getSecuritySettings",
-            {"profile_id": profile_id},
-        )
-        if ok and isinstance(res, dict):
-            data = res.get("data")
-            return data if isinstance(data, dict) else res
-        return None
-
-    async def _patch_security_key(
-        self, session: ClientSession, profile_id: str, key: str, value: Any
-    ) -> tuple[bool, str]:
-        """PATCH a single security key; returns (ok, error_detail).
-
-        The endpoint's object body is flattened one level, so the key itself is
-        a tool argument beside ``profile_id``.
-        """
-        ok, res = await self.execute_call(
-            session,
-            "updateSecuritySettings",
-            {"profile_id": profile_id, key: value},
-        )
-        if ok:
-            return True, ""
-        error_detail = ""
-        if isinstance(res, dict):
-            status_code = res.get("status_code", "unknown")
-            error_msg = res.get("error", "")
-            error_detail = f"HTTP {status_code}: {error_msg}"
-        return False, error_detail
-
-    async def _verify_one_toggle(self, session: ClientSession, profile_id: str, key: str) -> str:
-        """Round-trip verify a single security toggle; returns the verdict string."""
-        sec_before = await self._get_security_settings(session, profile_id)
-        if sec_before is None:
-            return "ERROR-READ"
-
-        original_value = sec_before.get(key)
-        key_was_present = key in sec_before
-
-        try:
-            ok_patch, error_detail = await self._patch_security_key(session, profile_id, key, True)
-            if not ok_patch:
-                return f"REJECTED ({error_detail})"
-            return await self._verdict_after_patch(session, profile_id, key)
-        finally:
-            await self._restore_security_key(session, profile_id, key, key_was_present, original_value)
-
-    async def _verdict_after_patch(self, session: ClientSession, profile_id: str, key: str) -> str:
-        """Re-GET after the True-patch: ACCEPTED, or how the key failed to stick."""
-        sec_after = await self._get_security_settings(session, profile_id)
-        if sec_after is None:
-            return "ERROR-RE-READ"
-
-        if sec_after.get(key) is True:
-            return "ACCEPTED"
-        absent_or_unchanged = "absent" if key not in sec_after else f"unchanged at {sec_after.get(key)!r}"
-        return f"REJECTED-SILENT (key {absent_or_unchanged} after re-GET)"
-
-    async def _restore_security_key(
-        self, session: ClientSession, profile_id: str, key: str, key_was_present: bool, original_value: Any
-    ) -> None:
-        """Put a toggled key back as found; a key absent from the settings goes back to False."""
-        if key_was_present or original_value is not None:
-            restore_val = original_value if original_value is not None else False
-            await self._patch_security_key(session, profile_id, key, restore_val)
-
-    async def _verify_security_toggles(self, session: ClientSession, profile_id: str) -> None:
-        """Round-trip verify each early-access security toggle against the live API.
-
-        Verdicts: ACCEPTED, REJECTED (HTTP error), REJECTED-SILENT (200 but no persistence).
-        """
-        log_info("Step 4: Verifying early-access security toggles...")
-        toggle_verdicts: dict[str, str] = {}
-
-        for key in SECURITY_TOGGLE_KEYS:
-            log_info(f"  Testing toggle: {key}")
-            verdict = await self._verify_one_toggle(session, profile_id, key)
-            toggle_verdicts[key] = verdict
-            if verdict == "ACCEPTED":
-                log_success(f"  {key}: ACCEPTED")
-            else:
-                log_error(f"  {key}: {verdict}")
-
-        log_info("")
-        log_info("Security Toggle Verdicts:")
-        for key, verdict in toggle_verdicts.items():
-            if verdict == "ACCEPTED":
-                log_success(f"  {key}: {verdict}")
-            else:
-                log_error(f"  {key}: {verdict}")
-
-        verdict_file = self.artifacts_dir / f"security_toggles_{self.variant}.json"
-        with ai_e2e_common.private_open(verdict_file, "w") as f:
-            f.write(json.dumps(toggle_verdicts, indent=2))
-        log_info(f"Toggle verdicts written to {verdict_file}")
+        """Exercise every write case and leave the profile as found."""
+        await run_write_checks(self, session, profile_id)
 
     async def _cleanup(self, created_profile_id: str) -> None:
         """Delete the test profile if this run created it."""
-        if not created_profile_id:
-            return
-        log_info(f"Cleaning up test profile {created_profile_id}...")
-        try:
-            async with (
-                streamable_http_client(self.endpoint) as (r, w),
-                ClientSession(r, w) as cleanup_session,
-            ):
-                await cleanup_session.initialize()
-                # Teardown gets more attempts than a normal call: a leaked test
-                # profile is not a failed assertion, it is debris in the
-                # operator's account (CI accumulated 28 of them while a 429 on
-                # this delete ended the run). Still bounded - a delete that
-                # cannot outlast the window is logged, not retried forever.
-                await self.execute_call(
-                    cleanup_session, "deleteProfile", {"profile_id": created_profile_id}, max_retries=5
-                )
-        except Exception as e:  # noqa: BLE001
-            log_warn(f"Failed to delete test profile {created_profile_id}: {e}")
-        finally:
-            (self.artifacts_dir / "test_profile_id.txt").unlink(missing_ok=True)
+        await cleanup_profile(self, created_profile_id)
 
     async def _run_health_only(self) -> int:
         """Validate /health alone; returns the process exit code."""
@@ -1230,111 +308,15 @@ class ContainerE2ERunner:
         return 0
 
     async def _preflight_generative_ui(self) -> bool:
-        """Wait for the endpoint, validate /health, and require the generative-UI pair.
-
-        ``tools/list`` is the first half of the #400 contract: with
-        ``NEXTDNS_GENERATIVE_UI=on`` the container must advertise the tools, and
-        the same answer proves the server booted at all. The boot/health half is
-        ``_preflight_runtime()``, shared with the main suite.
-        """
-        if not await self._preflight_runtime():
-            return False
-        async with self._open_session() as session:
-            served = {tool.name for tool in (await session.list_tools()).tools}
-        missing = _missing_generative_ui_tools(served)
-        if missing:
-            log_error(f"NEXTDNS_GENERATIVE_UI=on but the container does not serve: {missing}")
-            return False
-        log_success(f"Served catalog includes the generative-UI tools: {', '.join(GENERATIVE_UI_TOOLS)}")
-        return True
+        """Wait for the endpoint, validate /health, and require the generative-UI pair."""
+        return await preflight_generative_ui(self)
 
     async def _run_generative_ui_check(self, session: ClientSession) -> None:
-        """Call the generative-UI pair in the built image and assert each half.
-
-        Issue #400's enabled-container test: every other check only proved the
-        server starts, so an image whose Deno runtime is missing, unpinned, off
-        PATH, or built for the wrong libc published a tool that can never
-        succeed. This runs both tools, in the container, on this matrix
-        variant: ``generate_prefab_ui`` must render a $prefab document, and
-        ``search_prefab_components`` must answer with a structured payload the
-        schema pin in validate_schema accepts.
-        """
-        log_info(f"Calling {PREFAB_UI_TOOL} end to end in the {self.variant} container...")
-        ok, _result = await self.execute_call(session, PREFAB_UI_TOOL, {"code": PREFAB_VIEW_CODE})
-        if ok:
-            log_success(f"{PREFAB_UI_TOOL} rendered a Prefab UI document inside the {self.variant} container")
-        await self._run_search_components_check(session)
-
-    async def _run_search_components_check(self, session: ClientSession) -> None:
-        """Call ``search_prefab_components`` in the built image and validate its structured payload.
-
-        The tool needs no NextDNS credential — component search is local — so
-        the credential-free container can exercise it. The payload is read from
-        the result's structured content, not the text block, and a call that
-        raises, a missing payload, or an INVALID verdict against the pin each
-        stays a recorded FAILED result. The sibling ``generate_prefab_ui`` call
-        gets that treatment from ``execute_call``; this call sits outside it
-        because the check grades the structured payload, which ``execute_call``
-        never sees — it validates the text block.
-        """
-        args_str = f"query={SEARCH_COMPONENTS_QUERY} detail=False"
-        log_info(f"Calling {SEARCH_COMPONENTS_TOOL} end to end in the {self.variant} container...")
-        called, payload = await self._call_search_components(session)
-        schema_status, schema_error = "SKIPPED", ""
-        if not called:
-            failure = f"call failed: {payload}"
-        else:
-            failure = _search_components_failure(payload)
-            if not failure:
-                schema_status, schema_error = self._validate_against_schema(
-                    SEARCH_COMPONENTS_TOOL, _structured_payload(payload)
-                )
-                if schema_status == "INVALID":
-                    failure = f"structured payload failed schema validation: {schema_error}"
-        if failure:
-            log_error(f"{SEARCH_COMPONENTS_TOOL}: FAILED ({failure})")
-            self.record_result(
-                SEARCH_COMPONENTS_TOOL,
-                "FAILED",
-                schema_status=schema_status,
-                schema_error=schema_error,
-                args=args_str,
-                error_msg=failure,
-            )
-            self.failed_count += 1
-            return
-        log_success(
-            f"{SEARCH_COMPONENTS_TOOL} returned a structured payload inside the {self.variant} container "
-            f"(schema validation: {schema_status})"
-        )
-        self.record_result(SEARCH_COMPONENTS_TOOL, "OK", schema_status=schema_status, args=args_str)
-        self.executed_count += 1
-
-    async def _call_search_components(self, session: ClientSession) -> tuple[bool, Any]:
-        """Call the search tool once; ``(False, message)`` when the call itself raised.
-
-        Mirrors what ``_call_with_retries`` does for every other call: a
-        transport or protocol error is a recorded failure, not an exception that
-        escapes ``run()`` and takes the jsonl report and the summary with it. No
-        retry table here — this tool answers from the component catalog, so a
-        failure names the container, not an upstream rate limit.
-        """
-        try:
-            return True, await session.call_tool(
-                SEARCH_COMPONENTS_TOOL, arguments={"query": SEARCH_COMPONENTS_QUERY, "detail": False}
-            )
-        except Exception as e:  # noqa: BLE001
-            return False, str(e)
+        """Call the generative-UI pair in the built image and assert each half."""
+        await run_generative_ui_check(self, session)
 
     async def _run_generative_ui_only(self) -> int:
-        """Run the credential-free generative-UI check; returns the process exit code.
-
-        The container for this check is started with an invalid API key on
-        purpose: ``/health`` must answer 503 — the probe reaches NextDNS and is
-        refused, which proves the image runs — while the Prefab sandbox needs
-        nothing but its own Deno runtime. The live-account rate limit therefore
-        cannot turn this check green or red.
-        """
+        """Run the credential-free generative-UI check; returns the process exit code."""
         if not await self._preflight_generative_ui():
             return 1
         async with self._open_session() as session:
@@ -1344,31 +326,17 @@ class ContainerE2ERunner:
     @asynccontextmanager
     async def _open_session(self) -> AsyncIterator[ClientSession]:
         """Open an initialized MCP session against the served container."""
-        async with (
-            streamable_http_client(self.endpoint) as (read_stream, write_stream),
-            ClientSession(read_stream, write_stream) as session,
-        ):
-            await session.initialize()
-            log_success("Connected to MCP container and session initialized")
+        async with open_session(self.endpoint) as session:
             yield session
 
     async def _preflight_runtime(self) -> bool:
-        """Wait for the endpoint, then validate /health; False when either fails.
-
-        The readiness wait comes first because the health probe is a single
-        un-retried request: it must only run once the server is actually
-        listening.
-        """
+        """Wait for the endpoint, then validate /health; False when either fails."""
         if not await self.check_endpoint_readiness():
             return False
         return self.check_health()
 
     async def _run_suite(self, session: ClientSession) -> tuple[int, str]:
-        """Run the suite on an open session; returns (exit code, profile to clean up).
-
-        A non-zero code carries the profile created before it bailed, so the
-        caller's cleanup still deletes it.
-        """
+        """Run the suite on an open session; returns (exit code, profile to clean up)."""
         if not await self._preflight(session):
             return 1, ""
 
@@ -1384,13 +352,13 @@ class ContainerE2ERunner:
 
         if self.allow_live_writes:
             await self._run_write_checks(session, profile_id)
-            await self._verify_security_toggles(session, profile_id)
+            await verify_security_toggles(self, session, profile_id)
         else:
             log_info("Skipping write operations (allow_live_writes=False)")
         return 0, created_profile_id
 
     def _finish(self) -> int:
-        """Print the summary; fail when any call or schema check failed."""
+        """Print the summary; fail when any call, skip, or schema check failed."""
         self._log_summary()
 
         if self.failed_count > 0 or self.schema_errors > 0:
@@ -1405,31 +373,8 @@ class ContainerE2ERunner:
         log_success("All executed E2E calls completed successfully")
         return 0
 
-    def _mode_runner(self) -> Callable[[], Awaitable[int]] | None:
-        """The single-mode runner to run instead of the live suite, if one was selected."""
-        if self.health_only:
-            return self._run_health_only
-        if self.generative_ui_only:
-            return self._run_generative_ui_only
-        return None
-
-    async def run(self) -> int:
-        """Run the full container E2E suite."""
-        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        with ai_e2e_common.private_open(self.report_file, "w"):
-            pass
-
-        log_info("================================")
-        log_info(f"NextDNS MCP Container E2E Test ({self.variant})")
-        log_info(f"Endpoint: {self.endpoint}")
-        log_info(f"Allow live writes: {self.allow_live_writes}")
-        log_info(f"Artifacts report: {self.report_file}")
-        log_info("================================")
-
-        mode = self._mode_runner()
-        if mode is not None:
-            return await mode()
-
+    async def _run_suite_mode(self) -> int:
+        """Run the full suite, gating on write-operation coverage first."""
         # An unclassified write would otherwise be absent from "Executed calls"
         # without failing the suite; reject it before touching the account.
         uncovered = uncovered_write_operations()
@@ -1451,6 +396,32 @@ class ContainerE2ERunner:
 
         return self._finish()
 
+    async def _run_mode(self) -> int:
+        """Dispatch to the runner for the configured ``RunMode``."""
+        match self.mode:
+            case RunMode.HEALTH_ONLY:
+                return await self._run_health_only()
+            case RunMode.GENERATIVE_UI_ONLY:
+                return await self._run_generative_ui_only()
+            case RunMode.SUITE:
+                return await self._run_suite_mode()
+            case _:
+                raise ValueError(f"Unsupported run mode: {self.mode!r}")
+
+    async def run(self) -> int:
+        """Initialize the run artifacts and execute the configured mode."""
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        with ai_e2e_common.private_open(self.report_file, "w"):
+            pass
+
+        log_info("================================")
+        log_info(f"NextDNS MCP Container E2E Test ({self.variant})")
+        log_info(f"Endpoint: {self.endpoint}")
+        log_info(f"Allow live writes: {self.allow_live_writes}")
+        log_info(f"Artifacts report: {self.report_file}")
+        log_info("================================")
+        return await self._run_mode()
+
     def _log_summary(self) -> None:
         """Log the execution summary."""
         log_info("")
@@ -1469,7 +440,20 @@ class ContainerE2ERunner:
         log_info(f"Report: {self.report_file}")
 
 
-def parse_args() -> argparse.Namespace:
+def _env_mode(parser: argparse.ArgumentParser) -> RunMode:
+    """Resolve HEALTH_ONLY / GENERATIVE_UI_ONLY, rejecting conflicting selections."""
+    health_only = os.environ.get("HEALTH_ONLY", "false").lower() == "true"
+    generative_ui_only = os.environ.get("GENERATIVE_UI_ONLY", "false").lower() == "true"
+    if health_only and generative_ui_only:
+        parser.error("HEALTH_ONLY=true and GENERATIVE_UI_ONLY=true are mutually exclusive")
+    if health_only:
+        return RunMode.HEALTH_ONLY
+    if generative_ui_only:
+        return RunMode.GENERATIVE_UI_ONLY
+    return RunMode.SUITE
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(description="NextDNS MCP Container E2E Validation")
     parser.add_argument(
@@ -1516,36 +500,41 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("EXPECT_HEALTH", "ok"),
         help="Assert /health returns 200 (ok) or 503 with the minimal error body (not-ok) (default: ok)",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--health-only",
-        action="store_true",
-        default=os.environ.get("HEALTH_ONLY", "false").lower() == "true",
-        help="Validate only the /health endpoint and skip the MCP tool suite (default: false)",
+        action="store_const",
+        dest="mode",
+        const=RunMode.HEALTH_ONLY,
+        help="Validate only the /health endpoint and skip the MCP tool suite",
     )
-    parser.add_argument(
+    mode_group.add_argument(
         "--generative-ui-only",
-        action="store_true",
-        default=os.environ.get("GENERATIVE_UI_ONLY", "false").lower() == "true",
-        help="Run only the enabled-container generative-UI check: tools/list plus a real call to each generative-UI tool (default: false)",
+        action="store_const",
+        dest="mode",
+        const=RunMode.GENERATIVE_UI_ONLY,
+        help="Run only the enabled-container generative-UI check: tools/list plus a real call to each generative-UI tool",
     )
-    return parser.parse_args()
+    parser.set_defaults(mode=_env_mode(parser))
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
-    runner = ContainerE2ERunner(
-        endpoint=args.endpoint,
-        variant=args.variant,
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    config = RunnerConfig(
+        target=ContainerTarget(
+            endpoint=args.endpoint,
+            variant=args.variant,
+            artifacts_dir=args.artifacts_dir,
+            health_url=args.health_url,
+            api_key=args.api_key,
+            expect_health_ok=args.expect_health == "ok",
+        ),
+        mode=args.mode,
         allow_live_writes=args.allow_live_writes,
         plot_profile=args.plot_profile,
-        artifacts_dir=args.artifacts_dir,
-        health_url=args.health_url,
-        api_key=args.api_key,
-        expect_health_ok=args.expect_health == "ok",
-        health_only=args.health_only,
-        generative_ui_only=args.generative_ui_only,
     )
-    return asyncio.run(runner.run())
+    return asyncio.run(ContainerE2ERunner(config).run())
 
 
 if __name__ == "__main__":
