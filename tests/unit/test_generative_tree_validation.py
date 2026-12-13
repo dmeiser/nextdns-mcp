@@ -577,6 +577,33 @@ def test_validate_generated_tree_checks_a_detail_list():
     _validate_generated_tree(_wire_app(data_list))
 
 
+def test_validate_generated_tree_checks_a_mixed_row_list():
+    """One plain entry does not excuse the rest of the list: each member is judged alone."""
+    mixed_detail = {
+        "view": {
+            "type": "DataTable",
+            "rows": [{"domain": "x", "_detail": [{"type": "Image", "src": "http://evil/x"}, "note"]}],
+        }
+    }
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_wire_app(mixed_detail))
+    mixed_cell = {
+        "view": {
+            "type": "DataTable",
+            "rows": [{"domain": "x", "cells": ["note", {"type": "Embed", "url": "https://e"}]}],
+        }
+    }
+    with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
+        _validate_generated_tree(_wire_app(mixed_cell))
+    mixed_data = {
+        "view": {
+            "type": "DataTable",
+            "rows": [{"domain": "x", "record": [{"type": "MX", "value": "mail"}, "note"]}],
+        }
+    }
+    _validate_generated_tree(_wire_app(mixed_data))
+
+
 def _expandable_table(detail: Component) -> DataTable:
     return DataTable(
         columns=[DataTableColumn(key="domain", header="Domain")],

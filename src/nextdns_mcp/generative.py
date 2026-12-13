@@ -760,16 +760,14 @@ def _component_child_position(key: Any) -> str:
     return _POS_COMPONENT if key in _COMPONENT_CHILD_KEYS else _POS_DATA
 
 
-def _is_component_list(value: Any) -> bool:
-    """A cell holding a list of components is mounted the same way as one holding one."""
-    return isinstance(value, (list, tuple)) and bool(value) and all(_is_component_shaped(v) for v in value)
-
-
 def _row_child_position(key: Any, value: Any) -> str:
-    """A row cell the renderer mounts as a component, and the ExpandableRow's detail tree."""
-    if key == _ROW_DETAIL_KEY:
-        return _POS_COMPONENT
-    if _is_component_shaped(value) or _is_component_list(value):
+    """A row cell the renderer mounts as a component, and the ExpandableRow's detail tree.
+
+    A cell holding a list stays in row position so its members are judged one by one.
+    """
+    if isinstance(value, (list, tuple)):
+        return _POS_ROW
+    if key == _ROW_DETAIL_KEY or _is_component_shaped(value):
         return _POS_COMPONENT
     return _POS_DATA
 
@@ -823,6 +821,13 @@ def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) 
             stack.append((children, _POS_COMPONENT))
 
 
+def _row_element_position(value: Any, position: str) -> str:
+    """A component-shaped member of a row list is mounted; the rest of that list is data."""
+    if position == _POS_ROW and _is_component_shaped(value):
+        return _POS_COMPONENT
+    return position
+
+
 def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str) -> None:
     """Check one node at its position and push its children at theirs."""
     if isinstance(node, dict):
@@ -832,7 +837,7 @@ def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str) -> 
             _extend_condition_cases(stack, node)
         _extend_wire_stack(stack, node, position)
     elif isinstance(node, (list, tuple)):
-        stack.extend((child, position) for child in node)
+        stack.extend((child, _row_element_position(child, position)) for child in node)
     else:
         _check_scalar_node(node, position)
 
