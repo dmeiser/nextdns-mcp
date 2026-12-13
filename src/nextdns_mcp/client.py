@@ -4,7 +4,6 @@ SPDX-License-Identifier: MIT
 """
 
 import logging
-import posixpath
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -154,33 +153,35 @@ def _relative_request_path(url: str) -> str | None:
 
 
 def _normalized_request_path(url: str) -> str | None:
-    """Return the request path with a guaranteed leading slash.
+    """Return the canonical request path with a guaranteed leading slash.
 
     Relative paths are resolved the same way httpx joins them against the API
     base URL: a path without a leading "/" is treated as rooted at the base
     (e.g. "profiles/abc123" -> "/profiles/abc123"). Returns None whenever
-    :func:`_relative_request_path` reports no classifiable path.
+    :func:`_relative_request_path` reports no classifiable path, or when the
+    path contains a "." segment or any ".." sequence (literal or
+    percent-encoded, which httpx decodes while parsing): httpx resolves
+    dot-segments when joining the base URL, and upstream handling of
+    ambiguous suffixes such as "..;" is not guaranteed, so normalizing or
+    forwarding them would let the ACL judge a different target than the one
+    sent upstream.
     """
     path = _relative_request_path(url)
     if path is None:
         return None
     if not path.startswith("/"):
         path = "/" + path
+    if ".." in path or "/./" in (path + "/"):
+        return None
     return path
 
 
 def _extract_profile_id_from_path(path: str | None) -> str | None:
-    """Extract a safe profile_id from a normalized request path."""
+    """Extract a safe profile_id from a canonical request path."""
     if path is None:
         return None
 
-    # Reject traversal before extracting an id: downstream normalization could otherwise send a different
-    # profile than the ACL checked.
-    if ".." in path:
-        return None
-
-    normalized = posixpath.normpath(path)
-    match = _PROFILE_PREFIX.match(normalized)
+    match = _PROFILE_PREFIX.match(path)
     if match:
         profile_id = match.group(1)
         if SAFE_PROFILE_ID_PATTERN.match(profile_id):
@@ -251,19 +252,25 @@ def _is_unclassifiable_profiles_path(path: str) -> bool:
     return _PROFILE_ROOT.search(path.rstrip("/")) is not None
 
 
+def _is_profiles_collection_path(path: str) -> bool:
+    """Return True only for the canonical ``/profiles`` or ``/profiles/`` collection root."""
+    return path.lower() in ("/profiles", "/profiles/")
+
+
 def _unmatchable_profile_url(request_path: str | None) -> bool:
     """True when a request cannot be classified against the profile ACL.
 
-    An absolute/authority-bearing URL (no normalized path), a traversal
-    payload, or a /profiles path that names something after the prefix but
-    carries no safe, extractable profile id (e.g. /profiles/abc.def/settings)
-    cannot be matched to a profile id, so _authorize denies it outright.
+    An absolute/authority-bearing URL or a dot-segment path (no canonical
+    path), a /profiles path that names something after the prefix but carries
+    no safe, extractable profile id (e.g. /profiles/abc.def/settings), or any
+    non-canonical collection path (e.g. /profiles;x/...) cannot be matched
+    to a profile or the collection root, so _authorize denies it outright.
     """
     if request_path is None:
         return True
-    if ".." in request_path:
+    if _is_unclassifiable_profiles_path(request_path):
         return True
-    return _is_unclassifiable_profiles_path(request_path)
+    return not _is_profiles_collection_path(request_path)
 
 
 def _destination_host(base_url: Any, url: Any) -> str:
