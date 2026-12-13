@@ -797,6 +797,20 @@ def test_an_over_cap_content_only_result_is_a_valid_truncation_envelope():
     assert not text.endswith(",")
 
 
+def test_a_cap_below_the_envelope_overhead_keeps_no_head():
+    """A tiny cap must not slice from the end and keep almost the whole dump."""
+    from nextdns_mcp.call_log.projection import result_text
+
+    class _Wide:
+        structured_content: ClassVar[dict[str, str]] = {f"key{i}": "x" * 200 for i in range(50)}
+
+    text = result_text(_Wide(), cap=50)
+    assert len(text) <= 50
+    parsed = json.loads(text)
+    assert parsed["truncated"] is True
+    assert parsed["head"] == ""
+
+
 class TestEvidenceColumn:
     """Identity facts survive result truncation in a dedicated bounded field."""
 

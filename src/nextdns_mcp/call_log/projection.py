@@ -79,13 +79,15 @@ def _bounded_text(raw: str, cap: int) -> str:
     """Keep a dump that fits, or wrap a prefix of it in the envelope.
 
     json.dumps of a string can double it (quote/backslash escaping), so the
-    head takes at most half the budget minus the envelope. The prefix lives
-    inside that envelope as a JSON string value, so cutting it cannot leave
-    the column unparseable the way slicing the column itself would.
+    head takes at most half the budget minus the envelope, never a negative
+    slice of it: a cap at or under the envelope overhead keeps no head at all
+    rather than almost the whole dump. The prefix lives inside the envelope as
+    a JSON string value, so cutting it cannot leave the column unparseable the
+    way slicing the column itself would.
     """
     if len(raw) <= cap:
         return raw
-    return json.dumps({"truncated": True, "head": raw[: (cap - 64) // 2]}, sort_keys=True)
+    return json.dumps({"truncated": True, "head": raw[: max(0, (cap - 64) // 2)]}, sort_keys=True)
 
 
 def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
