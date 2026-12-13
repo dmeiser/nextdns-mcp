@@ -12,11 +12,11 @@ import json
 import pytest
 
 from nextdns_mcp import tool_search as ts
-from nextdns_mcp import tool_search_answer as search_answer
 from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.config import ConfigurationError, get_tool_search_mode
 from nextdns_mcp.server import build_mcp_server, published_tool_names
 from nextdns_mcp.spec_tools import spec_tool_names
+from tests.unit.conftest import compact_search_results
 
 
 class TestGetToolSearchMode:
@@ -326,7 +326,7 @@ class TestPublishedDescriptions:
         assert len(one_line) > SEARCH_DESCRIPTION_CHARS
         tool = Tool.from_function(lambda: None, name="wideTool", description=one_line)
 
-        [result] = search_answer._compact_search_results([tool])
+        [result] = compact_search_results([tool])
         assert result["description"].endswith("[description truncated]")
         assert len(result["description"]) <= SEARCH_DESCRIPTION_CHARS + len("\n[description truncated]")
         assert result["description"].startswith("parameter details.")
