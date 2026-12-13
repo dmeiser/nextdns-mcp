@@ -8,7 +8,9 @@
     "@stoplight/spectral-cli": "6.17.1"
   },
   "overrides": {
-    "glob": "14.0.7"
+    "@stoplight/spectral-ruleset-bundler": {
+      "glob": "14.0.7"
+    }
   },
   "engines": {
     "node": "^22.0 || >=24.0"
