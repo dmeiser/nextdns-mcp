@@ -1196,7 +1196,9 @@ def _build_generate_tool(
         try:
             _validate_generated_tree(result)
         except ValueError as exc:
-            logger.warning("generate_prefab_ui rejected generated tree: %s", exc)
+            # Rejection reasons can quote a caller-supplied URL with a query
+            # string; AGENT.md forbids query strings at WARNING or above.
+            logger.warning("generate_prefab_ui rejected generated tree")
             return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
         return result
 
