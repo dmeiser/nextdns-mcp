@@ -57,16 +57,24 @@ class RegistryPermanentError(Exception):
 
 @dataclass(frozen=True)
 class Variant:
-    """One published image variant and the Dockerfile ARG pinning its base."""
+    """One published image variant and its base pin and tags.
+
+    The floating/nightly tag names live here, next to the Dockerfile and base
+    ARG, so adding a variant cannot silently inherit another variant's tags
+    in the workflow.
+    """
 
     variant: str
     dockerfile: str
     base_arg: str
+    floating_tag: str
+    nightly_tag: str
+    tag_suffix: str
 
 
 VARIANTS: tuple[Variant, ...] = (
-    Variant("slim", "Dockerfile", "SLIM_BASE"),
-    Variant("alpine", "Dockerfile.alpine", "ALPINE_BASE"),
+    Variant("slim", "Dockerfile", "SLIM_BASE", "latest", "nightly", ""),
+    Variant("alpine", "Dockerfile.alpine", "ALPINE_BASE", "alpine", "nightly-alpine", "-alpine"),
 )
 
 
@@ -96,7 +104,19 @@ IndexResolver = Callable[[str, str], str]
 
 def matrix_payload() -> dict[str, list[dict[str, str]]]:
     """The GitHub Actions ``matrix.include`` table for all variants."""
-    return {"include": [{"variant": v.variant, "dockerfile": v.dockerfile, "base_arg": v.base_arg} for v in VARIANTS]}
+    return {
+        "include": [
+            {
+                "variant": v.variant,
+                "dockerfile": v.dockerfile,
+                "base_arg": v.base_arg,
+                "floating_tag": v.floating_tag,
+                "nightly_tag": v.nightly_tag,
+                "tag_suffix": v.tag_suffix,
+            }
+            for v in VARIANTS
+        ]
+    }
 
 
 def _split_hub_name(raw_name: str, arg: str) -> str:
@@ -183,7 +203,7 @@ def _fetch_json_body(url: str, headers: dict[str, str]) -> Any:
         raise RegistryWeatherError(f"incomplete response: {exc}") from exc
     try:
         return json.loads(body)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RegistryPermanentError("response was not valid JSON") from exc
 
 
@@ -246,6 +266,14 @@ def cmd_matrix(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lookup_variant(name: str) -> Variant:
+    for variant in VARIANTS:
+        if variant.variant == name:
+            return variant
+    known = ", ".join(v.variant for v in VARIANTS)
+    raise BaseConfigError(f"unknown variant {name!r}; known variants: {known}")
+
+
 def cmd_resolve(args: argparse.Namespace) -> int:
     """Record a build leg's floating reference and pre-build index digest.
 
@@ -253,8 +281,8 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     the bare tag and the notifier makes no claim about unpublished bytes; a
     malformed Dockerfile fails the leg before anything is pushed.
     """
-    variant = Variant(args.variant, args.dockerfile, args.arg)
     try:
+        variant = _lookup_variant(args.variant)
         pin = parse_pinned_base(Path(args.dockerfile).read_text(encoding="utf-8"), variant)
     except (OSError, BaseConfigError) as exc:
         print(f"::error::{exc}")
@@ -396,7 +424,11 @@ def cmd_drift(args: argparse.Namespace) -> int:
         return 1
     for warning in report["warnings"]:
         print(f"warning: {warning}", file=sys.stderr)
-    Path(args.output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    try:
+        Path(args.output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
     print(f"Wrote drift report to {args.output} ({len(report['changes'])} changed pin(s)).")
     return 0
 
@@ -490,6 +522,8 @@ def _require_uniform_platforms(observed: dict[str, str], reference: str, platfor
 def extract_build_digest(metadata_json: str, reference: str, resolved: str, platforms: list[str]) -> str:
     """Verify BuildKit built every platform from one base digest matching the pre-build read."""
     metadata = json.loads(metadata_json or "{}")
+    if not isinstance(metadata, dict):
+        raise BaseConfigError("the build metadata was not a JSON object")
     name, _, tag = reference.partition(":")
     observed = _observed_platform_digests(_provenance_blobs(metadata), name, tag)
     used = _require_uniform_platforms(observed, reference, platforms)
@@ -504,26 +538,26 @@ def extract_build_digest(metadata_json: str, reference: str, resolved: str, plat
 def cmd_record(args: argparse.Namespace) -> int:
     """Verify BuildKit provenance and write the leg's base record artifact."""
     platforms = [p.strip() for p in args.platforms.split(",") if p.strip()]
+    output = Path(args.output)
     try:
         used = extract_build_digest(args.metadata, args.reference, args.resolved, platforms)
-    except (json.JSONDecodeError, BaseConfigError) as exc:
+        if not args.resolved:
+            print("::warning::the pre-build registry read failed; the record is BuildKit's own observation alone")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(
+                {
+                    "reference": args.reference,
+                    "digest": used,
+                    "platforms": platforms,
+                    "source": "buildx.build.provenance.materials",
+                }
+            ),
+            encoding="utf-8",
+        )
+    except (json.JSONDecodeError, BaseConfigError, OSError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
-    if not args.resolved:
-        print("::warning::the pre-build registry read failed; the record is BuildKit's own observation alone")
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(
-        json.dumps(
-            {
-                "reference": args.reference,
-                "digest": used,
-                "platforms": platforms,
-                "source": "buildx.build.provenance.materials",
-            }
-        ),
-        encoding="utf-8",
-    )
     print(f"BuildKit built {args.reference} against {used}; that is the digest a pin PR may name.")
     return 0
 
