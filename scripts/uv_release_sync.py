@@ -117,5 +117,5 @@ def main(argv: list[str] | None = None) -> int:
     return sync(args.check, args.repo_root)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover  # script entry point; main() is tested in-process
     raise SystemExit(main())

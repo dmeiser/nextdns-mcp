@@ -261,5 +261,5 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover  # script entry point; main() is tested in-process
     sys.exit(main())

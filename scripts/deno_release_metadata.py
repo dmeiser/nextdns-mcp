@@ -87,5 +87,5 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover  # script entry point; main() is tested in-process
     raise SystemExit(main())

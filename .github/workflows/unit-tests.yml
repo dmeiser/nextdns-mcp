@@ -324,7 +324,7 @@ jobs:
         id: tests
         run: |
           # Run tests and capture output
-          uv run pytest tests/unit --cov=src/nextdns_mcp --cov-report=term-missing --cov-report=html --cov-report=json > test_output.txt 2>&1 || TEST_EXIT_CODE=$?
+          uv run pytest tests/unit --cov=src/nextdns_mcp --cov=scripts --cov-report=term-missing --cov-report=html --cov-report=json > test_output.txt 2>&1 || TEST_EXIT_CODE=$?
           
           # Display output
           cat test_output.txt
