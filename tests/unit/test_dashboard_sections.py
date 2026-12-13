@@ -88,6 +88,61 @@ class TestFanoutShortCircuit:
         assert payloads.extra is None
         assert started == ["status", "status;series", "domains", "domains"]
 
+    @pytest.mark.asyncio
+    async def test_an_in_flight_wave_is_recalled_when_another_fails(self, monkeypatch):
+        """The overview answers at the failure; the active waves beside it are cancelled.
+
+        A queued wave never runs, but an active one used to be awaited all the way
+        to its own timeout: with four waves in flight, an error that arrived at t=0
+        still returned only once the other three answered (issue #1042). These stubs
+        wait forever, so a fan-out that waits for them never answers inside the
+        ``wait_for`` budget, and a fan-out that recalls them names each one it cut.
+        """
+        pending = asyncio.Event()
+        started: list[str] = []
+        cancelled: list[str] = []
+        rejection = {"code": "http_error", "error": "upstream said 502", "status_code": 502}
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            started.append(endpoint)
+            await asyncio.sleep(0)
+            if endpoint == "status":
+                return None, rejection
+            try:
+                await pending.wait()
+            except asyncio.CancelledError:
+                cancelled.append(endpoint)
+                raise
+            return {"data": []}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+
+        _, _, _, _, extra, err = await asyncio.wait_for(
+            data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True), timeout=1
+        )
+
+        assert err == rejection
+        assert extra is None
+        assert started == ["status", "status;series", "domains", "domains"]
+        assert sorted(cancelled) == ["domains", "domains", "status;series"]
+
+    @pytest.mark.asyncio
+    async def test_a_caller_cancelling_the_fan_out_is_not_absorbed(self, monkeypatch):
+        """A wave recalled by the stop signal reports the error; a teardown of the whole fan-out
+        still propagates, so an MCP request timeout is not turned into a result."""
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            await asyncio.Event().wait()
+            return {"data": []}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        fan_out = asyncio.ensure_future(data_mod.fetch_overview_payloads("p1", "-30d", "now", 10))
+        await asyncio.sleep(0.05)
+        fan_out.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await fan_out
+
     def test_stop_signal_latches_the_first_error_and_only_errors(self):
         """A success never latches; the first error is the one reported."""
         stop = data_mod._FanoutStop()

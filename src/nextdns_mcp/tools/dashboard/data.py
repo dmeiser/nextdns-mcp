@@ -166,9 +166,13 @@ def device_row(item: dict[str, Any], total: int, device: str, queries: int) -> d
     }
 
 
-def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> list[dict[str, Any]]:
-    """Format the devices table rows, pairing fetched rows with shaped labels."""
-    total = sum(queries for _, queries in items)
+def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]], total: int) -> list[dict[str, Any]]:
+    """Format the device rows the table renders, against the total of every fetched device.
+
+    ``total`` arrives from the caller rather than from ``items``: the share each
+    row reports covers every device in the section, while only the window the
+    table can render is handed here to be formatted (issue #1042).
+    """
     return [device_row(item, total, label, queries) for item, (label, queries) in zip(data, items, strict=True)]
 
 
@@ -361,16 +365,35 @@ class _FanoutStop:
     The unpacking layer answers the overview with the first error it is handed
     and discards every payload beside it, so once any fetch has failed the
     waves still queued can only spend quota and latency on results that will
-    never be read - a 5xx, a timeout or an over-large body included.
+    never be read - a 5xx, a timeout or an over-large body included. The waves
+    already in flight are recalled on the same latch: ``gather`` does not hand
+    the answer back before they finish, so an error that arrives after one
+    second still waits out every other wave's full timeout (issue #1042).
     """
 
     def __init__(self) -> None:
         self.error: dict[str, Any] | None = None
+        self._in_flight: set[asyncio.Task[FetchResult]] = set()
+
+    def start(self, fetch: Awaitable[FetchResult]) -> asyncio.Task[FetchResult]:
+        """Start one wave as a task this signal can recall.
+
+        The wave runs as its own task rather than inline in the bounded wrapper
+        so cancelling it cannot cancel the wrapper that owns the fan-out slot:
+        the wrapper answers with the originating error and ``gather`` sees a
+        completed child, which keeps the typed-error contract intact.
+        """
+        task = asyncio.ensure_future(fetch)
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
+        return task
 
     def observe(self, err: dict[str, Any] | None) -> None:
-        """Latch the first error; later failures keep the first one's payload."""
+        """Latch the first error and recall every wave still waiting on upstream."""
         if self.error is None and err is not None:
             self.error = err
+            for task in list(self._in_flight):
+                task.cancel()
 
 
 async def _bounded_fetch_analytics_payload(
@@ -387,11 +410,22 @@ async def _bounded_fetch_analytics_payload(
     the fan-out has already failed. The answer handed back is the originating error
     payload, so the unpacking layer reports the same typed failure it would have
     reported had the wave run.
+
+    The request itself is owned by the stop signal, so a wave that has not answered
+    yet is cancelled the moment another one fails, and that cancellation is reported
+    as the same originating error. A cancellation the wave did not cause - the caller
+    tearing the fan-out down - is not absorbed: it keeps propagating.
     """
     async with semaphore:
         if stop.error is not None:
             return None, stop.error
-        payload, err = await _fetch_analytics_payload(profile_id, endpoint, params)
+        wave = stop.start(_fetch_analytics_payload(profile_id, endpoint, params))
+        try:
+            payload, err = await wave
+        except asyncio.CancelledError:
+            if stop.error is None or not wave.cancelled():
+                raise
+            return None, stop.error
     stop.observe(err)
     return payload, err
 
