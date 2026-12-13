@@ -579,9 +579,7 @@ class TestRefusalMessages:
                 await client.request("GET", "/profiles/abc123/settings?token=secret-cursor")
 
         message = str(exc_info.value)
-        assert "http" in message
-        assert "api.nextdns.io" in message
-        assert "non-NextDNS host" not in message
+        assert message == "Blocked request to api.nextdns.io over scheme http: only https is approved outside loopback"
         assert "secret-cursor" not in message
         assert "/profiles/" not in message
         assert API_KEY not in message
