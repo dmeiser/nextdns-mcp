@@ -54,6 +54,16 @@ jobs:
           fi
           echo "✅ unit-tests passed for $HEAD_SHA"
 
+      # workflow_run uses the default-branch workflow against the triggering
+      # commit; workflow_sha keeps a queued run's helpers at its matching revision.
+      - name: Checkout workflow revision (release helpers)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-ref
+          sparse-checkout: scripts
+          persist-credentials: false
+
       - name: Find merged PR and validate release labels
         id: pr
         env:
@@ -69,31 +79,26 @@ jobs:
             echo "proceed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "proceed=$(gh api "repos/$REPO/pulls/$merged" --jq '
-            if .head.repo.fork then "false"
-            elif ([.labels[].name] | index("no-release")) then "false"
-            else
-              ([.labels[].name] | map(select(. == "bump-patch" or . == "bump-minor" or . == "bump-major"))) as $bumps
-              | if ($bumps | length) == 1 then "true" else "false" end
-            end')" >> "$GITHUB_OUTPUT"
+          pr_json=$(gh api "repos/$REPO/pulls/$merged")
+          fork=$(printf '%s' "$pr_json" | jq -r '.head.repo.fork')
+          labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')
+          policy=$(python3 workflow-ref/scripts/release_policy.py evaluate --labels-json "$labels")
           echo "pr_number=$merged" >> "$GITHUB_OUTPUT"
+          # A fork PR is ineligible regardless of labels; the shared policy
+          # selects a bump only for a valid single-bump set.
+          if [ "$fork" = "true" ]; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          proceed=$(printf '%s' "$policy" | jq -r 'if .valid and .bump != null then "true" else "false" end')
+          echo "Release policy for PR #$merged: $(printf '%s' "$policy" | jq -c .)"
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Code
         if: steps.pr.outputs.proceed == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-
-      # workflow_run uses the default-branch workflow against the triggering
-      # commit; workflow_sha keeps a queued run's helper at its matching revision.
-      - name: Checkout workflow revision (version helper)
-        if: steps.pr.outputs.proceed == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: workflow-ref
-          sparse-checkout: scripts
-          persist-credentials: false
 
       - name: Extract Project Version
         if: steps.pr.outputs.proceed == 'true'
