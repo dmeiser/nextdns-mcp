@@ -301,6 +301,24 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
+async def _reap_killed_process(proc: asyncio.subprocess.Process) -> None:
+    """Reap the killed actor so it cannot linger as a zombie until GC."""
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (TimeoutError, asyncio.CancelledError, KeyboardInterrupt):
+        pass
+
+
+async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
+    """Cancel and gather pending pipe drains, then reap the actor process."""
+    for drain in drains:
+        drain.cancel()
+    with _suppress():
+        await asyncio.gather(*drains, return_exceptions=True)
+    with _suppress():
+        await proc.wait()
+
+
 async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -> tuple[list[bytes], list[bytes], bool]:
     """Drain the actor's stdout and stderr while it runs, up to ``timeout_s``.
 
@@ -335,22 +353,10 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
     except TimeoutError:
         timed_out = True
         _kill_process_group(proc)
-        # Reap the now-dead process so it does not linger as a zombie until
-        # GC; best effort, bounded so a stuck wait cannot hang teardown.
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except (TimeoutError, asyncio.CancelledError, KeyboardInterrupt):
-            pass
+        await _reap_killed_process(proc)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
-        # Cancel and gather the pending pipe-drain tasks so they do not leak
-        # until GC.
-        for d in drains:
-            d.cancel()
-        with _suppress():
-            await asyncio.gather(*drains, return_exceptions=True)
-        with _suppress():
-            await proc.wait()
+        await _cancel_drains_and_reap(proc, drains)
         raise
     # The pipes close when the process does, so the drains finish on their own;
     # bounded so a child that leaves a grandchild holding a pipe cannot hang the
@@ -363,12 +369,7 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
             await asyncio.wait_for(asyncio.gather(*drains, return_exceptions=True), timeout=10)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
-        for d in drains:
-            d.cancel()
-        with _suppress():
-            await asyncio.gather(*drains, return_exceptions=True)
-        with _suppress():
-            await proc.wait()
+        await _cancel_drains_and_reap(proc, drains)
         raise
     return out, err, timed_out
 
