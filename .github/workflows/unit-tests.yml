@@ -167,15 +167,16 @@ jobs:
           import os
           import sys
 
-          # Every summary field this gate reads. Validating them once, before any
-          # verdict is printed, turns a report whose schema drifted into one named
-          # failure instead of a KeyError traceback after some ✅ File lines.
+          # Every summary field this gate reads, with its type. Validating them
+          # once, before any verdict is printed, turns a report whose schema
+          # drifted into one named failure instead of a traceback that names
+          # nothing after some ✅ File lines already printed.
           REQUIRED_KEYS = (
-              "num_statements",
-              "covered_lines",
-              "num_branches",
-              "covered_branches",
-              "percent_covered_display",
+              ("num_statements", int, "integer"),
+              ("covered_lines", int, "integer"),
+              ("num_branches", int, "integer"),
+              ("covered_branches", int, "integer"),
+              ("percent_covered_display", str, "string"),
           )
 
           def misses(summary: dict) -> tuple[int, int]:
@@ -200,6 +201,17 @@ jobs:
               print(f"❌ Could not read coverage.json: {exc}", file=sys.stderr)
               sys.exit(1)
 
+          # Shape of the report before anything reads it: the branch check below
+          # also probes totals, so a non-mapping totals must be named here.
+          if not isinstance(totals, dict) or not isinstance(files, dict):
+              print("❌ coverage.json has no usable totals/files mapping", file=sys.stderr)
+              sys.exit(1)
+
+          # An empty files mapping measures nothing, so it can never earn a pass.
+          if not files:
+              print("❌ coverage.json lists no measured files", file=sys.stderr)
+              sys.exit(1)
+
           if not report.get("meta", {}).get("branch_coverage") or "num_branches" not in totals:
               print(
                   "❌ Coverage report has no branch columns: set "
@@ -208,28 +220,28 @@ jobs:
               )
               sys.exit(1)
 
-          if not isinstance(totals, dict) or not isinstance(files, dict):
-              print("❌ coverage.json has no usable totals/files mapping", file=sys.stderr)
-              sys.exit(1)
-
           summaries = {"TOTAL": totals}
-          summaries.update(
-              {name: entry.get("summary") if isinstance(entry, dict) else None for name, entry in files.items()}
-          )
-          incomplete = {
-              name: keys
-              for name, keys in (
-                  (
-                      name,
-                      [key for key in REQUIRED_KEYS if not isinstance(summary, dict) or key not in summary],
-                  )
-                  for name, summary in summaries.items()
-              )
-              if keys
-          }
-          if incomplete:
-              detail = "; ".join(f"{name}: {', '.join(keys)}" for name, keys in sorted(incomplete.items()))
-              print(f"❌ coverage.json summaries are incomplete: {detail}", file=sys.stderr)
+          malformed = {}
+          for name, entry in files.items():
+              summary = entry.get("summary") if isinstance(entry, dict) else None
+              if not isinstance(summary, dict):
+                  malformed[name] = ["summary is missing or is not a mapping"]
+                  continue
+              summaries[name] = summary
+
+          for name, summary in summaries.items():
+              problems = []
+              for key, kind, label in REQUIRED_KEYS:
+                  if key not in summary:
+                      problems.append(f"{key} is missing")
+                  elif isinstance(summary[key], bool) or not isinstance(summary[key], kind):
+                      problems.append(f"{key} is not a {label}")
+              if problems:
+                  malformed[name] = problems
+
+          if malformed:
+              detail = "; ".join(f"{name}: {', '.join(problems)}" for name, problems in sorted(malformed.items()))
+              print(f"❌ coverage.json summaries are malformed: {detail}", file=sys.stderr)
               sys.exit(1)
 
           # percent_covered_display is the exact Cover string the term-missing
