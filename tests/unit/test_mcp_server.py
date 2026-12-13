@@ -1,5 +1,6 @@
 """Unit tests for MCP server creation (server_factory.py create_mcp_server)."""
 
+import importlib
 import logging
 from unittest.mock import AsyncMock, Mock
 
@@ -655,3 +656,12 @@ class TestDownloadOwnershipIsPerServer:
             assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
 
         assert not server_a_csv.exists()
+
+
+class TestLegacyOpenApiImportPath:
+    """`nextdns_mcp.openapi.create_mcp_server` keeps resolving (WORK-518)."""
+
+    def test_legacy_import_re_exports_the_current_builder(self):
+        legacy = importlib.import_module("nextdns_mcp.openapi")
+        assert legacy.create_mcp_server is create_mcp_server
+        assert create_mcp_server.__module__ == "nextdns_mcp.server_factory"
