@@ -167,6 +167,17 @@ jobs:
           import os
           import sys
 
+          # Every summary field this gate reads. Validating them once, before any
+          # verdict is printed, turns a report whose schema drifted into one named
+          # failure instead of a KeyError traceback after some ✅ File lines.
+          REQUIRED_KEYS = (
+              "num_statements",
+              "covered_lines",
+              "num_branches",
+              "covered_branches",
+              "percent_covered_display",
+          )
+
           def misses(summary: dict) -> tuple[int, int]:
               """Missed statements and untaken branches, from exact counts."""
               return (
@@ -174,13 +185,17 @@ jobs:
                   summary["num_branches"] - summary["covered_branches"],
               )
 
+          def emit(line: str) -> None:
+              """Write one step output line; $GITHUB_OUTPUT is unset off a runner."""
+              output_path = os.environ.get("GITHUB_OUTPUT")
+              if output_path:
+                  with open(output_path, "a", encoding="utf-8") as output:
+                      output.write(f"{line}\n")
+
           try:
               with open("coverage.json", encoding="utf-8") as handle:
                   report = json.load(handle)
               totals, files = report["totals"], report["files"]
-              # percent_covered_display is the exact Cover string the
-              # term-missing table prints, so the coverage= output is unchanged.
-              coverage = totals["percent_covered_display"]
           except (OSError, ValueError, KeyError) as exc:
               print(f"❌ Could not read coverage.json: {exc}", file=sys.stderr)
               sys.exit(1)
@@ -193,8 +208,34 @@ jobs:
               )
               sys.exit(1)
 
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"coverage={coverage}\n")
+          if not isinstance(totals, dict) or not isinstance(files, dict):
+              print("❌ coverage.json has no usable totals/files mapping", file=sys.stderr)
+              sys.exit(1)
+
+          summaries = {"TOTAL": totals}
+          summaries.update(
+              {name: entry.get("summary") if isinstance(entry, dict) else None for name, entry in files.items()}
+          )
+          incomplete = {
+              name: keys
+              for name, keys in (
+                  (
+                      name,
+                      [key for key in REQUIRED_KEYS if not isinstance(summary, dict) or key not in summary],
+                  )
+                  for name, summary in summaries.items()
+              )
+              if keys
+          }
+          if incomplete:
+              detail = "; ".join(f"{name}: {', '.join(keys)}" for name, keys in sorted(incomplete.items()))
+              print(f"❌ coverage.json summaries are incomplete: {detail}", file=sys.stderr)
+              sys.exit(1)
+
+          # percent_covered_display is the exact Cover string the term-missing
+          # table prints, so the coverage= output is unchanged.
+          coverage = totals["percent_covered_display"]
+          emit(f"coverage={coverage}")
           print(f"Overall Coverage: {coverage}%")
 
           # Both the overall and the per-file verdicts are reported before
@@ -215,7 +256,7 @@ jobs:
           print("Checking per-file coverage...")
           failed_lines = []
           for name in sorted(files):
-              summary = files[name]["summary"]
+              summary = summaries[name]
               file_missed, file_untaken = misses(summary)
               file_coverage = summary["percent_covered_display"]
               if file_missed or file_untaken:
@@ -237,8 +278,7 @@ jobs:
                   # failed_files keeps its existing $GITHUB_OUTPUT format:
                   # literal \n separators, leading separator first.
                   failed_value = "".join(f"\\n{line}" for line in failed_lines)
-                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                      output.write(f"failed_files={failed_value}\n")
+                  emit(f"failed_files={failed_value}")
               sys.exit(1)
 
           print("")
