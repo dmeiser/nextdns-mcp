@@ -488,6 +488,83 @@ def test_validate_generated_tree_leaves_data_rows_alone():
     _validate_generated_tree(_wire_app(wire))
 
 
+@pytest.mark.parametrize(
+    "detail",
+    [
+        pytest.param(["a", "b"], id="list_column"),
+        pytest.param({"type": "MX", "value": "mail.example.com"}, id="record_column"),
+        pytest.param("blocked at 14:02", id="text_column"),
+    ],
+)
+def test_validate_generated_tree_leaves_a_detail_data_column_alone(detail: Any):
+    """A column named ``detail`` is data unless its value is shaped like a component."""
+    wire = {"view": {"type": "DataTable", "rows": [{"domain": "example.com", "detail": detail}]}}
+    _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        pytest.param({"actions": "block"}, id="actions_column"),
+        pytest.param({"actions": ["block", "allow"]}, id="actions_list_column"),
+        pytest.param({"onCall": "scheduled"}, id="on_camel_case_column"),
+    ],
+)
+def test_validate_generated_tree_leaves_action_named_data_columns_alone(column: dict[str, Any]):
+    """Action slots are read where the renderer dispatches, not in a row or a state map."""
+    row = {"domain": "example.com", **column}
+    wire = {"view": {"type": "DataTable", "rows": [row]}, "state": {"row": row}}
+    _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "action_node",
+    [
+        pytest.param({"action": "toolCall", "tool": "deleteProfile"}, id="bridge_call"),
+        pytest.param({"action": "setState", "key": "threshold", "value": 1}, id="state_mutation"),
+        pytest.param({"action": "openFilePicker"}, id="file_picker"),
+    ],
+)
+def test_validate_generated_tree_rejects_an_action_on_the_app_envelope(action_node: dict[str, Any]):
+    """A handler on the app envelope dispatches like one on a component.
+
+    ``PrefabApp.from_json`` does not read a root handler today, so this payload is handed
+    to the gate as the serialized wire the gate is written against.
+    """
+    wire = {"view": {"type": "Text", "content": "ok"}, "onMount": [action_node]}
+    with pytest.raises(ValueError, match="is not allowed in generated UIs"):
+        _validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
+
+
+def test_validate_generated_tree_rejects_a_scalar_handler_on_the_app_envelope():
+    wire = {"view": {"type": "Text", "content": "ok"}, "onMount": "setState"}
+    with pytest.raises(ValueError, match="onMount is not an action object"):
+        _validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
+
+
+def test_validate_generated_tree_tolerates_empty_child_and_action_slots():
+    """A null slot is the property being absent, which the guard already exempts."""
+    empty_component = {"view": {"type": "Div", "onMount": None, "children": None}}
+    _validate_generated_tree(_wire_app(empty_component))
+    empty_else = {"view": {"type": "Condition", "cases": [{"when": "{{ x }}", "children": []}], "else": None}}
+    _validate_generated_tree(_wire_app(empty_else))
+    empty_detail = {"view": {"type": "DataTable", "rows": [{"domain": "x", "detail": None}]}}
+    _validate_generated_tree(_wire_app(empty_detail))
+
+
+def test_validate_generated_tree_checks_a_detail_list():
+    """``detail`` may hold a list of components; each one gets the component checks."""
+    media_list = {
+        "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": [{"type": "Image", "src": "http://evil/x"}]}]}
+    }
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_wire_app(media_list))
+    data_list = {
+        "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": [{"type": "MX", "value": "mail"}, "note"]}]}
+    }
+    _validate_generated_tree(_wire_app(data_list))
+
+
 @pytest.mark.parametrize("href", ["javascript:alert(1)", "http://insecure.example", "data:text/html,x", "{{ link }}"])
 def test_validate_generated_tree_rejects_non_https_link_href(href: str):
     wire = {"view": {"type": "Link", "content": "x", "href": href}}

@@ -718,16 +718,22 @@ def _check_wire_node(node: dict[str, Any]) -> None:
 
 def _check_positioned_node(node: dict[str, Any], position: str) -> None:
     """The checks that only the renderer's component and action slots carry."""
+    if position in (_POS_ENVELOPE, _POS_COMPONENT, _POS_ACTION):
+        _check_action_property_values(node)
     if position == _POS_COMPONENT:
         _check_component_node(node)
-    if position in (_POS_COMPONENT, _POS_ACTION):
-        _check_action_property_values(node)
     if position == _POS_ACTION:
         _check_action_node(node)
 
 
 def _check_scalar_node(node: Any, position: str) -> None:
-    """A place that has to hold an object, holding something else, is refused there."""
+    """A place that has to hold an object, holding something else, is refused there.
+
+    A null is the property being absent, which ``_check_action_property_value`` already
+    exempts, so it is exempt here too.
+    """
+    if node is None:
+        return
     if position == _POS_ACTION:
         _reject_tree(f"action chain entry {node!r} is not an action object")
     if position == _POS_COMPONENT:
@@ -735,6 +741,9 @@ def _check_scalar_node(node: Any, position: str) -> None:
 
 
 def _envelope_child_position(key: Any) -> str:
+    """The envelope dispatches actions and starts components; it holds no component itself."""
+    if _is_action_property(key):
+        return _POS_ACTION
     return _POS_COMPONENT if key in ("view", "defs") else _POS_DATA
 
 
@@ -770,19 +779,27 @@ def _extend_wire_stack(stack: list[tuple[Any, str]], node: dict[str, Any], posit
         stack.append((value, _child_position(key, position)))
 
 
+def _extend_row_detail(stack: list[tuple[Any, str]], detail: Any) -> None:
+    """One row's detail value: a component, a list of them, or plain data."""
+    if isinstance(detail, (list, tuple)):
+        stack.extend((child, _POS_COMPONENT) for child in detail if _is_component_shaped(child))
+    elif _is_component_shaped(detail):
+        stack.append((detail, _POS_COMPONENT))
+
+
 def _extend_row_details(stack: list[tuple[Any, str]], node: dict[str, Any]) -> None:
     """An ``ExpandableRow`` keeps its detail tree on the row dict inside ``rows``.
 
     The row itself stays data, and so does a column that happens to be called ``detail``:
-    only a value shaped like a registered component is walked as one.
+    only values shaped like registered components are walked as one, whether the detail is
+    a single node or a list of them.
     """
     rows = node.get("rows")
     if not isinstance(rows, list):
         return
     for row in rows:
-        detail = row.get("detail") if isinstance(row, dict) else None
-        if _is_component_shaped(detail):
-            stack.append((detail, _POS_COMPONENT))
+        if isinstance(row, dict):
+            _extend_row_detail(stack, row.get("detail"))
 
 
 def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) -> None:
