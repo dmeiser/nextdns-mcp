@@ -256,6 +256,8 @@ jobs:
             "Container build (arm64 alpine)"
             "E2E Container (slim)"
             "E2E Container (alpine)"
+            # Results check-run reported by github-advanced-security after the
+            # two Analyze jobs finish (confirmed via the Checks API on PR #1093).
             "CodeQL"
             "Verify Release Labels"
             "Verify Version Sync"
@@ -306,7 +308,27 @@ jobs:
                          ] | length == 0)
                 | $name ] | join(", ")')
 
+            # A required check that already completed without 'success' (e.g.
+            # skipped for a missing secret, or neutral) cannot turn green on
+            # this head. Fail immediately rather than polling for 90 minutes.
+            NON_SUCCESS=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" '
+              [ $required[] as $name
+                | select([ .[]
+                           | select(.name == $name and .status == "completed" and .conclusion == "success")
+                         ] | length == 0)
+                | select([ .[]
+                           | select(.name == $name and .status == "completed")
+                         ] | length > 0)
+                | "\($name): \([.[] | select(.name == $name and .status == "completed") | .conclusion] | unique | join("/"))"
+              ] | join(", ")')
+
             echo "Attempt $ATTEMPT — $COMPLETE/$TOTAL complete | $SUCCESS success | $FAILED failed"
+
+            if [ -n "$NON_SUCCESS" ]; then
+              echo "❌ Required check(s) concluded without validating the head: $NON_SUCCESS"
+              echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
 
             if [ "$FAILED" -gt 0 ]; then
               echo "❌ $FAILED check(s) failed:"
@@ -330,8 +352,11 @@ jobs:
           done
 
           ELAPSED_SECONDS=$(( $(date +%s) - START_SECONDS ))
-          echo "⏰ Timed out after ${ELAPSED_SECONDS}s waiting for checks"
+          echo "⏰ Timed out after ${ELAPSED_SECONDS}s waiting for required checks: ${MISSING:-unresolved}"
           echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+          # Exit non-zero so an unsatisfiable or never-completing required gate
+          # is a red workflow run, not a green run whose merge jobs were skipped.
+          exit 1
 
 
   review:

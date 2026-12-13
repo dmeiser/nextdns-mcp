@@ -45,6 +45,13 @@ def _step_scripts(job_name: str) -> list[str]:
     return scripts
 
 
+def _dependency_audit_script() -> str:
+    audit_workflow: dict[str, Any] = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "dependency-audit.yml").read_text(encoding="utf-8")
+    )
+    return "\n".join(step["run"] for step in audit_workflow["jobs"]["pip-audit"]["steps"] if "run" in step)
+
+
 def test_prepare_audits_the_upgraded_lock() -> None:
     """An upgraded dependency with a known advisory must fail before a PR exists to merge."""
     scripts = _step_scripts("prepare")
@@ -56,13 +63,16 @@ def test_prepare_audits_the_upgraded_lock() -> None:
 
 def test_prepare_audits_the_same_graph_with_the_same_pinned_scanner() -> None:
     """The prepare gate and the PR's pip-audit check must be comparable, not two different scans."""
+    reference = _dependency_audit_script()
+    pins = [token.strip("'\"") for token in reference.split() if "pip-audit==" in token]
+    assert pins, "dependency-audit.yml no longer pins pip-audit"
     audit_steps = [script for script in _step_scripts("prepare") if "pip-audit" in script]
     assert audit_steps, "prepare must run pip-audit"
     script = "\n".join(audit_steps)
-    assert "pip-audit==2.10.1" in script, "the scanner pin must match dependency-audit.yml"
-    assert "--all-extras --no-emit-project --no-hashes" in script, (
-        "the exported requirement set must match dependency-audit.yml"
-    )
+    assert pins[0] in script, "the scanner pin must match dependency-audit.yml"
+    for flag in ("--frozen", "--all-extras", "--no-emit-project", "--no-hashes"):
+        assert flag in reference, f"dependency-audit.yml changed its export flags; update {flag}"
+        assert flag in script, f"the exported requirement set must match dependency-audit.yml on {flag}"
 
 
 def test_wait_checks_gates_on_named_check_runs() -> None:
@@ -79,6 +89,14 @@ def test_wait_checks_exports_the_verified_head() -> None:
     assert outputs["head_sha"] == "${{ steps.poll.outputs.head_sha }}"
     poll = "\n".join(_step_scripts("wait-checks"))
     assert 'echo "head_sha=$HEAD_SHA"' in poll
+
+
+def test_wait_checks_fails_visibly_when_a_required_check_is_unsatisfiable() -> None:
+    """An unsatisfiable gate must go red at the deadline and fail fast on a skipped required check."""
+    poll = "\n".join(_step_scripts("wait-checks"))
+    timeout_tail = poll.split("Timed out after")[-1]
+    assert "exit 1" in timeout_tail, "a timed-out required-check gate must fail the job, not exit 0"
+    assert "NON_SUCCESS" in poll, "a required check that concluded without success must fail fast, not poll 90 min"
 
 
 def test_merge_binds_to_the_verified_head() -> None:
