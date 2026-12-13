@@ -31,7 +31,8 @@ WITHHELD_OPERATIONS = frozenset({"streamLogs"})
 def load_spec(path: Path = SPEC_PATH) -> dict[str, Any]:
     """Read the shipped OpenAPI document."""
     with path.open(encoding="utf-8") as handle:
-        spec: dict[str, Any] = yaml.safe_load(handle)
+        # CSafeLoader avoids the 100-220 ms pure-Python parse on every cold start (issue #1002).
+        spec: dict[str, Any] = yaml.load(handle, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     return spec
 
 

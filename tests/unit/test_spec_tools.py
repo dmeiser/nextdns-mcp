@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+import yaml
 from fastmcp import Client, FastMCP
 
 from nextdns_mcp import server as server_module
@@ -42,6 +43,32 @@ def _fake_api(payload: dict[str, Any], calls: list[Any]):
 def routes() -> dict[str, Any]:
     """Every offerable route, by operationId."""
     return {cast(str, route.operation_id): route for route in spec_tools.spec_routes()}
+
+
+class TestSpecLoaderChoice:
+    @staticmethod
+    def _spy_on_yaml_load(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        used: list[Any] = []
+        real_load = yaml.load
+
+        def record_loader(stream: Any, Loader: Any) -> Any:
+            used.append(Loader)
+            return real_load(stream, Loader=Loader)
+
+        monkeypatch.setattr(yaml, "load", record_loader)
+        return used
+
+    def test_the_shipped_document_uses_the_c_loader_when_available(self, monkeypatch):
+        used = self._spy_on_yaml_load(monkeypatch)
+        spec_tools.load_spec()
+        assert used == [yaml.CSafeLoader]
+
+    def test_the_fallback_loader_returns_the_same_document(self, monkeypatch):
+        expected = yaml.safe_load(spec_tools.SPEC_PATH.read_text(encoding="utf-8"))
+        monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+        used = self._spy_on_yaml_load(monkeypatch)
+        assert spec_tools.load_spec() == expected
+        assert used == [yaml.SafeLoader]
 
 
 class TestGeneratedCatalog:
