@@ -284,7 +284,6 @@ class TestCallLogMiddleware:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv(CALL_LOG_ENV, raising=False)
         path = tmp_path / "calls.jsonl"
-        monkeypatch.setattr("nextdns_mcp.openapi.call_log_path", lambda: str(path))
         create_mcp_server()
         assert not path.exists()
 

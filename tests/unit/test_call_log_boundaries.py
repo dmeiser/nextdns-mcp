@@ -215,11 +215,10 @@ def test_package_root_re_exports_and_holds_no_logic():
 def test_public_name_is_defined_in_its_own_module_and_reachable_from_the_package(module: str, name: str) -> None:
     """The import path callers use did not move, and the name has one home.
 
-    `openapi.py` imports `CallLogMiddleware` and `call_log_path` from the
-    package root, and `tests/unit/test_call_log.py` monkeypatches
-    `nextdns_mcp.openapi.call_log_path`: an import that reaches past the
-    package into `call_log.store` leaves that fake path unpatched while the
-    suite stays green against the real environment variable.
+    `openapi.py` imports `CallLogMiddleware` from the package root and takes
+    the log path from the server's `ServerConfig` snapshot (which reads
+    `call_log_path` against the frozen environment): an import that reaches
+    past the package into `call_log.store` would bypass the package surface.
     """
     assert _defines(module, name), f"{name} is no longer defined in {module}"
     bound = getattr(call_log, name)
@@ -283,7 +282,7 @@ def test_openapi_and_the_harness_keep_the_package_root_import():
     it - otherwise a refactor that drops the reader would pass vacuously.
     """
     openapi = (REPO_ROOT / "src" / "nextdns_mcp" / "openapi.py").read_text(encoding="utf-8")
-    assert "from .call_log import CallLogMiddleware, call_log_path" in openapi
+    assert "from .call_log import CallLogMiddleware" in openapi
     root_imports, submodule_imports = _reader_import_forms()
     assert not submodule_imports, "the harness reached past the package for the row reader: " + "; ".join(
         submodule_imports
