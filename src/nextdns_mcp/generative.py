@@ -914,6 +914,7 @@ def _wire_dict(result: Any) -> dict[str, Any]:
     to_json = getattr(result, "to_json", None)
     wire = to_json() if callable(to_json) else None
     if not isinstance(wire, dict):
+        logger.warning("Generated UI tree refused: non-app result")
         raise ValueError(  # noqa: TRY004
             "generate_prefab_ui expected the sandbox to return a Prefab app"
         )
@@ -1197,8 +1198,8 @@ def _build_generate_tool(
             _validate_generated_tree(result)
         except ValueError as exc:
             # Rejection reasons can quote a caller-supplied URL with a query
-            # string; AGENT.md forbids query strings at WARNING or above.
-            logger.warning("generate_prefab_ui rejected generated tree")
+            # string; the safe rule is already logged by _reject_tree, and the
+            # caller-facing payload carries the full reason.
             return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
         return result
 

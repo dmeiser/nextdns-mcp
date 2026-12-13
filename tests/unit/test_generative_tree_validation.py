@@ -260,7 +260,7 @@ async def test_generate_ui_rejected_tree_warning_omits_url_query(caplog: pytest.
         for record in caplog.records
         if record.name == "nextdns_mcp.generative" and record.levelno >= logging.WARNING
     ]
-    assert warnings == ["generate_prefab_ui rejected generated tree"]
+    assert warnings == ["Generated UI tree refused: Link href must be an https:// URL"]
     assert "dummysecret" not in caplog.text
 
 
