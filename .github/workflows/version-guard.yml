@@ -430,6 +430,7 @@ jobs:
         with:
           ref: main
           path: main
+          persist-credentials: false
 
       - name: Checkout PR branch
         if: steps.bypass.outputs.has_label != 'true'
@@ -440,6 +441,7 @@ jobs:
           # event ref. Do not substitute inputs.ref for every trigger.
           ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
           path: pr
+          persist-credentials: false
 
       - name: Validate Versions
         if: steps.bypass.outputs.has_label != 'true'
