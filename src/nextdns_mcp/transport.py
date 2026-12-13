@@ -203,6 +203,12 @@ async def _request_capped(
         body = bytearray()
         async for chunk in streamed.aiter_bytes():
             if len(body) + len(chunk) > max_response_bytes:
+                logger.warning(
+                    "HTTP response to %s %s exceeded the %d-byte response ceiling",
+                    method,
+                    redacted(url),
+                    max_response_bytes,
+                )
                 raise NextDNSResponseTooLargeError(
                     f"HTTP response to {method} {url} exceeded the {max_response_bytes}-byte response ceiling",
                     max_response_bytes=max_response_bytes,
