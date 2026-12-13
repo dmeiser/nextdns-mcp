@@ -245,14 +245,20 @@ jobs:
           # fails closed rather than passing on an empty error string.
           SCRIPT="main-ref/scripts/release_policy.py"
           if [ ! -f "$SCRIPT" ]; then
-            echo "::warning::$SCRIPT is missing from the baseline checkout; using the workflow-revision copy until this change lands on main"
+            # TODO(WORK-507): delete this fallback once scripts/release_policy.py
+            # is on main (the same follow-up that removed version_sync.py's
+            # bootstrap fallback). Until then the workflow-revision copy is the
+            # only one that exists on a PR branch, and it is PR-influenced for
+            # same-repo pull_request runs, so the guard is no stronger than this
+            # workflow file itself for the length of that window.
+            echo "::warning::$SCRIPT is missing from the baseline checkout; evaluating with the workflow-revision copy, which a same-repo PR can edit, until this change lands on main"
             SCRIPT="workflow-ref/scripts/release_policy.py"
           fi
           if ! POLICY=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS"); then
             echo "::error::could not evaluate the release-label policy with $SCRIPT; refusing to accept the label set" >&2
             exit 1
           fi
-          if ! printf '%s' "$POLICY" | jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array")' > /dev/null; then
+          if ! printf '%s' "$POLICY" | jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array") and ((.bump | type) == "string" or .bump == null)' > /dev/null; then
             echo "::error::release_policy.py returned an unreadable decision: '$POLICY'" >&2
             exit 1
           fi

@@ -95,6 +95,14 @@ jobs:
             echo "::error::could not evaluate the release-label policy for PR #$merged; refusing to release." >&2
             exit 1
           fi
+          # An unreadable decision is an error, not a silent skip: jq reads a
+          # missing .valid as null and would record proceed=false, leaving a
+          # release missing with no failing check. Same shape contract as the
+          # guard's Validate Labels step.
+          if ! printf '%s' "$policy" | jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array") and ((.bump | type) == "string" or .bump == null)' > /dev/null; then
+            echo "::error::release_policy.py returned an unreadable decision for PR #$merged: '$policy'; refusing to release." >&2
+            exit 1
+          fi
           # The shared policy selects a bump only for a valid single-bump set.
           proceed=$(printf '%s' "$policy" | jq -r 'if .valid and .bump != null then "true" else "false" end')
           echo "Release policy for PR #$merged: $(printf '%s' "$policy" | jq -c .)"
