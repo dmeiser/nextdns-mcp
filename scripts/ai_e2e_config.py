@@ -340,6 +340,73 @@ class HarnessAbortError(RuntimeError):
 _MAX_PROFILE_PAGES = 10_000
 
 
+class _PaginationError(RuntimeError):
+    """A listing walk could not complete: its cursor cycled or never ended.
+
+    The shared pagination bookkeeping (``_ProfilePagination``) reports both
+    failure shapes with this base class so each caller can keep its own
+    outcome — the startup probe's fatal abort versus the measuring half's
+    indeterminate result — without re-deciding what counts as a cycle.
+    """
+
+
+class _PaginationLoopedError(_PaginationError):
+    """The listing handed back a cursor it had already handed back."""
+
+    def __init__(self, cursor: str) -> None:
+        super().__init__(cursor)
+        self.cursor = cursor
+
+
+class _PaginationExhaustedError(_PaginationError):
+    """The listing did not end within the page cap."""
+
+
+class _ProfilePagination:
+    """The shared cursor-cycle bookkeeping of a profile-listing walk.
+
+    Both walks of the profile listing — the startup probe's in
+    ``_profile_rows_from_listing`` and the measuring half's in
+    ``_all_profile_rows`` — accumulate rows page by page, refuse a cursor
+    that repeats (a server-side cycle, not the end of the list), and stop a
+    listing that never ends after ``_MAX_PROFILE_PAGES`` pages. That
+    bookkeeping lives here, once; the callers keep only how a failure is
+    reported (a fatal ``HarnessAbortError`` at startup, ``None`` mid-run).
+
+    Feed each page's ``(rows, next_cursor)`` to :meth:`advance`. It extends
+    :attr:`rows` and answers the cursor to fetch next, or ``None`` when the
+    listing ended. A repeated cursor raises :class:`_PaginationLoopedError`;
+    exhausting the page cap raises :class:`_PaginationExhaustedError`.
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[Any] = []
+        self.cursor: str | None = None
+        self._seen_cursors: set[str] = set()
+        self._pages_left = _MAX_PROFILE_PAGES
+
+    def advance(self, page_rows: list[Any], next_cursor: str | None) -> str | None:
+        """Record one fetched page; return its next cursor, or None at the end.
+
+        The page cap is spent when the last permitted page still asks for a
+        follow-up, matching a ``range(_MAX_PROFILE_PAGES)`` loop: a listing
+        that ends exactly on the cap page completes, one that asks for page
+        cap+1 raises :class:`_PaginationExhaustedError` without it being
+        fetched.
+        """
+        self.rows.extend(page_rows)
+        self._pages_left -= 1
+        if next_cursor is None:
+            return None
+        if next_cursor in self._seen_cursors:
+            raise _PaginationLoopedError(next_cursor)
+        self._seen_cursors.add(next_cursor)
+        self.cursor = next_cursor
+        if self._pages_left <= 0:
+            raise _PaginationExhaustedError
+        return next_cursor
+
+
 def _probe_httpx() -> Any:
     try:
         import httpx as httpx_module
@@ -359,27 +426,31 @@ def _probe_page(client: Any, api_key: str, cursor: str | None) -> tuple[list[dic
 
 
 def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]]:
-    """Every row of the account's profile listing, following its cursor."""
-    rows: list[dict[str, Any]] = []
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    for _page in range(_MAX_PROFILE_PAGES):
-        page_rows, cursor = _probe_page(client, api_key, cursor)
-        rows.extend(page_rows)
-        if cursor is None:
-            return rows
-        if cursor in seen_cursors:
-            raise HarnessAbortError(
-                f"profile-protection probe pagination looped (cursor {cursor!r} repeated); refusing to "
-                "run with an unknown pre-existing profile set — set NEXTDNS_PROTECTED_PROFILES "
-                "explicitly or fix the API"
-            )
-        seen_cursors.add(cursor)
-    raise HarnessAbortError(
-        f"profile-protection probe did not exhaust the listing within {_MAX_PROFILE_PAGES} pages; "
-        "refusing to run with an unknown pre-existing profile set — set "
-        "NEXTDNS_PROTECTED_PROFILES explicitly or fix the API"
-    )
+    """Every row of the account's profile listing, following its cursor.
+
+    FAIL CLOSED: a cursor that repeats or a listing that never ends raises
+    ``HarnessAbortError`` — the probe must not protect a partial set and let
+    the run start anyway. The cycle bookkeeping is the shared
+    ``_ProfilePagination``; only this fatal translation is the probe's own.
+    """
+    pagination = _ProfilePagination()
+    try:
+        while True:
+            page_rows, next_cursor = _probe_page(client, api_key, pagination.cursor)
+            if pagination.advance(page_rows, next_cursor) is None:
+                return pagination.rows
+    except _PaginationLoopedError as exc:
+        raise HarnessAbortError(
+            f"profile-protection probe pagination looped (cursor {exc.cursor!r} repeated); refusing to "
+            "run with an unknown pre-existing profile set — set NEXTDNS_PROTECTED_PROFILES "
+            "explicitly or fix the API"
+        ) from exc
+    except _PaginationExhaustedError as exc:
+        raise HarnessAbortError(
+            f"profile-protection probe did not exhaust the listing within {_MAX_PROFILE_PAGES} pages; "
+            "refusing to run with an unknown pre-existing profile set — set "
+            "NEXTDNS_PROTECTED_PROFILES explicitly or fix the API"
+        ) from exc
 
 
 def _profile_protection_probe(cfg: HarnessConfig) -> None:

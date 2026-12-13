@@ -28,11 +28,12 @@ from scripts.ai_e2e_common import (
     _unwrap_id,
 )
 from scripts.ai_e2e_config import (
-    _MAX_PROFILE_PAGES,
     HarnessAbortError,
     HarnessConfig,
     _expand_env_refs,
+    _PaginationError,
     _profile_list_cursor,
+    _ProfilePagination,
 )
 from scripts.ai_e2e_task import TaskTargets
 
@@ -202,32 +203,27 @@ async def _all_profile_rows(m: MeasureClient) -> list[Any] | None:
     """Every profile row on the account, following the listing cursor to its end.
 
     ``None`` when any page failed, the cursor repeated, the cursor was
-    malformed, or the listing did not end within ``_MAX_PROFILE_PAGES``: one
+    malformed, or the listing did not end within the shared page cap: one
     GET is only the first page, and a partial listing presented as the whole
     account misses names on later pages and reads a server-side cursor cycle
     as the end of the list. Callers must treat ``None`` as "account state
     uncertain" — no other failure mode escapes this function.
     """
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    rows: list[Any] = []
-    for _page in range(_MAX_PROFILE_PAGES):
-        page = await _profile_page(m, cursor)
-        if page is None:
-            return None
-        page_rows, cursor = page
-        rows.extend(page_rows)
-        if not cursor:
-            return rows
-        if cursor in seen_cursors:
-            # A repeated cursor is a cycle, not the end: fail closed rather
-            # than return the rows gathered so far as if they were complete.
-            return None
-        seen_cursors.add(cursor)
-    # Fresh unique cursors forever are a runaway pagination loop, not a huge
-    # account (the probe's own cap): unbounded, quickly-answered pages would
-    # hang the run mid-step until the CI job timeout, with no report.
-    return None
+    pagination = _ProfilePagination()
+    try:
+        while True:
+            page = await _profile_page(m, pagination.cursor)
+            if page is None:
+                return None
+            page_rows, next_cursor = page
+            if pagination.advance(page_rows, next_cursor) is None:
+                return pagination.rows
+    except _PaginationError:
+        # A repeated cursor is a cycle, not the end, and fresh unique cursors
+        # forever are a runaway loop, not a huge account: fail closed rather
+        # than return the rows gathered so far as if they were complete (and
+        # rather than hang mid-step until the CI job timeout, with no report).
+        return None
 
 
 async def _all_profile_ids(m: MeasureClient) -> dict[str, str] | None:
