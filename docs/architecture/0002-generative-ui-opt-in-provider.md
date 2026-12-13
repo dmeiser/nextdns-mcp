@@ -79,8 +79,8 @@ obligations down instead of assuming them.**
   budgeted — 32 KiB of code, 128 KiB of data, 256 KiB of result, 10 s of execution, and a
   separate 60 s cold-start budget so a Pyodide boot never eats the user-code timeout — and
   the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py`).
-  The shared Deno/Pyodide dependency cache is populated once on first boot and then
-  sealed read-only, each execution gets its own writable scratch directory removed
+  The shared Deno/Pyodide dependency cache is populated once on first boot by a
+  throwaway worker and then sealed read-only, each execution gets its own writable scratch directory removed
   in `finally`, and worker file writes are capped at 64 MiB (`RLIMIT_FSIZE`)
   (`src/nextdns_mcp/generative_sandbox.py`).
 - A failure mode that was observed is refused before execution: an AST walk rejects a
