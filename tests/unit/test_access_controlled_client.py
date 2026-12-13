@@ -474,6 +474,83 @@ class TestAccessControlledClientFailsClosed:
         mock_super_request.assert_not_called()
         assert exc_info.value.code == "access_denied"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "/./profiles/DEF456/settings",
+            "./profiles/DEF456/settings",
+            "/profiles/abc123/./settings",
+            "/profiles/abc123/%2e%2e/DEF456/settings",
+        ],
+        ids=["leading-dot", "relative-leading-dot", "inner-dot", "encoded-dotdot"],
+    )
+    async def test_denies_dot_segment_paths_even_when_all_profiles_readable(
+        self, mock_super_request: Any, clean_env: Callable[[str, str], None], url: str
+    ) -> None:
+        """Dot-segments resolve in httpx after ACL classification (issue #957).
+
+        ``_extract_profile_id_from_path`` normalized ``/./profiles/DEF456`` to
+        ``/profiles/DEF456`` and rejected the uppercase id, while
+        ``_unmatchable_profile_url`` tested the unnormalized path and fell
+        through to the global collection gate.
+        """
+        clean_env("NEXTDNS_READABLE_PROFILES", "ALL")
+
+        async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", url)
+
+        mock_super_request.assert_not_called()
+        assert exc_info.value.code == "access_denied"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "/./profiles/DEF456/settings",
+            "./profiles/DEF456/settings",
+        ],
+        ids=["leading-dot", "relative-leading-dot"],
+    )
+    async def test_denies_protected_profile_write_via_dot_segment_path(
+        self, mock_super_request: Any, clean_env: Callable[[str, str], None], url: str
+    ) -> None:
+        """A dot-segment path to a protected profile must not reach the collection write gate."""
+        clean_env("NEXTDNS_READABLE_PROFILES", "ALL")
+        clean_env("NEXTDNS_WRITABLE_PROFILES", "ALL")
+        clean_env("NEXTDNS_PROTECTED_PROFILES", "def456")
+
+        async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("PATCH", url, json={"name": "Changed"})
+
+        mock_super_request.assert_not_called()
+        assert exc_info.value.code == "access_denied"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "/profiles;x/abc123/settings",
+            "/profiles;x/DEF456/settings",
+        ],
+        ids=["lowercase-id", "uppercase-id"],
+    )
+    async def test_denies_non_canonical_profiles_prefix(
+        self, mock_super_request: Any, clean_env: Callable[[str, str], None], url: str
+    ) -> None:
+        """A path-parameter suffix on the collection root must not reach the collection gate."""
+        clean_env("NEXTDNS_READABLE_PROFILES", "ALL")
+        clean_env("NEXTDNS_WRITABLE_PROFILES", "ALL")
+
+        async with AccessControlledClient(base_url="https://api.nextdns.io") as client:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await client.request("GET", url)
+
+        mock_super_request.assert_not_called()
+        assert exc_info.value.code == "access_denied"
+
 
 class TestAccessControlledClientRequestLogging:
     """Regression tests for issue #139: query-string PII must not be logged at INFO."""

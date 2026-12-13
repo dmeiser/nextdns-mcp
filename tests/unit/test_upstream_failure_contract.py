@@ -73,9 +73,9 @@ async def stub_nextdns_api(monkeypatch, request):
             "/profiles/abc123/rewrites": (200, json.dumps({"data": []})),
             "/profiles/abc123/logs": (200, json.dumps({"data": []})),
             "/profiles/abc123/analytics/status;series": (200, json.dumps({"data": []})),
-            "/upstream/rate-limited": (429, '{"error":"rate limit exceeded","retryAfter":30}'),
-            "/upstream/unavailable": (503, '{"error":"upstream unavailable"}'),
-            "/upstream/unauthorized": (401, '{"error":"invalid api key"}'),
+            "/profiles/abc123/upstream/rate-limited": (429, '{"error":"rate limit exceeded","retryAfter":30}'),
+            "/profiles/abc123/upstream/unavailable": (503, '{"error":"upstream unavailable"}'),
+            "/profiles/abc123/upstream/unauthorized": (401, '{"error":"invalid api key"}'),
         }
     )
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstream)
@@ -113,9 +113,9 @@ def _serve(status: int, body: str | bytes) -> None:
 @pytest.mark.parametrize(
     ("path", "expected_type", "expected_status"),
     [
-        ("/upstream/rate-limited", NextDNSRateLimitError, 429),
-        ("/upstream/unavailable", NextDNSServerError, 503),
-        ("/upstream/unauthorized", NextDNSAuthError, 401),
+        ("/profiles/abc123/upstream/rate-limited", NextDNSRateLimitError, 429),
+        ("/profiles/abc123/upstream/unavailable", NextDNSServerError, 503),
+        ("/profiles/abc123/upstream/unauthorized", NextDNSAuthError, 401),
     ],
 )
 @pytest.mark.asyncio
@@ -241,7 +241,9 @@ async def test_an_error_status_under_the_cap_keeps_its_typed_error(stub_nextdns_
     """The capped (streamed) path re-exposes the body as a normal response:
     status handling and the error payload are unchanged below the cap."""
     _serve(503, '{"error":"upstream unavailable"}')
-    payload = await transport.api_request_payload("GET", "/upstream/unavailable", max_response_bytes=10_000)
+    payload = await transport.api_request_payload(
+        "GET", "/profiles/abc123/upstream/unavailable", max_response_bytes=10_000
+    )
     assert payload["code"] == "http_error"
     assert payload["status_code"] == 503
 
