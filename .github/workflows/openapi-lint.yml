@@ -36,6 +36,3 @@ jobs:
 
       - name: Lint OpenAPI spec
         run: npm run lint:openapi
-
-      - name: Throwaway untrusted interpolation check
-        run: echo ${{ github.event.issue.title }}
