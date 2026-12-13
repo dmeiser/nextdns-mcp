@@ -208,6 +208,14 @@ jobs:
             exit 1
           fi
 
+          # uv.lock is the only input kept from the untrusted patch; bind its self
+          # version to the same next_version before committing.
+          LOCK_VERSION=$(grep -A1 '^name = "nextdns-mcp"$' uv.lock | grep -m1 '^version = ' | sed 's/^version = "\(.*\)"$/\1/')
+          if [ "$LOCK_VERSION" != "$NEXT_VERSION" ]; then
+            echo "Staged uv.lock version ($LOCK_VERSION) disagrees with computed version ($NEXT_VERSION); refusing to push." >&2
+            exit 1
+          fi
+
       - name: Commit Bump
         env:
           NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}

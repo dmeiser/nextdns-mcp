@@ -1,6 +1,9 @@
 """PR-controlled lock resolution must not run with write credentials (#964)."""
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -84,6 +87,9 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
     assert "STAGED_VERSION=$(python3 main-ref/scripts/version_sync.py get --root .)" in runs, (
         f"{name} must bind the staged version to NEXT_VERSION"
     )
+    assert "LOCK_VERSION=$(grep -A1 '^name = \"nextdns-mcp\"$'" in runs, (
+        f"{name} must bind the staged uv.lock self-version to NEXT_VERSION"
+    )
     assert "http.https://github.com/.extraheader" in runs, f"{name} must authenticate only the push call"
 
     push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
@@ -94,6 +100,80 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
             assert "GH_TOKEN" not in step.get("env", {}), (
                 f"step {step.get('name', '?')} must not expose the write token to patch/commit commands"
             )
+
+
+def test_apply_step_refuses_a_lockfile_version_mismatch(tmp_path: Path) -> None:
+    """Run the real Apply Patch step: a valid bump passes, a tampered uv.lock self-version is refused."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    baseline = repo / "main-ref"
+    (baseline / "scripts").mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "scripts" / "version_sync.py", baseline / "scripts" / "version_sync.py")
+    (baseline / "pyproject.toml").write_text('[project]\nname = "nextdns-mcp"\nversion = "0.0.1"\n', encoding="utf-8")
+
+    def git(*args: str) -> None:
+        subprocess.run(("git", *args), cwd=repo, check=True, capture_output=True)
+
+    def seed(version: str, lock_version: str) -> None:
+        (repo / "pyproject.toml").write_text(
+            f'[project]\nname = "nextdns-mcp"\nversion = "{version}"\n', encoding="utf-8"
+        )
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "nextdns_mcp").mkdir(exist_ok=True)
+        (repo / "src" / "nextdns_mcp" / "__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+        label = f'LABEL org.opencontainers.image.version="{version}"\n'
+        (repo / "Dockerfile").write_text(f"FROM python\n{label}", encoding="utf-8")
+        (repo / "Dockerfile.alpine").write_text(f"FROM python\n{label}", encoding="utf-8")
+        (repo / "uv.lock").write_text(
+            'version = 1\n\n[[package]]\nname = "nextdns-mcp"\n'
+            f'version = "{lock_version}"\nsource = {{ editable = "." }}\n',
+            encoding="utf-8",
+        )
+
+    seed("0.0.1", "0.0.1")
+    git("init", "-q")
+    git("add", "-A")
+    git("-c", "user.email=qa@example.invalid", "-c", "user.name=qa", "commit", "-qm", "base")
+
+    apply_step = next(step for step in _steps(_workflow()["jobs"]["apply-bump"]) if step.get("name") == "Apply Patch")
+
+    def run_step(lock_version: str) -> subprocess.CompletedProcess[str]:
+        seed("0.0.1", "0.0.1")
+        for name in ("pyproject.toml", "src/nextdns_mcp/__init__.py", "Dockerfile", "Dockerfile.alpine"):
+            path = repo / name
+            path.write_text(path.read_text(encoding="utf-8").replace('"0.0.1"', '"0.0.2"'), encoding="utf-8")
+        (repo / "uv.lock").write_text(
+            (repo / "uv.lock").read_text(encoding="utf-8").replace('version = "0.0.1"', f'version = "{lock_version}"'),
+            encoding="utf-8",
+        )
+        git("add", "-A")
+        patch = subprocess.run(
+            ("git", "diff", "--cached", "--binary"), cwd=repo, check=True, capture_output=True, text=True
+        ).stdout
+        git("reset", "-q", "--hard", "HEAD")
+        patch_file = tmp_path / "version-bump.patch"
+        patch_file.write_text(patch, encoding="utf-8")
+        head_sha = subprocess.run(
+            ("git", "rev-parse", "HEAD"), cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        env = {
+            **os.environ,
+            "RUNNER_TEMP": str(tmp_path),
+            "VERSION_BUMP_FILES": "pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock",
+            "BUMP_LABEL": "bump-patch",
+            "EXPECTED_HEAD_SHA": head_sha,
+            "NEXT_VERSION": "0.0.2",
+        }
+        return subprocess.run(
+            ("bash", "-c", apply_step["run"]), check=False, cwd=repo, env=env, capture_output=True, text=True
+        )
+
+    valid = run_step("0.0.2")
+    assert valid.returncode == 0, valid.stderr
+
+    tampered = run_step("9.9.9")
+    assert tampered.returncode != 0, tampered.stdout + tampered.stderr
+    assert "uv.lock version (9.9.9)" in tampered.stderr
 
 
 def test_allowlist_and_concurrency_stay_in_sync() -> None:
