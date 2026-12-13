@@ -31,6 +31,8 @@ MAX_ESSENTIAL_PAYLOAD_CHARS = 4 * 1024
 TRUNCATION_MARKER = "... [truncated]"
 
 _TYPED_STRUCTURED_FIELDS = frozenset({"code", "error", "status_code"})
+# Callers branch on the singular ``upstream_code`` (e.g. the 404 profile/entry
+# hint); the plural ``upstream_codes`` list is kept whenever it fits the cap.
 _ESSENTIAL_PAYLOAD_FIELDS = ("error", "code", "status_code", "upstream_code")
 
 MAX_BODY_DEPTH = 64
@@ -57,7 +59,7 @@ _ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
     string_marker=TRUNCATION_MARKER,
     max_items=2,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
-    max_keys=3,
+    max_keys=len(_ESSENTIAL_PAYLOAD_FIELDS),
     max_depth=2,
     bound_keys=True,
 )
@@ -65,14 +67,14 @@ _ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
 # JSON escapes control characters up to sixfold (``\uXXXX``), so the essential
 # pass above can still serialize past the cap when keys or values hold control
 # characters. Applied when the serialized essentials exceed
-# ``MAX_ESSENTIAL_PAYLOAD_CHARS``; at most two depth-1 strings/dicts of 128
-# characters per essential key keeps even a fully escaped result under ~7 KB.
+# ``MAX_ESSENTIAL_PAYLOAD_CHARS``; depth-1 strings/dicts of 128 characters per
+# essential key keep even a fully escaped result under the total payload cap.
 _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
     max_string_chars=128,
     string_marker=TRUNCATION_MARKER,
     max_items=1,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
-    max_keys=2,
+    max_keys=len(_ESSENTIAL_PAYLOAD_FIELDS),
     max_depth=1,
     bound_keys=True,
 )
@@ -236,13 +238,15 @@ def cap_with_marker(text: str, limit: int, marker: str) -> tuple[str, bool]:
 
 
 def _payload_size(payload: dict[str, Any]) -> int:
-    """The caller-visible JSON character count of a composed error payload."""
-    return len(json.dumps(payload, default=str, ensure_ascii=False))
+    """The caller-visible JSON character count of a composed error payload (ASCII-escaped)."""
+    return len(json.dumps(payload, default=str))
 
 
 def _essential_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """The typed fields callers branch on, checked by serialized size and tightly bounded."""
+    """The typed fields callers branch on, left intact while their serialized size fits."""
     essential = {key: payload[key] for key in _ESSENTIAL_PAYLOAD_FIELDS if key in payload}
+    if _payload_size(essential) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
+        return essential
     bounded, _ = bound_json(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
     if _payload_size(bounded) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
         return bounded

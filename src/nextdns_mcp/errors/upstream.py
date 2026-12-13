@@ -49,7 +49,10 @@ def has_upstream_error(body: Any) -> bool:
     Used by the transport to classify a 2xx error document independently of
     the diagnostic output caps: a code appearing after ``MAX_UPSTREAM_CODES``
     detail-only entries still marks the response as a failure. Short-circuits
-    on the first coded entry without copying any strings.
+    on the first coded entry without materializing a list or copying strings.
+    Diagnosis extraction (``upstream_error_codes`` / ``upstream_error_details``)
+    intentionally stays capped at ``MAX_UPSTREAM_CODES``; a code found past
+    that point still fails closed, with the leading details summarized instead.
     """
     if not isinstance(body, dict):
         return False
