@@ -13,11 +13,10 @@ MCP dispatch, search, OpenAPI parsing, UI rendering, and sandbox execution. Some
 of the required hooks are private or dynamically dispatched. A rename can therefore
 survive import and type checking, then fail only when a request reaches the hook.
 
-`fastmcp` (`>=4.1.8`) and `prefab-ui` (`>=0.21.1,<0.22`) carry floors in
-`pyproject.toml` and are deliberately unpinned above those bounds; weekly
-Dependabot updates change the versions resolved in `uv.lock`. The integration
-assumptions need one reviewable inventory rather than scattered comments that
-can disagree after a dependency bump.
+`fastmcp` carries a `>=4.1.8` floor in `pyproject.toml` and is deliberately
+unpinned above that floor; weekly Dependabot updates change the version resolved
+in `uv.lock`. The integration assumptions need one reviewable inventory rather
+than scattered comments that can disagree after a dependency bump.
 
 ## Decision
 
@@ -38,23 +37,12 @@ complete inventory here, and re-check it for every relevant dependency bump.**
 | `FastMCP(transforms=...)`, `add_middleware` | Wiring disclosure, relaxation, and the call log | Transforms still apply to `tools/list`, and middleware still wraps every tool call |
 | `Provider._list_tools`, `_list_resources`, `lifespan` (`fastmcp.server.providers.base`) | `PrefabGenerativeUI` publishes its tools and renderer resource through these documented hooks, and reaps its own sandbox worker in `lifespan()` | They remain the provider override points, and each server enters exactly one lifespan per provider instance, so shutdown reclaims only that server's subprocess (issues #408, #542) |
 | `prefab_ui.generative.execute(code, data=, sandbox=)`, `search_components`, `RESOURCE_URI` | `generate_prefab_ui` hands the wire round trip and `PrefabApp` validation to `execute`, passing our own sandbox; `search_prefab_components` is `search_components` | `execute` accepts any object exposing `run(code, data=...) -> wire dict`, reports worker failures as `RuntimeError` (rewritten into the tool's `ValueError`), and `PrefabApp.from_json` consumes the returned wire dict |
-| `fastmcp.server.dependencies.fastmcp_request_ctx`, `get_context` (`Context.lifespan_context`) | `request_resources()` reads the active tool `Context.lifespan_context` first and falls back to `fastmcp_request_ctx.get().lifespan_context` (`src/nextdns_mcp/state.py`) | `get_context()` raises `RuntimeError` outside an active context; both contexts expose a `lifespan_context` dict carrying the owning server's `ServerResources` under `RESOURCES_LIFESPAN_KEY`, with the active `Context` winning so a mounted server resolves its own resources rather than the parent's |
-| `FunctionTool.run`, `fastmcp.exceptions.ValidationError` (vs body-raised `_ToolBodyError`) | `TypedArgumentTool.run` catches argument-validation `ValidationError` and answers with the typed `invalid_argument` `ToolResult` (`src/nextdns_mcp/typed_error_tool.py`, used by `CompositeTool` in `server.py` and `generate_prefab_ui` in `generative.py`) | `super().run(arguments)` validates through the signature's cached pydantic model (preserving coercions and JSON schema) and raises bare `ValidationError` only for argument refusals; pydantic errors raised inside the tool body are re-tagged as `_ToolBodyError` and pass through untouched |
-| `prefab_ui.app.PrefabApp` (`from_json`, `__class__`, `to_json(*, tool_resolver=...)`) | `generate_prefab_ui` tags a plain `PrefabApp` in place as `RenderedApp` (`app.__class__ = RenderedApp`), which caches the resolver-free `to_json()` payload in `self.__dict__["_wire_payload"]` and returns a fresh shallow copy per reader (`src/nextdns_mcp/generative.py`) | `PrefabApp.from_json` builds the view via `model_construct`, bypassing pydantic validation, so `_validate_generated_tree` must check the tree; the in-place class swap copies no fields, `_wire_payload` stays out of `model_dump`, and wire-built apps carry no callable tool references for `tool_resolver` to rewrite |
-| `fastmcp.apps.config.app_config_to_meta_dict` | Builds the `meta["ui"]` dict for bundled-renderer composite tools and generative UI tools/resources (`src/nextdns_mcp/server.py`, `src/nextdns_mcp/generative.py`) | Converts `AppConfig` with `by_alias=True, exclude_none=True` (passing a dict through unchanged) so the wire keys (`resourceUri`, `csp`, ...) stay the MCP Apps keys the client reads |
-| `Tool.model_copy` (per-read app-tool catalog copies) | `_cached_compaction` fingerprints tools across catalog reads (`src/nextdns_mcp/tool_search.py`) | Catalog reads return shallow copies that rebuild `meta` per read while sharing `parameters`, `output_schema`, `annotations`, `icons`, `execution`, and `task_config` by identity; `_tool_fingerprint` compares heavy fields by `id()` (pinned against id reuse) and `meta` by JSON content |
 | `prefab_ui.sandbox._pyodide` (`RUNNER_JS`, `PREFAB_SRC`, `DENO_LOCK`) | `DenoPyodideSandbox` builds the worker command from these paths and speaks the runner protocol itself rather than inheriting `PyodideSandbox` | They stay module-level paths, and the wire protocol stays one JSON request line `{id, code, data}` on stdin, one JSON answer line `{id, result}` or `{id, error}` on stdout, and a `pyodide:ready` stderr line before the first answer |
 | `prefab_ui.renderer.get_generative_renderer_html`, `get_renderer_html` | Both renderer resources load Prefab's bundled HTML; the CSP is declared locally because Python executes in the server sandbox | `mode="bundled"` stays explicit and the HTML stays a single self-contained document |
 
 For a bump touching any row, run the unit suite and container E2E. Re-read the
 private FastMCP hook overrides in `src/nextdns_mcp/tool_search.py` (`_search`,
-`_make_search_tool`, `_make_call_tool`) even when imports and mypy pass. Re-check
-the runtime hooks above as well: active-vs-transport lifespan resolution in
-`state.py`, argument `ValidationError` vs body `_ToolBodyError` separation in
-`typed_error_tool.py`, `PrefabApp.from_json` validation bypass and the in-place
-`RenderedApp` payload cache in `generative.py`, and `app_config_to_meta_dict`
-wire keys plus shallow `Tool.model_copy` identity/content assumptions in
-`server.py`, `generative.py`, and `tool_search.py`.
+`_make_search_tool`, `_make_call_tool`) even when imports and mypy pass.
 
 ## Consequences
 
