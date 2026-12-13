@@ -288,6 +288,40 @@ def test_get_download_max_bytes_invalid_raises_configuration_error(monkeypatch, 
     assert isinstance(exc_info.value, ValueError)
 
 
+@pytest.mark.parametrize(
+    ("env_val", "expected"),
+    [("1024", 1024), ("67108864", 67108864), ("  33554432  ", 33554432)],
+)
+def test_get_request_max_bytes_valid_values(monkeypatch, active_config, env_val, expected):
+    """Test get_request_max_bytes returns expected int for valid inputs."""
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", env_val)
+    assert active_config.get_request_max_bytes() == expected
+
+
+def test_get_request_max_bytes_default_when_unset(monkeypatch, active_config):
+    """Test get_request_max_bytes returns 32 MiB when NEXTDNS_REQUEST_MAX_BYTES is unset."""
+    monkeypatch.delenv("NEXTDNS_REQUEST_MAX_BYTES", raising=False)
+    assert active_config.get_request_max_bytes() == active_config.DEFAULT_REQUEST_MAX_BYTES == 32 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "invalid_val",
+    ["abc", "not-a-number", "0", "-5", "1.5", ""],
+)
+def test_get_request_max_bytes_invalid_raises_configuration_error(monkeypatch, active_config, invalid_val):
+    """Test get_request_max_bytes raises ConfigurationError with actionable message on invalid strings."""
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", invalid_val)
+    with pytest.raises(ConfigurationError) as exc_info:
+        active_config.get_request_max_bytes()
+
+    err_msg = str(exc_info.value)
+    assert "NEXTDNS_REQUEST_MAX_BYTES" in err_msg
+    assert repr(invalid_val) in err_msg
+    assert "Expected a positive integer of bytes." in err_msg
+    assert exc_info.value.__cause__ is None
+    assert isinstance(exc_info.value, ValueError)
+
+
 def test_validate_configuration_raises_on_non_https_api_base(monkeypatch, active_config):
     """Test validate_configuration raises when NEXTDNS_API_BASE is not https."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
@@ -360,6 +394,28 @@ def test_validate_configuration_raises_on_boundary_zero_download_max_bytes(monke
     assert "NEXTDNS_DOWNLOAD_MAX_BYTES" in str(exc_info.value)
     assert "'0'" in str(exc_info.value)
     assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("invalid_val", ["abc", "0", "-5"])
+def test_validate_configuration_raises_on_invalid_request_max_bytes(monkeypatch, active_config, invalid_val):
+    """Startup validation refuses an invalid NEXTDNS_REQUEST_MAX_BYTES."""
+    monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", invalid_val)
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        active_config.validate_configuration()
+
+    assert "NEXTDNS_REQUEST_MAX_BYTES" in str(exc_info.value)
+    assert repr(invalid_val) in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+
+def test_validate_configuration_accepts_default_request_max_bytes(monkeypatch, active_config):
+    """An unset NEXTDNS_REQUEST_MAX_BYTES uses the 32 MiB default at startup."""
+    monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
+    monkeypatch.delenv("NEXTDNS_REQUEST_MAX_BYTES", raising=False)
+
+    active_config.validate_configuration()
 
 
 def test_missing_api_key_is_catchable_as_configuration_error(active_config):

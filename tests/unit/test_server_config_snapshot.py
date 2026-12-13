@@ -119,6 +119,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "7.5")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "40")
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "2048")
     monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "aaa111")
     monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
     monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
@@ -130,6 +131,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     monkeypatch.setenv("NEXTDNS_API_KEY", "process-key")
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "99")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "1")
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "1024")
     monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "bbb222")
     monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "off")
     monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
@@ -138,6 +140,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     assert snapshot.api_key == "secret-file-key"
     assert snapshot.http_timeout == 7.5
     assert snapshot.download_max_bytes == 40
+    assert snapshot.request_max_bytes == 2048
     assert snapshot.default_profile == "aaa111"
     assert snapshot.generative_ui_enabled is True
     assert snapshot.tool_search_mode == "off"
