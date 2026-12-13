@@ -809,6 +809,44 @@ class TestMultiEntryAnswerWriteGate:
         assert resolved == "deleteProfile"
         assert target is deleter
 
+    async def test_a_double_wrapped_answer_resolves_to_nothing_not_its_buried_head(self):
+        """Nesting is not a second answer: a buried multi-entry list is not read.
+
+        Reading one level let ``[[{deleteProfile}, {getProfile}]]`` collapse to
+        one candidate, which is the case the gate lets through, so the write ran
+        on an answer that named two tools.
+        """
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "getProfile": ("GET", "/p")}
+        )
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
+        resolved, target = await middleware._resolve_tool_name(
+            answer, [self._tool("deleteProfile"), self._tool("getProfile")]
+        )
+        assert resolved == ""
+        assert target is None
+
+    async def test_a_deeply_nested_answer_is_a_rejection_not_a_crash(self):
+        """No recursion limit on the caller's shape: a 500-deep list reads as no name."""
+        nested: list = [[]]
+        for _ in range(500):
+            nested = [nested]
+        middleware = ts.CallToolShapeMiddleware(endpoints={"deleteProfile": ("DELETE", "/p")})
+        resolved, target = await middleware._resolve_tool_name(nested, [self._tool("deleteProfile")])
+        assert resolved == ""
+        assert target is None
+
+    async def test_a_nested_entry_does_not_outvote_the_flat_answer(self):
+        """What the caller placed at the answer's head still decides."""
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "listProfiles": ("GET", "/profiles")}
+        )
+        lister = self._tool("listProfiles")
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}], {"name": "listProfiles"}]
+        resolved, target = await middleware._resolve_tool_name(answer, [self._tool("deleteProfile"), lister])
+        assert resolved == "listProfiles"
+        assert target is lister
+
     async def test_a_name_absent_from_the_endpoint_map_reads(self):
         """plotAnalytics/dohLookup are not spec routes; the gate must not treat them as writes."""
         middleware = ts.CallToolShapeMiddleware(endpoints={"deleteProfile": ("DELETE", "/p")})
@@ -1012,6 +1050,34 @@ def test_a_piped_answer_headed_by_generate_prefab_ui_is_refused_on_a_live_server
         text = " ".join(getattr(block, "text", "") for block in (result.content or []))
         assert "generate_prefab_ui" in text
         assert "write" in text
+
+    asyncio.run(main())
+
+
+def test_a_double_wrapped_answer_headed_by_a_write_does_not_run_on_a_live_server(monkeypatch):
+    """The nesting exploit end to end: the write the caller buried never executes.
+
+    ``call_tool``'s schema rejects the list it cannot read as a name, so the
+    answer resolves nothing and ``deleteProfile`` is never dispatched.
+    """
+    import asyncio
+
+    from fastmcp import Client
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+    monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+
+    async def main():
+        async with Client(build_mcp_server()) as client:
+            result = await client.call_tool(
+                "call_tool",
+                {"name": [[{"name": "deleteProfile"}, {"name": "getProfile"}]], "arguments": {"profile_id": "x"}},
+                raise_on_error=False,
+            )
+        assert result.is_error
+        text = " ".join(getattr(block, "text", "") for block in (result.content or []))
+        assert "Input should be" in text, text
 
     asyncio.run(main())
 

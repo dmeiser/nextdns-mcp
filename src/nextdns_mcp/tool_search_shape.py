@@ -190,11 +190,19 @@ def _named_entries(entries: Sequence[Any]) -> list[str]:
 
     Entries that carry no name are not candidates: they cannot be re-sent as a
     call, so they neither resolve nor count toward the multi-result write gate
-    in CallToolShapeMiddleware.
+    in CallToolShapeMiddleware. A nested list is one of those entries: the
+    answer this server renders is a flat list of tool objects, so a list inside
+    it is not another answer, and reading one would let a caller bury a
+    candidate below the gate's count (see _refuse_ambiguous_write).
     """
     names: list[str] = []
     for entry in entries:
-        name = _name_from_search_answer(entry)
+        if isinstance(entry, str):
+            name = entry.strip()
+        elif isinstance(entry, dict):
+            name = _dict_entry_name(entry)
+        else:
+            name = ""
         if name:
             names.append(name)
     return names
@@ -216,6 +224,11 @@ def _name_from_search_answer(value: Any) -> str:
     middleware refuses the call instead of executing the guess (see
     CallToolShapeMiddleware._refuse_ambiguous_write) - reading the head here is
     not permission to run it.
+
+    A list is read one level only: its own entries are strings or tool
+    objects, never another answer, so the walk cannot follow a caller-built
+    nest and cannot resolve a name the caller did not place at the head of the
+    answer it sent.
 
     Returns '' when the value cannot be read as a name, leaving the schema
     error to fire unchanged.
