@@ -14,7 +14,6 @@ import asyncio
 import json
 import logging
 import math
-import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from functools import cache
@@ -135,7 +134,8 @@ GENERATE_DOC = (
     "(so no MCP bridge call, file picker, handler call or `setState`); `{{ ... }}` "
     "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `type` or `let` "
     "binding; those three components anywhere in the tree, including inside `state`; "
-    "non-`https://` link and media `src` "
+    "any object naming a component type in `state` or table rows is checked as that "
+    "component too; non-`https://` link and media `src` "
     "URLs; `style` dicts on any node; external stylesheets, inline CSS and app-level "
     "`tools`; and state keys starting with '$'. The prelude exports only the display-only "
     "actions `OpenLink`, `ShowToast` and `CloseOverlay`.\n\n"
@@ -689,53 +689,20 @@ def _check_action_property_values(node: dict[str, Any]) -> None:
 # Walk positions. The renderer builds components, dispatches actions, and displays data,
 # and one JSON shape means something different in each place: ``{"type": "MX"}`` is a DNS
 # record under ``rows`` and a component under ``children``; an ``actions`` column is text
-# while an ``actions`` property is a chain of actions. A table row is in between: the
-# renderer mounts component-valued cells — under a plain or dotted column path — and the
-# ``ExpandableRow`` detail (``_detail``) as components. Only rows a table actually reads
-# enter row position, so unrelated data is never treated as one.
+# while an ``actions`` property is a chain of actions. So the walk carries where a node is
+# instead of running one rule set over every object it finds. Coverage of components in
+# data is shape-based and closed-world: an object whose ``type`` names a wire component is
+# a component wherever it sits, because the renderer mounts such values in table cells,
+# expandable details, and state lists reached through bindings or ``let`` aliases, and
+# parsing the reactive expressions that can deliver them would always trail the renderer.
 _POS_ENVELOPE = "envelope"
 _POS_COMPONENT = "component"
 _POS_ACTION = "action"
-_POS_ROW = "row"
 _POS_DATA = "data"
-_INTERPOLATION_BLOCK = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
-_BINDING_IDENT = re.compile(r"[A-Za-z0-9_]+")
-
-
-def _binding_identifiers(value: Any) -> set[str]:
-    """The state keys a table's ``rows"{{ ... }}"`` expression names.
-
-    The renderer evaluates the whole expression — dotted paths, ``||`` fallbacks,
-    parentheses, and surrounding text — so every identifier it could read is collected.
-    """
-    if not isinstance(value, str):
-        return set()
-    return {name for block in _INTERPOLATION_BLOCK.findall(value) for name in _BINDING_IDENT.findall(block)}
-
-
-def _extend_binding_scan(stack: list[Any], node: dict[str, Any], names: set[str]) -> None:
-    """Every value is still scanned: a ``rows`` list can nest a table with its own binding."""
-    for key, value in node.items():
-        if key == "rows":
-            names.update(_binding_identifiers(value))
-        stack.append(value)
-
-
-def _row_binding_names(wire: dict[str, Any]) -> set[str]:
-    """The state keys a component reads as table rows, so only those lists are rows."""
-    names: set[str] = set()
-    stack: list[Any] = [wire]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, dict):
-            _extend_binding_scan(stack, current, names)
-        elif isinstance(current, (list, tuple)):
-            stack.extend(current)
-    return names
 
 
 def _is_component_shaped(value: Any) -> bool:
-    """Whether a value is a node the shipped renderer would build as a component."""
+    """Whether a value names one of the wire component types the shipped renderer builds."""
     if not isinstance(value, dict):
         return False
     node_type = value.get("type")
@@ -788,48 +755,29 @@ def _envelope_child_position(key: Any) -> str:
 def _component_child_position(key: Any) -> str:
     if _is_action_property(key):
         return _POS_ACTION
-    if key == "rows":
-        return _POS_ROW
     return _POS_COMPONENT if key in _COMPONENT_CHILD_KEYS else _POS_DATA
 
 
-def _row_child_position(value: Any) -> str:
-    """A cell value: mounted when component-shaped, and nested row objects for dotted keys.
-
-    TanStack resolves a dotted ``accessorKey`` (``meta.badge``) through nested row
-    objects, so those stay in row position too; plain records and lists of scalars are
-    still data.
-    """
-    if _is_component_shaped(value):
-        return _POS_COMPONENT
-    if isinstance(value, (list, tuple, dict)):
-        return _POS_ROW
-    return _POS_DATA
-
-
-def _data_child_position(key: Any, value: Any, row_names: frozenset[str]) -> str:
-    """A state list a table names in ``rows`` is read as rows; other data is displayed."""
-    if isinstance(value, list) and str(key) in row_names:
-        return _POS_ROW
-    return _POS_DATA
+def _data_child_position(value: Any) -> str:
+    """Any component-shaped object in data position is checked as the component it is."""
+    return _POS_COMPONENT if _is_component_shaped(value) else _POS_DATA
 
 
 def _action_child_position(key: Any, value: Any) -> str:
     return _POS_ACTION if _is_action_property(key) else _POS_DATA
 
 
-_CHILD_POSITIONS: dict[str, Callable[[Any, Any, frozenset[str]], str]] = {
-    _POS_ENVELOPE: lambda key, value, row_names: _envelope_child_position(key),
-    _POS_COMPONENT: lambda key, value, row_names: _component_child_position(key),
-    _POS_ACTION: lambda key, value, row_names: _action_child_position(key, value),
-    _POS_ROW: lambda key, value, row_names: _row_child_position(value),
-    _POS_DATA: _data_child_position,
+_CHILD_POSITIONS: dict[str, Callable[[Any, Any], str]] = {
+    _POS_ENVELOPE: lambda key, value: _envelope_child_position(key),
+    _POS_COMPONENT: lambda key, value: _component_child_position(key),
+    _POS_ACTION: _action_child_position,
+    _POS_DATA: lambda key, value: _data_child_position(value),
 }
 
 
-def _child_position(key: Any, value: Any, position: str, row_names: frozenset[str]) -> str:
+def _child_position(key: Any, value: Any, position: str) -> str:
     """Where a property leads, given the position of the node that carries it."""
-    return _CHILD_POSITIONS[position](key, value, row_names)
+    return _CHILD_POSITIONS[position](key, value)
 
 
 def _extend_envelope_defs(stack: list[tuple[Any, str]], position: str, key: Any, value: Any) -> bool:
@@ -840,13 +788,11 @@ def _extend_envelope_defs(stack: list[tuple[Any, str]], position: str, key: Any,
     return True
 
 
-def _extend_wire_stack(
-    stack: list[tuple[Any, str]], node: dict[str, Any], position: str, row_names: frozenset[str]
-) -> None:
+def _extend_wire_stack(stack: list[tuple[Any, str]], node: dict[str, Any], position: str) -> None:
     for key, value in node.items():
         if _extend_envelope_defs(stack, position, key, value):
             continue
-        stack.append((value, _child_position(key, value, position, row_names)))
+        stack.append((value, _child_position(key, value, position)))
 
 
 def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) -> None:
@@ -860,23 +806,23 @@ def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) 
             stack.append((children, _POS_COMPONENT))
 
 
-def _row_element_position(value: Any, position: str) -> str:
-    """A component-shaped member of a row list is mounted; the rest of that list is data."""
-    if position == _POS_ROW and _is_component_shaped(value):
+def _data_element_position(value: Any, position: str) -> str:
+    """A component-shaped member of a data list (such as a table's rows) is a component."""
+    if position == _POS_DATA and _is_component_shaped(value):
         return _POS_COMPONENT
     return position
 
 
-def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str, row_names: frozenset[str]) -> None:
+def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str) -> None:
     """Check one node at its position and push its children at theirs."""
     if isinstance(node, dict):
         _check_wire_node(node)
         _check_positioned_node(node, position)
         if position == _POS_COMPONENT:
             _extend_condition_cases(stack, node)
-        _extend_wire_stack(stack, node, position, row_names)
+        _extend_wire_stack(stack, node, position)
     elif isinstance(node, (list, tuple)):
-        stack.extend((child, _row_element_position(child, position)) for child in node)
+        stack.extend((child, _data_element_position(child, position)) for child in node)
     else:
         _check_scalar_node(node, position)
 
@@ -885,15 +831,13 @@ def _walk_wire_tree(wire: dict[str, Any]) -> None:
     """Walk the whole wire tree iteratively (no recursion), carrying each node's position.
 
     Every object is checked for the names and keys the renderer resolves; objects in
-    component position against the component allowlist; objects in an action slot against
-    the action allowlist; a table row for the cells the renderer mounts; and state values
-    and action payloads as displayed data.
+    component position — and any component-shaped object in data — against the component
+    allowlist; and objects in an action slot against the action allowlist.
     """
-    row_names = frozenset(_row_binding_names(wire))
     stack: list[tuple[Any, str]] = [(wire, _POS_ENVELOPE)]
     while stack:
         node, position = stack.pop()
-        _visit_wire_node(stack, node, position, row_names)
+        _visit_wire_node(stack, node, position)
 
 
 def _check_media_src(node: dict[str, Any], node_type: str) -> None:

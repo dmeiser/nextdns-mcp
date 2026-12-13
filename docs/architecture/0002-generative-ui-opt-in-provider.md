@@ -164,7 +164,10 @@ obligations down instead of assuming them.**
 - WORK-404 (nextdns-mcp#956): recorded the empty local `ResourceCSP` the provider ships
   (this page previously said it copied the upstream declaration) and the passive
   allowlist that replaced the four-action denylist after a reactive-interpolation bypass.
-  The walk carries a position per node (envelope, component, action, row, data): the
-  renderer mounts component-valued `DataTable` cells and an `ExpandableRow`'s `_detail`,
-  so those get the component checks while a column that merely holds text, a list, or a
-  DNS record stays data.
+  The walk carries a position per node (envelope, component, action, data), and component
+  coverage in data is shape-based and expression-independent: any object whose `type`
+  names a wire component is checked as that component wherever it sits — a `DataTable`
+  cell (including nested paths and lists), an `ExpandableRow`'s `_detail`, or a state
+  list reached through a binding or a `let` alias. Reactive row sources are therefore
+  supported in full without parsing binding expressions, while plain records (`{"type":
+  "MX"}`) and action-named columns are not wire types and stay data.

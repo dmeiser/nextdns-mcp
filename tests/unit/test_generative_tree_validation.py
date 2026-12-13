@@ -735,6 +735,45 @@ def test_validate_generated_tree_reads_a_multiline_rows_binding(binding: str):
         _validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state}))
 
 
+@pytest.mark.parametrize(
+    ("row", "match"),
+    [
+        pytest.param(
+            {"badge": {"type": "Image", "src": "http://169.254.169.254/latest/meta-data/"}},
+            "Image src must be an https:// URL",
+            id="media",
+        ),
+        pytest.param(
+            {"badge": {"type": "Text", "content": "x", "style": {"position": "fixed"}}},
+            "per-node inline style is not allowed",
+            id="style",
+        ),
+        pytest.param(
+            {"badge": {"type": "Button", "label": "x", "onClick": {"action": "toolCall", "tool": "deleteProfile"}}},
+            "action 'toolCall' is not allowed",
+            id="bridge_action",
+        ),
+        pytest.param({"badge": {"type": "Text", "content": "ok"}}, None, id="passive_control"),
+    ],
+)
+def test_validate_generated_tree_covers_a_let_aliased_row_source(row: dict[str, Any], match: str | None):
+    """A table reads rows through a local ``let`` alias rather than naming state directly.
+
+    The renderer interpolates the ``let`` map against state before rendering, so the
+    ``rows`` binding never names ``items``. Closed-world, shape-based coverage checks
+    the resolved row components regardless of the expression that delivered them.
+    """
+    table = DataTable(columns=[DataTableColumn(key="badge", header="Badge")], rows="{{ r }}")
+    wire = PrefabApp(view=table, state={"items": [row]}).to_json()
+    wire["view"]["children"][0]["let"] = {"r": "{{ items }}"}
+    app = _wire_app(wire)
+    if match is None:
+        _validate_generated_tree(app)
+    else:
+        with pytest.raises(ValueError, match=match):
+            _validate_generated_tree(app)
+
+
 def _expandable_table(detail: Component) -> DataTable:
     return DataTable(
         columns=[DataTableColumn(key="domain", header="Domain")],
