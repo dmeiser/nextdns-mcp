@@ -34,34 +34,15 @@ from nextdns_mcp.generative import (
     _result_size_bytes,
 )
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES
-
-
-async def _tool_map(gen_ui: PrefabGenerativeUI) -> dict[str, Any]:
-    """Every tool this provider publishes, keyed by name."""
-    return {tool.name: tool for tool in await gen_ui.list_tools()}
-
-
-def _stub_worker() -> MagicMock:
-    """A worker double exposing the lifecycle surface the provider calls."""
-    worker = MagicMock(name="worker")
-    worker.start = AsyncMock()
-    return worker
-
-
-def _passive_app() -> PrefabApp:
-    """A passive PrefabApp shaped like real execute output (from_json of a wire dict)."""
-    return PrefabApp.from_json(
-        {
-            "view": {
-                "type": "Column",
-                "children": [
-                    {"type": "Text", "content": "hello"},
-                    {"type": "Link", "content": "docs", "href": "https://nextdns.io"},
-                ],
-            },
-            "state": {"count": 1},
-        }
-    )
+from tests.unit._generative_support import (
+    passive_app as _passive_app,
+)
+from tests.unit._generative_support import (
+    stub_worker as _stub_worker,
+)
+from tests.unit._generative_support import (
+    tool_map as _tool_map,
+)
 
 
 def _assert_typed_generation_error(result: Any, code: str, message_part: str) -> None:

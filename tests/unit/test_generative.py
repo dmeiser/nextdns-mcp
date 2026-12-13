@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastmcp import FastMCP
-from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
@@ -39,6 +38,15 @@ from nextdns_mcp.generative import (
     _parse_ui_data,
 )
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, DenoPyodideSandbox
+from tests.unit._generative_support import (
+    passive_app as _passive_app,
+)
+from tests.unit._generative_support import (
+    stub_worker as _stub_worker,
+)
+from tests.unit._generative_support import (
+    tool_map as _tool_map,
+)
 
 
 def test_parse_ui_data():
@@ -713,35 +721,6 @@ def test_new_worker_is_fresh_per_render_and_registered_for_teardown():
     assert isinstance(first, sandbox_module.DenoPyodideSandbox)
     assert first is not second
     assert gen_ui._active_workers == {first, second}
-
-
-async def _tool_map(gen_ui: PrefabGenerativeUI) -> dict[str, Any]:
-    """Every tool this provider publishes, keyed by name."""
-    return {tool.name: tool for tool in await gen_ui.list_tools()}
-
-
-def _stub_worker(name: str = "worker") -> MagicMock:
-    """A worker double exposing the lifecycle surface the provider calls."""
-    worker = MagicMock(name=name)
-    worker.start = AsyncMock()
-    worker.has_live_worker = MagicMock(return_value=True)
-    return worker
-
-
-def _passive_app() -> PrefabApp:
-    """A passive PrefabApp shaped like real execute output (from_json of a wire dict)."""
-    return PrefabApp.from_json(
-        {
-            "view": {
-                "type": "Column",
-                "children": [
-                    {"type": "Text", "content": "hello"},
-                    {"type": "Link", "content": "docs", "href": "https://nextdns.io"},
-                ],
-            },
-            "state": {"count": 1},
-        }
-    )
 
 
 @pytest.mark.asyncio
