@@ -685,9 +685,30 @@ def _check_action_property_values(node: dict[str, Any]) -> None:
             _check_action_property_value(key, value)
 
 
+# Walk positions. The renderer builds components, dispatches actions, and displays data,
+# and one JSON shape means something different in each place: ``{"type": "MX"}`` is a DNS
+# record under ``rows`` and a component under ``children``; an ``actions`` column is text
+# while an ``actions`` property is a chain of actions. So the walk carries where a node is
+# instead of running one rule set over every object it finds.
+_POS_ENVELOPE = "envelope"
+_POS_COMPONENT = "component"
+_POS_ACTION = "action"
+_POS_DATA = "data"
+
+
+def _is_component_shaped(value: Any) -> bool:
+    """Whether a value is a node the shipped renderer would build as a component."""
+    if not isinstance(value, dict):
+        return False
+    node_type = value.get("type")
+    return isinstance(node_type, str) and (
+        node_type in _ALLOWED_COMPONENT_TYPES or node_type in _ACTIVE_COMPONENT_TYPES
+    )
+
+
 def _check_wire_node(node: dict[str, Any]) -> None:
+    """The checks that hold wherever the object sits: dispatch names, keys, active types."""
     _check_active_component_type(node)
-    _check_action_property_values(node)
     _check_link_target(node)
     _check_state_key_name(node)
     _check_reserved_state_map(node.get("state"))
@@ -695,41 +716,117 @@ def _check_wire_node(node: dict[str, Any]) -> None:
     _check_let_bindings(node)
 
 
-def _extend_wire_stack(stack: list[tuple[Any, bool]], node: dict[str, Any], in_action: bool) -> None:
+def _check_positioned_node(node: dict[str, Any], position: str) -> None:
+    """The checks that only the renderer's component and action slots carry."""
+    if position == _POS_COMPONENT:
+        _check_component_node(node)
+    if position in (_POS_COMPONENT, _POS_ACTION):
+        _check_action_property_values(node)
+    if position == _POS_ACTION:
+        _check_action_node(node)
+
+
+def _check_scalar_node(node: Any, position: str) -> None:
+    """A place that has to hold an object, holding something else, is refused there."""
+    if position == _POS_ACTION:
+        _reject_tree(f"action chain entry {node!r} is not an action object")
+    if position == _POS_COMPONENT:
+        _reject_tree("every component in a generated UI must be an object")
+
+
+def _envelope_child_position(key: Any) -> str:
+    return _POS_COMPONENT if key in ("view", "defs") else _POS_DATA
+
+
+def _component_child_position(key: Any) -> str:
+    if _is_action_property(key):
+        return _POS_ACTION
+    return _POS_COMPONENT if key in _COMPONENT_CHILD_KEYS else _POS_DATA
+
+
+def _child_position(key: Any, position: str) -> str:
+    """Where a property leads, given the position of the node that carries it."""
+    if position == _POS_COMPONENT:
+        return _component_child_position(key)
+    if position == _POS_ACTION:
+        return _POS_ACTION if _is_action_property(key) else _POS_DATA
+    if position == _POS_ENVELOPE:
+        return _envelope_child_position(key)
+    return _POS_DATA
+
+
+def _extend_envelope_defs(stack: list[tuple[Any, str]], position: str, key: Any, value: Any) -> bool:
+    """The envelope's ``defs`` map holds one entry per component template, not a node."""
+    if position != _POS_ENVELOPE or key != "defs" or not isinstance(value, dict):
+        return False
+    stack.extend((template, _POS_COMPONENT) for template in value.values())
+    return True
+
+
+def _extend_wire_stack(stack: list[tuple[Any, str]], node: dict[str, Any], position: str) -> None:
     for key, value in node.items():
-        stack.append((value, in_action or _is_action_property(key)))
+        if _extend_envelope_defs(stack, position, key, value):
+            continue
+        stack.append((value, _child_position(key, position)))
 
 
-def _extend_wire_children(stack: list[tuple[Any, bool]], node: Any, in_action: bool) -> None:
-    """Push a container's children; inside an action chain every entry must be an object."""
-    for child in node:
-        if in_action and not isinstance(child, (dict, list, tuple)):
-            _reject_tree(f"action chain entry {child!r} is not an action object")
-        stack.append((child, in_action))
+def _extend_row_details(stack: list[tuple[Any, str]], node: dict[str, Any]) -> None:
+    """An ``ExpandableRow`` keeps its detail tree on the row dict inside ``rows``.
+
+    The row itself stays data, and so does a column that happens to be called ``detail``:
+    only a value shaped like a registered component is walked as one.
+    """
+    rows = node.get("rows")
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        detail = row.get("detail") if isinstance(row, dict) else None
+        if _is_component_shaped(detail):
+            stack.append((detail, _POS_COMPONENT))
 
 
-def _visit_wire_node(stack: list[tuple[Any, bool]], node: Any, in_action: bool) -> None:
-    """Validate one node reached by the walk and push its children."""
+def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) -> None:
+    """An If/Elif/Else chain serializes to a ``Condition`` node whose bodies sit in ``cases``."""
+    cases = node.get("cases")
+    if not isinstance(cases, list):
+        return
+    for case in cases:
+        children = case.get("children") if isinstance(case, dict) else None
+        if children is not None:
+            stack.append((children, _POS_COMPONENT))
+
+
+def _extend_position_children(stack: list[tuple[Any, str]], node: dict[str, Any], position: str) -> None:
+    if position == _POS_COMPONENT:
+        _extend_row_details(stack, node)
+        _extend_condition_cases(stack, node)
+
+
+def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str) -> None:
+    """Check one node at its position and push its children at theirs."""
     if isinstance(node, dict):
         _check_wire_node(node)
-        if in_action:
-            _check_action_node(node)
-        _extend_wire_stack(stack, node, in_action)
+        _check_positioned_node(node, position)
+        _extend_position_children(stack, node, position)
+        _extend_wire_stack(stack, node, position)
     elif isinstance(node, (list, tuple)):
-        _extend_wire_children(stack, node, in_action)
+        stack.extend((child, position) for child in node)
+    else:
+        _check_scalar_node(node, position)
 
 
 def _walk_wire_tree(wire: dict[str, Any]) -> None:
-    """Visit every dict/list in the wire tree iteratively (no recursion).
+    """Walk the whole wire tree iteratively (no recursion), carrying each node's position.
 
-    ``in_action`` marks a node reached through an action property (``_is_action_property``),
-    which is how an action chain is allowlist-checked while a data row carrying an
-    ``action`` column is left alone.
+    Every object is checked for the names and keys the renderer resolves; objects in
+    component position against the component allowlist; objects in an action slot against
+    the action allowlist; and data rows, state values, and action payloads are displayed
+    rather than interpreted.
     """
-    stack: list[tuple[Any, bool]] = [(wire, False)]
+    stack: list[tuple[Any, str]] = [(wire, _POS_ENVELOPE)]
     while stack:
-        node, in_action = stack.pop()
-        _visit_wire_node(stack, node, in_action)
+        node, position = stack.pop()
+        _visit_wire_node(stack, node, position)
 
 
 def _check_media_src(node: dict[str, Any], node_type: str) -> None:
@@ -743,10 +840,8 @@ def _check_node_style(node: dict[str, Any], node_type: str) -> None:
         _reject_tree(f"{node_type} per-node inline style is not allowed in generated UIs")
 
 
-def _check_component_node(node: Any) -> None:
+def _check_component_node(node: dict[str, Any]) -> None:
     """A node the renderer builds as a component has to be an allowed passive type."""
-    if not isinstance(node, dict):
-        _reject_tree("every component in a generated UI must be an object")
     node_type = node.get("type")
     if not isinstance(node_type, str):
         # The renderer validates node.type as a string literal before it selects a
@@ -756,65 +851,6 @@ def _check_component_node(node: Any) -> None:
         _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
     _check_media_src(node, node_type)
     _check_node_style(node, node_type)
-
-
-def _extend_component_stack(stack: list[Any], value: Any) -> None:
-    if isinstance(value, dict):
-        stack.append(value)
-    elif isinstance(value, (list, tuple)):
-        stack.extend(value)
-
-
-def _extend_row_details(stack: list[Any], node: dict[str, Any]) -> None:
-    """An ``ExpandableRow`` keeps its detail tree on the row dict, not in ``children``.
-
-    Rows are data and are never component nodes themselves, but the tree hung off one is
-    rendered by the host, so it gets the component checks the view tree gets.
-    """
-    rows = node.get("rows")
-    if not isinstance(rows, list):
-        return
-    for row in rows:
-        if isinstance(row, dict):
-            _extend_component_stack(stack, row.get("detail"))
-
-
-def _extend_condition_cases(stack: list[Any], node: dict[str, Any]) -> None:
-    """An If/Elif/Else chain serializes to a ``Condition`` node whose bodies sit in ``cases``."""
-    cases = node.get("cases")
-    if not isinstance(cases, list):
-        return
-    for case in cases:
-        if isinstance(case, dict):
-            _extend_component_stack(stack, case.get("children"))
-
-
-def _component_roots(wire: dict[str, Any]) -> list[Any]:
-    """The nodes the renderer starts components from: the view and every ``defs`` template."""
-    roots: list[Any] = []
-    _extend_component_stack(roots, wire.get("view"))
-    defs = wire.get("defs")
-    if isinstance(defs, dict):
-        roots.extend(defs.values())
-    elif isinstance(defs, (list, tuple)):
-        roots.extend(defs)
-    return roots
-
-
-def _walk_component_tree(wire: dict[str, Any]) -> None:
-    """Walk the component positions of the tree iteratively and allowlist each node type.
-
-    Position is what tells a component from data: ``{"type": "A"}`` is a DNS record row
-    under ``rows`` and a component the renderer would build under ``children``.
-    """
-    stack = _component_roots(wire)
-    while stack:
-        node = stack.pop()
-        _check_component_node(node)
-        for key in _COMPONENT_CHILD_KEYS:
-            _extend_component_stack(stack, node.get(key))
-        _extend_row_details(stack, node)
-        _extend_condition_cases(stack, node)
 
 
 def _wire_dict(result: Any) -> dict[str, Any]:
@@ -853,7 +889,6 @@ def _validate_generated_tree(result: Any) -> None:
     wire = _wire_dict(result)
     _reject_app_level_assets(wire)
     _walk_wire_tree(wire)
-    _walk_component_tree(wire)
 
 
 def _renderer_csp() -> ResourceCSP:
