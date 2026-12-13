@@ -398,6 +398,69 @@ class TestStreamingToDisk:
         assert payload["preview"]["bytes"] <= logs_module.DOWNLOAD_PREVIEW_MAX_BYTES
         assert payload["size"] > payload["preview"]["bytes"]
 
+    async def test_an_unterminated_multibyte_record_drops_at_the_utf8_byte_cap(self, tmp_path, monkeypatch):
+        """The carry cap counts UTF-8 bytes, not characters (PERF-8).
+
+        Five 4-byte characters are 5 characters but 20 UTF-8 bytes: with a
+        16-byte cap the record must be dropped as soon as its bytes cross 16,
+        and its later tail must not resurface as a new record.
+        """
+        monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
+        raw = ("😀" * 5).encode("utf-8")
+        chunks = [raw[:2], raw[2:], "tail\nreal,row\n"]
+        path = str(tmp_path / "d.csv")
+        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        assert Path(path).read_bytes() == b"".join(c.encode("utf-8") if isinstance(c, str) else c for c in chunks)
+        assert payload["preview"]["text"] == "real,row\n"
+        assert payload["row_count"] == 2
+
+    async def test_an_under_cap_multibyte_record_split_mid_codepoint_previews_whole(self, tmp_path, monkeypatch):
+        """A codepoint split across raw chunks buffers no empty fragment and joins whole."""
+        monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
+        raw = "a,😀,b".encode()
+        split = raw.index("😀".encode()) + 2
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/file.csv", chunks=[raw[:split], raw[split:]]), str(tmp_path / "d.csv")
+        )
+        assert payload["preview"]["text"] == "a,😀,b"
+        assert payload["preview"]["bytes"] == len(raw)
+        assert payload["row_count"] == 1
+
+
+class TestPreviewCarry:
+    """Fragment-buffered unterminated tail: joined once per record, counted in UTF-8 bytes."""
+
+    def test_fragments_accumulate_bytes_and_join_once(self):
+        carry = preview.PreviewCarry()
+        assert carry.join() == ""
+        carry.add("host,")
+        carry.add("😀")
+        carry.add("")
+        assert carry.nbytes == len("host,😀".encode())
+        assert carry.join() == "host,😀"
+        assert carry.nbytes == 0
+
+    def test_previewable_joins_buffered_fragments_only_when_a_newline_arrives(self):
+        carry = preview.PreviewCarry()
+        assert preview._previewable(carry, "first,") == ""
+        assert preview._previewable(carry, "second") == ""
+        assert carry.nbytes == len("first,second")
+        assert preview._previewable(carry, "\nthird") == "first,second\n"
+        assert carry.join() == "third"
+
+    def test_account_preview_drops_multibyte_overflow_while_char_count_is_under_cap(self, monkeypatch):
+        monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
+        lines: list[str] = []
+        carry = preview.PreviewCarry()
+        preview_bytes, dropping = stream._account_preview(lines, 0, carry, False, "😀" * 5)
+        assert preview_bytes == 0
+        assert dropping is True
+        assert carry.nbytes == 0
+        preview_bytes, dropping = stream._account_preview(lines, preview_bytes, carry, dropping, "tail\nreal,row\n")
+        assert preview_bytes == len("real,row\n")
+        assert dropping is False
+        assert lines == ["real,row\n"]
+
 
 # The holding sink below still needs the real ``os.fdopen`` to build the file
 # behind it, so capture it before a test replaces the attribute.

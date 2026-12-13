@@ -57,19 +57,23 @@ def _decode_piece(decoder: codecs.IncrementalDecoder, raw: bytes, needs_text: Ca
 
 
 def _account_preview(
-    preview_lines: list[str], preview_bytes: int, preview_carry: str, dropping_record: bool, text: str
-) -> tuple[int, str, bool]:
+    preview_lines: list[str],
+    preview_bytes: int,
+    preview_carry: _preview.PreviewCarry,
+    dropping_record: bool,
+    text: str,
+) -> tuple[int, bool]:
     """Fold one decoded piece into the preview window and its record state."""
-    piece, preview_carry = _preview._previewable(preview_carry, text)
+    piece = _preview._previewable(preview_carry, text)
     # Resolve the piece first: its whole lines precede preview_carry in stream
     # order, so an overflowing carry must not mark them as a dropped record.
     piece, dropping_record = _preview._skip_dropped_record_tail(piece, dropping_record)
-    if len(preview_carry) > _preview.DOWNLOAD_PREVIEW_MAX_BYTES:
+    if preview_carry.nbytes > _preview.DOWNLOAD_PREVIEW_MAX_BYTES:
         # Skip later chunk tails too, or they would reappear in the preview as
         # new records.
-        preview_carry = ""
+        preview_carry.clear()
         dropping_record = True
-    return _preview._append_preview(preview_lines, preview_bytes, piece), preview_carry, dropping_record
+    return _preview._append_preview(preview_lines, preview_bytes, piece), dropping_record
 
 
 async def _flush_body_chunks(out: Any, body_chunks: bytearray) -> None:
@@ -247,7 +251,7 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
     # EOF.
     open_line = False
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    preview_carry = ""
+    preview_carry = _preview.PreviewCarry()
     dropping_record = False
 
     def preview_needs_text() -> bool:
@@ -273,7 +277,7 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
                 # preserves stream order and bounds buffering.
                 await _write_raw_chunk(out, raw, wants_text, body_chunks)
             if wants_text:
-                preview_bytes, preview_carry, dropping_record = _account_preview(
+                preview_bytes, dropping_record = _account_preview(
                     preview_lines, preview_bytes, preview_carry, dropping_record, text
                 )
         await _flush_body_chunks(out, body_chunks)
