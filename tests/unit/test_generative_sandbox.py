@@ -568,39 +568,41 @@ async def test_concurrent_renders_own_their_own_worker(monkeypatch):
     monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock())
 
     gen_ui = PrefabGenerativeUI()
-    seen: list[sandbox_module.DenoPyodideSandbox] = []
-    entered = asyncio.Event()
-    released = [asyncio.Event(), asyncio.Event()]
+    # Key by render code, not arrival order: after the first render releases the
+    # bootstrap lock, the second render may legitimately reach execute() first.
+    seen: dict[str, sandbox_module.DenoPyodideSandbox] = {}
+    both_entered = asyncio.Event()
+    released = {code: asyncio.Event() for code in ("print(1)", "print(2)")}
 
     async def fake_execute(code: str, *, data: dict[str, Any] | None = None, sandbox: Any = None) -> str:
-        index = len(seen)
-        seen.append(sandbox)
-        if index == 1:
-            entered.set()
-        await released[index].wait()
-        return f"app-{index + 1}"
+        seen[code] = sandbox
+        if len(seen) == 2:
+            both_entered.set()
+        await released[code].wait()
+        return f"app-{code.removeprefix('print(').removesuffix(')')}"
 
     monkeypatch.setattr(generative_module.prefab_generative, "execute", fake_execute)
 
     first = asyncio.create_task(gen_ui._run_in_sandbox("print(1)", None))
     second = asyncio.create_task(gen_ui._run_in_sandbox("print(2)", None))
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(both_entered.wait(), timeout=5)
 
-    assert seen[0] is not seen[1], "both renders shared one worker"
-    assert gen_ui._active_workers == {seen[0], seen[1]}
-    execution_procs = procs[1:]  # procs[0] is the throwaway cache bootstrap
-    assert len(execution_procs) == 2
-    assert not any(p.terminated for p in execution_procs)
+    worker1, worker2 = seen["print(1)"], seen["print(2)"]
+    assert worker1 is not worker2, "both renders shared one worker"
+    assert gen_ui._active_workers == {worker1, worker2}
+    proc1, proc2 = worker1._process, worker2._process
+    assert proc1 is not None and proc2 is not None and proc1 is not proc2
+    assert not proc1.terminated and not proc2.terminated
 
-    released[0].set()
+    released["print(1)"].set()
     assert await first == "app-1"
-    assert execution_procs[0].terminated, "the first render did not reap its own worker"
-    assert not execution_procs[1].terminated, "the first render's cleanup reached the other render's worker"
-    assert gen_ui._active_workers == {seen[1]}
+    assert proc1.terminated, "the first render did not reap its own worker"
+    assert not proc2.terminated, "the first render's cleanup reached the other render's worker"
+    assert gen_ui._active_workers == {worker2}
 
-    released[1].set()
+    released["print(2)"].set()
     assert await second == "app-2"
-    assert execution_procs[1].terminated
+    assert proc2.terminated
     assert gen_ui._active_workers == set()
 
 
