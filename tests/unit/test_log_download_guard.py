@@ -783,15 +783,18 @@ class TestUnauthenticatedFollowUp:
         """``HTTPS_PROXY``/``ALL_PROXY`` must not become download egress behind
         the owner's back (issue #971): a proxy resolves and dials the host
         itself, outside the vetted-address dial in ``guard._PinnedTransport``.
-        The client is built with ``trust_env=False`` - no proxy mount, and no
-        ``.netrc`` credentials."""
+        The client is built with ``trust_env=False`` and mounts no proxy
+        transport, so the redirect target resolves to the owner's pooled
+        transport."""
         monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
         monkeypatch.setenv("ALL_PROXY", "http://proxy.example:8080")
         owner = redirects.RedirectClientOwner()
         http_client = owner.get()
         try:
             assert http_client.trust_env is False
-            assert not [p.pattern for p in http_client._mounts if "proxy.example" in str(p.pattern)]
+            assert not http_client._mounts, "the client mounted a proxy transport"
+            target = httpx.URL("https://storage.example/download.csv")
+            assert http_client._transport_for_url(target) is http_client._transport
         finally:
             await http_client.aclose()
             await owner.aclose()
