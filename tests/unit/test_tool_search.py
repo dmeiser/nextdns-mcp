@@ -52,13 +52,13 @@ class TestNameAwareRanking:
     """The caller's own words should surface the tool whose NAME says them."""
 
     def test_words_splits_camel_case_and_singularizes(self):
-        from nextdns_mcp.tool_search_rank import _words
+        from nextdns_mcp.tool_search_rank import comparable_words
 
-        assert _words("queryTimeSeries") == {"query", "time", "sery"}
-        assert _words("getAnalyticsDomains") == {"get", "analytic", "domain"}
-        assert _words("delete profile") == {"delete", "profile"}
-        assert _words("categories") == {"category"}
-        assert "category" in _words("getPrivacyCategories")
+        assert comparable_words("queryTimeSeries") == {"query", "time", "sery"}
+        assert comparable_words("getAnalyticsDomains") == {"get", "analytic", "domain"}
+        assert comparable_words("delete profile") == {"delete", "profile"}
+        assert comparable_words("categories") == {"category"}
+        assert "category" in comparable_words("getPrivacyCategories")
 
     def test_a_word_is_shared_by_share_not_by_count(self):
         """Two carriers out of four cancel a word; two out of forty do not.
@@ -1236,10 +1236,10 @@ class TestAcronymPluralWords:
     """
 
     def test_the_splitter_loses_the_acronym(self):
-        from nextdns_mcp.tool_search_rank import _words
+        from nextdns_mcp.tool_search_rank import comparable_words
 
-        assert _words("getAnalyticsIPsSeries") == {"get", "analytic", "i", "ps", "sery"}
-        assert "ips" not in _words("getAnalyticsIPsSeries")
+        assert comparable_words("getAnalyticsIPsSeries") == {"get", "analytic", "i", "ps", "sery"}
+        assert "ips" not in comparable_words("getAnalyticsIPsSeries")
 
     def test_the_acronym_plural_is_recovered(self):
         from nextdns_mcp.tool_search_rank import _acronym_words

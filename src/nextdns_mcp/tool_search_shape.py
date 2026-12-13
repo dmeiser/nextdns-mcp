@@ -7,8 +7,9 @@ the call the caller made: name resolution (from a search answer, a mistyped
 name, or an already-exact one), argument lifting, and the write refusals.
 The transform owns the synthetic pair's own descriptions.
 
-The read/write classification of a name (:func:`is_write_tool`) lives here
-too, because the refusals are what make it a fact rather than a heuristic: a
+The read/write classification of a name (:func:`is_write_tool`) lives in
+``constants`` beside ``is_write_operation``, because the call log and the
+disclosure paths both ask it and neither may reach into the other to do so: a
 re-target is kept inside the reads only if "write" is decided from the route
 map, not from the shape of a name. The transform's full-catalog fallback sorts
 reads first with the same function, so both paths ask one question the same
@@ -27,16 +28,16 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 
-from .constants import is_write_operation
-from .relaxation import _append_content_note, _sync_result_content
+from .constants import is_write_tool
+from .relaxation import append_content_note, sync_result_content
 from .tool_search_rank import (
-    _catalog_words_for,
-    _catalog_words_memo,
-    _CatalogWordMemos,
-    _CatalogWords,
-    _flat_key,
-    _word_scorer,
-    _words,
+    CatalogWordMemos,
+    CatalogWords,
+    catalog_words_for,
+    catalog_words_memo,
+    comparable_words,
+    flat_key,
+    word_scorer,
 )
 from .utils import schema_required, tool_properties
 
@@ -44,36 +45,8 @@ from .utils import schema_required, tool_properties
 logger = logging.getLogger("nextdns_mcp.tool_search")
 
 
-def _annotation_says_write(tool: Any) -> bool:
-    """Whether a tool's own annotations state that calling it is not a read.
-
-    The route map can only speak for spec operations. A tool it does not carry
-    (``generate_prefab_ui``, the three composite operations) has no HTTP method
-    to read, and its annotations are the only place its side effects are
-    declared: ``readOnlyHint is False`` is the server saying the call does
-    something. An unset or read-only annotation keeps the traditional reading
-    that a name off the map reads, which is what the composites rely on.
-    """
-    return getattr(getattr(tool, "annotations", None), "read_only_hint", None) is False
-
-
-def is_write_tool(name: str, endpoints: Mapping[str, tuple[str, str]] | None, tool: Any = None) -> bool:
-    """Whether calling ``name`` changes something: the endpoint map first, then the tool.
-
-    The map is the fact of what a spec route executes. For a name the map does
-    not carry, the tool's own ``readOnlyHint`` decides - defaulting every
-    off-map name to ``GET`` is what let a loose or ambiguous match execute
-    sandboxed code through ``generate_prefab_ui``, a tool registered with
-    ``read_only_hint=False``.
-    """
-    endpoint = (endpoints or {}).get(name)
-    if endpoint is not None:
-        return is_write_operation(endpoint[0])
-    return _annotation_says_write(tool)
-
-
 def _closest_tools(
-    name: str, tools: Sequence[Tool], limit: int = 3, catalog: _CatalogWords | None = None
+    name: str, tools: Sequence[Tool], limit: int = 3, catalog: CatalogWords | None = None
 ) -> list[Tool]:
     """The tools a typed name's words come closest to, ranked as search_tools ranks them.
 
@@ -90,8 +63,8 @@ def _closest_tools(
     if not tools:
         return []
     if catalog is None:
-        catalog = _catalog_words_for(tools)
-    scorer = _word_scorer(_words(name), catalog)
+        catalog = catalog_words_for(tools)
+    scorer = word_scorer(comparable_words(name), catalog)
     ordered = sorted(tools, key=lambda tool: -scorer(tool.name))
     return [tool for tool in ordered[:limit] if scorer(tool.name) > 0]
 
@@ -102,7 +75,7 @@ def _required_arguments(tool: Tool) -> str:
     return ", ".join(required) if required else "no arguments"
 
 
-def _unknown_tool_message(name: str, tools: Sequence[Tool], catalog: _CatalogWords | None = None) -> str:
+def _unknown_tool_message(name: str, tools: Sequence[Tool], catalog: CatalogWords | None = None) -> str:
     """Say what the caller can call instead of a name that is not a tool.
 
     FastMCP's own answer is ``Unknown tool: '<x>'``. Under disclosure the caller
@@ -122,18 +95,18 @@ def _unknown_tool_message(name: str, tools: Sequence[Tool], catalog: _CatalogWor
     )
 
 
-def _flat_name_keys(names: Sequence[str], catalog: _CatalogWords | None) -> Mapping[str, str]:
+def _flat_name_keys(names: Sequence[str], catalog: CatalogWords | None) -> Mapping[str, str]:
     """The flat comparison key of each candidate — from the memo when held."""
     if catalog is not None:
         return catalog.flat_names
-    return {candidate: _flat_key(candidate) for candidate in names}
+    return {candidate: flat_key(candidate) for candidate in names}
 
 
-def _name_word_sets(names: Sequence[str], catalog: _CatalogWords | None) -> Mapping[str, set[str]]:
+def _name_word_sets(names: Sequence[str], catalog: CatalogWords | None) -> Mapping[str, set[str]]:
     """The word set of each candidate — from the memo when held."""
     if catalog is not None:
         return catalog.names
-    return {candidate: _words(candidate) for candidate in names}
+    return {candidate: comparable_words(candidate) for candidate in names}
 
 
 def _equal_matches(query_key: object, candidate_keys: Mapping[str, object], names: Sequence[str]) -> list[str]:
@@ -150,7 +123,7 @@ def _equal_matches(query_key: object, candidate_keys: Mapping[str, object], name
     return [candidate for candidate in names if candidate_keys.get(candidate) == query_key]
 
 
-def _match_tool_name(name: str, names: Sequence[str], catalog: _CatalogWords | None = None) -> str:
+def _match_tool_name(name: str, names: Sequence[str], catalog: CatalogWords | None = None) -> str:
     """The catalog entry a mistyped name unambiguously means, or ''.
 
     Two readings only, both exact. The same name with separators and case
@@ -165,10 +138,10 @@ def _match_tool_name(name: str, names: Sequence[str], catalog: _CatalogWords | N
     """
     if not name or name in names:
         return ""
-    flat_matches = _equal_matches(_flat_key(name), _flat_name_keys(names, catalog), names)
+    flat_matches = _equal_matches(flat_key(name), _flat_name_keys(names, catalog), names)
     if len(flat_matches) == 1:
         return flat_matches[0]
-    word_matches = _equal_matches(_words(name), _name_word_sets(names, catalog), names)
+    word_matches = _equal_matches(comparable_words(name), _name_word_sets(names, catalog), names)
     return word_matches[0] if len(word_matches) == 1 else ""
 
 
@@ -323,11 +296,11 @@ def _annotate_resolved_from(result: Any, supplied: Any, resolved: str | None) ->
     if not isinstance(structured, dict):
         return result
     if "$prefab" in structured:
-        _append_content_note(result, _resolved_from_note(supplied, resolved))
+        append_content_note(result, _resolved_from_note(supplied, resolved))
         return result
     structured["resolved_from"] = _supplied_name_label(supplied)
     structured["resolved_name"] = resolved
-    _sync_result_content(result)
+    sync_result_content(result)
     return result
 
 
@@ -343,7 +316,7 @@ def _passthrough_resolution(resolved: str, by_name: dict[str, Tool]) -> tuple[st
 
 
 def _resolved_entry(
-    resolved: str, by_name: dict[str, Tool], catalog: _CatalogWords | None = None
+    resolved: str, by_name: dict[str, Tool], catalog: CatalogWords | None = None
 ) -> tuple[str, Tool] | None:
     """The (name, entry) a name that is not a tool normalises to, or None if it matches nothing.
 
@@ -409,7 +382,7 @@ class CallToolShapeMiddleware(Middleware):
         self._transform = transform
         self._endpoints = endpoints
         self._exact_names = frozenset({*(endpoints or ()), *tool_names})
-        self._catalog_memos = _CatalogWordMemos()
+        self._catalog_memos = CatalogWordMemos()
 
     def _is_exact_ready_call(self, supplied: Any, arguments: Mapping[str, Any]) -> bool:
         """A well-formed exact call: the name is a real operation, parameters are inside.
@@ -481,7 +454,7 @@ class CallToolShapeMiddleware(Middleware):
         # skips: at the shipped 81-tool catalog the dict costs ~4.8 us, the
         # cheapest sound key ~11.5 us. The structures here that ARE worth
         # memoizing - the catalog's word data, ~1.9 ms to build - are
-        # memoized by name in _catalog_words_memo.
+        # memoized by name in catalog_words_memo.
         by_name = {tool.name: tool for tool in tools}
         self._refuse_ambiguous_write(supplied, by_name)
         passthrough = _passthrough_resolution(resolved, by_name)
@@ -560,7 +533,7 @@ class CallToolShapeMiddleware(Middleware):
             return arguments
         return _moved_into_arguments(arguments, nested, moved)
 
-    def _catalog_words(self, tools: Sequence[Tool]) -> _CatalogWords:
+    def _catalog_words(self, tools: Sequence[Tool]) -> CatalogWords:
         """The catalog's word structures, memoized by its sorted tool names.
 
         Unknown-name matching and the suggestion ranking read these
@@ -568,7 +541,7 @@ class CallToolShapeMiddleware(Middleware):
         unknown request on a catalog builds them and every later one reuses
         them instead of re-normalizing and re-ranking the whole catalog.
         """
-        return _catalog_words_memo(self._catalog_memos, tools)
+        return catalog_words_memo(self._catalog_memos, tools)
 
     async def _catalog(self, context: MiddlewareContext) -> Sequence[Tool]:
         """Every tool this server will accept through call_tool."""

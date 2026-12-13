@@ -219,7 +219,7 @@ class TestPackageEntrypointDefaultsUpdateCheck:
         ``from nextdns_mcp import server``): the autouse
         ``restore_nextdns_modules`` fixture can leave a stale
         ``nextdns_mcp.server`` package attribute behind, and ``main()`` binds
-        ``_run_server`` from a fresh ``sys.modules`` import - the stale object
+        ``run_server`` from a fresh ``sys.modules`` import - the stale object
         is not the one main() will call.
         """
         import nextdns_mcp.__main__ as entry
@@ -229,7 +229,7 @@ class TestPackageEntrypointDefaultsUpdateCheck:
         monkeypatch.delenv("FASTMCP_CHECK_FOR_UPDATES", raising=False)
         ran: list = []
         monkeypatch.setattr(entry, "load_dotenv", lambda *args, **kwargs: None)
-        monkeypatch.setattr(server, "_run_server", lambda: ran.append(True))
+        monkeypatch.setattr(server, "run_server", lambda: ran.append(True))
 
         entry.main()
 
@@ -258,7 +258,7 @@ class TestModuleEntrypointDefaultsUpdateCheck:
 
         monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: calls["load_dotenv"].append(True))
         monkeypatch.setattr(server, "_reexec_through_package_entrypoint", fake_reexec)
-        monkeypatch.setattr(server, "_run_server", lambda: calls["run_server"].append(True))
+        monkeypatch.setattr(server, "run_server", lambda: calls["run_server"].append(True))
         return calls
 
     def test_reexecs_when_the_variable_was_not_shell_exported(self, monkeypatch):

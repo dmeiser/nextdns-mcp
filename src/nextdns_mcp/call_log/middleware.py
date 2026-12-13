@@ -15,10 +15,9 @@ from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
-from ..constants import SYNTHETIC_TOOL_NAMES, is_write_operation
-from ..tool_search_shape import is_write_tool
+from ..constants import SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
 from .record import build_row, result_error
-from .store import _append_row, call_log_path
+from .store import append_row, call_log_path
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +111,7 @@ class CallLogMiddleware(Middleware):
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
         """Build the row and append it; both off the event loop (``_record`` offloads here)."""
-        _append_row(path, self._record_row(tool, args, ok, error, result))
+        append_row(path, self._record_row(tool, args, ok, error, result))
 
     async def _record(self, tool: str, args: Any, ok: bool, error: str, result: Any = None) -> None:
         """Append one row off the event loop; a failed write never fails the call.

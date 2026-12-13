@@ -19,6 +19,7 @@ from fastmcp.tools.base import Tool
 from fastmcp.tools.function_tool import FunctionTool
 
 from .config import ConfigurationError
+from .constants import is_write_tool
 from .tool_search_answer import (
     SEARCH_ANSWER_MAX_BYTES,
     SEARCH_DESCRIPTION_CHARS,
@@ -43,7 +44,7 @@ from .tool_search_rank import (
     strip_scope_mentions,
     variant_words,
 )
-from .tool_search_shape import CallToolShapeMiddleware, is_write_tool
+from .tool_search_shape import CallToolShapeMiddleware
 
 CATALOG_MAX_RESULTS = 6
 

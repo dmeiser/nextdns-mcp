@@ -15,9 +15,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..constants import is_write_operation
-from ..payload import typed_error_text
+from ..payload import code_sha256, typed_error_text
 from .evidence import EVIDENCE_MAX_ID_CHARS, result_evidence
-from .projection import ERROR_CHARS, args_text, code_sha256, result_text
+from .projection import ERROR_CHARS, args_text, result_text
 
 logger = logging.getLogger(__name__)
 

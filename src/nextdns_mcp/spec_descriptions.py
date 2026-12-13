@@ -13,14 +13,14 @@ from __future__ import annotations
 
 from fastmcp.utilities.openapi import HTTPRoute
 
-from .utils import _truncate_at_boundary, schema_required
+from .utils import schema_required, truncate_at_boundary
 
 DESCRIPTION_MAX_CHARS = 1200
 
 
 def _truncate_description(text: str, limit: int) -> str:
     """Truncate ``text`` to ``limit`` chars, preferring a sentence/paragraph boundary."""
-    return _truncate_at_boundary(text, limit, sentence=True)
+    return truncate_at_boundary(text, limit, sentence=True)
 
 
 def describe(route: HTTPRoute) -> str:

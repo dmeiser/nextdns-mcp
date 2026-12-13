@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 
-from ...client import _log_safe_error
+from ...client import log_safe_error
 from ...config import get_download_max_bytes
 from ...errors import BODY_SLICE_BYTES
 from ...state import current_server_config
@@ -115,7 +115,7 @@ async def _raise_for_streamed_status(response: httpx.Response) -> None:
             except (httpx.HTTPError, RuntimeError) as read_error:
                 logger.warning(
                     "Could not read upstream error body (%s); keeping HTTP status %d",
-                    _log_safe_error(read_error),
+                    log_safe_error(read_error),
                     e.response.status_code,
                 )
                 e.response = buffered_response(e.response.status_code, e.response.headers, b"", e.response.request)

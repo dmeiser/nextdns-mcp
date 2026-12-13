@@ -28,7 +28,7 @@ from nextdns_mcp.call_log import (
     get_call_log,
     result_error,
 )
-from nextdns_mcp.call_log.store import _append_row
+from nextdns_mcp.call_log.store import append_row
 from nextdns_mcp.client import is_write_operation
 from nextdns_mcp.server import build_mcp_server
 
@@ -686,12 +686,12 @@ class TestExistingLogPermissions:
         path = tmp_path / "calls.jsonl"
         path.write_text("")
         os.chmod(path, 0o644)
-        _append_row(str(path), {"tool": "x", "ok": True})
+        append_row(str(path), {"tool": "x", "ok": True})
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     def test_a_new_log_is_created_private(self, tmp_path):
         path = tmp_path / "calls.jsonl"
-        _append_row(str(path), {"tool": "x", "ok": True})
+        append_row(str(path), {"tool": "x", "ok": True})
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
@@ -709,7 +709,7 @@ def test_a_fchmod_failure_drops_the_row_rather_than_writing_permissively(tmp_pat
     monkeypatch.setattr(os, "fchmod", boom)
     path = tmp_path / "calls.jsonl"
     with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
-        _append_row(str(path), {"tool": "x", "ok": True})
+        append_row(str(path), {"tool": "x", "ok": True})
     # os.open creates the (empty, 0600-mode) file before chmod runs; the
     # contract is that no account data reaches a file it cannot protect.
     assert not path.exists() or path.stat().st_size == 0, "a row reached a file whose mode is not established"
@@ -732,7 +732,7 @@ class TestLogPathIsNotFollowed:
         link = tmp_path / "calls.jsonl"
         link.symlink_to(target)
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
-            _append_row(str(link), {"tool": "x", "ok": True})
+            append_row(str(link), {"tool": "x", "ok": True})
         assert target.read_text(encoding="utf-8") == "not the log\n"
         assert stat.S_IMODE(target.stat().st_mode) == 0o644
         assert any("call log write failed" in r.getMessage() for r in caplog.records)
@@ -742,7 +742,7 @@ class TestLogPathIsNotFollowed:
             pytest.skip("no character device to stand in for a non-regular file")
         before = stat.S_IMODE(os.stat("/dev/null").st_mode)
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
-            _append_row("/dev/null", {"tool": "x", "ok": True})
+            append_row("/dev/null", {"tool": "x", "ok": True})
         # The descriptor opens fine; the S_ISREG check is what refuses it,
         # before any fchmod could change the device's mode.
         assert stat.S_IMODE(os.stat("/dev/null").st_mode) == before
@@ -781,7 +781,7 @@ class TestLogPathIsNotFollowed:
         finished: list[str] = []
 
         def write() -> None:
-            _append_row(str(fifo), {"tool": "x", "ok": True})
+            append_row(str(fifo), {"tool": "x", "ok": True})
             finished.append("write")
 
         def read() -> None:
@@ -1140,7 +1140,7 @@ class TestIntermediateSerialization:
         # preserves caller key order.
         assert list(json.loads(row["args"])) == ["z_key", "a_key"]
         log_file = tmp_path / "calls.jsonl"
-        _append_row(str(log_file), row)
+        append_row(str(log_file), row)
         raw = log_file.read_text(encoding="utf-8").strip()
         assert json.loads(raw)["args"] == row["args"]
         assert '"args"' in raw and raw.index('"args"') < raw.index('"error"')

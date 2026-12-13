@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from ..client import _log_safe_error
+from ..client import log_safe_error
 from ..coercion import OptionalProfileId
 from ..config import (
     ProfileAccessControl,
@@ -197,13 +197,13 @@ async def doh_lookup(
             type=record_type,
         )
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error during DoH lookup: {_log_safe_error(e)}")
+        logger.error(f"HTTP error during DoH lookup: {log_safe_error(e)}")
         logger.debug("HTTP error during DoH lookup for %s", domain)
         payload = http_error_payload(f"HTTP error during DoH lookup: {e!s}", e, fallback_code=ErrorCode.HTTP_ERROR)
         payload.update(profile_id=target_profile, domain=domain, type=record_type)
         return payload
     except Exception as e:
-        logger.error(f"Unexpected error during DoH lookup: {_log_safe_error(e)}")
+        logger.error(f"Unexpected error during DoH lookup: {log_safe_error(e)}")
         logger.debug("Unexpected error during DoH lookup for %s", domain)
         return error_payload(
             ErrorCode.INTERNAL_ERROR,

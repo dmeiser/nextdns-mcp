@@ -55,7 +55,7 @@ async def _download_logs_controlled(
             False,
         )
     except client.AccessDeniedError as e:
-        logger.warning(f"Access denied downloading logs: {client._log_safe_error(e)}")
+        logger.warning(f"Access denied downloading logs: {client.log_safe_error(e)}")
         return access_denied_payload_for(e), False
     except stream.DownloadTooLargeError as e:
         logger.warning(f"Download aborted, size cap exceeded: {e}")
@@ -360,10 +360,10 @@ async def _stream_download(
         logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
         return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
+        logger.error(f"HTTP error downloading logs: {client.log_safe_error(e)}")
         return _http_error_payload(e)
     except Exception as e:
-        logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
+        logger.error(f"Unexpected error downloading logs: {client.log_safe_error(e)}")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     finally:
         await _release_after_cleanup(path, registrations, commits, registry)

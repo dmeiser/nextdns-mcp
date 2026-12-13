@@ -18,7 +18,7 @@ from typing import Any
 
 from fastmcp.tools.base import Tool
 
-from .utils import _truncate_at_boundary
+from .utils import truncate_at_boundary
 
 SEARCH_DESCRIPTION_CHARS = 1400
 SEARCH_ANSWER_MAX_BYTES = 8000
@@ -107,7 +107,7 @@ def _truncate_description(dumped: dict[str, Any]) -> None:
     description = str(dumped.get("description") or "")
     if len(description) <= SEARCH_DESCRIPTION_CHARS:
         return
-    dumped["description"] = _truncate_at_boundary(description, SEARCH_DESCRIPTION_CHARS) + "\n[description truncated]"
+    dumped["description"] = truncate_at_boundary(description, SEARCH_DESCRIPTION_CHARS) + "\n[description truncated]"
 
 
 def compact_entry(tool: Tool) -> tuple[dict[str, Any], int]:

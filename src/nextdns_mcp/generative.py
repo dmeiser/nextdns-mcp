@@ -32,7 +32,6 @@ from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
 from pydantic import AnyUrl, PrivateAttr
 
-from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .config import is_read_only
 from .constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI, json_wire_bytes
@@ -41,9 +40,10 @@ from .generative_sandbox import (
     EXECUTION_TIMEOUT,
     SANDBOX_START_TIMEOUT,
     DenoPyodideSandbox,
+    ResultTooLarge,
     WirePayload,
-    _ResultTooLarge,
 )
+from .payload import code_sha256
 from .transport import access_denied_payload
 from .typed_error_tool import TypedArgumentTool
 
@@ -1263,7 +1263,7 @@ async def _run_guarded(
     """Execute validated code in the sandbox, mapping every failure class to the typed contract.
 
     The sandbox surfaces a cold start or execution timeout as ``TimeoutError``,
-    an answer past the wire cap as ``_ResultTooLarge``, and a dead worker, a
+    an answer past the wire cap as ``ResultTooLarge``, and a dead worker, a
     missing Deno, a failed spawn, a serializer failure, or the generated
     code's own failure as ``RuntimeError``/``ValueError``/``OSError`` — each
     becomes the flagged typed payload callers branch on instead of a bare
@@ -1277,7 +1277,7 @@ async def _run_guarded(
     except TimeoutError as exc:
         logger.warning("generate_prefab_ui timed out: %s", exc)
         return _generation_error(ErrorCode.TIMEOUT, str(exc))
-    except _ResultTooLarge as exc:
+    except ResultTooLarge as exc:
         logger.warning("generate_prefab_ui refused its own result: %s", exc)
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, str(exc))
     except (RuntimeError, ValueError, OSError) as exc:
@@ -1285,7 +1285,7 @@ async def _run_guarded(
         return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
     too_large = _byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
     if too_large is not None:
-        # A result inside the wire slack never raises _ResultTooLarge; log the
+        # A result inside the wire slack never raises ResultTooLarge; log the
         # cap refusal here too so neither branch is invisible to the audit log.
         logger.warning(
             "generate_prefab_ui refused its own result: %d bytes exceeds the %d byte cap", result_size, MAX_RESULT_BYTES
