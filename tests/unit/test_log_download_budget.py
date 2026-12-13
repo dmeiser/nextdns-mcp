@@ -126,6 +126,12 @@ class _FakeClient:
     async def aclose(self) -> None:
         return None
 
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
 
 @pytest.fixture(autouse=True)
 def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -255,7 +261,7 @@ async def test_aggregate_in_flight_byte_budget_bounds_concurrent_streams(
         # 50 + 60 > 100: rejected before the over-budget chunk is written, and cleaned up.
         rejected = await logs_module._download_logs_to_tempfile("abc123")
         assert rejected["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
-        assert "100-byte in-flight disk budget" in rejected["error"]
+        assert "100-byte aggregate in-flight disk budget" in rejected["error"]
         assert created[1] and not os.path.exists(created[1])
         assert registry._reserved_total == 50
 
@@ -362,17 +368,54 @@ async def test_separate_servers_do_not_share_slots_or_byte_budget() -> None:
     second = ServerResources()
     try:
         assert first.downloads._semaphore is not second.downloads._semaphore
-        assert first.downloads.max_in_flight_bytes == retention.MAX_IN_FLIGHT_DOWNLOAD_BYTES
-        first.downloads.reserve_bytes("/a.csv", first.downloads.max_in_flight_bytes)
+        default_budget = first.downloads.effective_budget()
+        assert default_budget == retention.MAX_IN_FLIGHT_DOWNLOAD_BYTES
+        first.downloads.reserve_bytes("/a.csv", default_budget)
         with pytest.raises(retention.DownloadBudgetExceededError):
             first.downloads.reserve_bytes("/b.csv", 1)
-        second.downloads.reserve_bytes("/b.csv", second.downloads.max_in_flight_bytes)
+        second.downloads.reserve_bytes("/b.csv", default_budget)
         second.downloads.release_bytes("/b.csv")
         second.downloads.release_bytes("/never-reserved.csv")
     finally:
         first.downloads.release_bytes("/a.csv")
         await first.aclose()
         await second.aclose()
+
+
+async def test_default_aggregate_budget_honours_a_configured_cap_above_two_gib(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lone download whose per-download cap exceeds the default floor can still finish."""
+    registry = logs_module.DownloadRegistry()
+    assert registry.effective_budget(3 * 1024**3) == 3 * 1024**3
+    assert registry.effective_budget(1024**3) == 2 * 1024**3
+    monkeypatch.setattr(retention, "MAX_IN_FLIGHT_DOWNLOAD_BYTES", 100)
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "150")
+    assert registry.effective_budget() == 100
+
+    with install_owners(registry, [_Response(API_URL, chunks=[b"a" * 90, b"b" * 30])]):
+        payload = await logs_module._download_logs_to_tempfile("abc123")
+    assert payload["size"] == 120
+    assert registry._reserved_total == 0
+    registry.cleanup()
+
+    mid_gate = _Gate()
+    with install_owners(
+        registry,
+        [
+            _Response(API_URL, chunks=[b"a" * 100, b"b" * 30], mid_gate=mid_gate),
+            _Response(API_URL, chunks=[b"c" * 60]),
+        ],
+    ):
+        held = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        await asyncio.wait_for(mid_gate.entered.wait(), 1.0)
+        # Each stream fits under the 150-byte per-download cap, but 100 + 60 > 150 aggregate.
+        over = await logs_module._download_logs_to_tempfile("abc123")
+        assert over["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
+        assert "150-byte aggregate in-flight disk budget" in over["error"]
+        mid_gate.release.set()
+        assert (await asyncio.wait_for(held, 1.0))["size"] == 130
+    registry.cleanup()
 
 
 def test_partial_budget_reservation_fails_closed_without_mutating_total() -> None:

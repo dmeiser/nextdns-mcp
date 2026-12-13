@@ -94,7 +94,7 @@ class DownloadRegistry:
     def __init__(
         self,
         max_concurrent: int = MAX_CONCURRENT_DOWNLOADS,
-        max_in_flight_bytes: int = MAX_IN_FLIGHT_DOWNLOAD_BYTES,
+        max_in_flight_bytes: int | None = None,
     ) -> None:
         self.max_in_flight_bytes = max_in_flight_bytes
         self._semaphore = asyncio.Semaphore(max_concurrent)
@@ -109,22 +109,30 @@ class DownloadRegistry:
         # changed size during iteration" after a download already succeeded.
         self._lock = threading.Lock()
 
+    def effective_budget(self, per_download_cap: int = 0) -> int:
+        """The in-flight byte budget: explicit ``max_in_flight_bytes``, or at least one per-download cap."""
+        if self.max_in_flight_bytes is not None:
+            return self.max_in_flight_bytes
+        return max(MAX_IN_FLIGHT_DOWNLOAD_BYTES, per_download_cap)
+
     @contextlib.asynccontextmanager
-    async def download_slot(self, path: str) -> AsyncIterator[Callable[[int], None]]:
+    async def download_slot(self, path: str, per_download_cap: int = 0) -> AsyncIterator[Callable[[int], None]]:
         """Hold one per-server concurrency slot and account ``path``'s in-flight bytes."""
+        budget = self.effective_budget(per_download_cap)
         async with self._semaphore:
             try:
-                yield lambda total_bytes: self.reserve_bytes(path, total_bytes)
+                yield lambda total_bytes: self.reserve_bytes(path, total_bytes, budget)
             finally:
                 self.release_bytes(path)
 
-    def reserve_bytes(self, path: str, total_bytes: int) -> None:
+    def reserve_bytes(self, path: str, total_bytes: int, budget: int | None = None) -> None:
         """Reserve ``total_bytes`` cumulative bytes for ``path``, or fail closed over the budget."""
+        limit = self.effective_budget() if budget is None else budget
         with self._lock:
             previous = self._reserved_bytes.get(path, 0)
-            if self._reserved_total - previous + total_bytes > self.max_in_flight_bytes:
+            if self._reserved_total - previous + total_bytes > limit:
                 raise DownloadBudgetExceededError(
-                    f"Concurrent log downloads exceed the {self.max_in_flight_bytes}-byte in-flight disk budget"
+                    f"Log download would exceed the {limit}-byte aggregate in-flight disk budget"
                 )
             self._reserved_bytes[path] = total_bytes
             self._reserved_total += total_bytes - previous

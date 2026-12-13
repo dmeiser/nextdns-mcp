@@ -280,7 +280,7 @@ async def _download_slot(path: str) -> AsyncIterator[Callable[[int], None] | Non
     except retention.MissingDownloadRegistryError:
         yield None
         return
-    async with registry.download_slot(path) as account_bytes:
+    async with registry.download_slot(path, stream._current_download_cap()) as account_bytes:
         yield account_bytes
 
 
@@ -294,8 +294,9 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
 
     Under a server lifespan or ``downloads_owned``, at most
     ``MAX_CONCURRENT_DOWNLOADS`` downloads run at once (excess calls queue),
-    and concurrent streams share ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` of aggregate
-    disk budget. Every exit that is not a successful download removes the temp
+    and concurrent streams share an aggregate disk budget of at least
+    ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` (and never below one per-download cap).
+    Every exit that is not a successful download removes the temp
     file and its mkdtemp parent, including cancellation of the awaiting task,
     so an abandoned download leaves neither an empty directory nor a partial
     CSV behind.
