@@ -159,7 +159,8 @@ for fewer rows or one section at a time.
 ### Generative UI (Beta)
 Generative UI is an opt-in beta feature (disabled by default). When enabled by setting
 `NEXTDNS_GENERATIVE_UI=on` (or `true`, `1`, `yes`), the server mounts its Prefab Generative UI provider
-(`generate_prefab_ui` and `search_prefab_components`), enabling host apps like OpenWebUI to
+(`search_prefab_components`, plus `generate_prefab_ui` unless `NEXTDNS_READ_ONLY=true` withholds the
+code-execution tool), enabling host apps like OpenWebUI to
 dynamically author and render ad-hoc Prefab UI layouts in Pyodide. Why the provider is opt-in and how
 its sandbox is bounded is recorded in [ADR 0002](architecture/0002-generative-ui-opt-in-provider.md).
 

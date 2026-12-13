@@ -52,11 +52,16 @@ obligations down instead of assuming them.**
   disabling the feature (`validate_configuration()`'s env parse, `src/nextdns_mcp/config.py`). `build_mcp_server()` mounts
   the provider only when the flag is true (`register_generative_ui_provider()` at `src/nextdns_mcp/catalog.py`, called at `src/nextdns_mcp/server.py`, with the gate in
   `src/nextdns_mcp/catalog.py`).
-- The catalog stays self-describing under the flag. `published_tool_names()` adds the
-  provider's two names in the same conditional that registers them
-  (`published_tool_names()`, `src/nextdns_mcp/server.py`), so the `initialize` instructions, schema
-  validation's completeness checks, and the container pre-flight see the pair exactly
-  when the provider publishes it. No consumer hardcodes the conditional surface.
+- The catalog stays self-describing under the flag and under read-only mode.
+  `published_tool_names()` adds the provider's two names in the same conditional that
+  registers them (`enabled_generative_ui_tool_names()` and
+  `register_generative_ui_provider()`, `src/nextdns_mcp/catalog.py`), so the `initialize`
+  instructions, schema validation's completeness checks, and the container pre-flight see
+  the pair exactly when the provider publishes it. Under `NEXTDNS_READ_ONLY=true` both
+  gates withhold `generate_prefab_ui` (the provider omits it via
+  `include_generate_tool=False`, and the tool refuses direct calls in
+  `src/nextdns_mcp/generative.py`) while retaining `search_prefab_components`.
+  No consumer hardcodes the conditional surface.
 - The two tools are partitioned by what they answer with, declared once on the module
   that registers them and exported so validation imports the split instead of restating
   it: `generate_prefab_ui` answers with UI content (so no payload exists for a schema to
