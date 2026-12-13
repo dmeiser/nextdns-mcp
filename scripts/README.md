@@ -30,9 +30,10 @@ Options:
 `--health-only` and `--generative-ui-only` are mutually exclusive: passing both flags, or setting both `HEALTH_ONLY=true` and `GENERATIVE_UI_ONLY=true`, exits with an error.
 #### Live-run rate limits
 
-NextDNS enforces quotas per account. The `E2E Container` workflow serializes live runs with the
-`nextdns-live-api` concurrency group (`cancel-in-progress: false`) and serializes the slim and Alpine
-variants with `max-parallel: 1`.
+NextDNS enforces quotas per account. The `E2E Container` workflow serializes live runs across refs
+with the git-ref lease in `scripts/live_api_lock.py` (atomic create of `refs/locks/nextdns-live-api`
+with a TTL; the per-ref `nextdns-live-api` concurrency group with `cancel-in-progress: false`
+prevents cross-ref cancellation) and serializes the slim and Alpine variants with `max-parallel: 1`.
 
 The runner paces reads and writes (`READ_PACE_SECONDS`, `WRITE_PACE_SECONDS`), pauses before the write
 phase (`PHASE_COOLDOWN_SECONDS`), and increases pacing after a `429` up to `ADAPTIVE_PACE_CAP_SECONDS`.

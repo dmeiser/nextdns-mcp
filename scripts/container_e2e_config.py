@@ -19,11 +19,11 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-RATE_LIMIT_BACKOFF: tuple[float, ...] = (15.0, 30.0, 60.0)
+RATE_LIMIT_BACKOFF: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0)
 DEFAULT_MAX_RETRIES: int = len(RATE_LIMIT_BACKOFF) + 1
-# This run holds the repo-wide nextdns-live-api concurrency lock while sleeping;
-# an extreme upstream Retry-After would otherwise stall every queued suite.
-MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = RATE_LIMIT_BACKOFF[-1] * 2
+# This run holds the repo-wide live-API lease while sleeping; an extreme
+# upstream Retry-After would otherwise stall every queued suite.
+MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = 600.0
 READ_PACE_SECONDS: float = 0.15
 WRITE_PACE_SECONDS: float = 0.35
 PHASE_COOLDOWN_SECONDS: float = 3.0

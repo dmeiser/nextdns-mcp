@@ -141,7 +141,7 @@ class PaceController:
         A payload that advertises its own ``retry_after`` (in seconds) or a
         future ``rate_limit_reset`` epoch is obeyed up to
         ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run holds the repo-wide
-        live-API concurrency lock while it sleeps, so an extreme value is a
+        live-API lease lock while it sleeps, so an extreme value is a
         stall, not a hint; otherwise the bounded ``rate_limit_backoff`` table
         is walked, holding its last entry once attempts outrun the table.
         """

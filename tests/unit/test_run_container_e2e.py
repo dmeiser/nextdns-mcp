@@ -339,15 +339,15 @@ def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: Contain
     """An absurd Retry-After is a stall, not a hint: the delay is capped.
 
     While a retry sleeps the run holds the repo-wide ``nextdns-live-api``
-    concurrency lock, so an uncapped advertised delay (hours or days) would
+    lease lock, so an uncapped advertised delay (hours or days) would
     freeze every other suite, not just this one.
     """
     from scripts.run_container_e2e import MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
-    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 120.0
+    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 600.0
     assert runner._rate_limit_delay({"retry_after": 3600}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
-    assert runner._rate_limit_delay({"retry_after": 120}, attempt=1) == 120.0
-    assert runner._rate_limit_delay({"retry_after": 120.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
+    assert runner._rate_limit_delay({"retry_after": 600}, attempt=1) == 600.0
+    assert runner._rate_limit_delay({"retry_after": 600.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
 
 def test_generative_ui_tool_names_come_from_the_server_catalog():
@@ -648,7 +648,7 @@ class TestE2EWorkflowReadinessWait:
 
 
 class TestE2EWorkflowLiveSerialization:
-    """The live suite is serialized per ref; refs never cancel each other.
+    """Refs never cancel each other; the live suite serializes via a git-ref lease.
 
     A single constant concurrency group (the previous shape) held one pending
     run repo-wide, so ANY ref's arrival — a merge to main, another PR's push,
@@ -657,11 +657,12 @@ class TestE2EWorkflowLiveSerialization:
     before its jobs started (``conclusion: cancelled, jobs: []``), which made
     the required E2E contexts unattainable for every PR head (WORK-381).
     Keying the group to ``${{ github.ref }}`` confines supersession to the
-    same ref: only a newer run for that ref replaces its pending run. The
-    account-level quota race this re-opens across refs is absorbed by the
-    suite's bounded 429 backoff, and a suite in progress must still never be
-    cancelled: a cancelled write phase never reaches its teardown, which is
-    how test profiles leaked. Non-E2E workflows stay free to run concurrently.
+    same ref: only a newer run for that ref replaces its pending run.
+    Cross-ref overlap is instead prevented by ``scripts/live_api_lock.py``,
+    whose atomic git-ref lease queues live suites without cancelling or
+    superseding any ref's pending required check (and without a GitHub
+    environment, which neither serializes on its own nor completes required
+    checks without human reviewer approval).
     """
 
     WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -688,6 +689,23 @@ class TestE2EWorkflowLiveSerialization:
 
     def test_the_matrix_still_serializes_the_image_variants(self):
         assert self._job()["strategy"]["max-parallel"] == 1
+
+    def test_the_matrix_job_does_not_gate_on_an_environment_reviewer(self):
+        # GitHub environments neither serialize deployments on their own nor
+        # let an unattended required check complete past required reviewers.
+        assert "environment" not in self._job()
+
+    def test_the_live_suite_is_wrapped_by_the_git_ref_lease_lock(self):
+        steps = self._job()["steps"]
+        names = [s.get("name", "") for s in steps]
+        acquire_idx = next(i for i, n in enumerate(names) if n.startswith("Acquire live-API lease"))
+        suite_idx = next(i for i, n in enumerate(names) if n.startswith("Run E2E validation"))
+        release_idx = next(i for i, n in enumerate(names) if n.startswith("Release live-API lease"))
+        assert acquire_idx < suite_idx < release_idx
+        assert "scripts/live_api_lock.py acquire" in steps[acquire_idx]["run"]
+        assert "scripts/live_api_lock.py release" in steps[release_idx]["run"]
+        assert "always()" in steps[release_idx]["if"]
+        assert self._job()["permissions"] == {"contents": "write"}
 
     def test_only_e2e_workflow_holds_the_live_api_concurrency_group(self):
         import yaml

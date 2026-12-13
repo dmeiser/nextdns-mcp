@@ -29,6 +29,9 @@ permissions:
 # cancellation can skip deleteProfile teardown and leak profiles, and can remove
 # the main-branch run Auto Release gates on. A group cannot queue multiple
 # pending runs, so a repo-wide queue would reintroduce cross-ref cancellation.
+# Cross-ref serialization instead comes from scripts/live_api_lock.py: atomic
+# git-ref lease creation (refs/locks/nextdns-live-api) with a TTL, so one live
+# suite runs account-wide at a time while every ref's pending check completes.
 concurrency:
   group: nextdns-live-api-${{ github.ref }}
   cancel-in-progress: false
@@ -37,14 +40,10 @@ jobs:
   e2e:
     name: E2E Container (${{ matrix.variant }})
     runs-on: ubuntu-latest
-    # Cross-ref serialization without supersession: GitHub holds one running
-    # and one pending run per concurrency group and supersedes the pending
-    # one on each newer arrival, so a repo-wide group would cancel a different
-    # ref's pending required check (WORK-381). An environment deployment queue
-    # serializes runs across refs without cancelling or superseding any of
-    # them, so two refs' suites never spend the same account's rate-limit
-    # budget at once while every ref's required E2E Container check completes.
-    environment: nextdns-live-api
+    # contents: write is needed only by the live-API lease steps below
+    # (creating/deleting the lock ref); checkout persists no token to disk.
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       # Live-write runs against the shared dev account trip the upstream rate
@@ -194,6 +193,12 @@ jobs:
         if: always()
         run: docker logs nextdns-container-e2e-prefab || true; docker rm -f nextdns-container-e2e-prefab || true
 
+      - name: Acquire live-API lease (${{ matrix.variant }})
+        if: steps.check-secrets.outputs.has_secret == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run python scripts/live_api_lock.py acquire
+
       - name: Run E2E validation against container (${{ matrix.variant }})
         if: steps.check-secrets.outputs.has_secret == 'true'
         env:
@@ -209,6 +214,12 @@ jobs:
             --variant ${{ matrix.variant }} \
             --health-url http://127.0.0.1:8000/health \
             --expect-health ok
+
+      - name: Release live-API lease (${{ matrix.variant }})
+        if: always() && steps.check-secrets.outputs.has_secret == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run python scripts/live_api_lock.py release
 
       - name: Collect container logs and stop container (${{ matrix.variant }})
         if: always() && steps.check-secrets.outputs.has_secret == 'true'
