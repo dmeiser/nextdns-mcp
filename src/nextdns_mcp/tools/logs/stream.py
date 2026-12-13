@@ -223,7 +223,22 @@ async def _open_private_on_pool(path: str) -> Any:
         raise
 
 
-async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict[str, Any]:
+def _check_chunk_budget(
+    written_bytes: int, raw_len: int, max_total: int, account_bytes: Callable[[int], None] | None
+) -> None:
+    """Apply the per-download size cap and the aggregate in-flight byte budget before writing."""
+    if written_bytes + raw_len > max_total:
+        raise DownloadTooLargeError(
+            f"Download exceeds the {max_total}-byte limit "
+            f"(NEXTDNS_DOWNLOAD_MAX_BYTES); aborted after {written_bytes} bytes."
+        )
+    if account_bytes is not None:
+        account_bytes(written_bytes + raw_len)
+
+
+async def _write_stream_to_tempfile(
+    response: httpx.Response, path: str, account_bytes: Callable[[int], None] | None = None
+) -> dict[str, Any]:
     """Write a streaming response body to ``path`` without double-buffering.
 
     The full CSV is written straight to disk chunk by chunk, in bytes: the
@@ -264,11 +279,7 @@ async def _write_stream_to_tempfile(response: httpx.Response, path: str) -> dict
     try:
         async for raw, text in _stream_pieces(response, decoder, preview_needs_text):
             wants_text = preview_needs_text()
-            if written_bytes + len(raw) > max_total:
-                raise DownloadTooLargeError(
-                    f"Download exceeds the {max_total}-byte limit "
-                    f"(NEXTDNS_DOWNLOAD_MAX_BYTES); aborted after {written_bytes} bytes."
-                )
+            _check_chunk_budget(written_bytes, len(raw), max_total, account_bytes)
             written_bytes += len(raw)
             if raw:
                 row_count += raw.count(b"\n")

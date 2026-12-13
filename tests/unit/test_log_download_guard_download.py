@@ -1692,7 +1692,7 @@ class TestCleanupNeverMasksCancellation:
             await creating
 
     async def test_a_failed_download_does_not_schedule_an_unneeded_unregister(self, monkeypatch):
-        async def too_large(profile_id: str, path: str) -> None:
+        async def too_large(profile_id: str, path: str, account_bytes: Any = None) -> None:
             raise stream.DownloadTooLargeError("too large")
 
         monkeypatch.setattr(tool.redirects, "_stream_download_to_path", too_large)

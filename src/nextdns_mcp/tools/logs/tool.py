@@ -17,6 +17,8 @@ import logging
 import os
 import tempfile
 import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -30,7 +32,9 @@ from .guard import DownloadRedirectRefusedError
 logger = logging.getLogger(__name__)
 
 
-async def _download_logs_controlled(profile_id: str, path: str) -> tuple[dict[str, Any], bool]:
+async def _download_logs_controlled(
+    profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
+) -> tuple[dict[str, Any], bool]:
     """Stream the CSV to ``path``, mapping typed failures to their payloads.
 
     Returns a ``(payload, downloaded)`` pair; ``downloaded`` is True only when
@@ -39,7 +43,7 @@ async def _download_logs_controlled(profile_id: str, path: str) -> tuple[dict[st
     handlers, in the same order the single-function version caught them.
     """
     try:
-        payload = await redirects._stream_download_to_path(profile_id, path)
+        payload = await redirects._stream_download_to_path(profile_id, path, account_bytes)
         return payload, True
     except DownloadRedirectRefusedError as e:
         # The refusal contains only scheme and host, keeping the signed URL's
@@ -268,6 +272,18 @@ async def _finish_download_cleanup(
         await _finish_abandoned_download(path, next(iter(registrations), None))
 
 
+@asynccontextmanager
+async def _download_slot(path: str) -> AsyncIterator[Callable[[int], None] | None]:
+    """Bound concurrent downloads and in-flight bytes under the owning registry, when one exists."""
+    try:
+        registry = retention.current_download_registry()
+    except retention.MissingDownloadRegistryError:
+        yield None
+        return
+    async with registry.download_slot(path) as account_bytes:
+        yield account_bytes
+
+
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     """Stream a log CSV download to a temp file without double-buffering.
 
@@ -276,10 +292,13 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     tool payload returns only the file path, size, row count, and preview —
     never the full CSV text.
 
-    Every exit that is not a successful download removes the temp file and its
-    mkdtemp parent, including cancellation of the awaiting task, so an
-    abandoned download leaves neither an empty directory nor a partial CSV
-    behind.
+    Under a server lifespan or ``downloads_owned``, at most
+    ``MAX_CONCURRENT_DOWNLOADS`` downloads run at once (excess calls queue),
+    and concurrent streams share ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` of aggregate
+    disk budget. Every exit that is not a successful download removes the temp
+    file and its mkdtemp parent, including cancellation of the awaiting task,
+    so an abandoned download leaves neither an empty directory nor a partial
+    CSV behind.
 
     The authenticated client is used only for the initial request to the
     NextDNS API, and never follows redirects: if the download endpoint
@@ -295,11 +314,15 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
     commits: list[bool] = []
     try:
-        payload, downloaded = await _download_logs_controlled(profile_id, path)
-        rejection = await _register_or_reject(path, downloaded, registrations, commits)
-        if rejection is not None:
-            return rejection
-        return payload
+        async with _download_slot(path) as account_bytes:
+            payload, downloaded = await _download_logs_controlled(profile_id, path, account_bytes)
+            rejection = await _register_or_reject(path, downloaded, registrations, commits)
+            if rejection is not None:
+                return rejection
+            return payload
+    except retention.DownloadBudgetExceededError as e:
+        logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
+        return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
     except httpx.HTTPError as e:
         logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
         return _http_error_payload(e)

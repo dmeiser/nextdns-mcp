@@ -23,17 +23,21 @@ Stdlib only; nothing here knows about HTTP.
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 import contextlib
 import contextvars
 import logging
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 
 from ...errors import StateOwnershipError
 from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
+
+MAX_CONCURRENT_DOWNLOADS = 4
+MAX_IN_FLIGHT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def _remove_temp_file(path: str) -> bool:
@@ -75,6 +79,10 @@ class MissingDownloadRegistryError(StateOwnershipError):
     """
 
 
+class DownloadBudgetExceededError(RuntimeError):
+    """Raised when concurrent in-flight downloads would exceed the aggregate byte budget."""
+
+
 class DownloadRegistry:
     """Owns the successful downloadLogs CSVs for one explicit lifetime.
 
@@ -83,7 +91,15 @@ class DownloadRegistry:
     first: that order is the eviction order.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_concurrent: int = MAX_CONCURRENT_DOWNLOADS,
+        max_in_flight_bytes: int = MAX_IN_FLIGHT_DOWNLOAD_BYTES,
+    ) -> None:
+        self.max_in_flight_bytes = max_in_flight_bytes
+        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._reserved_bytes: dict[str, int] = {}
+        self._reserved_total = 0
         self._paths: dict[str, None] = {}
         # In-flight paths do not count toward retention: cancelling one must
         # not evict a CSV already returned to another caller.
@@ -92,6 +108,31 @@ class DownloadRegistry:
         # under one lock so concurrent mutation cannot raise "dictionary
         # changed size during iteration" after a download already succeeded.
         self._lock = threading.Lock()
+
+    @contextlib.asynccontextmanager
+    async def download_slot(self, path: str) -> AsyncIterator[Callable[[int], None]]:
+        """Hold one per-server concurrency slot and account ``path``'s in-flight bytes."""
+        async with self._semaphore:
+            try:
+                yield lambda total_bytes: self.reserve_bytes(path, total_bytes)
+            finally:
+                self.release_bytes(path)
+
+    def reserve_bytes(self, path: str, total_bytes: int) -> None:
+        """Reserve ``total_bytes`` cumulative bytes for ``path``, or fail closed over the budget."""
+        with self._lock:
+            previous = self._reserved_bytes.get(path, 0)
+            if self._reserved_total - previous + total_bytes > self.max_in_flight_bytes:
+                raise DownloadBudgetExceededError(
+                    f"Concurrent log downloads exceed the {self.max_in_flight_bytes}-byte in-flight disk budget"
+                )
+            self._reserved_bytes[path] = total_bytes
+            self._reserved_total += total_bytes - previous
+
+    def release_bytes(self, path: str) -> None:
+        """Release an in-flight download's byte reservation."""
+        with self._lock:
+            self._reserved_total -= self._reserved_bytes.pop(path, 0)
 
     def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
         """Register a fully-written CSV for reclaim; failures stay unregistered.
