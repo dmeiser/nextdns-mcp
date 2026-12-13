@@ -452,7 +452,13 @@ jobs:
 
       - name: Generate the build matrix
         id: matrix
-        run: echo "matrix=$(python3 scripts/docker_base.py matrix)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          # Wrapping the CLI in echo would discard a nonzero exit status and
+          # write an empty matrix; capture it so errexit propagates a CLI failure.
+          matrix=$(python3 scripts/docker_base.py matrix)
+          printf '%s\n' "$matrix" | python3 -c 'import json,sys; json.load(sys.stdin)'
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   docker-publish:
     name: Build and Push Docker Image (${{ matrix.variant }})
@@ -471,6 +477,7 @@ jobs:
     needs: [quality, gate, variants]
     if: |
       always() &&
+      needs.variants.result == 'success' &&
       !contains(github.event.workflow_run.head_commit.message || '', '[skip-docker]') &&
       (
         (

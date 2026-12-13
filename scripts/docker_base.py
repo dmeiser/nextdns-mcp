@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import email.message
+import http.client
 import json
 import os
 import re
@@ -153,28 +154,46 @@ def _is_transient_status(status: int) -> bool:
     return status in (408, 429) or status >= 500
 
 
-def _http_get(url: str, headers: dict[str, str]) -> tuple[bytes, email.message.Message]:
-    """GET ``url`` with a bounded timeout, splitting weather from permanent HTTP errors."""
+def _open(url: str, headers: dict[str, str]) -> http.client.HTTPResponse:
+    """Open a bounded GET request, splitting weather from permanent HTTP errors."""
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            return response.read(), response.headers
+        return urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS)
     except urllib.error.HTTPError as exc:
         if _is_transient_status(exc.code):
             raise RegistryWeatherError(f"HTTP {exc.code}") from exc
         raise RegistryPermanentError(f"HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise RegistryWeatherError(str(exc)) from exc
+
+
+def _fetch_headers(url: str, headers: dict[str, str]) -> email.message.Message:
+    """Read response headers only: the manifest body is never needed, and reading a
+    truncated body would fail after the digest and media type were already known."""
+    with _open(url, headers) as response:
+        return response.headers
+
+
+def _fetch_json_body(url: str, headers: dict[str, str]) -> Any:
+    """Read a JSON body, classifying truncated or aborted transport reads as weather."""
+    try:
+        with _open(url, headers) as response:
+            body = response.read()
+    except (http.client.HTTPException, OSError) as exc:
+        raise RegistryWeatherError(f"incomplete response: {exc}") from exc
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise RegistryPermanentError("response was not valid JSON") from exc
 
 
 def fetch_pull_token(scope: str) -> str:
     """Fetch an anonymous Docker Hub pull token scoped to ``scope``."""
     url = f"{DOCKER_HUB_AUTH_URL}?service=registry.docker.io&scope=repository:{scope}:pull"
     try:
-        body, _ = _http_get(url, {})
-        token = json.loads(body).get("token")
-    except json.JSONDecodeError as exc:
-        raise RegistryPermanentError(f"Docker Hub authentication for {scope} returned invalid JSON") from exc
+        token = _fetch_json_body(url, {}).get("token")
+    except RegistryPermanentError as exc:
+        raise RegistryPermanentError(f"Docker Hub authentication for {scope}: {exc}") from exc
     if not token:
         raise RegistryPermanentError(f"Docker Hub authentication for {scope} returned no token")
     return str(token)
@@ -204,7 +223,7 @@ def fetch_index_digest(scope: str, tag: str) -> str:
     """Resolve ``scope:tag`` to the sha256 digest of its multi-arch index on Docker Hub."""
     token = fetch_pull_token(scope)
     url = f"{DOCKER_HUB_REGISTRY_URL}/{scope}/manifests/{tag}"
-    _, headers = _http_get(url, {"Accept": INDEX_ACCEPT, "Authorization": f"Bearer {token}"})
+    headers = _fetch_headers(url, {"Accept": INDEX_ACCEPT, "Authorization": f"Bearer {token}"})
     return _validate_index_headers(scope, tag, headers)
 
 
