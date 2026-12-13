@@ -335,8 +335,22 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
     except TimeoutError:
         timed_out = True
         _kill_process_group(proc)
+        # Reap the now-dead process so it does not linger as a zombie until
+        # GC; best effort, bounded so a stuck wait cannot hang teardown.
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except (TimeoutError, asyncio.CancelledError, KeyboardInterrupt):
+            pass
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
+        # Cancel and gather the pending pipe-drain tasks so they do not leak
+        # until GC.
+        for d in drains:
+            d.cancel()
+        with _suppress():
+            await asyncio.gather(*drains, return_exceptions=True)
+        with _suppress():
+            await proc.wait()
         raise
     # The pipes close when the process does, so the drains finish on their own;
     # bounded so a child that leaves a grandchild holding a pipe cannot hang the
@@ -349,6 +363,12 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
             await asyncio.wait_for(asyncio.gather(*drains, return_exceptions=True), timeout=10)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
+        for d in drains:
+            d.cancel()
+        with _suppress():
+            await asyncio.gather(*drains, return_exceptions=True)
+        with _suppress():
+            await proc.wait()
         raise
     return out, err, timed_out
 
