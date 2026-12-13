@@ -89,13 +89,14 @@ class RedirectClientOwner:
     one, falling back to the process environment for an owner built without
     one (issue #954).
 
-    Clients are built with ``trust_env=False`` as defence in depth for the
-    direct, unauthenticated contract: the shared pool already resolves, vets
-    and dials each connection (``guard._PinnedTransport``), and HTTPX applies
-    ambient ``HTTPS_PROXY``/``ALL_PROXY`` settings only to a client it builds
-    its own transport for. Turning environment trust off keeps that
-    dependency out of HTTPX's internals. Proxy egress for download redirects
-    is not supported (see ``docs/safety.md``).
+    Clients are built with ``trust_env=False`` so the client never reads
+    environment proxy settings at all: an ambient ``HTTPS_PROXY`` or
+    ``ALL_PROXY`` must never stand between this client and the shared pool
+    that resolves, vets and dials each connection (``guard._PinnedTransport``).
+    httpx 0.29 ignores environment proxies once a transport is supplied
+    (``allow_env_proxies = trust_env and transport is None``), and the flag is
+    set regardless so the guarantee does not rest on that internal. Proxy
+    egress for download redirects is not supported (see ``docs/safety.md``).
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
