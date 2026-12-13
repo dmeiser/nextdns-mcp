@@ -11,7 +11,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from itertools import islice
 from typing import Any, NamedTuple
 
@@ -96,6 +96,11 @@ def item_queries(item: dict[str, Any]) -> int:
         return int(item.get("queries") or 0)
     except (ValueError, TypeError, OverflowError):
         return 0
+
+
+def shape_items(rows: list[dict[str, Any]], label: Callable[[dict[str, Any]], str]) -> list[tuple[str, int]]:
+    """Shape one section's labels once, for both its card and any summary."""
+    return [(label(row), item_queries(row)) for row in rows]
 
 
 def _blocked_queries(item: dict[str, Any]) -> int:
@@ -313,10 +318,18 @@ def _overview_interval(from_time: str | int, to_time: str | int) -> int:
 def _validate_card_data(
     payload: dict[str, Any] | None, endpoint: str, pid: str
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
-    """Extract list data from payload or return typed no-data error."""
-    data = payload_data(payload)
+    """Extract list data from payload or return a typed failure."""
     if payload is None:
         return None, error_payload(ErrorCode.NO_DATA, f"No {endpoint} data available", profile_id=pid)
+    data = payload.get("data")
+    if data is None:
+        return [], None
+    if not isinstance(data, list):
+        return None, error_payload(
+            ErrorCode.INTERNAL_ERROR,
+            f"Invalid {endpoint} data: expected a list of rows",
+            profile_id=pid,
+        )
     return data, None
 
 
