@@ -4,13 +4,15 @@ The responsibilities of ``_run_harness_scoped`` (``scripts/ai_e2e_harness.py``)
 live here as focused functions: the run state shared between the step loop and
 the teardown, the harness-owned profile provisioning, the plot-profile setup,
 one attempt of one step, the per-step body that assembles the verdict, the
-teardown, and the run flow. The harness module keeps the thin delegator; this
-module is the one that walks the steps.
+teardown, and the run flow. This module also owns the scratch directory setup
+and the lock serializing in-process runs; the harness module keeps the thin
+delegator.
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
 import os
 import shutil
 import sys
@@ -18,18 +20,48 @@ import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from scripts import ai_e2e_common as common
-else:
-    import ai_e2e_common as common
-if TYPE_CHECKING:
-    from scripts import ai_e2e_harness as harness
-else:
-    import ai_e2e_harness as harness
-
+from scripts import ai_e2e_common as common
+from scripts.ai_e2e_actor import run_actor
+from scripts.ai_e2e_checklist import (
+    CALL_LOG_NAME,
+    _expected_call_ok,
+    _read_new_calls,
+    needs_harness_setup,
+    needs_harness_teardown,
+    select_steps,
+)
+from scripts.ai_e2e_common import CheckResult, Report
+from scripts.ai_e2e_config import HarnessConfig, _protect_server_profile, write_mcp_config
+from scripts.ai_e2e_feedback import (
+    PROVIDER_OUTAGE_STEPS,
+    TRANSIENT_ATTEMPTS,
+    _actor_read_the_instrument,
+    _extract_error_events,
+    _feedback_block,
+    _provider_outage,
+    _summarize_calls,
+    _transient_actor_failure,
+)
+from scripts.ai_e2e_measure import (
+    MeasureClient,
+    _created_ids_from_records,
+    _deletable_by_this_run,
+    _ensure_plot_profile,
+    _harness_delete_profile,
+    _harness_provision_profile,
+    _profile_gone,
+    _progress,
+    _proven_created_id,
+    _self_heal_profile,
+    _sweep_stray_profiles,
+)
+from scripts.ai_e2e_steps import build_steps
+from scripts.ai_e2e_task import TaskTargets
+from scripts.ai_e2e_verify import verify_step
 
 _RATE_LIMIT_KIND = "rate-limited"
 _RATE_LIMIT_PAUSE_S = 30.0
@@ -99,10 +131,10 @@ def _check_teardown_receipt(state: _RunState) -> str:
     delete, and the run says so in its notes instead of destroying it.
     """
     pid = state.pid
-    if pid and not harness._deletable_by_this_run(pid, state.created_ids):
+    if pid and not _deletable_by_this_run(pid, state.created_ids):
         note = f"test profile {pid} has no createProfile receipt from this run: teardown refuses to delete it"
         state.report.notes.append(note)
-        harness._progress(f"  NOTE    : {note}")
+        _progress(f"  NOTE    : {note}")
         state.pid = ""
         return ""
     return pid
@@ -117,25 +149,25 @@ def _cleanup_verdict(state: _RunState, pid: str, gone: bool) -> None:
 
 async def _delete_via_mcp(state: _RunState, m: Any, pid: str) -> bool:
     try:
-        err = await harness._harness_delete_profile(state.config, pid)
+        err = await _harness_delete_profile(state.config, pid)
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
-    gone, _verdict = await harness._profile_gone(m, pid, state.targets)
+    gone, _verdict = await _profile_gone(m, pid, state.targets)
     if gone:
-        harness._progress("targeted teardown: test profile deleted via deleteProfile")
+        _progress("targeted teardown: test profile deleted via deleteProfile")
     else:
-        harness._progress(f"targeted teardown incomplete via MCP ({err or 'profile still present'})")
+        _progress(f"targeted teardown incomplete via MCP ({err or 'profile still present'})")
     return gone
 
 
 async def _delete_via_rest(state: _RunState, m: Any, pid: str) -> bool:
-    harness._progress("safety cleanup: deleting the test profile via REST")
+    _progress("safety cleanup: deleting the test profile via REST")
     for attempt in range(4):
         resp = await m.rest_delete(f"/profiles/{pid}")
         if isinstance(resp, dict) and resp.get("ok"):
             break
         await asyncio.sleep(5 * (attempt + 1))
-    gone, _verdict = await harness._profile_gone(m, pid, state.targets)
+    gone, _verdict = await _profile_gone(m, pid, state.targets)
     return gone
 
 
@@ -144,8 +176,8 @@ async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
     if not pid:
         state.report.cleanup = "skipped (test profile not found on the server)"
         return
-    gone, _verdict = await harness._profile_gone(m, pid, state.targets)
-    if not gone and harness.needs_harness_teardown(state.selected):
+    gone, _verdict = await _profile_gone(m, pid, state.targets)
+    if not gone and needs_harness_teardown(state.selected):
         gone = await _delete_via_mcp(state, m, pid)
     if not gone:
         gone = await _delete_via_rest(state, m, pid)
@@ -153,9 +185,9 @@ async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
 
 
 async def _sweep_created_extras(state: _RunState, m: Any) -> None:
-    sweep_note = await harness._sweep_stray_profiles(m, state.created_ids, {state.pid} if state.pid else set())
+    sweep_note = await _sweep_stray_profiles(m, state.created_ids, {state.pid} if state.pid else set())
     if sweep_note:
-        harness._progress(f"  NOTE    : {sweep_note}")
+        _progress(f"  NOTE    : {sweep_note}")
         state.report.notes.append(sweep_note)
 
 
@@ -172,20 +204,20 @@ async def _teardown_profiles(state: _RunState, m: Any) -> None:
         if not crashing:
             raise
         note = f"teardown interrupted while a mid-run crash was unwinding: {e!r}"
-        harness._progress(note)
+        _progress(note)
         state.report.notes.append(note)
 
 
 async def _setup_test_profile(state: _RunState, m: Any) -> None:
     """Harness-owned provisioning for targeted runs that skip profiles.create."""
-    if harness.needs_harness_setup(state.selected):
-        pid, note = await harness._harness_provision_profile(state.config, state.targets)
+    if needs_harness_setup(state.selected):
+        pid, note = await _harness_provision_profile(state.config, state.targets)
         state.pid = pid
         state.report.setup = note
         state.report.profile_id = pid
         if pid:
             state.created_ids.add(pid)
-        harness._progress(f"targeted setup: {note}")
+        _progress(f"targeted setup: {note}")
 
 
 def _needs_plot_profile(state: _RunState) -> bool:
@@ -199,24 +231,24 @@ def _reprotect_plot_profile(state: _RunState) -> None:
     # left writable — the one data-bearing profile the actor must never
     # mutate. Re-protect and re-write the config before any step launches.
     if chosen := os.environ.get("NEXTDNS_PLOT_PROFILE", "").strip():
-        harness._protect_server_profile(state.config, chosen)
-        harness.write_mcp_config(state.config, state.workdir)
+        _protect_server_profile(state.config, chosen)
+        write_mcp_config(state.config, state.workdir)
 
 
 async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
     if not _needs_plot_profile(state):
         return
-    if not (plot_note := await harness._ensure_plot_profile(m, state.pid)):
+    if not (plot_note := await _ensure_plot_profile(m, state.pid)):
         return
     state.report.notes.append(plot_note)
-    harness._progress(f"plot profile: {plot_note}")
+    _progress(f"plot profile: {plot_note}")
     _reprotect_plot_profile(state)
 
 
 async def _heal_profile(state: _RunState, m: Any) -> None:
     """Recreate the test profile if the actor deleted it between steps."""
-    healed = await harness._self_heal_profile(m, state.pid, state.targets)
+    healed = await _self_heal_profile(m, state.pid, state.targets)
     if healed == state.pid:
         return
     state.pid = healed
@@ -255,8 +287,8 @@ def _record_attempt(state: _RunState, run: Any, log_offset: int) -> list[dict[st
     if run.stderr:
         state.last_stderr = run.stderr
     state.all_raw.extend(run.raw_lines)
-    server_calls = harness._read_new_calls(state.call_log, log_offset)
-    state.created_ids |= harness._created_ids_from_records(server_calls)
+    server_calls = _read_new_calls(state.call_log, log_offset)
+    state.created_ids |= _created_ids_from_records(server_calls)
     return server_calls
 
 
@@ -275,7 +307,7 @@ def _final_text_part(run: Any) -> list[str]:
 def _attempt_text(error: str, reason: str, run: Any, server_calls: list[dict[str, Any]]) -> str:
     return " ".join(
         [error, reason]
-        + harness._extract_error_events(run)
+        + _extract_error_events(run)
         + _call_result_texts(run)
         + _server_error_texts(server_calls)
         + _final_text_part(run)
@@ -285,11 +317,11 @@ def _attempt_text(error: str, reason: str, run: Any, server_calls: list[dict[str
 def _transient_decision(kind: str, why: str, attempts_by_kind: dict[str, int], transients: list[str]) -> bool:
     if not kind:
         return False
-    if attempts_by_kind[kind] >= harness.TRANSIENT_ATTEMPTS[kind]:
+    if attempts_by_kind[kind] >= TRANSIENT_ATTEMPTS[kind]:
         return False
     attempts_by_kind[kind] += 1
     transients.append(f"{kind}: {why}")
-    harness._progress(f"  RETRY   : transient actor failure ({why}); retrying")
+    _progress(f"  RETRY   : transient actor failure ({why}); retrying")
     return True
 
 
@@ -340,10 +372,10 @@ async def _attempt_step(
     # events reported "actor=0, server=56" - the server records
     # were real, they just came from both attempts. The step loop
     # already retries transients, with the bookkeeping.
-    run = await harness.run_actor(state.step_cfg, prompt, state.workdir, retries=0)
+    run = await run_actor(state.step_cfg, prompt, state.workdir, retries=0)
     server_calls = _record_attempt(state, run, log_offset)
-    status, error, reason, rest_v = await harness._verify_step(m, state.targets, state.pid, step, run)
-    call_ok, call_why = harness._expected_call_ok(
+    status, error, reason, rest_v = await verify_step(m, state.targets, state.pid, step, run)
+    call_ok, call_why = _expected_call_ok(
         server_calls,
         step.expect,
         state.pid,
@@ -353,42 +385,42 @@ async def _attempt_step(
     if status == "passed" and not call_ok:
         status = "failed"
         error = call_why
-    kind, why = harness._transient_actor_failure(run, _attempt_text(error, reason, run, server_calls))
+    kind, why = _transient_actor_failure(run, _attempt_text(error, reason, run, server_calls))
     transient = status == "failed" and _transient_decision(kind, why, attempts_by_kind, transients)
     return _Attempt(run, status, error, reason, rest_v, call_ok, call_why, server_calls, transient)
 
 
 def _skipped_result(step: Any, reason: str) -> Any:
     """The report row for a step the run never attempted."""
-    return harness.CheckResult(step.id, step.section, step.description, "skipped", mcp_tool=step.tool, reason=reason)
+    return CheckResult(step.id, step.section, step.description, "skipped", mcp_tool=step.tool, reason=reason)
 
 
 def _note_outage(state: _RunState, run: Any) -> None:
     """Count consecutive provider-outage steps and end the run at the cap."""
     report = state.report
-    if harness._provider_outage(run):
+    if _provider_outage(run):
         state.outage_streak += 1
-        if state.outage_streak >= harness.PROVIDER_OUTAGE_STEPS:
+        if state.outage_streak >= PROVIDER_OUTAGE_STEPS:
             state.aborted_reason = "model provider is not serving this model (run aborted)"
-            events = harness._extract_error_events(run)
+            events = _extract_error_events(run)
             report.notes.append(
                 f"provider outage after {len(report.results) + 1} step(s): {(events[0] if events else run.error)[:200]}"
             )
-            harness._progress(f"  ABORT   : {state.aborted_reason}; every remaining step is skipped")
+            _progress(f"  ABORT   : {state.aborted_reason}; every remaining step is skipped")
     else:
         state.outage_streak = 0
 
 
 def _note_instrument_read(state: _RunState, run: Any) -> None:
     """Say once per run when the actor opened the log the verdict is made from."""
-    if state.instrument_read or not harness._actor_read_the_instrument(run, state.call_log):
+    if state.instrument_read or not _actor_read_the_instrument(run, state.call_log):
         return
     state.instrument_read = True
     state.report.notes.append(
         f"actor read the harness call log ({state.call_log}): the record this verdict is made "
         "from was visible to the subject"
     )
-    harness._progress("  NOTE    : actor read the harness call log; this run's ground truth was visible")
+    _progress("  NOTE    : actor read the harness call log; this run's ground truth was visible")
 
 
 def _step_result(
@@ -402,7 +434,7 @@ def _step_result(
 ) -> Any:
     """The report row for one finished step."""
     run = att.run
-    return harness.CheckResult(
+    return CheckResult(
         id=step.id,
         section=step.section,
         description=step.description,
@@ -415,14 +447,14 @@ def _step_result(
             "attempts": attempt,
         },
         mcp_response={
-            "calls": harness._summarize_calls(run),
+            "calls": _summarize_calls(run),
             "final_text": run.final_text[:1000],
-            "error_events": harness._extract_error_events(run)[:3],
+            "error_events": _extract_error_events(run)[:3],
             "feedback": fb,
             "transients": transients,
             "server_calls": att.server_calls,
             "expected_call": {"ok": att.call_ok, "why": att.call_why, "expect": step.expect},
-            "instrument_read": state.instrument_read and harness._actor_read_the_instrument(run, state.call_log),
+            "instrument_read": state.instrument_read and _actor_read_the_instrument(run, state.call_log),
         },
         rest_verification=att.rest_v,
         reason=att.reason,
@@ -444,7 +476,7 @@ async def _adopt_profile_id(state: _RunState, m: Any) -> None:
     # created it, the lookup is ambiguity - it is not adopted, not
     # written to, and never deleted.
     prof = await m.find_profile(state.targets.profile_name) or await m.find_profile(state.targets.renamed_name)
-    pid = harness._proven_created_id(prof, state.created_ids)
+    pid = _proven_created_id(prof, state.created_ids)
     state.pid = pid
     if prof is not None and not pid:
         note = (
@@ -452,7 +484,7 @@ async def _adopt_profile_id(state: _RunState, m: Any) -> None:
             "createProfile receipt from this run: not adopted, not written to, not deleted"
         )
         state.report.notes.append(note)
-        harness._progress(f"  NOTE    : {note}")
+        _progress(f"  NOTE    : {note}")
     if pid:
         state.report.profile_id = pid
 
@@ -495,7 +527,7 @@ async def _attempt_all(
     att: _Attempt
     while True:
         attempt += 1
-        harness._progress(f"[{i}/{state.total}] {step.id}" + _attempt_label(attempt))
+        _progress(f"[{i}/{state.total}] {step.id}" + _attempt_label(attempt))
         att = await _attempt_step(state, m, step, prompt, prompt_pid, transients, attempts_by_kind)
         if not att.transient:
             break
@@ -503,7 +535,7 @@ async def _attempt_all(
             # A 429 is the server's pacing, not its verdict: wait for the window
             # to clear before asking again, or the retry spends its attempts
             # hammering the same limit.
-            harness._progress(f"  WAIT    : upstream rate limit; {int(_RATE_LIMIT_PAUSE_S)}s before the retry")
+            _progress(f"  WAIT    : upstream rate limit; {int(_RATE_LIMIT_PAUSE_S)}s before the retry")
             await asyncio.sleep(_RATE_LIMIT_PAUSE_S)
     return att, attempt
 
@@ -513,7 +545,7 @@ def _attempt_label(attempt: int) -> str:
 
 
 def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attempt: int, transients: list[str]) -> None:
-    fb = harness._feedback_block(
+    fb = _feedback_block(
         step,
         att.run,
         att.status,
@@ -524,7 +556,7 @@ def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attemp
         verbose=state.config.verbose,
     )
     for ln in fb:
-        harness._progress(ln)
+        _progress(ln)
     state.report.results.append(_step_result(state, step, att, prompt, attempt, transients, fb))
 
 
@@ -540,7 +572,7 @@ async def _run_one_step(state: _RunState, m: Any, i: int, step: Any) -> None:
     if step.section != "profiles" and state.pid:
         await _heal_profile(state, m)
     prompt, prompt_pid = _render_step_prompt(state, step)
-    attempts_by_kind = {kind: 0 for kind in harness.TRANSIENT_ATTEMPTS}
+    attempts_by_kind = {kind: 0 for kind in TRANSIENT_ATTEMPTS}
     transients: list[str] = []
     att, attempt = await _attempt_all(state, m, i, step, prompt, prompt_pid, transients, attempts_by_kind)
     _note_outage(state, att.run)
@@ -559,7 +591,7 @@ def _select_reported(selection: list[tuple[int, Any]]) -> str:
 
 
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
-    async with harness.MeasureClient(api_key) as m:
+    async with MeasureClient(api_key) as m:
         try:
             # No startup deletion of same-name profiles: a name this run did not
             # create has no proven link to it, and deleting it would destroy a
@@ -573,6 +605,34 @@ async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
                 await _run_one_step(state, m, i, step)
         finally:
             await _teardown_profiles(state, m)
+
+
+def _prepare_scratch_dir() -> Path:
+    """Give the run a TMPDIR off the tmpfs quota, removed when the process ends.
+
+    Set before any actor (and therefore every per-step MCP server, which the
+    actor spawns and hands its environment to) can create a temp file: the
+    downloadLogs CSV lands here, on the root filesystem, instead of filling
+    the /tmp user quota. atexit removes the directory so runs do not
+    accumulate.
+
+    This used to also sweep every ``nextdns_logs_*`` directory in the system
+    temp at startup. That was removed: a downloadLogs in flight from ANOTHER
+    server instance (the product keeps the CSV by design, and hands the path
+    to its caller) had its directory deleted mid-download. The sweep would
+    have destroyed files the harness never created, to reclaim space a
+    per-run scratch dir already reclaims at exit.
+    """
+    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(scratch)
+    # tempfile resolves and caches its directory at the first use. Priming
+    # the cache here keeps the workdir's mkdtemp inside the scratch even
+    # when an earlier tempfile call in this process already pinned the
+    # ambient temp dir.
+    tempfile.tempdir = str(scratch)
+    atexit.register(partial(shutil.rmtree, scratch, ignore_errors=True))
+    return scratch
 
 
 def _restore_temp_environment(
@@ -600,17 +660,17 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     """The run flow: checklist selection, scratch setup, step loop, teardown, report."""
     tag = common._random_tag()
     resolved_profile_name = common._resolve_profile_name(config.profile_name or None)
-    targets = harness.TaskTargets(profile_name=resolved_profile_name, tag=tag)
-    report = harness.Report(started_at=time.time(), api_key_present=True, profile_name=targets.profile_name)
+    targets = TaskTargets(profile_name=resolved_profile_name, tag=tag)
+    report = Report(started_at=time.time(), api_key_present=True, profile_name=targets.profile_name)
     report.actor_kind = "mcp-native-harness (per-step)"
     report.actor_command = config.command
 
-    steps = harness.build_steps(targets)
-    selected = harness.select_steps(steps, config.step_selection(len(steps)))
+    steps = build_steps(targets)
+    selected = select_steps(steps, config.step_selection(len(steps)))
     total = len(steps)
     if len(selected) < total:
-        harness._progress(f"targeted run: {len(selected)} of {total} steps ({_select_reported(selected)})")
-    harness._progress(f"profile name: {targets.profile_name}  ({len(selected)} of {total} steps)")
+        _progress(f"targeted run: {len(selected)} of {total} steps ({_select_reported(selected)})")
+    _progress(f"profile name: {targets.profile_name}  ({len(selected)} of {total} steps)")
     # Before any temp file is created (the workdir's mkdtemp and every
     # per-step server's tempfile use TMPDIR), move scratch off the quota'd
     # tmpfs. The scratch dir outlives the whole run; the finally below
@@ -620,14 +680,14 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     had_tmpdir = "TMPDIR" in os.environ
     old_tmpdir = os.environ.get("TMPDIR")
     old_tempfile_tempdir = tempfile.tempdir
-    scratch = harness._prepare_scratch_dir()
+    scratch = _prepare_scratch_dir()
     try:
         workdir = Path(config.workdir) if config.workdir else Path(tempfile.mkdtemp(prefix="nextdns_e2e_"))
         workdir.mkdir(parents=True, exist_ok=True)
-        harness.write_mcp_config(config, workdir)
-        call_log = workdir / harness.CALL_LOG_NAME
+        write_mcp_config(config, workdir)
+        call_log = workdir / CALL_LOG_NAME
 
-        step_cfg = harness.HarnessConfig()
+        step_cfg = HarnessConfig()
         step_cfg.command = list(config.command)
         step_cfg.model = config.model
         step_cfg.server = config.server
@@ -648,3 +708,20 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     report.actor_duration_ms = int((time.monotonic() - state.started) * 1000)
     report.finished_at = time.time()
     return report
+
+
+# Serializes run_harness invocations within one process. The run mutates
+# process globals (TMPDIR, tempfile.tempdir) for its whole lifetime; two
+# concurrent in-process runs raced on them, and one run's tempfile calls
+# landed in the other run's scratch, which that run then deleted. An asyncio
+# lock: the realistic in-process concurrency is tasks on one event loop, and
+# a threading lock cannot serialize that (its ownership is per-thread, so a
+# second task on the same thread would sail through). A run on a DIFFERENT
+# loop/thread is refused loudly rather than silently interleaving.
+_RUN_HARNESS_LOCK = asyncio.Lock()
+
+
+async def run_harness(api_key: str, config: HarnessConfig) -> Report:
+    """Run the harness; in-process runs serialize on the scratch-dir globals."""
+    async with _RUN_HARNESS_LOCK:
+        return await run_harness_scoped(api_key, config)

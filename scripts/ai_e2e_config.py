@@ -17,8 +17,8 @@ Everything the actor half of the run needs before a subprocess starts:
   printer.
 
 Split out of ``ai_e2e_harness.py``; that module re-exports these names so the
-existing import paths (and the unit tests, which load it by file path) keep
-working.
+existing import paths (and the unit tests, which import it as
+``scripts.ai_e2e_harness``) keep working.
 """
 
 from __future__ import annotations
@@ -30,14 +30,10 @@ import sys
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from scripts import ai_e2e_common as common
-    from scripts.ai_e2e_checklist import CALL_LOG_NAME
-else:
-    import ai_e2e_common as common
-    from ai_e2e_checklist import CALL_LOG_NAME
+from scripts import ai_e2e_common as common
+from scripts.ai_e2e_checklist import CALL_LOG_NAME
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 

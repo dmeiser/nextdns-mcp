@@ -14,12 +14,10 @@ import asyncio
 import json
 import os
 import tempfile
-from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / "scripts" / "ai_e2e_harness.py"
+from scripts import ai_e2e_run as run_mod
 
 
 @pytest.fixture(autouse=True)
@@ -175,7 +173,7 @@ class TestStepRangeCli:
             seen["end"] = config.end_step
             return h.Report(started_at=1.0, finished_at=2.0)
 
-        monkeypatch.setattr(h, "run_harness", fake_run)
+        monkeypatch.setattr(run_mod, "run_harness", fake_run)
         h.main(
             [
                 "--steps",
@@ -410,11 +408,11 @@ class TestScratchIsolation:
 
     def test_prepare_scratch_moves_tmpdir_to_home(self, h, tmp_path, monkeypatch):
         home = tmp_path / "home"
-        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: home))
+        monkeypatch.setattr(run_mod.Path, "home", classmethod(lambda cls: home))
         monkeypatch.setenv("TMPDIR", "preset")
 
         old_cached = tempfile.tempdir
-        scratch = h._prepare_scratch_dir()
+        scratch = run_mod._prepare_scratch_dir()
         try:
             assert scratch.is_dir()
             assert home in scratch.parents
@@ -422,7 +420,7 @@ class TestScratchIsolation:
             assert tempfile.tempdir == str(scratch)
         finally:
             tempfile.tempdir = old_cached
-            h.shutil.rmtree(scratch, ignore_errors=True)
+            run_mod.shutil.rmtree(scratch, ignore_errors=True)
 
     def test_prepare_scratch_leaves_other_instances_downloads_alone(self, h, tmp_path, monkeypatch):
         """A download from another server instance is not this run's to delete."""
@@ -430,17 +428,17 @@ class TestScratchIsolation:
         in_flight = old_tmp / "nextdns_logs_abc123"
         in_flight.mkdir(parents=True)
         home = tmp_path / "home"
-        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: home))
+        monkeypatch.setattr(run_mod.Path, "home", classmethod(lambda cls: home))
         monkeypatch.setenv("TMPDIR", "preset")
 
         old_cached = tempfile.tempdir
-        scratch = h._prepare_scratch_dir()
+        scratch = run_mod._prepare_scratch_dir()
         try:
             assert in_flight.exists()
             assert in_flight.parent == old_tmp
         finally:
             tempfile.tempdir = old_cached
-            h.shutil.rmtree(scratch, ignore_errors=True)
+            run_mod.shutil.rmtree(scratch, ignore_errors=True)
 
     def test_no_startup_sweep_touches_other_runs_files(self, h, tmp_path, monkeypatch):
         """No global temp sweep may come back: it deletes other processes' files.
@@ -455,19 +453,19 @@ class TestScratchIsolation:
         in_flight = old_tmp / "nextdns_logs_abc123"
         in_flight.mkdir(parents=True)
         home = tmp_path / "home"
-        monkeypatch.setattr(h.Path, "home", classmethod(lambda cls: home))
+        monkeypatch.setattr(run_mod.Path, "home", classmethod(lambda cls: home))
         monkeypatch.setenv("TMPDIR", "preset")
 
         old_cached = tempfile.tempdir
-        scratch = h._prepare_scratch_dir()
+        scratch = run_mod._prepare_scratch_dir()
         try:
             marker = in_flight / "partial.csv"
             marker.write_text("another run's partial download", encoding="utf-8")
-            h.shutil.rmtree(scratch, ignore_errors=True)
+            run_mod.shutil.rmtree(scratch, ignore_errors=True)
             assert marker.read_text(encoding="utf-8") == "another run's partial download"
         finally:
             tempfile.tempdir = old_cached
-            h.shutil.rmtree(scratch, ignore_errors=True)
+            run_mod.shutil.rmtree(scratch, ignore_errors=True)
 
 
 class TestRunScopedSafetyHelpers:

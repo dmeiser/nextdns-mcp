@@ -13,14 +13,25 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from dotenv import load_dotenv
 
-if TYPE_CHECKING:
-    from scripts import ai_e2e_harness as harness
-else:
-    import ai_e2e_harness as harness
+from scripts import ai_e2e_common as common
+from scripts import ai_e2e_run as _run
+from scripts.ai_e2e_checklist import StepRangeError, render_step_catalog, select_steps
+from scripts.ai_e2e_common import _random_tag
+from scripts.ai_e2e_config import (
+    _REPO_ROOT,
+    HarnessAbortError,
+    HarnessConfig,
+    _as_argv,
+    step_range,
+)
+from scripts.ai_e2e_measure import _progress
+from scripts.ai_e2e_reporting import render_text_report, summarize_reports, write_report, write_skip_report
+from scripts.ai_e2e_steps import build_steps
+from scripts.ai_e2e_task import TaskTargets
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -101,7 +112,7 @@ def _join_selection(selection: str, span: str) -> str:
 
 def _selection_from_args(args: Any, step_count: int) -> str:
     selection = args.steps or ""
-    span = harness.step_range(args.start_step, args.end_step, step_count)
+    span = step_range(args.start_step, args.end_step, step_count)
     return _join_selection(selection, span)
 
 
@@ -114,19 +125,19 @@ def _chosen_ids(chosen: list[Any]) -> str:
 def _report_selection(cli_steps: list[Any], selection: str) -> int | None:
     """The selection stage of a targeted run. Returns 2 on a bad selection, else None."""
     try:
-        chosen = harness.select_steps(cli_steps, selection)
-    except harness.StepRangeError as exc:
+        chosen = select_steps(cli_steps, selection)
+    except StepRangeError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print(harness.render_step_catalog(cli_steps))
+        print(render_step_catalog(cli_steps))
         return 2
-    harness._progress(f"targeted selection: {len(chosen)} of {len(cli_steps)} steps ({_chosen_ids(chosen)})")
+    _progress(f"targeted selection: {len(chosen)} of {len(cli_steps)} steps ({_chosen_ids(chosen)})")
     return None
 
 
 def _print_steps_or_select(args: Any, cli_steps: list[Any]) -> int | None:
     """The print-steps / selection stage. Returns an exit code, or None to continue."""
     if args.print_steps:
-        print(harness.render_step_catalog(cli_steps))
+        print(render_step_catalog(cli_steps))
         return 0
     selection = _selection_from_args(args, len(cli_steps))
     if selection:
@@ -136,7 +147,7 @@ def _print_steps_or_select(args: Any, cli_steps: list[Any]) -> int | None:
 
 def _load_dotenv_file(args: Any) -> None:
     """Load the .env file if present (or the one given explicitly)."""
-    for candidate in (harness._REPO_ROOT / ".env", Path.cwd() / ".env"):
+    for candidate in (_REPO_ROOT / ".env", Path.cwd() / ".env"):
         if candidate.exists():
             load_dotenv(candidate, override=False)
     if args.env_file:
@@ -157,14 +168,14 @@ def _apply_cli_overrides(config: Any, args: Any) -> None:
     for arg_name, config_attr, kind in _ARG_OVERRIDES:
         value = getattr(args, arg_name)
         if value:
-            setattr(config, config_attr, harness._as_argv(value) if kind == "argv" else value)
+            setattr(config, config_attr, _as_argv(value) if kind == "argv" else value)
 
 
 def _config_from_args(args: Any) -> tuple[Any, int | None]:
     """Build the HarnessConfig from the CLI args; (config, None) or (None, code)."""
     try:
-        config = harness.HarnessConfig.load(args.config)
-    except (ValueError, harness.HarnessAbortError) as exc:
+        config = HarnessConfig.load(args.config)
+    except (ValueError, HarnessAbortError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return None, 2
     _apply_cli_overrides(config, args)
@@ -178,7 +189,7 @@ def _config_from_args(args: Any) -> tuple[Any, int | None]:
 
 def _finalize(args: Any, report: Any) -> int:
     """Write the report, print it, and return the exit code."""
-    harness.write_report(report, args.report, args.actor_log)
+    write_report(report, args.report, args.actor_log)
     _print_report_path(args)
     _print_text_report(args, report)
     if args.verbose and report.actor_stderr:
@@ -195,7 +206,7 @@ def _print_report_path(args: Any) -> None:
 
 def _print_text_report(args: Any, report: Any) -> None:
     if not args.quiet:
-        print(harness.render_text_report(report))
+        print(render_text_report(report))
 
 
 def _verdict_exit_code(report: Any) -> int:
@@ -215,7 +226,7 @@ def _verdict_exit_code(report: Any) -> int:
 def _early_exit(args: Any) -> int | None:
     """The stages that answer before any live run: summarize, and tool-search setup."""
     if args.summarize:
-        print(harness.summarize_reports(list(args.summarize)))
+        print(summarize_reports(list(args.summarize)))
         return 0
     if args.tool_search:
         os.environ["NEXTDNS_TOOL_SEARCH"] = args.tool_search
@@ -223,10 +234,8 @@ def _early_exit(args: Any) -> int | None:
 
 
 def _build_cli_steps(args: Any) -> list[Any]:
-    return harness.build_steps(
-        harness.TaskTargets(
-            profile_name=harness.common._resolve_profile_name(args.profile_name or None), tag=harness._random_tag()
-        )
+    return build_steps(
+        TaskTargets(profile_name=common._resolve_profile_name(args.profile_name or None), tag=_random_tag())
     )
 
 
@@ -235,7 +244,7 @@ def _report_skip(args: Any) -> int:
     print("SKIP: NEXTDNS_API_KEY is not set — no live E2E performed.")
     print("The harness requires a real NextDNS API key to run the actor against the live server.")
     if args.report != "-":
-        harness.write_skip_report(args.report, "NEXTDNS_API_KEY not set")
+        write_skip_report(args.report, "NEXTDNS_API_KEY not set")
         print(f"Report written to {args.report}")
     return 0
 
@@ -246,7 +255,7 @@ def _run_and_finalize(args: Any, api_key: str) -> int:
         return error_code
 
     try:
-        report = asyncio.run(harness.run_harness(api_key, config))
+        report = asyncio.run(_run.run_harness(api_key, config))
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

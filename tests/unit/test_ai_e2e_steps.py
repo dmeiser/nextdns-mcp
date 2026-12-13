@@ -11,17 +11,14 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import json
-import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from scripts import ai_e2e_run as run_mod
+
 if TYPE_CHECKING:  # the `h` fixture is supplied by tests/unit/conftest.py
     from scripts import ai_e2e_harness as h
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / "scripts" / "ai_e2e_harness.py"
 
 
 @pytest.fixture(autouse=True)
@@ -345,7 +342,6 @@ class TestMissingProfileIdNeverLaunchesTheActor:
     """
 
     def _state(self, h, tmp_path, step):
-        run_mod = sys.modules["ai_e2e_run"]
         targets = h.TaskTargets(profile_name="P", tag="t0")
         cfg = h.HarnessConfig()
         return run_mod._RunState(
@@ -361,7 +357,6 @@ class TestMissingProfileIdNeverLaunchesTheActor:
 
     def test_delete_step_is_skipped_before_the_actor_runs(self, h, tmp_path, monkeypatch):
 
-        run_mod = sys.modules["ai_e2e_run"]
         step = next(s for s in h.build_steps(h.TaskTargets(profile_name="P", tag="t0")) if s.id == "profiles.delete")
         state = self._state(h, tmp_path, step)
         assert state.pid == ""
@@ -377,7 +372,6 @@ class TestMissingProfileIdNeverLaunchesTheActor:
     def test_create_step_is_not_caught_by_the_skip(self, h, tmp_path, monkeypatch):
         """profiles.create names no {profile_id}: it must still reach the actor."""
 
-        run_mod = sys.modules["ai_e2e_run"]
         step = next(s for s in h.build_steps(h.TaskTargets(profile_name="P", tag="t0")) if s.id == "profiles.create")
         state = self._state(h, tmp_path, step)
 

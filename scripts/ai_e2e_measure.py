@@ -16,52 +16,25 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import Any, Self, cast
 
-if TYPE_CHECKING:
-    from scripts import ai_e2e_common as common
-else:
-    import ai_e2e_common as common
-if TYPE_CHECKING:
-    from scripts.ai_e2e_checklist import _endpoint
-else:
-    from ai_e2e_checklist import _endpoint
-if TYPE_CHECKING:
-    from scripts.ai_e2e_common import (
-        ABSENT,
-        INDETERMINATE,
-        PRESENT,
-        _content_texts,
-        _unwrap_id,
-    )
-else:
-    from ai_e2e_common import (
-        ABSENT,
-        INDETERMINATE,
-        PRESENT,
-        _content_texts,
-        _unwrap_id,
-    )
-if TYPE_CHECKING:
-    from scripts.ai_e2e_config import (
-        _MAX_PROFILE_PAGES,
-        HarnessAbortError,
-        HarnessConfig,
-        _expand_env_refs,
-        _profile_list_cursor,
-    )
-else:
-    from ai_e2e_config import (
-        _MAX_PROFILE_PAGES,
-        HarnessAbortError,
-        HarnessConfig,
-        _expand_env_refs,
-        _profile_list_cursor,
-    )
-if TYPE_CHECKING:
-    from scripts.ai_e2e_task import TaskTargets
-else:
-    from ai_e2e_task import TaskTargets
+from scripts import ai_e2e_common as common
+from scripts.ai_e2e_checklist import _endpoint
+from scripts.ai_e2e_common import (
+    ABSENT,
+    INDETERMINATE,
+    PRESENT,
+    _content_texts,
+    _unwrap_id,
+)
+from scripts.ai_e2e_config import (
+    _MAX_PROFILE_PAGES,
+    HarnessAbortError,
+    HarnessConfig,
+    _expand_env_refs,
+    _profile_list_cursor,
+)
+from scripts.ai_e2e_task import TaskTargets
 
 
 class MeasureClient:

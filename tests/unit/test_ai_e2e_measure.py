@@ -11,13 +11,9 @@ SPDX-License-Identifier: MIT
 import asyncio
 import json
 import os
-from pathlib import Path
 from typing import ClassVar
 
 import pytest
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / "scripts" / "ai_e2e_harness.py"
 
 
 @pytest.fixture(autouse=True)
