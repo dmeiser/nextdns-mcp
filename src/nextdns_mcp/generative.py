@@ -1193,7 +1193,11 @@ def _build_generate_tool(
         result = await _run_guarded(run, code, payload)
         if isinstance(result, ToolResult):
             return result
-        _validate_generated_tree(result)
+        try:
+            _validate_generated_tree(result)
+        except ValueError as exc:
+            logger.warning("generate_prefab_ui rejected generated tree: %s", exc)
+            return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
         return result
 
     # Plain Tool.from_function would reject wrong-typed arguments (e.g.
@@ -1222,7 +1226,9 @@ def _build_components_tool(name: str) -> Tool:
         return prefab_generative.search_components(query, detail=detail, limit=limit)
 
     doc = (prefab_generative.search_components.__doc__ or "") + _CHART_PLACEMENT_NOTE
-    return Tool.from_function(
+    # Plain Tool.from_function would reject wrong-typed arguments before the
+    # body runs with bare ValidationError text; keep the typed error contract.
+    return TypedArgumentTool.from_function(
         search_prefab_components,
         name=name,
         description=doc,
