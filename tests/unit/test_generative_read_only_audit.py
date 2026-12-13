@@ -445,6 +445,15 @@ class TestReviewFindings:
         assert set(actions) == {"callTool"}
         assert items.slice_calls == 0
 
+    def test_sibling_callbacks_keep_their_reverse_order_at_the_name_cap(self):
+        callbacks = {f"onClick{i}": {"action": f"action{i}"} for i in range(ACTIONS_MAX_ITEMS)}
+        callbacks["onMount"] = {"action": "callTool"}
+        document = {"$prefab": {"version": "0.3"}, "view": {"type": "Div", "onClick": callbacks}}
+        actions = result_evidence(TestUiActionEvidence._R(document), write=False)["actions"]
+        assert len(actions) == ACTIONS_MAX_ITEMS
+        assert "callTool" in actions
+        assert "action0" not in actions
+
     def test_non_handler_on_words_are_not_actions(self):
         document = {
             "$prefab": {"version": "0.3"},

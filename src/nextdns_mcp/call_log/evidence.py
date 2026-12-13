@@ -87,8 +87,14 @@ def _action_name(descriptor: Any) -> str:
 
 
 def _push_action_callbacks(current: dict[Any, Any], depth: int, stack: list[Iterator[tuple[Any, int]]]) -> None:
-    """Follow only an action descriptor's callback fields, never its data fields."""
-    stack.append((child, depth + 1) for key, child in current.items() if _is_action_key(key))
+    """Follow only an action descriptor's callback fields, never its data fields.
+
+    One lazy entry per callback, pushed in insertion order so the LIFO walk
+    still visits sibling callbacks right-to-left when the name cap fills.
+    """
+    for key, child in current.items():
+        if _is_action_key(key):
+            stack.append(iter([(child, depth + 1)]))
 
 
 def _push_action_items(items: list[Any], depth: int, stack: list[Iterator[tuple[Any, int]]]) -> None:
