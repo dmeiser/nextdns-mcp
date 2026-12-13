@@ -341,6 +341,66 @@ class TestCliConfigOverrides:
         assert seen["model"] == "other/model"
         assert seen["profile_name"] == "other-profile"
 
+    def test_empty_step_string_flags_keep_configured_filters(self, h, monkeypatch, tmp_path, capsys):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--steps",
+                    "",
+                    "--start-step",
+                    "",
+                    "--end-step",
+                    "",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["steps"] == "profiles.delete"
+        assert seen["start"] == "logs.get"
+        assert seen["end"] == "99"
+        assert "targeted selection: 4 of 100 steps (logs.get, logs.download, logs.clear, profiles.delete)" in (
+            capsys.readouterr().err
+        )
+
+    def test_merged_config_and_cli_selection_is_echoed_and_validated(self, h, monkeypatch, tmp_path, capsys):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--steps",
+                    "20-21",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["steps"] == "20-21"
+        assert (
+            "targeted selection: 5 of 100 steps "
+            "(lists.allowlist.replace, lists.allowlist.add, logs.get, logs.download, logs.clear)"
+        ) in capsys.readouterr().err
+
+        bad_cfg = tmp_path / "bad.json"
+        bad_cfg.write_text(json.dumps({"steps": "not-a-step"}), encoding="utf-8")
+        seen.clear()
+        assert h.main(["--config", str(bad_cfg), "--quiet", "--report", str(tmp_path / "r2.jsonl")]) == 2
+        assert "is not a step id" in capsys.readouterr().err
+        assert seen == {}, "an invalid merged config selection must not start the run"
+
 
 class TestFailureModeSummary:
     """The tuning loop fixes one failure mode at a time, so a report has to say
