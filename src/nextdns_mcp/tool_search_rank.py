@@ -16,8 +16,8 @@ SPDX-License-Identifier: MIT
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastmcp.tools.base import Tool
@@ -358,13 +358,16 @@ class CatalogWords:
     raw_names: set[str]
     name_shared: set[str]
     vocab_shared: set[str]
-    flat_names: dict[str, str]
+    flat_names: dict[str, str] = field(default_factory=dict)
+    flat_lookup: dict[str, str] = field(default_factory=dict)
+    max_name_words: int = 0
 
 
 def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
     names = _name_words(tools)
     vocabulary = _vocabulary_words(tools)
     name_shared, vocab_shared = _shared_word_sets(names, vocabulary)
+    flat_names = {tool.name: _flat_key(tool.name) for tool in tools}
     return CatalogWords(
         names=names,
         vocabulary=vocabulary,
@@ -374,7 +377,9 @@ def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
         raw_names=_catalog_name_words(tools),
         name_shared=name_shared,
         vocab_shared=vocab_shared,
-        flat_names={tool.name: _flat_key(tool.name) for tool in tools},
+        flat_names=flat_names,
+        flat_lookup={flat: name for name, flat in flat_names.items()},
+        max_name_words=max((len(_WORD_SPLIT.split(name)) for name in flat_names), default=0),
     )
 
 
@@ -452,6 +457,43 @@ def _tool_named_by(
         return True
     verb_match = leading_word in query_words and leading_word in name_words
     return verb_match and _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
+
+
+def _query_tokens(query: str) -> list[str]:
+    """Casefolded word tokens of a query, dropping the empty splits at separators."""
+    return [raw.casefold() for raw in _WORD_SPLIT.split(query) if raw]
+
+
+def _exact_name_at(
+    tokens: Sequence[str], start: int, max_span: int, flat_lookup: Mapping[str, str]
+) -> tuple[str | None, int]:
+    """The longest full tool name spelled at ``tokens[start]``, and the next index."""
+    for end in range(min(len(tokens), start + max_span), start, -1):
+        span = "".join(tokens[start:end])
+        if span in flat_lookup:
+            return flat_lookup[span], end
+    return None, start + 1
+
+
+def exact_named_tools(query: str, flat_lookup: Mapping[str, str], max_span: int) -> set[str]:
+    """Tools whose own full name the caller spelled in the query.
+
+    Case and separators do not distinguish a name from its spelling: a tool's
+    flat key matches camelCase, snake_case and space-separated forms alike, on
+    whole query tokens in the name's word order. The longest match at each
+    position consumes its tokens so ``getAnalyticsIPsSeries`` does not also
+    claim ``getAnalyticsIPs``. Matching runs on the caller's raw query so a
+    trailing scope identifier (``getProfile 87c444``) cannot strip the name.
+    Word-overlap matches stay with ``named_tools``.
+    """
+    tokens = _query_tokens(query)
+    found: set[str] = set()
+    index = 0
+    while index < len(tokens):
+        name, index = _exact_name_at(tokens, index, max_span, flat_lookup)
+        if name is not None:
+            found.add(name)
+    return found
 
 
 def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:

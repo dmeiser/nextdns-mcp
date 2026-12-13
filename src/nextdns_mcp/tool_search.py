@@ -19,10 +19,13 @@ from .config import ConfigurationError
 from .tool_search_answer import (
     SEARCH_ANSWER_MAX_BYTES,
     SEARCH_FALLBACK_MAX_BYTES,
+    begin_exact_named_answer,
     begin_fallback_answer,
     budget_results,
     compact_entry,
+    end_exact_named_answer,
     end_fallback_answer,
+    exact_named_answer,
     fallback_answer,
 )
 from .tool_search_rank import (
@@ -30,6 +33,7 @@ from .tool_search_rank import (
     CatalogWords,
     catalog_words_memo,
     comparable_words,
+    exact_named_tools,
     named_tools,
     rank_by_name_overlap,
     strip_scope_mentions,
@@ -141,6 +145,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         stripped_words = comparable_words(stripped)
         words = stripped_words | ((comparable_words(query) - stripped_words) & catalog.scope)
         named = named_tools(words, catalog)
+        exact = exact_named_tools(query, catalog.flat_lookup, catalog.max_name_words)
         if not results:
             results = sorted(
                 tools,
@@ -149,12 +154,12 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             fell_back = True
         else:
             fell_back = False
-        merged = _merge_named_results(results, tools, named)
+        merged = _merge_named_results(results, tools, named | exact)
         ranked = rank_by_name_overlap(merged, stripped, catalog, query_words=stripped_words)
         ranked = prefer_intent(ranked, stripped, self._endpoints, query_words=stripped_words)
         ranked = prefer_series(ranked, stripped, query_words=stripped_words)
         begin_fallback_answer(fell_back)
-        return ranked if fell_back else ranked[: self._max_results]
+        return _select_results(ranked, exact, self._max_results, fell_back)
 
     def _make_synthetic_tool(self, key: str, build: Callable[[], Tool], description: str) -> Tool:
         """The cached build of one synthetic tool, with this server's contract on it.
@@ -191,10 +196,12 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
     def _serialize_results(self, tools: Sequence[Tool]) -> list[dict[str, Any]]:
         """FastMCP's search shape, from the cache, under the mode's byte budget.
 
-        Ranked answers are held to SEARCH_ANSWER_MAX_BYTES; the full-catalog
-        fallback (every tool, reads first) is held to SEARCH_FALLBACK_MAX_BYTES
-        and must contain every catalog entry - a fallback that dropped entries
-        silently taught the caller the catalog was smaller than it is.
+        Ranked answers are held to SEARCH_ANSWER_MAX_BYTES for non-exact
+        entries, with exact full-name matches kept ahead of them up to
+        SEARCH_FALLBACK_MAX_BYTES; the full-catalog fallback (every tool,
+        reads first) is held to SEARCH_FALLBACK_MAX_BYTES and must contain
+        every catalog entry - a fallback that dropped entries silently taught
+        the caller the catalog was smaller than it is.
         The answer is a fresh LIST per render, so a caller that reorders,
         replaces, or clears the answer it holds cannot change the next one. Its
         entries are the cached payloads themselves. The cache is read-only by
@@ -208,11 +215,14 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         replaced paid a dict per kept entry per answer to fence only the top
         level of it.
         """
-        budget = SEARCH_FALLBACK_MAX_BYTES if fallback_answer.get() else SEARCH_ANSWER_MAX_BYTES
+        fell_back = fallback_answer.get()
+        budget = SEARCH_FALLBACK_MAX_BYTES if fell_back else SEARCH_ANSWER_MAX_BYTES
+        exact_names = frozenset[str]() if fell_back else exact_named_answer.get()
         try:
-            return budget_results([self._cached_compaction(tool) for tool in tools], budget)
+            return budget_results([self._cached_compaction(tool) for tool in tools], budget, exact_names)
         finally:
             end_fallback_answer()
+            end_exact_named_answer()
 
     def _cached_compaction(self, tool: Tool) -> tuple[dict[str, Any], int]:
         """One tool's compacted payload and byte cost, cached per tool name.
@@ -374,6 +384,15 @@ def _partition_named(results: Sequence[Tool], named: set[str]) -> tuple[list[Too
     for tool in results:
         (picked if tool.name in named else rest).append(tool)
     return picked, rest
+
+
+def _select_results(ranked: Sequence[Tool], exact: set[str], max_results: int, fell_back: bool) -> list[Tool]:
+    """Put exact full-name matches first and fill the remaining count budget."""
+    named, rest = _partition_named(ranked, exact)
+    limit = len(ranked) if fell_back else max_results
+    chosen = [*named, *rest[: max(0, limit - len(named))]]
+    begin_exact_named_answer(frozenset(tool.name for tool in named))
+    return chosen
 
 
 def _merge_named_results(results: Sequence[Tool], tools: Sequence[Tool], named: set[str]) -> list[Tool]:
