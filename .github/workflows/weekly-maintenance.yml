@@ -237,6 +237,7 @@ jobs:
         run: |
           POLL_TIMEOUT_SECONDS=5400   # 90 minutes of wall-clock polling
           ATTEMPT=0
+          EMPTY_POLLS=0
           START_SECONDS=$(date +%s)
           DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))
 
@@ -287,8 +288,10 @@ jobs:
             # The default shell is bash -e without pipefail: if a later page fails,
             # a downstream jq would succeed on the earlier pages and mask the error.
             # Check the fetch's own exit status and discard any partial output.
+            CHECK_RUNS_FETCHED=0
             if CHECK_RUN_PAGES=$(gh api --paginate \
               "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" 2>/dev/null); then
+              CHECK_RUNS_FETCHED=1
               CHECKS_JSON=$(printf '%s\n' "$CHECK_RUN_PAGES" | jq -s '[.[].check_runs[] | {name, status, conclusion}]')
             else
               echo "⚠️ Could not fetch all check runs for $HEAD_SHA — discarding partial pages and retrying"
@@ -340,11 +343,19 @@ jobs:
               exit 1
             fi
 
-            # Fail fast if no check runs exist at all: the token that opened the
-            # PR could not trigger the required workflows, so polling for 90
-            # minutes can never produce a green set.
-            if [ "$TOTAL" -eq 0 ]; then
-              echo "❌ No check runs found for PR #$PR_NUMBER at $HEAD_SHA — the token that opened the PR did not trigger CI"
+            # Empty check set, three successful fetches in a row: CI never
+            # started for this head (GitHub did not fire the workflows for the
+            # token that opened the PR, or the head has moved). A failed fetch
+            # above leaves CHECKS_JSON="[]"; that is not evidence CI is absent,
+            # so only a successful fetch counts toward the grace counter.
+            if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ]; then
+              EMPTY_POLLS=$((EMPTY_POLLS + 1))
+              echo "⚠️ No check runs for $HEAD_SHA yet (empty poll $EMPTY_POLLS/3) — CI may still be registering"
+            else
+              EMPTY_POLLS=0
+            fi
+            if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ] && [ "$EMPTY_POLLS" -ge 3 ]; then
+              echo "❌ No check runs found for PR #$PR_NUMBER at $HEAD_SHA after $EMPTY_POLLS polls — CI never started for this head"
               echo "checks_passed=false" >> "$GITHUB_OUTPUT"
               exit 1
             fi

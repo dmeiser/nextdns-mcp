@@ -234,7 +234,11 @@ def test_wait_checks_fails_visibly_when_a_required_check_is_unsatisfiable() -> N
     assert "NON_SUCCESS" in poll, "a required check that concluded without success must fail fast, not poll 90 min"
     failed_branch = poll.split("check(s) failed:", 1)[1].split("fi", 1)[0]
     assert "exit 1" in failed_branch, "a failed check set must red the job like the other non-pass paths"
-    assert 'if [ "$TOTAL" -eq 0 ]' in poll, "no check runs at all (e.g. token scope) must fail fast, not poll 90 min"
+    # An empty yet successful fetch is only fatal after several consecutive polls;
+    # a failed fetch (discarded partial pages) must always retry.
+    assert 'if [ "$CHECK_RUNS_FETCHED" -eq 1 ]' in poll, "fail-fast must require a successful fetch"
+    assert 'if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ] && [ "$EMPTY_POLLS" -ge 3 ]' in poll
+    assert "EMPTY_POLLS=0" in poll, "a non-empty successful poll must reset the empty counter"
 
 
 def test_merge_binds_to_the_verified_head() -> None:
