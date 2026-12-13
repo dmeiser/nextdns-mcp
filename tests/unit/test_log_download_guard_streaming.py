@@ -25,7 +25,7 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.logs import preview, stream
+from nextdns_mcp.tools.logs import guard, preview, stream
 
 # example.com: an address Python's ipaddress module reports as globally routable.
 PUBLIC_IP = "93.184.216.34"
@@ -119,31 +119,50 @@ class _FakeClient:
         return self.responses.pop(0)
 
 
-class _FakeUnauthenticatedClient:
-    """Stands in for the client that follows the redirect chain."""
+class _FakeRedirectClients:
+    """Shared record of the per-download clients built over one owner's pool."""
 
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, str]] = []
-        self.closed = False
-        self.cookies: dict[str, str] = {}
         self.jars: list[dict[str, str]] = []
         self.timeouts: list[Any] = []
-        self.constructions = 0
+        self.clients: list[_FakeUnauthenticatedClient] = []
+
+    @property
+    def constructions(self) -> int:
+        return len(self.clients)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.clients) and all(client.closed for client in self.clients)
+
+
+class _FakeUnauthenticatedClient:
+    """Stands in for one per-download unauthenticated client with its own cookie jar."""
+
+    def __init__(self, shared: _FakeRedirectClients) -> None:
+        self._shared = shared
+        self.closed = False
+        self.cookies: dict[str, str] = {}
 
     def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
-        self.jars.append(dict(self.cookies))
-        self.timeouts.append(kwargs.get("timeout"))
-        self.calls.append((method, str(url)))
-        if not self.responses:
+        self._shared.jars.append(dict(self.cookies))
+        self._shared.timeouts.append(kwargs.get("timeout"))
+        self._shared.calls.append((method, str(url)))
+        if not self._shared.responses:
             raise AssertionError(f"no scripted redirect response left for {url}")
-        response = self.responses.pop(0)
-        # httpx merges a response's Set-Cookie into the client's own jar, so the
-        # fake has to, or a test cannot see whether the chain's clear runs.
+        response = self._shared.responses.pop(0)
         for item in response.headers.get_list("set-cookie"):
             name, _, value = item.partition("=")
             self.cookies[name.strip()] = value.strip()
         return response
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     async def aclose(self) -> None:
         self.closed = True
@@ -151,25 +170,21 @@ class _FakeUnauthenticatedClient:
 
 @pytest.fixture
 def unauthenticated(monkeypatch):
-    """Route the redirect-following client through a fake, and hand it the responses."""
+    """Route per-download redirect clients through fakes sharing one pool record."""
 
-    def _install(responses: list[_FakeResponse]) -> _FakeUnauthenticatedClient:
-        client = _FakeUnauthenticatedClient(responses)
+    def _install(responses: list[_FakeResponse]) -> _FakeRedirectClients:
+        shared = _FakeRedirectClients(responses)
 
         def factory(*args: Any, **kwargs: Any) -> _FakeUnauthenticatedClient:
-            # The follow-up fetch must be built with redirect handling off: httpx's
-            # own follow would skip the per-hop vetting entirely. And it must be
-            # built with no headers, because the API key belongs to the first
-            # request only. The pool must stay bounded so the persistent client
-            # cannot open unbounded connections (issue #656).
             assert kwargs.get("follow_redirects") is False
             assert not kwargs.get("headers")
-            assert isinstance(kwargs.get("limits"), httpx.Limits)
-            client.constructions += 1
+            assert isinstance(kwargs.get("transport"), guard._BorrowedTransport)
+            client = _FakeUnauthenticatedClient(shared)
+            shared.clients.append(client)
             return client
 
         monkeypatch.setattr(httpx, "AsyncClient", factory)
-        return client
+        return shared
 
     return _install
 

@@ -71,14 +71,17 @@ import; shutdown has exactly one owner — that server's lifespan.**
 - **One shutdown point per server.** `create_mcp_server()` registers one
   `ServerResources` for each `FastMCP` instance in a weak-key registry rather than
   attaching state to the third-party object. It owns the authenticated API client, raw
-  probe transport, DoH client, persistent unauthenticated log-download redirect client,
+  probe transport, DoH client, persistent log-download redirect connection pool,
   and download registry. `server_lifespan` resolves those resources and, in `finally`,
   calls `ServerResources.aclose()` before resetting the ambient context var. `aclose()` attempts
   every close even when one fails (issue #774). Any new long-lived client must gain the
-  same explicit owner and shutdown path. The redirect client's bounded pool and
-  per-download cookie isolation live in `src/nextdns_mcp/tools/logs/redirects.py`; its
-  close runs under the pinned-resolver fetch lock so shutdown cannot close the client in
-  the middle of a redirect chain. The optional provider's sandbox is stopped by
+  same explicit owner and shutdown path. The redirect client's bounded pool, per-download
+  cookie isolation, and owner-scoped in-flight stream tracking live in
+  `src/nextdns_mcp/tools/logs/redirects.py`; shutdown waits for that pool's own active
+  chains to finish streaming before closing it, without blocking sibling servers or
+  chains on a replacement pool, and without a process-global lock (issue #963). Pool
+  retirement runs in a shielded task so cancelling a caller's wait on `aclose()` never
+  strands the detached pool. The optional provider's sandbox is stopped by
   `PrefabGenerativeUI.lifespan()` before this lifespan unwinds, so one server's shutdown
   does not reach a sibling's subprocess.
 - **State that belongs to one server runtime is published per lifespan, not per process.**

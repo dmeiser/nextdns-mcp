@@ -13,10 +13,8 @@ These tests pin the fixed precedence: (1) an explicit ``*_owned()`` override,
 ``ServerResources`` published by the current task's lifespan.
 """
 
-import asyncio
-import socket
 from collections.abc import AsyncIterator, Callable
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
@@ -234,6 +232,12 @@ class _RecordingRedirectClient:
         self.request_timeouts.append(kwargs["timeout"])
         return _FakeRedirectResponse(str(url))
 
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
     async def aclose(self) -> None:
         return None
 
@@ -247,20 +251,22 @@ async def test_redirect_chain_timeout_comes_from_the_resolved_owner_config(
     owner_config = _snapshot(monkeypatch, HTTP_TIMEOUT=str(owner_timeout)) if owner_timeout is not None else None
     owner = redirects.RedirectClientOwner(config=owner_config)
     fake_client = _RecordingRedirectClient()
-    owner._client = fake_client  # type: ignore[assignment]
+    client_timeouts: list[float] = []
 
-    async def fake_check_target(url: httpx.URL) -> list[Any]:
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    def fake_client_factory(*args: Any, **kwargs: Any) -> _RecordingRedirectClient:
+        client_timeouts.append(kwargs["timeout"])
+        return fake_client
 
-    monkeypatch.setattr(redirects.guard, "_check_download_redirect_target", fake_check_target)
-    monkeypatch.setattr(redirects.guard, "_pinned_dns", lambda host, infos: nullcontext())
-    monkeypatch.setattr(redirects.guard, "_PIN_FETCH_LOCK", asyncio.Lock())
-
-    with redirects.redirect_client_owned(owner):
-        payload = await redirects._follow_redirects_to_tempfile(
-            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-        )
+    monkeypatch.setattr(httpx, "AsyncClient", fake_client_factory)
+    try:
+        with redirects.redirect_client_owned(owner):
+            payload = await redirects._follow_redirects_to_tempfile(
+                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+            )
+    finally:
+        await owner.aclose()
     assert payload["size"] == 6
+    assert client_timeouts == [expected]
     assert fake_client.request_timeouts == [expected]
 
 

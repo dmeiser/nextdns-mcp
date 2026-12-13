@@ -17,6 +17,7 @@ import socket
 import tempfile
 import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -122,31 +123,50 @@ class _FakeClient:
         return self.responses.pop(0)
 
 
-class _FakeUnauthenticatedClient:
-    """Stands in for the client that follows the redirect chain."""
+class _FakeRedirectClients:
+    """Shared record of the per-download clients built over one owner's pool."""
 
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, str]] = []
-        self.closed = False
-        self.cookies: dict[str, str] = {}
         self.jars: list[dict[str, str]] = []
         self.timeouts: list[Any] = []
-        self.constructions = 0
+        self.clients: list[_FakeUnauthenticatedClient] = []
+
+    @property
+    def constructions(self) -> int:
+        return len(self.clients)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.clients) and all(client.closed for client in self.clients)
+
+
+class _FakeUnauthenticatedClient:
+    """Stands in for one per-download unauthenticated client with its own cookie jar."""
+
+    def __init__(self, shared: _FakeRedirectClients) -> None:
+        self._shared = shared
+        self.closed = False
+        self.cookies: dict[str, str] = {}
 
     def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
-        self.jars.append(dict(self.cookies))
-        self.timeouts.append(kwargs.get("timeout"))
-        self.calls.append((method, str(url)))
-        if not self.responses:
+        self._shared.jars.append(dict(self.cookies))
+        self._shared.timeouts.append(kwargs.get("timeout"))
+        self._shared.calls.append((method, str(url)))
+        if not self._shared.responses:
             raise AssertionError(f"no scripted redirect response left for {url}")
-        response = self.responses.pop(0)
-        # httpx merges a response's Set-Cookie into the client's own jar, so the
-        # fake has to, or a test cannot see whether the chain's clear runs.
+        response = self._shared.responses.pop(0)
         for item in response.headers.get_list("set-cookie"):
             name, _, value = item.partition("=")
             self.cookies[name.strip()] = value.strip()
         return response
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     async def aclose(self) -> None:
         self.closed = True
@@ -154,25 +174,21 @@ class _FakeUnauthenticatedClient:
 
 @pytest.fixture
 def unauthenticated(monkeypatch):
-    """Route the redirect-following client through a fake, and hand it the responses."""
+    """Route per-download redirect clients through fakes sharing one pool record."""
 
-    def _install(responses: list[_FakeResponse]) -> _FakeUnauthenticatedClient:
-        client = _FakeUnauthenticatedClient(responses)
+    def _install(responses: list[_FakeResponse]) -> _FakeRedirectClients:
+        shared = _FakeRedirectClients(responses)
 
         def factory(*args: Any, **kwargs: Any) -> _FakeUnauthenticatedClient:
-            # The follow-up fetch must be built with redirect handling off: httpx's
-            # own follow would skip the per-hop vetting entirely. And it must be
-            # built with no headers, because the API key belongs to the first
-            # request only. The pool must stay bounded so the persistent client
-            # cannot open unbounded connections (issue #656).
             assert kwargs.get("follow_redirects") is False
             assert not kwargs.get("headers")
-            assert isinstance(kwargs.get("limits"), httpx.Limits)
-            client.constructions += 1
+            assert isinstance(kwargs.get("transport"), guard._BorrowedTransport)
+            client = _FakeUnauthenticatedClient(shared)
+            shared.clients.append(client)
             return client
 
         monkeypatch.setattr(httpx, "AsyncClient", factory)
-        return client
+        return shared
 
     return _install
 
@@ -349,10 +365,9 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
         assert any("Access denied downloading logs" in record.getMessage() for record in caplog.records)
 
-    async def test_a_refused_redirect_warns_server_side(self, monkeypatch, caplog, unauthenticated, owned_api_client):
+    async def test_a_refused_redirect_warns_server_side(self, monkeypatch, caplog, owned_api_client):
         """WORK-250: a refused redirect leaves a server-side WARNING, not just a payload."""
         caplog.set_level(logging.WARNING, logger="nextdns_mcp.tools.logs")
-        unauthenticated([])
 
         class Redirect:
             def stream(self, method, url, **kwargs):
@@ -366,7 +381,7 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert any("Refusing log download redirect" in record.getMessage() for record in caplog.records)
 
-    async def test_a_refused_redirect_leaves_no_temp_directory(self, monkeypatch, unauthenticated, owned_api_client):
+    async def test_a_refused_redirect_leaves_no_temp_directory(self, monkeypatch, owned_api_client):
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
 
         class Redirect:
@@ -376,7 +391,6 @@ class TestDownloadTool:
                 )
 
         with owned_api_client(Redirect()):
-            unauthenticated([])
             payload = await logs_module._download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert "non-https" in payload["error"] or "non-public" in payload["error"]
@@ -415,7 +429,7 @@ class TestDownloadTool:
         an httpx error - so it used to fall through to the generic handler and
         a download timeout was reported as ``internal_error`` with an empty
         message (issue #760). A zero deadline expires the real ``asyncio.timeout``
-        while the chain waits on the pinned-fetch lock, with no network at all.
+        at the chain's first await, with no network at all.
         """
         created: list[str] = []
         real_mkdtemp = __import__("tempfile").mkdtemp
@@ -427,18 +441,12 @@ class TestDownloadTool:
 
         monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
         monkeypatch.setattr(client_module, "get_http_timeout", lambda: 0.0)
-        # A fresh lock for this test: making the download *block* on the
-        # module-level lock would bind it to this test's event loop and break
-        # the contended-lock tests that run in later loops.
-        pin_lock = asyncio.Lock()
-        monkeypatch.setattr(guard, "_PIN_FETCH_LOCK", pin_lock)
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with owned_api_client(
             _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
         ):
-            async with pin_lock:
-                payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module._download_logs_to_tempfile("abc123")
         assert payload == {"error": "Timed out while downloading logs", "code": ErrorCode.HTTP_ERROR}
         assert created and not os.path.exists(created[0]), "a timed-out download must leave no temp directory"
 
@@ -584,36 +592,39 @@ class TestDiallingTheVettedAddress:
     """The vetted IP is the dialled IP: the rebinding window is closed, not accepted.
 
     A ``Location`` that vets public on the first lookup must not be fetched
-    after a second lookup flips the name to loopback (classic rebinding), and
-    while the hop is fetched the process resolver must be answering from the
-    vetted set - the URL, and therefore TLS SNI, certificate verification and
-    the Host header, stay hostname-based.
+    after a second lookup flips the name to loopback (classic rebinding): the
+    per-connection backend refuses the flipped answer before dialing. The URL,
+    and therefore TLS SNI, certificate verification and the Host header, stay
+    hostname-based.
     """
 
-    async def test_a_name_that_flips_to_private_between_hops_is_refused(self, tmp_path, unauthenticated, monkeypatch):
-        signed = "https://storage.example/file.csv?X-Amz-Signature=deadbeef"
+    async def test_a_name_that_flips_to_private_is_refused_before_dialing(self, monkeypatch):
+        dialed: list[tuple[str, int]] = []
+
+        class _RecordingBackend(guard._PinnedNetworkBackend):
+            async def _dial_vetted(self, infos, port, timeout, local_address, socket_options):
+                dialed.append((infos[0][4][0], port))
+                return object()
+
         answers = iter([PUBLIC_IP, "127.0.0.1"])
 
         def flip(host: str, port: Any, **kwargs: Any) -> list[Any]:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), 0))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(answers), port))]
 
         monkeypatch.setattr(socket, "getaddrinfo", flip)
-        follower = unauthenticated([_FakeResponse(signed, location="https://storage.example/second.csv")])
+        backend = _RecordingBackend()
+        await backend.connect_tcp("storage.example", 443)
         with pytest.raises(logs_module.DownloadRedirectRefusedError):
-            await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
-        assert [url for _, url in follower.calls] == [signed], "the poisoned second hop was fetched"
+            await backend.connect_tcp("storage.example", 443)
+        assert dialed == [(PUBLIC_IP, 443)]
 
-    async def test_a_real_httpx_connection_dials_the_vetted_address(self):
-        """The pin owns the dial: a real connection through a real httpx client.
+    async def test_a_real_httpx_connection_dials_the_vetted_address(self, monkeypatch):
+        """The backend owns the dial: a real TCP connection through a real httpx client.
 
-        The previous version of this test used a fake client that merely
-        recorded which resolver was installed - it proved the swap existed,
-        not that httpcore's real resolution path dials the vetted address.
-        Here a real TCP server stands in for the storage host: the URL names
-        a public hostname, the pin answers it with the listener's address,
-        and the request must actually arrive - Host header still the
-        hostname, and a bytes name (the shape anyio hands httpcore) decoded
-        before the compare.
+        A real TCP server stands in for the storage host: the URL names a
+        public hostname, the resolver is stubbed to answer with the listener's
+        loopback address for this test only, and the request must actually
+        arrive at that address with the Host header still the hostname.
         """
         hits: list[tuple[bytes, bytes]] = []
         body = b"host,reason\na.example,blocked\n"
@@ -638,46 +649,34 @@ class TestDiallingTheVettedAddress:
 
         server = await asyncio.start_server(_serve, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
-        # anyio dials (vetted address, URL port): the port must come from the
-        # URL, only the address comes from the pin (production: always 443).
-        vetted = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        async def fake_resolve(host: str, port_arg: int | None = None) -> list[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_arg))]
+
+        monkeypatch.setattr(guard, "_resolve_public_addresses", fake_resolve)
+        transport = guard._PinnedTransport()
         try:
-            async with logs_module._PIN_FETCH_LOCK:
-                with logs_module._pinned_dns("pin.example", vetted):
-                    # anyio passes bytes names to getaddrinfo: the pin must
-                    # decode before comparing, or it never matches.
-                    assert socket.getaddrinfo(b"pin.example", None, type=socket.SOCK_STREAM) == vetted
-                    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-                        response = await client.get(f"http://pin.example:{port}/file.csv")
+            async with httpx.AsyncClient(transport=transport, timeout=10.0) as client:
+                response = await client.get(f"http://pin.example:{port}/file.csv")
             assert response.status_code == 200
             assert response.content == body
         finally:
+            await transport.aclose()
             server.close()
             await server.wait_closed()
         assert len(hits) == 1, "exactly one real connection arrived"
         request_line, headers = hits[0]
         assert request_line.startswith(b"GET /file.csv ")
-        assert b"host: pin.example" in headers.lower(), "the dialled IP is the vetted one; the Host stays the hostname"
+        assert f"host: pin.example:{port}".encode() in headers.lower(), (
+            "the dialled IP is the vetted one; the Host stays the hostname"
+        )
 
-    def test_pinned_dns_answers_only_for_the_vetted_host(self, monkeypatch):
-        vetted = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, 0))]
-
-        def real(host: str, port: Any, **kwargs: Any) -> list[Any]:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.99", 0))]
-
-        monkeypatch.setattr(socket, "getaddrinfo", real)
-        with logs_module._pinned_dns("cdn.example", vetted):
-            assert socket.getaddrinfo("cdn.example", None)[0][4][0] == PUBLIC_IP
-            assert socket.getaddrinfo("other.example", None)[0][4][0] == "93.184.216.99"
-        assert socket.getaddrinfo("cdn.example", None)[0][4][0] == "93.184.216.99"
-
-    def test_pinned_dns_is_a_noop_for_pinned_allow_hosts(self, monkeypatch):
-        def real(host: str, port: Any, **kwargs: Any) -> list[Any]:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, 0))]
-
-        monkeypatch.setattr(socket, "getaddrinfo", real)
-        with logs_module._pinned_dns("cdn.nextdns.io", None):
-            assert socket.getaddrinfo is real
+    async def test_a_download_never_patches_the_process_resolver(self, tmp_path, unauthenticated, monkeypatch):
+        original = socket.getaddrinfo
+        signed = "https://storage.example/f.csv"
+        unauthenticated([_FakeResponse(signed, chunks=["a,ok\n"])])
+        await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "a.csv"))
+        assert socket.getaddrinfo is original
 
 
 class TestPreviewRespectsRecordBoundaries:
@@ -715,90 +714,72 @@ class TestPreviewRespectsRecordBoundaries:
         assert payload["preview"]["line_count"] <= 1
 
 
-class TestPinnedWindowsSerialiseAcrossDownloads:
-    """The resolver swap is process-global, so vet-and-fetch is ONE critical section.
+class TestConcurrentDownloadsDoNotSerialize:
+    """No process-global lock or resolver pin is held across a CSV body stream (issue #963)."""
 
-    Without a shared lock two downloads interleave their swaps: when the
-    earlier one finishes first it restores the resolver under the later
-    one, leaving that fetch running unpinned, and the later one then
-    restores an earlier wrapper as "real" - stale residue for the whole
-    process. This test forces exactly that schedule: A's fetch stays open
-    50 ms; B starts inside that window, dials (flipping B's own host to
-    loopback at dial time, the rebinding race), and stays open 30 ms after
-    - so A finishes first. With the lock, B only vets and connects after A
-    released it, under B's own pin; without it, B's probe below resolves
-    through the real (flipped) resolver and sees loopback, and a stale
-    wrapper outlives both downloads.
-    """
-
-    async def test_out_of_order_overlaps_stay_pinned_and_restore_clean(self, tmp_path, monkeypatch):
+    async def test_a_held_stream_does_not_block_another_download_or_a_sibling_close(self, tmp_path, unauthenticated):
+        """While download A's body is held open, download B completes on the same
+        owner and a sibling owner's close finishes immediately."""
         a_url = "https://a.example/f.csv"
         b_url = "https://b.example/f.csv"
-        state = {"flipped": False}
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
 
-        def fake_resolver(host: str, port: Any, **kwargs: Any) -> list[Any]:
-            if str(host) == "b.example" and state["flipped"]:
-                # B's host "rebinds" to loopback after B dialled: only B's
-                # own pin, still installed, can answer with the vetted address.
-                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
-            ip = {"a.example": "93.184.216.34", "b.example": "93.184.216.99"}.get(str(host), "93.184.216.200")
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+        class _HeldResponse(_FakeResponse):
+            async def aiter_bytes(self) -> AsyncIterator[bytes]:
+                a_started.set()
+                await release_a.wait()
+                yield b"a,ok\n"
+                self._consumed = True
 
-        monkeypatch.setattr(socket, "getaddrinfo", fake_resolver)
-
-        seen: dict[str, Any] = {}
-        finished: list[str] = []
-
-        class _ProbingResponse(_FakeResponse):
-            def __init__(self, url: str, name: str, delay: float) -> None:
-                super().__init__(url, chunks=[f"{name},ok\n"])
-                self._name = name
-                self._delay = delay
-
-            async def __aenter__(self) -> Self:
-                await asyncio.sleep(self._delay)
-                seen[self._name] = {
-                    "own": socket.getaddrinfo(httpx.URL(self.request.url).host, None)[0][4][0],
-                    "other": socket.getaddrinfo("other.example", None)[0][4][0],
-                }
-                return self
-
-            async def __aexit__(self, *exc_info: object) -> None:
-                finished.append(self._name)
-
-        responses = {a_url: _ProbingResponse(a_url, "a", 0.05), b_url: _ProbingResponse(b_url, "b", 0.06)}
-
-        class _UrlClient:
-            def __init__(self) -> None:
-                self.cookies: dict[str, str] = {}
-
-            def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
-                if str(url) == b_url:
-                    state["flipped"] = True
-                return responses[str(url)]
-
-            async def aclose(self) -> None:
-                pass
-
-        monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _UrlClient())
-
-        async def start_b() -> dict[str, Any]:
-            seen["overlap"] = "a" not in finished
-            return await logs_module._follow_redirects_to_tempfile(httpx.URL(b_url), str(tmp_path / "b.csv"))
-
-        task_a = asyncio.create_task(
-            logs_module._follow_redirects_to_tempfile(httpx.URL(a_url), str(tmp_path / "a.csv"))
-        )
-        await asyncio.sleep(0.01)
-        task_b = asyncio.create_task(start_b())
-        result_b = await task_b
-        result_a = await task_a
-
-        assert seen["overlap"] is True, "B never overlapped A's fetch: the schedule did not test concurrency"
-        assert seen["b"]["own"] == "93.184.216.99", "B continued unpinned after A restored the resolver"
-        assert seen["b"]["other"] == "93.184.216.200", "unrelated names must reach the real resolver"
-        assert socket.getaddrinfo is fake_resolver, "a stale pin wrapper was left installed"
+        unauthenticated([_HeldResponse(a_url), _FakeResponse(b_url, chunks=["b,ok\n"])])
+        sibling = logs_module.RedirectClientOwner()
+        owner = logs_module.RedirectClientOwner()
+        try:
+            with logs_module.redirect_client_owned(owner):
+                task_a = asyncio.create_task(
+                    logs_module._follow_redirects_to_tempfile(httpx.URL(a_url), str(tmp_path / "a.csv"))
+                )
+                await asyncio.wait_for(a_started.wait(), timeout=5)
+                async with asyncio.timeout(2):
+                    result_b = await logs_module._follow_redirects_to_tempfile(
+                        httpx.URL(b_url), str(tmp_path / "b.csv")
+                    )
+                    await sibling.aclose()
+                assert owner._generation is not None and owner._generation.in_flight == 1, (
+                    "A's stream is still open behind the held body"
+                )
+                release_a.set()
+                result_a = await asyncio.wait_for(task_a, timeout=5)
+        finally:
+            release_a.set()
+            await owner.aclose()
+            await sibling.aclose()
         assert result_a["row_count"] == result_b["row_count"] == 1
+
+    async def test_default_executor_saturation_does_not_deadlock_queued_downloads(self, tmp_path, unauthenticated):
+        """More concurrent downloads than default-executor workers complete cleanly.
+
+        Pre-fix, queued downloads each parked a default-executor thread inside
+        ``_CrossLoopLock.__aenter__`` for the active download's entire body
+        stream, starving that download's own offloaded DNS and file writes.
+        """
+        loop = asyncio.get_running_loop()
+        executor = ThreadPoolExecutor(max_workers=2)
+        loop.set_default_executor(executor)
+        urls = [f"https://storage.example/{index}.csv" for index in range(6)]
+        unauthenticated([_FakeResponse(url, chunks=[f"row{index},ok\n"]) for index, url in enumerate(urls)])
+        try:
+            async with asyncio.timeout(5):
+                payloads = await asyncio.gather(
+                    *(
+                        logs_module._follow_redirects_to_tempfile(httpx.URL(url), str(tmp_path / f"{index}.csv"))
+                        for index, url in enumerate(urls)
+                    )
+                )
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+        assert [payload["row_count"] for payload in payloads] == [1] * len(urls)
 
 
 class TestOversizedRecordsDropWhole:

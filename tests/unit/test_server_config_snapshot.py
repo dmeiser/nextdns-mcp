@@ -6,10 +6,7 @@ generative-UI decision governs one build, and startup validation rejects an
 unsupported tool-search mode.
 """
 
-import asyncio
-import socket
 from collections.abc import AsyncIterator
-from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, ClassVar, Self, cast
 
@@ -80,6 +77,12 @@ class _RecordingRedirectClient:
     def stream(self, method: str, url: Any, **kwargs: Any) -> _FakeResponse:
         self.request_timeouts.append(kwargs.get("timeout"))
         return self.responses.pop(0)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     async def aclose(self) -> None:
         return None
@@ -532,13 +535,7 @@ async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_
         redirect.construct_timeouts.append(kwargs.get("timeout"))
         return redirect
 
-    async def fake_check_target(url: httpx.URL) -> list[Any]:
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-
     monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
-    monkeypatch.setattr(redirects.guard, "_check_download_redirect_target", fake_check_target)
-    monkeypatch.setattr(redirects.guard, "_pinned_dns", lambda host, infos: nullcontext())
-    monkeypatch.setattr(redirects.guard, "_PIN_FETCH_LOCK", asyncio.Lock())
 
     async with server_lifespan(mcp):
         # The autouse redirect fixture publishes a config-less override, which wins

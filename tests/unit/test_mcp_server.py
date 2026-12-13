@@ -312,20 +312,18 @@ class TestServerLifespan:
                 api_client = client_module.get_api_client()
                 probe_client = resources.probe_client.get()
                 doh_client = doh_module.current_doh_client_owner().get()
-                redirect_client = resources.redirect_client.get()
+                assert resources.redirect_client._get_transport() is not None
                 assert not api_client.is_closed
                 assert not probe_client.is_closed
                 assert not doh_client.is_closed
-                assert not redirect_client.is_closed
 
         assert api_client.is_closed
         assert probe_client.is_closed
         assert doh_client.is_closed
-        assert redirect_client.is_closed, "_server_lifespan left the download redirect client open"
         assert resources.api_client._client is None
         assert resources.probe_client._client is None
         assert resources.doh_client._client is None
-        assert resources.redirect_client._client is None
+        assert resources.redirect_client._transport is None, "_server_lifespan left the download redirect pool open"
 
     @pytest.mark.asyncio
     async def test_lifespan_cleanup_continues_after_a_close_fails(self, mock_api_key, monkeypatch):
@@ -353,7 +351,7 @@ class TestServerLifespan:
             async with server._lifespan_manager():
                 api_client = resources.api_client.get()
                 doh_client = resources.doh_client.get()
-                redirect_client = resources.redirect_client.get()
+                resources.redirect_client._get_transport()
                 assert state.ambient_resources.get() is resources
                 assert client_module.api_client_owner.get() is None
                 assert doh_module.doh_client_owner.get() is None
@@ -362,7 +360,7 @@ class TestServerLifespan:
 
         assert api_client.is_closed, "the close before the failure must still have run"
         assert doh_client.is_closed, "a failed probe close skipped the DoH client close"
-        assert redirect_client.is_closed, "a failed probe close skipped the redirect client close"
+        assert resources.redirect_client._transport is None, "a failed probe close skipped the redirect pool close"
         assert state.ambient_resources.get() is None
         assert client_module.api_client_owner.get() is None
         assert doh_module.doh_client_owner.get() is None
@@ -388,16 +386,16 @@ class TestServerLifespan:
             await mcp_client.list_tools()
             api_client = resources.api_client.get()
             doh_client = resources.doh_client.get()
-            redirect_client = resources.redirect_client.get()
+            resources.redirect_client._get_transport()
             assert not api_client.is_closed
             assert not doh_client.is_closed
-            assert not redirect_client.is_closed
 
         assert api_client.is_closed
         assert doh_client.is_closed
 
-        assert redirect_client.is_closed, "the Client session did not close the download redirect client"
-        assert resources.redirect_client._client is None
+        assert resources.redirect_client._transport is None, (
+            "the Client session did not close the download redirect pool"
+        )
 
     @pytest.mark.asyncio
     async def test_a_sibling_servers_shutdown_leaves_this_servers_clients_open(self, mock_api_key, monkeypatch):
@@ -414,24 +412,26 @@ class TestServerLifespan:
         async with server_a._lifespan_manager():
             a_api_client = resources_a.api_client.get()
             a_probe_client = resources_a.probe_client.get()
-            a_redirect_client = resources_a.redirect_client.get()
+            a_redirect_transport = resources_a.redirect_client._get_transport()
             async with server_b._lifespan_manager():
                 b_api_client = resources_b.api_client.get()
                 b_probe_client = resources_b.probe_client.get()
-                b_redirect_client = resources_b.redirect_client.get()
+                b_redirect_transport = resources_b.redirect_client._get_transport()
                 assert a_api_client is not b_api_client
                 assert a_probe_client is not b_probe_client, "two servers shared one probe transport"
-                assert a_redirect_client is not b_redirect_client, "two servers shared one redirect client"
+                assert a_redirect_transport is not b_redirect_transport, "two servers shared one redirect pool"
             assert b_api_client.is_closed
             assert b_probe_client.is_closed
-            assert b_redirect_client.is_closed
+            assert resources_b.redirect_client._transport is None
             assert not a_api_client.is_closed, "a sibling server's shutdown closed this server's client"
             assert not a_probe_client.is_closed, "a sibling server's shutdown closed this server's probe transport"
-            assert not a_redirect_client.is_closed, "a sibling server's shutdown closed this server's redirect client"
+            assert resources_a.redirect_client._transport is a_redirect_transport, (
+                "a sibling server's shutdown closed this server's redirect pool"
+            )
 
         assert a_api_client.is_closed
         assert a_probe_client.is_closed
-        assert a_redirect_client.is_closed
+        assert resources_a.redirect_client._transport is None
 
 
 class TestCompositeErrorResultsAreFlagged:

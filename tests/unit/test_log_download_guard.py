@@ -15,11 +15,12 @@ import asyncio
 import ipaddress
 import os
 import socket
-import threading
-import time
+import ssl
 from collections.abc import AsyncIterator
 from typing import Any, Self, cast
+from unittest.mock import AsyncMock
 
+import httpcore
 import httpx
 import pytest
 
@@ -119,31 +120,52 @@ class _FakeClient:
         return self.responses.pop(0)
 
 
-class _FakeUnauthenticatedClient:
-    """Stands in for the client that follows the redirect chain."""
+class _FakeRedirectClients:
+    """Shared record of the per-download clients built over one owner's pool."""
 
     def __init__(self, responses: list[_FakeResponse]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, str]] = []
-        self.closed = False
-        self.cookies: dict[str, str] = {}
         self.jars: list[dict[str, str]] = []
         self.timeouts: list[Any] = []
-        self.constructions = 0
+        self.clients: list[_FakeUnauthenticatedClient] = []
+
+    @property
+    def constructions(self) -> int:
+        return len(self.clients)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.clients) and all(client.closed for client in self.clients)
+
+
+class _FakeUnauthenticatedClient:
+    """Stands in for one per-download unauthenticated client with its own cookie jar."""
+
+    def __init__(self, shared: _FakeRedirectClients) -> None:
+        self._shared = shared
+        self.closed = False
+        self.cookies: dict[str, str] = {}
 
     def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
-        self.jars.append(dict(self.cookies))
-        self.timeouts.append(kwargs.get("timeout"))
-        self.calls.append((method, str(url)))
-        if not self.responses:
+        self._shared.jars.append(dict(self.cookies))
+        self._shared.timeouts.append(kwargs.get("timeout"))
+        self._shared.calls.append((method, str(url)))
+        if not self._shared.responses:
             raise AssertionError(f"no scripted redirect response left for {url}")
-        response = self.responses.pop(0)
-        # httpx merges a response's Set-Cookie into the client's own jar, so the
-        # fake has to, or a test cannot see whether the chain's clear runs.
+        response = self._shared.responses.pop(0)
+        # httpx merges a response's Set-Cookie into the per-download client's
+        # jar, so a later hop of the same chain still sees it.
         for item in response.headers.get_list("set-cookie"):
             name, _, value = item.partition("=")
             self.cookies[name.strip()] = value.strip()
         return response
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     async def aclose(self) -> None:
         self.closed = True
@@ -151,25 +173,25 @@ class _FakeUnauthenticatedClient:
 
 @pytest.fixture
 def unauthenticated(monkeypatch):
-    """Route the redirect-following client through a fake, and hand it the responses."""
+    """Route per-download redirect clients through fakes sharing one pool record."""
 
-    def _install(responses: list[_FakeResponse]) -> _FakeUnauthenticatedClient:
-        client = _FakeUnauthenticatedClient(responses)
+    def _install(responses: list[_FakeResponse]) -> _FakeRedirectClients:
+        shared = _FakeRedirectClients(responses)
 
         def factory(*args: Any, **kwargs: Any) -> _FakeUnauthenticatedClient:
             # The follow-up fetch must be built with redirect handling off: httpx's
             # own follow would skip the per-hop vetting entirely. And it must be
             # built with no headers, because the API key belongs to the first
-            # request only. The pool must stay bounded so the persistent client
-            # cannot open unbounded connections (issue #656).
+            # request only. The bounded pool lives on the owner's transport.
             assert kwargs.get("follow_redirects") is False
             assert not kwargs.get("headers")
-            assert isinstance(kwargs.get("limits"), httpx.Limits)
-            client.constructions += 1
+            assert isinstance(kwargs.get("transport"), guard._BorrowedTransport)
+            client = _FakeUnauthenticatedClient(shared)
+            shared.clients.append(client)
             return client
 
         monkeypatch.setattr(httpx, "AsyncClient", factory)
-        return client
+        return shared
 
     return _install
 
@@ -264,48 +286,417 @@ class TestAddressVetting:
 class TestRedirectRefusal:
     """The vetting runs before the request, on every hop including the first."""
 
-    async def test_a_plaintext_target_is_refused(self):
+    def test_a_plaintext_target_is_refused(self):
         with pytest.raises(logs_module.DownloadRedirectRefusedError, match="scheme not allowed"):
-            await logs_module._check_download_redirect_target(httpx.URL("http://downloads.example/file.csv"))
+            logs_module._check_download_redirect_target(httpx.URL("http://downloads.example/file.csv"))
 
-    async def test_a_non_http_target_is_refused(self):
+    def test_a_non_http_target_is_refused(self):
         with pytest.raises(logs_module.DownloadRedirectRefusedError):
-            await logs_module._check_download_redirect_target(httpx.URL("file:///etc/passwd"))
+            logs_module._check_download_redirect_target(httpx.URL("file:///etc/passwd"))
 
-    async def test_a_metadata_address_is_refused(self):
+    def test_a_public_https_target_is_accepted(self):
+        logs_module._check_download_redirect_target(httpx.URL("https://storage.example/file.csv"))
+
+
+class _RecordingNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Records the exact (host, port) pairs dialed after vetting."""
+
+    def __init__(self, fail_ips: set[str] | None = None) -> None:
+        self.dialed: list[tuple[str, int]] = []
+        self.fail_ips = fail_ips or set()
+        self.slept: list[float] = []
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> Any:
+        self.dialed.append((host, port))
+        if host in self.fail_ips:
+            raise httpcore.ConnectError(f"refused {host}")
+        return object()
+
+    async def connect_unix_socket(self, path: str, timeout: float | None = None, socket_options: Any = None) -> Any:
+        return path
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+
+
+class _FakeNetworkStream(httpcore.AsyncNetworkStream):
+    """A minimal network stream that records whether it was closed."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return b""
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+    async def start_tls(
+        self, ssl_context: ssl.SSLContext, server_hostname: str | None = None, timeout: float | None = None
+    ) -> httpcore.AsyncNetworkStream:
+        return self
+
+
+class TestPinnedNetworkBackend:
+    """Resolution, vetting, and dialing are one per-connection step (issue #963)."""
+
+    async def test_a_metadata_address_is_refused_without_dialing(self):
+        delegate = _RecordingNetworkBackend()
+        backend = guard._PinnedNetworkBackend(delegate)
         with pytest.raises(logs_module.DownloadRedirectRefusedError, match="not publicly routable"):
-            await logs_module._check_download_redirect_target(httpx.URL("https://169.254.169.254/latest/meta-data"))
+            await backend.connect_tcp("169.254.169.254", 443)
+        assert delegate.dialed == []
 
-    async def test_the_refusal_names_no_signed_url(self, monkeypatch):
+    async def test_the_vetted_ip_is_dialed_with_the_callers_port(self, monkeypatch):
+        """Dialing uses the vetted IP, never a second name lookup, and preserves the port."""
+        looked_up: list[tuple[str, Any]] = []
+
+        def fake_getaddrinfo(host: str, port: Any, **kwargs: Any) -> list[Any]:
+            looked_up.append((host, port))
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+        delegate = _RecordingNetworkBackend()
+        backend = guard._PinnedNetworkBackend(delegate)
+        await backend.connect_tcp("cdn.example", 8443)
+        assert looked_up == [("cdn.example", 8443)]
+        assert delegate.dialed == [(PUBLIC_IP, 8443)]
+
+    async def test_the_refusal_names_no_signed_url(self, tmp_path, monkeypatch):
         """The signed part of a redirect URL is a secret, and the message is logged."""
 
         def fake_getaddrinfo(host: str, port: Any, **kwargs: Any) -> list[Any]:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
 
         monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
         with pytest.raises(logs_module.DownloadRedirectRefusedError) as raised:
-            await logs_module._check_download_redirect_target(
-                httpx.URL("https://internal.example/file.csv?X-Amz-Signature=deadbeef")
-            )
+            await guard._PinnedNetworkBackend(_RecordingNetworkBackend()).connect_tcp("internal.example", 443)
         assert "deadbeef" not in str(raised.value)
         assert "X-Amz-Signature" not in str(raised.value)
 
     async def test_a_pinned_host_skips_resolution(self, monkeypatch):
-        """A host the operator pins is trusted without a DNS round trip.
-
-        The set ships empty — nothing is trusted by name — so the branch is
-        exercised with a pin installed, which is how an operator would use it.
-        """
+        """A host the operator pins is trusted without a DNS round trip."""
 
         def fail(host: str, port: Any, **kwargs: Any) -> list[Any]:
             raise AssertionError("a pinned host must not be resolved")
 
         monkeypatch.setattr(socket, "getaddrinfo", fail)
         monkeypatch.setattr(guard, "ALLOWED_DOWNLOAD_HOSTS", frozenset({"cdn.nextdns.io"}))
-        await logs_module._check_download_redirect_target(httpx.URL("https://cdn.nextdns.io/file.csv"))
+        delegate = _RecordingNetworkBackend()
+        await guard._PinnedNetworkBackend(delegate).connect_tcp("cdn.nextdns.io", 443)
+        assert delegate.dialed == [("cdn.nextdns.io", 443)]
 
-    async def test_a_public_https_target_is_accepted(self):
-        await logs_module._check_download_redirect_target(httpx.URL("https://storage.example/file.csv"))
+    async def test_a_failed_first_ip_falls_back_to_the_next_vetted_ip(self, monkeypatch):
+        def two_ips(host: str, port: Any, **kwargs: Any) -> list[Any]:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.99", port)),
+            ]
+
+        monkeypatch.setattr(socket, "getaddrinfo", two_ips)
+        delegate = _RecordingNetworkBackend(fail_ips={"93.184.216.34"})
+        await guard._PinnedNetworkBackend(delegate).connect_tcp("cdn.example", 443)
+        assert delegate.dialed == [("93.184.216.34", 443), ("93.184.216.99", 443)]
+
+    async def test_all_failed_ips_raise_the_connect_error(self, monkeypatch):
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port))],
+        )
+        delegate = _RecordingNetworkBackend(fail_ips={PUBLIC_IP})
+        with pytest.raises(httpcore.ConnectError, match="refused 93.184.216.34"):
+            await guard._PinnedNetworkBackend(delegate).connect_tcp("cdn.example", 443)
+
+    async def test_a_fast_first_dial_does_not_start_a_second_address(self, monkeypatch):
+        """A first address that connects before the stagger never races the next one."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.99", port)),
+            ],
+        )
+        delegate = _RecordingNetworkBackend()
+        stream = await guard._PinnedNetworkBackend(delegate).connect_tcp("cdn.example", 443, timeout=2.0)
+        assert stream is not None
+        assert delegate.dialed == [(PUBLIC_IP, 443)]
+
+    async def test_a_stalled_first_dial_falls_back_within_one_connect_budget(self, monkeypatch):
+        """A blackholed first address starts the next address after a short stagger."""
+        second_ip = "93.184.216.99"
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (second_ip, port)),
+            ],
+        )
+        dialed: list[str] = []
+
+        class _StallingDelegate(_RecordingNetworkBackend):
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> Any:
+                dialed.append(host)
+                if host != second_ip:
+                    await asyncio.sleep(30)
+                return object()
+
+        backend = guard._PinnedNetworkBackend(_StallingDelegate())
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        stream = await asyncio.wait_for(backend.connect_tcp("cdn.example", 443, timeout=5.0), timeout=2.0)
+        assert stream is not None
+        assert loop.time() - started < 2.0, "the stalled first dial must not consume the whole connect budget"
+        assert dialed == ["2606:4700:4700::1111", second_ip]
+
+    async def test_a_connect_timeout_on_the_first_dial_falls_back_to_the_next_vetted_ip(self, monkeypatch):
+        """httpcore's ConnectTimeout is not a NetworkError and must still fall back."""
+        second_ip = "93.184.216.99"
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (second_ip, port)),
+            ],
+        )
+        dialed: list[str] = []
+
+        class _TimeoutDelegate(_RecordingNetworkBackend):
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> Any:
+                dialed.append(host)
+                if host == PUBLIC_IP:
+                    raise httpcore.ConnectTimeout("first address timed out")
+                return object()
+
+        stream = await guard._PinnedNetworkBackend(_TimeoutDelegate()).connect_tcp("cdn.example", 443, timeout=2.0)
+        assert stream is not None
+        assert dialed == [PUBLIC_IP, second_ip]
+
+    async def test_simultaneous_successful_dials_close_the_surplus_stream(self):
+        """When both vetted addresses connect in one batch, the losing stream is closed."""
+        first, second = _FakeNetworkStream(), _FakeNetworkStream()
+        t1 = asyncio.create_task(asyncio.sleep(0, result=first))
+        t2 = asyncio.create_task(asyncio.sleep(0, result=second))
+        await asyncio.sleep(0.01)
+        winner = await guard._PinnedNetworkBackend._drain_dials({t1, t2})
+        assert winner in (first, second)
+        loser = second if winner is first else first
+        assert winner.closed is False
+        assert loser.closed is True
+
+    async def test_cancellation_during_loser_cleanup_closes_the_selected_stream(self, monkeypatch):
+        """Cancelling after a dial wins but before loser cleanup finishes leaks nothing."""
+        first_ip = "2606:4700:4700::1111"
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (first_ip, port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port)),
+            ],
+        )
+        loser_cleaning_up = asyncio.Event()
+        release_loser = asyncio.Event()
+        winner = _FakeNetworkStream()
+
+        class _CleanupDelegate(_RecordingNetworkBackend):
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> Any:
+                if host == first_ip:
+                    try:
+                        await asyncio.sleep(30)
+                    except asyncio.CancelledError:
+                        loser_cleaning_up.set()
+                        await release_loser.wait()
+                        raise
+                return winner
+
+        backend = guard._PinnedNetworkBackend(_CleanupDelegate())
+        connect = asyncio.create_task(backend.connect_tcp("cdn.example", 443, timeout=5.0))
+        try:
+            await asyncio.wait_for(loser_cleaning_up.wait(), timeout=2)
+            connect.cancel()
+            await asyncio.sleep(0)
+            release_loser.set()
+            with pytest.raises(asyncio.CancelledError):
+                await connect
+        finally:
+            release_loser.set()
+        assert winner.closed is True
+
+    async def test_cancellation_during_first_surplus_close_closes_the_entire_batch(self):
+        """Cancelling at the first surplus close still closes every stream in the batch."""
+        first_close_started = asyncio.Event()
+        release_close = asyncio.Event()
+
+        class _SyncCloseStream(_FakeNetworkStream):
+            async def aclose(self) -> None:
+                if not first_close_started.is_set():
+                    first_close_started.set()
+                    await release_close.wait()
+                self.closed = True
+
+        streams = [_SyncCloseStream() for _ in range(3)]
+        tasks = [asyncio.create_task(asyncio.sleep(0, result=stream)) for stream in streams]
+        await asyncio.sleep(0.01)
+        harvest = asyncio.create_task(guard._harvest_dials(set(tasks)))
+        await asyncio.wait_for(first_close_started.wait(), timeout=2)
+        harvest.cancel()
+        await asyncio.sleep(0)
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await harvest
+        assert all(stream.closed for stream in streams)
+
+    async def test_run_cleanup_reraises_a_failed_cleanup_without_rewaiting(self):
+        """A cleanup coroutine that fails immediately is not awaited a second time."""
+
+        async def boom() -> None:
+            raise RuntimeError("cleanup failed")
+
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            await guard._run_cleanup(boom())
+
+    async def test_an_empty_drain_raises_connect_error(self):
+        """Draining no dials is an explicit ConnectError, even under python -O."""
+        with pytest.raises(httpcore.ConnectError, match="No vetted address could be dialed"):
+            await guard._PinnedNetworkBackend._drain_dials(set())
+
+    async def test_harvest_closes_the_winner_if_closing_a_surplus_stream_fails(self, monkeypatch):
+        """An error while closing a surplus stream never leaks the selected stream."""
+        first, second = _FakeNetworkStream(), _FakeNetworkStream()
+        t1 = asyncio.create_task(asyncio.sleep(0, result=first))
+        t2 = asyncio.create_task(asyncio.sleep(0, result=second))
+        await asyncio.sleep(0.01)
+        close_mock = AsyncMock(side_effect=[RuntimeError("surplus close failed"), None])
+        with (
+            monkeypatch.context() as patcher,
+            pytest.raises(RuntimeError, match="surplus close failed"),
+        ):
+            patcher.setattr(guard, "_close_streams", close_mock)
+            await guard._harvest_dials({t1, t2})
+        closed_batches = [list(call.args[0]) for call in close_mock.await_args_list]
+        assert len(closed_batches) == 2
+        assert set().union(*closed_batches) == {first, second}
+
+    async def test_cancel_pending_closes_streams_from_tasks_that_already_finished(self):
+        """A dial finishing between harvest and cleanup must not leak its socket."""
+        stream = _FakeNetworkStream()
+        finished = asyncio.create_task(asyncio.sleep(0, result=stream))
+        running = asyncio.create_task(asyncio.sleep(30))
+        await finished
+        await guard._cancel_pending({finished, running})
+        assert stream.closed is True
+        assert running.cancelled()
+
+    async def test_an_exhausted_connect_budget_cancels_outstanding_dials(self, monkeypatch):
+        """When every vetted address stalls, the budget expires with ConnectTimeout."""
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, **kwargs: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port)),
+            ],
+        )
+
+        class _BlackholeDelegate(_RecordingNetworkBackend):
+            async def connect_tcp(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                local_address: str | None = None,
+                socket_options: Any = None,
+            ) -> Any:
+                await asyncio.sleep(30)
+
+        backend = guard._PinnedNetworkBackend(_BlackholeDelegate())
+        with pytest.raises(httpcore.ConnectTimeout):
+            await asyncio.wait_for(backend.connect_tcp("cdn.example", 443, timeout=0.3), timeout=2.0)
+
+
+_TEST_CA_PEM = """-----BEGIN CERTIFICATE-----
+MIIDDDCCAfSgAwIBAgIUDF08GIlH1NYFRPhO1wU83BaRHyQwDQYJKoZIhvcNAQEL
+BQAwHjEcMBoGA1UEAwwTUGlubmVkIFBvb2wgVGVzdCBDQTAeFw0yNjEyMTMwMzI1
+NTRaFw0zNjEyMTAwMzI1NTRaMB4xHDAaBgNVBAMME1Bpbm5lZCBQb29sIFRlc3Qg
+Q0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDk3deztYju3k0eIZCU
+DYHYb62zWLFOltqOv2btghjEj2JxRktrdoW2+qxHMFZ53c1UygjeuiNDr+fPWIZ2
+244pKiNXoPt7zvHnW6m6WqzgOPxFbWZkX7JYzc1KnWj18UQSeb4mz2gwtO56YyCg
+Qs01WkgNJfJ9R7GrocFaqVHFQirXEpM5+b7Kore4jxHXa+PzJLz2cBbOAMnvcF7z
+ikQ9e67OjW3iQ3ba0Y2NKO4XLf3xvMKE17KvqCQF5JT2acgFQRCowYbLry0duUSh
+byx5afzkZLQfwTvHg9OhVKp9SpgJoNf5SXBFIqSNqsCne7x+UNISbFUQr0utfmOm
+B/AzAgMBAAGjQjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMB0G
+A1UdDgQWBBRMhA32EKJWRPpI2QUxPx9efnGFHjANBgkqhkiG9w0BAQsFAAOCAQEA
+kHXjY5o5yIGW+3aovjnY0pBysrzRRkFz4a+8r/6exwLXKuzsRWqJRe/XD1J+Uzpq
+kHCLLbkBCRosnSTsQfsIAHb3vcO/MqZOIahYBplOi1FJlRG5m+EQ/t1YNcdrwaz4
+I+qtIQvr8m3ghwSYQ6fxAiLeFrmtYgeqcES7cAU3B8eOvc1AQqk7BazJRxnCQeNT
+b40HYvIlAgVk4Dr6l3zdYXDM52H3jx7plSrqj2bdL3sMR9kfSPSXkdCWsKedWTQv
+3CiAnQuMlHXKMU2HrHJk0AKLEfcrZlt5lfUiasy6gHuv/Z7TyW55zuOvoNmYP4uX
+QwQqQzxwDwvZkmZldJoPZA==
+-----END CERTIFICATE-----
+"""
+
+
+class TestPinnedTransport:
+    """The pinned pool preserves HTTPX's TLS trust policy and idle reuse deadline."""
+
+    async def test_the_pinned_pool_keeps_httpx_ssl_trust_and_keepalive_expiry(self, tmp_path, monkeypatch):
+        ca_file = tmp_path / "ca.pem"
+        ca_file.write_text(_TEST_CA_PEM)
+        monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
+        transport = guard._PinnedTransport()
+        try:
+            assert transport._pool._keepalive_expiry == 5.0
+            ssl_context = transport._pool._ssl_context
+            assert ssl_context is not None
+            expected_ca = ssl.PEM_cert_to_DER_cert(_TEST_CA_PEM)
+            assert expected_ca in ssl_context.get_ca_certs(binary_form=True), (
+                "SSL_CERT_FILE roots must survive installing the pinned backend"
+            )
+        finally:
+            await transport.aclose()
+
+    async def test_unix_sockets_and_sleep_delegate(self):
+        delegate = _RecordingNetworkBackend()
+        backend = guard._PinnedNetworkBackend(delegate)
+        assert await backend.connect_unix_socket("/tmp/test.sock") == "/tmp/test.sock"
+        await backend.sleep(0.01)
+        assert delegate.slept == [0.01]
+        assert isinstance(guard._PinnedNetworkBackend()._delegate, httpcore.AnyIOBackend)
 
 
 class TestUnauthenticatedFollowUp:
@@ -335,19 +726,17 @@ class TestUnauthenticatedFollowUp:
         assert [url for _, url in follower.calls] == [signed, "https://storage.example/second.csv"]
         assert api.calls == []
 
-    async def test_a_refused_hop_is_never_requested(self, tmp_path, unauthenticated, monkeypatch):
-        """The check runs before the fetch, so nothing is ever sent to the target."""
+    async def test_a_refused_hop_is_never_requested(self, tmp_path, monkeypatch):
+        """The check runs before the dial, so nothing is ever sent to the target."""
 
         def fake_getaddrinfo(host: str, port: Any, **kwargs: Any) -> list[Any]:
-            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
 
         monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-        client = unauthenticated([_FakeResponse("https://internal.example/file.csv", chunks=["pwned"])])
+        delegate = _RecordingNetworkBackend()
         with pytest.raises(logs_module.DownloadRedirectRefusedError):
-            await logs_module._follow_redirects_to_tempfile(
-                httpx.URL("https://internal.example/file.csv"), str(tmp_path / "d.csv")
-            )
-        assert client.calls == []
+            await guard._PinnedNetworkBackend(delegate).connect_tcp("internal.example", 443)
+        assert delegate.dialed == []
 
     async def test_a_redirect_loop_stops(self, tmp_path, unauthenticated):
         """A cycle cannot hang the call: the hop count is bounded."""
@@ -362,247 +751,195 @@ class TestUnauthenticatedFollowUp:
             )
         assert len(client.calls) == logs_module._MAX_DOWNLOAD_REDIRECTS + 1
 
-    async def test_the_redirect_chain_reuses_one_client_closed_at_shutdown(self, tmp_path, unauthenticated):
-        """Two downloads share the persistent client instead of constructing and
-        closing a fresh one per chain (issue #656); the lifespan closes it at shutdown."""
+    async def test_the_redirect_chain_reuses_one_pool_closed_at_shutdown(self, tmp_path, unauthenticated):
+        """Two downloads borrow one persistent pool (issue #656), each with its own
+        client; the lifespan closes the pool once at shutdown."""
         client = unauthenticated(
             [
                 _FakeResponse("https://storage.example/one.csv", chunks=["a\n"]),
                 _FakeResponse("https://storage.example/two.csv", chunks=["b\n"]),
             ]
         )
+        owner = redirects.current_redirect_client_owner()
         for name in ("one.csv", "two.csv"):
             await logs_module._follow_redirects_to_tempfile(
                 httpx.URL(f"https://storage.example/{name}"), str(tmp_path / name)
             )
         assert len(client.calls) == 2
-        assert client.constructions == 1, "each download constructed its own client"
-        assert client.closed is False, "a completed download must not close the shared client"
+        assert client.constructions == 2, "each chain gets its own cookie jar"
+        transport = owner._transport
+        assert transport is not None
+        assert not transport._pool._connections, "fake clients open no real sockets"
         await logs_module.close_redirect_client()
         assert client.closed is True
-        owner = redirects.current_redirect_client_owner()
-        assert owner._client is None, "closing must reset the owner's client"
+        assert owner._transport is None, "closing must reset the owner's pool"
 
     async def test_close_before_any_download_is_a_noop(self):
-        """The shutdown close is safe when no download ever created the client."""
+        """The shutdown close is safe when no download ever created the pool."""
         await logs_module.close_redirect_client()
-        assert redirects.current_redirect_client_owner()._client is None
+        assert redirects.current_redirect_client_owner()._transport is None
 
     async def test_close_waits_for_an_active_fetch(self):
-        """The shutdown close runs under the fetch lock (issue #774): it must wait
-        for a chain holding the lock rather than close the client mid-fetch."""
-        async with logs_module._PIN_FETCH_LOCK:
-            close_task = asyncio.create_task(logs_module.close_redirect_client())
+        """Shutdown waits for this owner's active stream (issue #774) and then closes
+        its pool."""
+        owner = redirects.current_redirect_client_owner()
+        async with owner.open_chain():
+            transport = owner._transport
+            close_task = asyncio.create_task(owner.aclose())
             await asyncio.sleep(0.05)
-            assert not close_task.done(), "close completed while a fetch held the lock"
+            assert not close_task.done(), "close completed while a stream was active"
         await asyncio.wait_for(close_task, timeout=5)
+        assert owner._transport is None
+        assert transport is not None
+
+    async def test_a_chain_started_during_close_uses_a_fresh_pool(self):
+        """A close detaches the old pool immediately, so a later chain never reuses it."""
+        owner = redirects.current_redirect_client_owner()
+        async with owner.open_chain():
+            old_transport = owner._transport
+            close_task = asyncio.create_task(owner.aclose())
+            await asyncio.sleep(0)
+            assert owner._transport is None
+            async with owner.open_chain():
+                assert owner._transport is not old_transport
+        await asyncio.wait_for(close_task, timeout=5)
+        await owner.aclose()
+
+    @staticmethod
+    def _record_pool_close(transport: guard._PinnedTransport) -> asyncio.Event:
+        """Wrap a pool's ``aclose`` so tests can await the actual close call."""
+        closed = asyncio.Event()
+        original_close = transport.aclose
+
+        async def recording_close() -> None:
+            await original_close()
+            closed.set()
+
+        transport.aclose = recording_close  # type: ignore[method-assign]
+        return closed
+
+    async def test_cancelling_shutdown_still_closes_the_detached_pool(self):
+        """Cancelling a caller's wait on ``aclose`` never cancels the pool's own close."""
+        owner = redirects.RedirectClientOwner()
+        async with owner.open_chain():
+            transport = owner._transport
+            assert transport is not None
+            closed = self._record_pool_close(transport)
+            close_task = asyncio.create_task(owner.aclose())
+            await asyncio.sleep(0)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        await asyncio.wait_for(owner.aclose(), timeout=2)
+
+    async def test_a_retry_of_shutdown_awaits_the_detached_pools_retirement(self):
+        """A second ``aclose`` after a cancelled one still waits for the old pool to close."""
+        owner = redirects.RedirectClientOwner()
+        async with owner.open_chain():
+            transport = owner._transport
+            assert transport is not None
+            closed = self._record_pool_close(transport)
+            first_close = asyncio.create_task(owner.aclose())
+            await asyncio.sleep(0)
+            first_close.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first_close
+            retry_close = asyncio.create_task(owner.aclose())
+            await asyncio.sleep(0.01)
+            assert not retry_close.done(), "retry returned before the active chain finished"
+        await asyncio.wait_for(retry_close, timeout=2)
+        await asyncio.wait_for(closed.wait(), timeout=2)
+
+    async def test_a_replacement_pool_chain_does_not_delay_the_old_pools_retirement(self):
+        """Retirement drains only the chains that borrowed the closing pool."""
+        owner = redirects.RedirectClientOwner()
+        b_started = asyncio.Event()
+        release_b = asyncio.Event()
+
+        async def hold_b() -> None:
+            async with owner.open_chain():
+                b_started.set()
+                await release_b.wait()
+
+        async with owner.open_chain():
+            old_transport = owner._transport
+            assert old_transport is not None
+            old_closed = self._record_pool_close(old_transport)
+            close_task = asyncio.create_task(owner.aclose())
+            await asyncio.sleep(0)
+            b_task = asyncio.create_task(hold_b())
+            await asyncio.wait_for(b_started.wait(), timeout=2)
+            new_transport = owner._transport
+            assert new_transport is not None and new_transport is not old_transport
+            new_closed = self._record_pool_close(new_transport)
+        try:
+            await asyncio.wait_for(close_task, timeout=2)
+            await asyncio.wait_for(old_closed.wait(), timeout=2)
+            assert not new_closed.is_set(), "the replacement pool is still serving an active chain"
+        finally:
+            release_b.set()
+            await asyncio.wait_for(b_task, timeout=2)
+        await asyncio.wait_for(owner.aclose(), timeout=2)
+        await asyncio.wait_for(new_closed.wait(), timeout=2)
+
+    async def test_a_cancelled_chain_releases_the_owner_for_shutdown(self):
+        """Cancelling an active chain still decrements the owner's in-flight count."""
+        owner = redirects.current_redirect_client_owner()
+        started = asyncio.Event()
+
+        async def hold_chain() -> None:
+            async with owner.open_chain():
+                started.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(hold_chain())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert owner._generation is not None and owner._generation.in_flight == 0
+        await asyncio.wait_for(owner.aclose(), timeout=5)
+
+    async def test_open_chain_lazily_builds_the_pool(self):
+        """Opening a chain on a fresh owner builds the shared pool on first use."""
+        owner = redirects.RedirectClientOwner()
+        try:
+            assert owner._transport is None
+            async with owner.open_chain():
+                assert owner._transport is not None
+        finally:
+            await owner.aclose()
+        assert owner._transport is None
+
+    async def test_get_reuses_the_existing_pool_without_closing_it(self):
+        """Standalone ``get()`` clients borrow the owner's pool without owning it."""
+        owner = redirects.RedirectClientOwner()
+        try:
+            first = owner.get()
+            second = owner.get()
+            assert isinstance(first._transport, guard._BorrowedTransport)
+            assert first._transport._shared is second._transport._shared
+            await first.aclose()
+            await second.aclose()
+            assert owner._transport is not None
+        finally:
+            await owner.aclose()
+        assert owner._transport is None
 
     async def test_two_owners_never_share_a_redirect_client(self):
-        """Per-server ownership: one server's redirect client is not its sibling's."""
+        """Per-server ownership: one server's redirect pool is not its sibling's."""
         first = redirects.RedirectClientOwner()
         second = redirects.RedirectClientOwner()
         try:
-            assert first.get() is not second.get()
+            assert first._get_transport() is not second._get_transport()
         finally:
             await first.aclose()
             await second.aclose()
 
-    def test_the_fetch_lock_contends_in_two_event_loops(self):
-        """The pinned-resolver lock is process-global, so it must contend cleanly
-        from more than one event loop (issue #774): an import-time asyncio.Lock
-        binds to the first loop and raises ``bound to a different event loop``
-        the moment a second loop contends it."""
-
-        async def contend() -> None:
-            async def hold() -> None:
-                async with logs_module._PIN_FETCH_LOCK:
-                    await asyncio.sleep(0.02)
-
-            await asyncio.gather(hold(), hold())
-
-        asyncio.run(contend())
-        asyncio.run(contend())
-
-    async def test_a_cancelled_waiter_never_leaks_the_lock(self):
-        """A waiter cancelled while queued (the download's overall timeout can
-        fire while a chain waits behind another) must not leave the
-        process-global lock held forever: the orphaned acquire's release is
-        tied to its completion."""
-        async with logs_module._PIN_FETCH_LOCK:
-            waiter = asyncio.create_task(logs_module._PIN_FETCH_LOCK.__aenter__())
-            await asyncio.sleep(0.05)
-            waiter.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await waiter
-        async with asyncio.timeout(5):
-            async with logs_module._PIN_FETCH_LOCK:
-                pass
-
-    def test_a_teardown_cancelled_waiter_never_leaks_the_lock(self):
-        """Loop teardown cancels the shielded task itself - which the shield
-        cannot protect against - while its worker is blocked in ``acquire``.
-        The orphaned acquire still completes, and must hand the process-global
-        lock back instead of stranding every later fetch and close."""
-        lock = guard._CrossLoopLock()
-
-        def hold_section() -> None:
-            lock._lock.acquire()
-            time.sleep(0.5)
-            lock._lock.release()
-
-        holder = threading.Thread(target=hold_section, daemon=True)
-        holder.start()
-        time.sleep(0.05)
-
-        async def torn_down_loop() -> None:
-            asyncio.ensure_future(lock.__aenter__())
-            await asyncio.sleep(0.15)
-            # returning makes asyncio.run cancel every pending task, the
-            # shielded acquire included, and then join the worker
-
-        asyncio.run(torn_down_loop())
-        holder.join()
-        time.sleep(0.1)
-
-        assert not lock._lock.locked()
-        assert lock._lock.acquire(blocking=False) is True
-        lock._lock.release()
-
-    async def test_an_abandoned_waiter_releases_what_the_worker_took(self):
-        """Race: the worker finishes the acquire just before the waiter is
-        cancelled, so it never sees the abandonment. The waiter must release
-        what the worker took - once, and not again when the task completes."""
-        lock = guard._CrossLoopLock()
-        release_holder = threading.Event()
-
-        def hold_section() -> None:
-            lock._lock.acquire()
-            release_holder.wait(5)
-            lock._lock.release()
-
-        holder = threading.Thread(target=hold_section, daemon=True)
-        holder.start()
-        time.sleep(0.05)  # noqa: ASYNC251 - a thread holds the section, not this loop
-
-        waiter = asyncio.ensure_future(lock.__aenter__())
-        await asyncio.sleep(0.1)
-        release_holder.set()
-        # Hold the loop: the worker takes the freed section and its result
-        # queues up undelivered, so the waiter is cancelled with the lock
-        # already in the worker's hands and the handoff still unrecorded here.
-        time.sleep(0.2)  # noqa: ASYNC251 - blocking the loop IS the setup
-        holder.join()
-        assert lock._lock.locked(), "the worker never took the freed section: nothing to hand back"
-        waiter.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter
-        await asyncio.sleep(0)
-        assert not lock._lock.locked()
-
-    async def test_an_acquire_that_failed_releases_nothing(self, monkeypatch):
-        """An executor refusal during teardown ends the acquire with an
-        exception rather than cancellation: nothing was acquired, so another
-        server's hold on the section must survive untouched."""
-        lock = guard._CrossLoopLock()
-
-        def refuse(*args: Any, **kwargs: Any) -> Any:
-            async def fail() -> None:
-                raise RuntimeError("cannot schedule new futures after shutdown")
-
-            return fail()
-
-        with monkeypatch.context() as patcher:
-            patcher.setattr(asyncio, "to_thread", refuse)
-            assert lock._lock.acquire(blocking=False)
-            try:
-                with pytest.raises(RuntimeError, match="cannot schedule new futures"):
-                    await lock.__aenter__()
-                assert lock._lock.locked()
-            finally:
-                lock._lock.release()
-        async with asyncio.timeout(5):
-            async with lock:
-                pass
-
-    def test_a_teardown_cancelled_close_does_not_strand_a_sibling(self):
-        """The same leak through the public path: one server's shutdown close
-        queued behind another's in-flight chain, cancelled by loop teardown,
-        must not block the live sibling's own shutdown close."""
-        live = redirects.RedirectClientOwner()
-        doomed = redirects.RedirectClientOwner()
-        live_client = live.get()
-        doomed.get()
-        release_chain = threading.Event()
-
-        def hold_like_a_chain() -> None:
-            guard._PIN_FETCH_LOCK._lock.acquire()
-            release_chain.wait(5)
-            guard._PIN_FETCH_LOCK._lock.release()
-
-        holder = threading.Thread(target=hold_like_a_chain, daemon=True)
-        holder.start()
-        time.sleep(0.1)
-
-        async def torn_down_shutdown() -> None:
-            asyncio.ensure_future(doomed.aclose())
-            await asyncio.sleep(0.15)
-            # returning cancels the close task, as loop teardown does
-
-        asyncio.run(torn_down_shutdown())
-        release_chain.set()
-        holder.join()
-
-        outcomes: list[str] = []
-
-        def run_live_shutdown() -> None:
-            async def close() -> None:
-                async with asyncio.timeout(5):
-                    await live.aclose()
-
-            try:
-                asyncio.run(close())
-                outcomes.append("closed")
-            except RuntimeError as exc:
-                outcomes.append(str(exc))
-
-        # A leaked lock blocks inside a worker thread that asyncio.run joins,
-        # so observe the close off-loop rather than hanging the whole suite.
-        shutdown = threading.Thread(target=run_live_shutdown, daemon=True)
-        shutdown.start()
-        shutdown.join(6)
-        assert not shutdown.is_alive(), "the live sibling's close is stuck on a leaked lock"
-        assert outcomes == ["closed"]
-        assert live_client.is_closed
-
-    def test_the_fetch_lock_excludes_a_second_loop(self):
-        """Serialization is process-wide, not per loop: two loops in two threads
-        must never hold the pinned-resolver section at the same time."""
-        events: list[str] = []
-
-        def run_loop(tag: str) -> None:
-            async def work() -> None:
-                async with logs_module._PIN_FETCH_LOCK:
-                    events.append(f"{tag}-in")
-                    await asyncio.sleep(0.05)
-                    events.append(f"{tag}-out")
-
-            asyncio.run(work())
-
-        threads = [threading.Thread(target=run_loop, args=(tag,)) for tag in ("a", "b")]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        assert len(events) == 4
-        assert events[0][:-3] == events[1][:-4], f"the two loops interleaved inside the section: {events}"
-
     async def test_a_cookie_from_one_download_does_not_reach_the_next(self, tmp_path, unauthenticated):
-        """The persistent client shares one cookie jar, so each chain must start from
-        an empty one and leave one: a fresh client per download used to guarantee that.
-
-        Removing both clears lets the target's cookie ride on the next download's
-        request; each clear is pinned on its own by the two tests that follow.
-        """
+        """Each chain gets a fresh client with an empty cookie jar, so a target's
+        cookie never rides on the next download's request."""
         client = unauthenticated(
             [
                 _FakeResponse("https://storage.example/one.csv", chunks=["a\n"], set_cookie="session=s1"),
@@ -614,22 +951,17 @@ class TestUnauthenticatedFollowUp:
                 httpx.URL(f"https://storage.example/{name}"), str(tmp_path / name)
             )
         assert client.jars == [{}, {}], f"a download requested with the previous download's cookies: {client.jars}"
-        assert client.cookies == {}, "a target's cookie lingered in the shared jar after its download"
+        assert len(client.clients) == 2 and client.clients[0].cookies == {"session": "s1"}
 
-    async def test_a_dirty_jar_is_cleared_before_the_next_chain_starts(self, tmp_path, unauthenticated):
-        """The entry clear is what a jar dirtied outside any chain cannot get past.
-
-        Whatever left ``session`` in the jar - an interrupted chain, a future call
-        site that reuses the client - the next download must still request with an
-        empty one. Removing the entry clear fails this; the exit clear cannot cover
-        it, because the write happened after the previous chain ended.
-        """
+    async def test_a_dirty_jar_cannot_leak_from_one_chain_to_another(self, tmp_path, unauthenticated):
+        """Even if a caller mutates one chain's client jar, the next chain starts empty."""
         client = unauthenticated([_FakeResponse("https://storage.example/one.csv", chunks=["a\n"])])
-        client.cookies["session"] = "stale"
+        async with redirects.current_redirect_client_owner().open_chain() as chain_client:
+            chain_client.cookies["session"] = "stale"
         await logs_module._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/one.csv"), str(tmp_path / "one.csv")
         )
-        assert client.jars == [{}], f"the chain started with a cookie already in the jar: {client.jars}"
+        assert client.jars == [{}], f"the chain started with a cookie from another jar: {client.jars}"
 
     async def test_a_cookie_set_mid_chain_still_reaches_the_next_hop(self, tmp_path, unauthenticated):
         """The clears bracket the chain, not its hops: inside one download a target's
@@ -648,7 +980,7 @@ class TestUnauthenticatedFollowUp:
             httpx.URL("https://storage.example/first.csv"), str(tmp_path / "d.csv")
         )
         assert client.jars == [{}, {"session": "s1"}], "the chain must not clear its own hops' cookies"
-        assert client.cookies == {}, "the chain must leave an empty jar behind"
+        assert client.clients[0].cookies == {"session": "s1"}, "the chain's cookie stays inside its own client"
 
     async def test_the_request_timeout_is_re_read_per_download(self, tmp_path, unauthenticated, monkeypatch):
         """A fresh client per download re-read ``NEXTDNS_HTTP_TIMEOUT`` at construction;
