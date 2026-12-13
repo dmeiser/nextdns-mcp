@@ -366,10 +366,14 @@ async def _restore_security_key(
     key_was_present: bool,
     original_value: Any,
 ) -> None:
-    """Put a toggled key back as found; a key absent from the settings goes back to False."""
-    if key_was_present or original_value is not None:
-        restore_val = original_value if original_value is not None else False
-        await _patch_security_key(runner, session, profile_id, key, restore_val)
+    """Put a toggled key back as found; a key absent from the settings goes back to False.
+
+    An absent key is still patched, back to ``False``: the True-patch it is
+    restoring from made the key exist, so leaving it alone leaves the toggle on
+    in the operator's profile.
+    """
+    restore_val = original_value if key_was_present and original_value is not None else False
+    await _patch_security_key(runner, session, profile_id, key, restore_val)
 
 
 async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, key: str) -> str:
