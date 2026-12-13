@@ -261,6 +261,8 @@ jobs:
             "CodeQL"
             "Verify Release Labels"
             "Verify Version Sync"
+            "openapi-lint"
+            "npm-audit (package-lock.json)"
           )
           REQUIRED_CHECKS_JSON=$(printf '%s\n' "${REQUIRED_CHECKS[@]}" | jq -R . | jq -s .)
 
@@ -338,11 +340,20 @@ jobs:
               exit 1
             fi
 
+            # Fail fast if no check runs exist at all: the token that opened the
+            # PR could not trigger the required workflows, so polling for 90
+            # minutes can never produce a green set.
+            if [ "$TOTAL" -eq 0 ]; then
+              echo "❌ No check runs found for PR #$PR_NUMBER at $HEAD_SHA — the token that opened the PR did not trigger CI"
+              echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
             if [ "$FAILED" -gt 0 ]; then
               echo "❌ $FAILED check(s) failed:"
               echo "$CHECKS_JSON" | jq -r '.[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "  • \(.name): \(.conclusion)"'
               echo "checks_passed=false" >> "$GITHUB_OUTPUT"
-              exit 0
+              exit 1
             fi
 
             if [ "$TOTAL" -gt 0 ] && [ "$COMPLETE" -eq "$TOTAL" ] && [ "$SUCCESS" -eq "$TOTAL" ] && [ -z "$MISSING" ]; then

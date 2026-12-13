@@ -30,6 +30,10 @@ REQUIRED_CHECK_NAMES = (
     "CodeQL",
     "Verify Release Labels",
     "Verify Version Sync",
+    # Referenced by name from dependabot-auto-merge.yml required_workflows.
+    "openapi-lint",
+    # Sibling of pip-audit (uv.lock) in dependency-audit.yml; runs on every PR.
+    "npm-audit (package-lock.json)",
 )
 
 
@@ -163,12 +167,74 @@ def test_wait_checks_keeps_polling_while_a_replacement_required_check_runs() -> 
     )
 
 
+# Check-runs produced outside a workflow file (reported by GitHub apps).
+RESULTS_CHECK_RUNS = {"CodeQL"}
+
+
+def _produced_check_run_names() -> set[str]:
+    """Check-run names derivable from the workflows that produce the gate's checks.
+
+    Job display names are templates; matrix values are expanded so a rename in
+    any defining workflow (or a new job) surfaces here instead of silently
+    timing out the 90-minute poll.
+    """
+    names: set[str] = set()
+    for filename in (
+        "unit-tests.yml",
+        "dependency-audit.yml",
+        "codeql.yml",
+        "premerge-container-build.yml",
+        "e2e-container.yml",
+        "version-guard.yml",
+        "openapi-lint.yml",
+    ):
+        workflow: dict[str, Any] = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
+        )
+        for job_id, job in workflow["jobs"].items():
+            template = str(job.get("name") or job_id)
+            matrix = job.get("strategy", {}).get("matrix", {})
+            combos: list[dict[str, Any]] = [{}]
+            for axis, values in matrix.items():
+                if axis == "include":
+                    combos = values  # type: ignore[assignment]
+                    continue
+                combos = [{**combo, axis: value} for combo in combos for value in values]
+            for combo in combos:
+                rendered = template
+                for key, value in combo.items():
+                    rendered = rendered.replace(f"${{{{ matrix.{key} }}}}", str(value))
+                if "${{" not in rendered:  # could not expand the template; see the gap below
+                    names.add(rendered)
+    return names
+
+
+def test_required_checks_cover_what_the_defining_workflows_produce() -> None:
+    """A rename or a new job in any defining workflow must not silently orphan the gate.
+
+    REQUIRED_CHECKS must cover every check-run name the workflows produce for a
+    pull_request, including main's required contexts (openapi-lint,
+    Verify Release Labels, Verify Version Sync)."""
+    produced = _produced_check_run_names()
+    declared = set(REQUIRED_CHECK_NAMES)
+    missing = produced - declared
+    assert not missing, f"required gate misses checks produced by the defining workflows: {sorted(missing)}"
+    # The CodeQL results check-run is reported by github-advanced-security
+    # after the two Analyze jobs, not by any job in codeql.yml, so it cannot be
+    # derived from the workflow files above (verified via the Checks API).
+    stray = declared - produced - RESULTS_CHECK_RUNS
+    assert not stray, f"required gate names checks no workflow produces: {sorted(stray)}"
+
+
 def test_wait_checks_fails_visibly_when_a_required_check_is_unsatisfiable() -> None:
-    """An unsatisfiable gate must go red at the deadline and fail fast on a skipped required check."""
+    """Every non-pass outcome must red the job, and an empty check set fails fast."""
     poll = "\n".join(_step_scripts("wait-checks"))
     timeout_tail = poll.split("Timed out after")[-1]
     assert "exit 1" in timeout_tail, "a timed-out required-check gate must fail the job, not exit 0"
     assert "NON_SUCCESS" in poll, "a required check that concluded without success must fail fast, not poll 90 min"
+    failed_branch = poll.split("check(s) failed:", 1)[1].split("fi", 1)[0]
+    assert "exit 1" in failed_branch, "a failed check set must red the job like the other non-pass paths"
+    assert 'if [ "$TOTAL" -eq 0 ]' in poll, "no check runs at all (e.g. token scope) must fail fast, not poll 90 min"
 
 
 def test_merge_binds_to_the_verified_head() -> None:
