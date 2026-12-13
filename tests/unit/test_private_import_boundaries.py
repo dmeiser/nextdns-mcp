@@ -289,11 +289,10 @@ def _import_targets(module_file: Path, node: ast.Import | ast.ImportFrom) -> set
     if not (source == PACKAGE or source.startswith(PACKAGE + ".")):
         return set()
     targets = {source}
-    if node.module is None:
-        for alias in node.names:
-            submodule = f"{source}.{alias.name}"
-            if _is_package_module(submodule):
-                targets.add(submodule)
+    for alias in node.names:
+        submodule = f"{source}.{alias.name}"
+        if _is_package_module(submodule):
+            targets.add(submodule)
     return targets
 
 
@@ -310,6 +309,25 @@ class _ScopeScanner(ast.NodeVisitor):
         self.module_file = module_file
         self.scopes: list[dict[str, str]] = [{}]
         self.found: set[tuple[str, str]] = set()
+
+    def visit_Module(self, node: ast.Module) -> None:
+        # Module-scope imports bind wherever they sit in the file: a function
+        # defined above the import it uses still sees that name at call time,
+        # so the module table is built from the whole module body first.
+        # Only module scope is pre-seeded; function bodies keep their own
+        # table, which is what keeps two deferred imports reusing one local
+        # name from masking each other.
+        self._seed_module_scope(node.body)
+        self.generic_visit(node)
+
+    def _seed_module_scope(self, body: list[ast.stmt]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.Import | ast.ImportFrom):
+                self.scopes[0].update(_import_bindings(self.module_file, stmt))
+            elif not isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                for _, value in ast.iter_fields(stmt):
+                    if isinstance(value, list):
+                        self._seed_module_scope(value)
 
     def _lookup(self, local: str) -> str | None:
         for scope in reversed(self.scopes):
@@ -412,6 +430,12 @@ def test_scan_sees_every_spelling_of_a_private_crossing():
     )
     assert shadowed == {("client", "_relative_request_path")}, shadowed
 
+    ordered = _crossings_in_source(
+        SRC_DIR / "lifespan.py",
+        "def use():\n    return client._relative_request_path('/profiles/abc')\n\nuse()\nfrom . import client\n",
+    )
+    assert ordered == {("client", "_relative_request_path")}, ordered
+
 
 def test_inverted_edge_guards_see_every_import_spelling():
     """Both inverted-edge checks catch ``Import`` and ``ImportFrom``, relative or absolute."""
@@ -422,6 +446,7 @@ def test_inverted_edge_guards_see_every_import_spelling():
         "import nextdns_mcp.tool_search_shape\n",
         "import nextdns_mcp.tool_search_shape as shape\n",
         "def deferred():\n    from .. import tool_search_shape\n",
+        "from nextdns_mcp import tool_search_shape\n",
     ):
         tree = ast.parse(source)
         targets = set().union(
