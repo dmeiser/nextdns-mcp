@@ -53,15 +53,20 @@ obligations down instead of assuming them.**
   the provider only when the flag is true (`register_generative_ui_provider()` at `src/nextdns_mcp/catalog.py`, called at `src/nextdns_mcp/server.py`, with the gate in
   `src/nextdns_mcp/catalog.py`).
 - The catalog stays self-describing under the flag and under read-only mode.
-  `published_tool_names()` adds the provider's two names in the same conditional that
-  registers them (`enabled_generative_ui_tool_names()` and
-  `register_generative_ui_provider()`, `src/nextdns_mcp/catalog.py`), so the `initialize`
-  instructions, schema validation's completeness checks, and the container pre-flight see
-  the pair exactly when the provider publishes it. Under `NEXTDNS_READ_ONLY=true` both
-  gates withhold `generate_prefab_ui` (the provider omits it via
+  `published_tool_names()` adds the provider's names through
+  `enabled_generative_ui_tool_names()` under the same decision that
+  `register_generative_ui_provider()` applies (`src/nextdns_mcp/catalog.py`), so the
+  `initialize` instructions and schema validation's completeness checks see the pair
+  exactly when the provider publishes it: both `generate_prefab_ui` and
+  `search_prefab_components` normally, or `search_prefab_components` alone under
+  `NEXTDNS_READ_ONLY=true` (where the provider omits `generate_prefab_ui` via
   `include_generate_tool=False`, and the tool refuses direct calls in
-  `src/nextdns_mcp/generative.py`) while retaining `search_prefab_components`.
-  No consumer hardcodes the conditional surface.
+  `src/nextdns_mcp/generative.py`). No consumer hardcodes the conditional surface.
+  The container E2E generative-UI preflight is separate: it starts the container with
+  `NEXTDNS_GENERATIVE_UI=on` and without read-only mode, and requires the full pair
+  (`_missing_generative_ui_tools()` in `scripts/container_e2e_validation.py`, called by
+  `preflight_generative_ui()` in `scripts/container_e2e_phases.py`), so it would fail a
+  read-only container that withheld `generate_prefab_ui`.
 - The two tools are partitioned by what they answer with, declared once on the module
   that registers them and exported so validation imports the split instead of restating
   it: `generate_prefab_ui` answers with UI content (so no payload exists for a schema to
