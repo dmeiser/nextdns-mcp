@@ -57,7 +57,7 @@ class CallLogMiddleware(Middleware):
 
         The route map cannot speak for local tools; the live catalog can, via
         the same public classifier the tool-search gate uses. A missing catalog
-        or unknown tool leaves the name uncached so a later call can try again.
+        leaves the tool uncached so a later call can try again.
         """
         self._cache_endpoint_write(name)
         if not self._needs_write_lookup(name):
@@ -67,8 +67,6 @@ class CallLogMiddleware(Middleware):
             return
         try:
             tool = await fastmcp_context.fastmcp.get_tool(name)
-            if tool is None:
-                return
             self._writes[name] = is_write_tool(name, self._endpoints, tool)
         except Exception:
             # Classifying is observation, not participation: a catalog read or
