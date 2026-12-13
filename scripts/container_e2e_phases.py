@@ -105,7 +105,7 @@ def _profile_name(variant: str) -> str:
     """
     run_id = os.environ.get("GITHUB_RUN_ID") or "local"
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
-    return f"E2E Test Profile {run_id}-{attempt}-{variant}-{uuid.uuid4().hex[:8]}"
+    return f"E2E Test Profile {run_id}-{attempt}-{variant}-{uuid.uuid4().hex}"
 
 
 async def _create_profile(runner: ContainerE2ERunner, session: ClientSession) -> str:
