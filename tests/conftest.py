@@ -103,6 +103,13 @@ def own_redirect_client() -> Iterator[None]:
 
 
 @pytest.fixture
+def set_env_api_key(monkeypatch, mock_api_key: str) -> str:
+    """Set NEXTDNS_API_KEY environment variable."""
+    monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+    return mock_api_key
+
+
+@pytest.fixture
 def temp_api_key_file(mock_api_key: str) -> Iterator[Path]:
     """Create a temporary file with an API key."""
     with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
@@ -112,3 +119,30 @@ def temp_api_key_file(mock_api_key: str) -> Iterator[Path]:
     yield temp_path
 
     temp_path.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def mock_nextdns_base_url() -> str:
+    """Provide the NextDNS base URL."""
+    return "https://api.nextdns.io"
+
+
+@pytest.fixture
+def mock_doh_response() -> dict:
+    """Provide a mock DoH response."""
+    return {
+        "Status": 0,
+        "Question": [{"name": "google.com.", "type": 1}],
+        "Answer": [{"name": "google.com.", "type": 1, "TTL": 300, "data": "142.250.190.46"}],
+    }
+
+
+@pytest.fixture
+def mock_profiles_response() -> dict:
+    """Provide a mock profiles list response."""
+    return {
+        "data": [
+            {"id": "abc123", "name": "Home Network", "fingerprint": "fp:abc"},
+            {"id": "def456", "name": "Mobile", "fingerprint": "fp:def"},
+        ]
+    }
