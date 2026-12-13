@@ -1,10 +1,11 @@
 """Unit tests for the centralized profile resolver utility.
 
 ``resolve_profile_id`` is used by the three composite tools (``plotAnalytics``,
-``dohLookup``, ``overviewDashboard``); the generated tools resolve the id as a
-path placeholder in ``spec_tools`` instead, and a missing one is refused there
-before any request. Every call site is registered in ``_PROFILE_ID_SITES``
-below, because each decides whether a call is made at all.
+``dohLookup``, ``overviewDashboard``) and by ``SpecApiTool._run_delegated``
+(``downloadLogs``); the remaining generated tools resolve the id as a path
+placeholder in ``spec_tools`` instead, and a missing one is refused there
+before any request. Every call site is registered below, because each decides
+whether a call is made at all.
 
 SPDX-License-Identifier: MIT
 """
@@ -50,6 +51,8 @@ _PROFILE_ID_SITES = [
     ("plot", lambda pid: plotAnalytics("status", profile_id=pid)),
     ("dashboard", lambda pid: overviewDashboard(profile_id=pid)),
 ]
+
+_DELEGATED_PROFILE_ID_SITES = ["downloadLogs"]
 
 
 class TestResolveProfileIdWithDefault:
@@ -264,6 +267,56 @@ class TestProfileIdCallSites:
         assert result["code"] == ErrorCode.INVALID_PROFILE_ID
         assert result["error"] == "Invalid profile_id format: nope!"
         assert mock_api_client.request.await_count == 0, "the malformed id was sent upstream anyway"
+
+
+class TestDelegatedProfileIdCallSite:
+    """``SpecApiTool._run_delegated`` (``downloadLogs``) fails closed on every resolver outcome.
+
+    An omitted id on a delegated operation reports ``missing_required_argument``
+    (the generated endpoint's required-parameter contract), so it is registered
+    separately from ``_PROFILE_ID_SITES``. A resolver that answers ``(None, None)``
+    must never reach the guarded downloader as the literal string ``"None"``.
+    """
+
+    @pytest.fixture
+    def download_handler(self) -> AsyncMock:
+        return AsyncMock(return_value={"ok": True})
+
+    @pytest.fixture
+    def download_tool(self, download_handler) -> spec_tools.SpecApiTool:
+        routes = {cast(str, route.operation_id): route for route in spec_tools.spec_routes()}
+        return spec_tools.SpecApiTool(routes["downloadLogs"], delegated_handler=download_handler)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("site", _DELEGATED_PROFILE_ID_SITES)
+    @pytest.mark.parametrize("omitted", [None, ""], ids=["none", "blank"])
+    async def test_omitted_profile_id_reports_missing_required_argument(
+        self, site, omitted, download_tool, download_handler
+    ):
+        result = await download_tool.run({} if omitted is None else {"profile_id": omitted})
+        assert result.is_error is True
+        assert result.structured_content["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        download_handler.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("site", _DELEGATED_PROFILE_ID_SITES)
+    async def test_malformed_profile_id_reports_invalid(self, site, download_tool, download_handler):
+        result = await download_tool.run({"profile_id": "nope!"})
+        assert result.is_error is True
+        assert result.structured_content["code"] == ErrorCode.INVALID_PROFILE_ID
+        download_handler.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("site", _DELEGATED_PROFILE_ID_SITES)
+    async def test_resolver_answering_neither_is_internal_error(
+        self, site, monkeypatch, download_tool, download_handler
+    ):
+        monkeypatch.setattr(spec_tools, "resolve_profile_id", lambda *a, **kw: (None, None))
+        result = await download_tool.run({"profile_id": "abc123"})
+        assert result.is_error is True
+        assert result.structured_content["code"] == ErrorCode.INTERNAL_ERROR
+        assert "profile resolution failed" in result.structured_content["error"].lower()
+        download_handler.assert_not_awaited()
 
 
 class TestGeneratedToolProfileGuard:
