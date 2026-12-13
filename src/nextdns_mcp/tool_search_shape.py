@@ -19,6 +19,7 @@ SPDX-License-Identifier: MIT
 
 import json
 import logging
+from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -91,14 +92,7 @@ def _closest_tools(
         return []
     if catalog is None:
         catalog = _catalog_words_for(tools)
-    scorer = _word_scorer(
-        _words(name),
-        catalog.names,
-        catalog.vocabulary,
-        (catalog.name_shared, catalog.vocab_shared),
-        catalog.leading,
-        catalog.generic_verbs,
-    )
+    scorer = _word_scorer(_words(name), catalog)
     ordered = sorted(tools, key=lambda tool: -scorer(tool.name))
     return [tool for tool in ordered[:limit] if scorer(tool.name) > 0]
 
@@ -190,13 +184,43 @@ def _named_entries(entries: Sequence[Any]) -> list[str]:
 
     Entries that carry no name are not candidates: they cannot be re-sent as a
     call, so they neither resolve nor count toward the multi-result write gate
-    in CallToolShapeMiddleware.
+    in CallToolShapeMiddleware. A nested list is one of those entries: the
+    answer this server renders is a flat list of tool objects, so a list inside
+    it is not another answer, and reading one would let a caller bury a
+    candidate below the gate's count (see _refuse_ambiguous_write).
     """
     names: list[str] = []
     for entry in entries:
-        name = _name_from_search_answer(entry)
+        if isinstance(entry, str):
+            name = entry.strip()
+        elif isinstance(entry, dict):
+            name = _dict_entry_name(entry)
+        else:
+            name = ""
         if name:
             names.append(name)
+    return names
+
+
+def _answer_candidates(entries: Sequence[Any]) -> list[str]:
+    """Every name the caller's answer carries, at any nesting, shallowest first.
+
+    The write gate counts what the caller sent, not what the resolver agrees
+    to read: a name wrapped in an extra list still counts toward the
+    multi-result refusal, so nesting cannot cut a write down to the single
+    reading the gate lets through (see
+    :meth:`CallToolShapeMiddleware._refuse_ambiguous_write`). Levels are walked
+    with a queue of their own, so caller-built depth cannot walk off the
+    interpreter's recursion limit here either, and the queue dequeues in
+    constant time: this runs synchronously in the request path ahead of tool
+    validation, so the walk stays linear in the size of what the caller sent.
+    """
+    names: list[str] = []
+    levels: deque[Sequence[Any]] = deque([entries])
+    while levels:
+        level = levels.popleft()
+        names.extend(_named_entries(level))
+        levels.extend(entry for entry in level if isinstance(entry, list))
     return names
 
 
@@ -216,6 +240,11 @@ def _name_from_search_answer(value: Any) -> str:
     middleware refuses the call instead of executing the guess (see
     CallToolShapeMiddleware._refuse_ambiguous_write) - reading the head here is
     not permission to run it.
+
+    A list is read one level only: its own entries are strings or tool
+    objects, never another answer, so the walk cannot follow a caller-built
+    nest and cannot resolve a name the caller did not place at the head of the
+    answer it sent.
 
     Returns '' when the value cannot be read as a name, leaving the schema
     error to fire unchanged.
@@ -409,9 +438,14 @@ class CallToolShapeMiddleware(Middleware):
         tools = await self._catalog(context)
         resolved, target = await self._resolve_tool_name(supplied, tools)
         shaped = self._shape_arguments(arguments, resolved, target)
+        downstream = context
         if shaped != arguments:
-            context.message.arguments = shaped
-        return _annotate_resolved_from(await call_next(context), supplied, resolved)
+            # The reshaped call goes downstream on a COPY of the middleware
+            # context, never by rewriting the message this middleware was
+            # handed: an earlier link in the chain, the call log, or a retry
+            # must still see the call exactly as the client sent it.
+            downstream = context.copy(message=context.message.model_copy(update={"arguments": shaped}))
+        return _annotate_resolved_from(await call_next(downstream), supplied, resolved)
 
     def _shape_arguments(self, arguments: dict[str, Any], resolved: str | None, target: Tool | None) -> dict[str, Any]:
         """Rewrite the wrapper: the resolved name, and any parameters lifted into it."""
@@ -491,10 +525,15 @@ class CallToolShapeMiddleware(Middleware):
         never singled out - live, a piped "delete profile" answer would run
         whatever BM25 ranked first. The refusal names the candidates so the
         caller re-sends one name explicitly.
+
+        The count is the whole answer, nests included, while the name the call
+        would use is read one level: an answer that buries siblings under a
+        list is malformed, and a write at its head is refused rather than
+        dispatched on the strength of the one entry still visible.
         """
         if not isinstance(supplied, list):
             return
-        candidates = _named_entries(supplied)
+        candidates = _answer_candidates(supplied)
         head = candidates[0] if candidates else ""
         if len(candidates) > 1 and is_write_tool(head, self._endpoints, by_name.get(head)):
             raise ToolError(_ambiguous_write_message(candidates))

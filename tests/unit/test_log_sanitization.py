@@ -22,8 +22,9 @@ from unittest.mock import patch
 import httpx
 import pytest
 from fastmcp.exceptions import ToolError
+from prefab_ui.app import PrefabApp
 
-from nextdns_mcp import client
+from nextdns_mcp import client, generative, spec_tools
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
@@ -310,4 +311,116 @@ class TestCitedCallSites:
         messages = [record.getMessage() for record in caplog.records]
         assert any("Failed to prepare arguments for tool 'getProfile\\r\\n" in msg for msg in messages)
         for msg in messages:
+            assert not CONTROL_CHARS_PATTERN.search(msg)
+
+
+class TestSecurityRefusalWarnings:
+    """SEC-12: generative-tree and spec-tool path refusals log a WARNING carrying no credential."""
+
+    # A credential outside any query string: URL userinfo, which query stripping
+    # does not remove, and a token-shaped value that passes the path-character guard.
+    _USERINFO = "user:supersecret@evil.example"
+    _TOKEN_ID = "sk_live_SUPERSECRETKEY"
+
+    def test_rejected_link_target_logs_the_rule_without_the_rejected_url(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """URL userinfo and control characters stay in the exception, never in the record."""
+        href = f"http://{self._USERINFO}/p{_FORGED_ESCAPE}{_FORGED_LINE}"
+        app = PrefabApp.from_json({"view": {"type": "Link", "content": "docs", "href": href}})
+
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
+            generative._validate_generated_tree(app)
+
+        # The caller-facing refusal still names the rejected URL.
+        assert "Generated UI rejected:" in str(excinfo.value)
+        assert self._USERINFO in str(excinfo.value)
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "nextdns_mcp.generative" and r.levelno == logging.WARNING
+        ]
+        assert warnings == ["Generated UI tree refused: Link href must be an https:// URL"]
+        for msg in warnings:
+            assert "supersecret" not in msg
+            assert not CONTROL_CHARS_PATTERN.search(msg)
+
+    def test_reserved_state_key_logs_the_rule_without_the_key_name(self, caplog: pytest.LogCaptureFixture) -> None:
+        """A token carried in a reserved state key is reported to the caller, not logged."""
+        wire = {"view": {"type": "Slider", "name": f"$api-token={self._TOKEN_ID}", "value": 5}}
+        app = PrefabApp.from_json(wire)
+
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
+            generative._validate_generated_tree(app)
+
+        assert self._TOKEN_ID in str(excinfo.value)
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "nextdns_mcp.generative" and r.levelno == logging.WARNING
+        ]
+        assert warnings == ["Generated UI tree refused: state key uses the reserved '$' state-key prefix"]
+        assert all(self._TOKEN_ID not in msg for msg in warnings)
+
+    @pytest.mark.asyncio
+    async def test_unsafe_path_argument_logs_a_sanitized_warning_before_dispatch(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A path-injection attempt is logged by tool and argument name, without dispatching."""
+        calls: list[Any] = []
+
+        async def fake_api(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append((args, kwargs))
+            return {"data": []}
+
+        monkeypatch.setattr(spec_tools, "api_request_payload", fake_api)
+        routes = {route.operation_id: route for route in spec_tools.spec_routes()}
+        tool = spec_tools.SpecApiTool(routes["getDenylist"])
+
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec_tools"):
+            result = await tool.run({"profile_id": f"../{self._USERINFO}?token=supersecret{_FORGED_LINE}"})
+
+        assert result.is_error
+        assert result.structured_content is not None
+        assert result.structured_content["code"] == "invalid_profile_id"
+        assert calls == []
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "nextdns_mcp.spec_tools" and r.levelno == logging.WARNING
+        ]
+        assert warnings == ["Spec tool getDenylist refused unsafe path arguments: profile_id"]
+        for msg in warnings:
+            assert "supersecret" not in msg
+            assert "evil.example" not in msg
+            assert not CONTROL_CHARS_PATTERN.search(msg)
+
+    @pytest.mark.asyncio
+    async def test_malformed_profile_id_logs_a_warning_without_the_value(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A token-shaped malformed profile id reaches the caller payload, never the record."""
+
+        async def fail_api(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            raise AssertionError("a refused profile_id must never reach the transport")
+
+        monkeypatch.setattr(spec_tools, "api_request_payload", fail_api)
+        routes = {route.operation_id: route for route in spec_tools.spec_routes()}
+        tool = spec_tools.SpecApiTool(routes["getDenylist"])
+
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec_tools"):
+            result = await tool.run({"profile_id": self._TOKEN_ID})
+
+        assert result.is_error
+        assert result.structured_content is not None
+        assert result.structured_content["code"] == "invalid_profile_id"
+        assert self._TOKEN_ID in result.structured_content["error"]
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "nextdns_mcp.spec_tools" and r.levelno == logging.WARNING
+        ]
+        assert warnings == ["Spec tool getDenylist refused a malformed profile_id"]
+        for msg in warnings:
+            assert self._TOKEN_ID not in msg
             assert not CONTROL_CHARS_PATTERN.search(msg)

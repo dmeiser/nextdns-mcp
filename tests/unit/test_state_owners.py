@@ -240,10 +240,13 @@ class TestNoProcessGlobalFallback:
     def test_download_registry_accessor(self):
         token = logs_module._download_registry.set(None)
         try:
-            with pytest.raises(logs_module.MissingDownloadRegistryError):
+            with pytest.raises(StateOwnershipError):
                 logs_module.current_download_registry()
         finally:
             logs_module._download_registry.reset(token)
+
+    def test_missing_download_registry_error_is_a_state_ownership_error(self):
+        assert issubclass(logs_module.MissingDownloadRegistryError, StateOwnershipError)
 
     def test_redirect_client_accessor(self):
         token = logs_module._redirect_client_owner.set(None)
@@ -310,13 +313,15 @@ class TestRedirectClientOwnership:
 
     async def test_one_owners_shutdown_leaves_the_others_client_open(self):
         owners = [logs_module.RedirectClientOwner(), logs_module.RedirectClientOwner()]
-        first, second = (owner.get() for owner in owners)
-        assert first is not second
+        transports = [owner._get_transport() for owner in owners]
+        assert transports[0] is not transports[1]
 
         await owners[0].aclose()
 
-        assert first.is_closed
-        assert not second.is_closed, "one owner's shutdown closed another owner's client"
+        assert owners[0]._transport is None
+        assert owners[1]._transport is transports[1], "one owner's shutdown closed another owner's pool"
+        async with owners[1].open_chain():
+            assert owners[1]._transport is transports[1]
         await owners[1].aclose()
 
 

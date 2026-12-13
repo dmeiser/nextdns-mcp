@@ -65,7 +65,7 @@ def _install_client(monkeypatch, *outcomes: httpx.Response | Exception) -> FakeP
     probers here and the one a created server registers) at the fake.
     """
     client = FakeProbeTransport(*outcomes)
-    monkeypatch.setattr(client_module, "create_raw_probe_client", lambda: client)
+    monkeypatch.setattr(client_module, "create_raw_probe_client", lambda _config=None: client)
     return client
 
 

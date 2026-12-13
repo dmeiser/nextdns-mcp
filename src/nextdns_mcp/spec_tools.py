@@ -12,6 +12,7 @@ exceptions.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,7 @@ from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.openapi import HTTPRoute
 from mcp.types import ToolAnnotations
 
+from .config import get_request_max_bytes
 from .constants import PROFILE_ID_HINT
 from .errors import ErrorCode, error_payload
 from .spec_arguments import PATH_PLACEHOLDER, malformed_profile_id_payload, split_arguments, unsafe_path_arguments
@@ -168,23 +170,62 @@ class SpecApiTool(Tool):
         """The payload when this call's path arguments must not be sent at all."""
         unsafe = unsafe_path_arguments(self._route, args)
         if unsafe:
+            # The record names this tool and the published argument names, both from
+            # the shipped document. The refused values never reach it: one can carry
+            # a credential, and the caller-facing payload already reports them.
+            logger.warning("Spec tool %s refused unsafe path arguments: %s", self.name, ", ".join(unsafe))
             return self._unsafe_path_payload(unsafe)
-        return malformed_profile_id_payload(self._route, args)
+        payload = malformed_profile_id_payload(self._route, args)
+        if payload is not None:
+            logger.warning("Spec tool %s refused a malformed profile_id", self.name)
+        return payload
 
     async def _dispatch_rendered(self, path: str, query: dict[str, Any], body: Any, args: dict[str, Any]) -> ToolResult:
         unfilled = PATH_PLACEHOLDER.findall(path)
         if unfilled:
             return ToolResult(structured_content=self._missing_payload(unfilled), is_error=True)
+        oversized = self._request_body_refusal(body)
+        if oversized is not None:
+            return oversized
         invalid = schema_validation_payload(self._validator, self.name, normalized_for_validation(self._route, args))
         if invalid is not None:
             return ToolResult(structured_content=invalid, is_error=True)
+        refused = self._budget_or_empty_refusal(query, body)
+        if refused is not None:
+            return refused
+        return await self._call_endpoint(path, query, body)
+
+    def _budget_or_empty_refusal(self, query: dict[str, Any], body: Any) -> ToolResult | None:
+        """A query past the series point budget, or a write with nothing to apply."""
         budget = series_budget_for_generated_call(self._route, query)
         if budget is not None:
             return ToolResult(structured_content=budget, is_error=True)
-        empty = self._empty_write_refusal(self._route.method, body)
-        if empty is not None:
-            return empty
-        return await self._call_endpoint(path, query, body)
+        return self._empty_write_refusal(self._route.method, body)
+
+    def _request_body_refusal(self, body: Any) -> ToolResult | None:
+        """Refuse a body over ``NEXTDNS_REQUEST_MAX_BYTES`` before schema validation walks it.
+
+        A byte ceiling bounds collection item count implicitly: an array too
+        large for the body budget is refused whole rather than walked element
+        by element. Bodiless routes carry no payload to bound.
+        """
+        if body is None:
+            return None
+        request_bytes = len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+        max_request_bytes = get_request_max_bytes()
+        if request_bytes <= max_request_bytes:
+            return None
+        return ToolResult(
+            structured_content=error_payload(
+                ErrorCode.INVALID_ARGUMENT,
+                f"{self.name} request body is {request_bytes:,} bytes, over the "
+                f"{max_request_bytes:,}-byte request ceiling (NEXTDNS_REQUEST_MAX_BYTES); "
+                "send fewer items or raise the ceiling",
+                request_bytes=request_bytes,
+                max_request_bytes=max_request_bytes,
+            ),
+            is_error=True,
+        )
 
     def _empty_write_refusal(self, method: Any, body: Any) -> ToolResult | None:
         """A PATCH/PUT with nothing to apply is an error, not a silent success."""
@@ -247,14 +288,26 @@ class SpecApiTool(Tool):
         characters are already refused by the guard ``run`` applies before
         dispatch.
         """
+        resolved = self._resolve_delegated_profile(arguments)
+        if resolved[1] is not None:
+            return resolved[1]
+        payload = await handler(resolved[0])
+        return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
+
+    def _resolve_delegated_profile(self, arguments: dict[str, Any]) -> tuple[str, None] | tuple[None, ToolResult]:
+        """Resolve a delegated operation's profile id, or the typed refusal that stopped it."""
         profile_id = arguments.get("profile_id")
         resolved, error = resolve_profile_id("" if profile_id is None else str(profile_id).strip(), allow_default=False)
-        if error is not None and error.get("code") == ErrorCode.MISSING_PROFILE_ID:
-            return ToolResult(structured_content=self._missing_payload(["profile_id"]), is_error=True)
         if error is not None:
-            return ToolResult(structured_content=error, is_error=True)
-        payload = await handler(str(resolved))
-        return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
+            if error.get("code") == ErrorCode.MISSING_PROFILE_ID:
+                return None, ToolResult(structured_content=self._missing_payload(["profile_id"]), is_error=True)
+            return None, ToolResult(structured_content=error, is_error=True)
+        if resolved is None:
+            return None, ToolResult(
+                structured_content=error_payload(ErrorCode.INTERNAL_ERROR, "Profile resolution failed"),
+                is_error=True,
+            )
+        return resolved, None
 
     def _unsafe_path_payload(self, names: list[str]) -> dict[str, Any]:
         """A typed error refusing to put an id-shaped argument anywhere but a path segment."""

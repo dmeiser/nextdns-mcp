@@ -8,7 +8,9 @@ generative-UI checks in ``test_run_container_e2e_generative_ui.py``.
 
 import asyncio
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,8 +23,30 @@ from scripts.run_container_e2e import (
     SPEC_PATH,
     WRITE_CASES,
     ContainerE2ERunner,
+    ContainerTarget,
+    PacingConfig,
+    RunMode,
+    RunnerConfig,
     parse_args,
 )
+
+
+def _make_config(
+    tmp_path: Path,
+    *,
+    mode: RunMode = RunMode.SUITE,
+    allow_live_writes: bool = False,
+    plot_profile: str = "",
+    pacing: PacingConfig | None = None,
+) -> RunnerConfig:
+    """Build a grouped RunnerConfig with pacing off for deterministic tests."""
+    return RunnerConfig(
+        target=ContainerTarget(endpoint="http://127.0.0.1:8000/mcp", variant="slim", artifacts_dir=tmp_path),
+        mode=mode,
+        allow_live_writes=allow_live_writes,
+        plot_profile=plot_profile,
+        pacing=pacing or PacingConfig(rate_limit_backoff=(0.0,), read_delay=0.0, write_delay=0.0, phase_cooldown=0.0),
+    )
 
 
 @pytest.fixture
@@ -33,17 +57,7 @@ def runner(tmp_path: Path) -> ContainerE2ERunner:
     behaviour, not elapsed time, and a suite of ~127 calls must not spend
     minutes waiting for a wall clock it is not testing.
     """
-    return ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        rate_limit_backoff=(0.0,),
-        read_delay=0.0,
-        write_delay=0.0,
-        phase_cooldown=0.0,
-    )
+    return ContainerE2ERunner(_make_config(tmp_path))
 
 
 def test_expected_tools_match_registered_and_schema_tools():
@@ -244,14 +258,7 @@ RATE_LIMITED_PAYLOAD = {
 @pytest.mark.asyncio
 async def test_execute_call_retries_a_rate_limit_payload(tmp_path: Path):
     """A 429 arrives as a result, not an exception: it must be waited out, not recorded FAILED."""
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        rate_limit_backoff=(0.0,),
-    )
+    runner = ContainerE2ERunner(_make_config(tmp_path))
     session = AsyncMock()
     session.call_tool.side_effect = [_tool_result(RATE_LIMITED_PAYLOAD), _tool_result({"data": {"id": "p123"}})]
 
@@ -267,14 +274,7 @@ async def test_execute_call_retries_a_rate_limit_payload(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_execute_call_fails_honestly_when_the_rate_limit_outlasts_the_attempts(tmp_path: Path):
     """Every attempt 429: the run fails with the upstream message instead of looping forever."""
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        rate_limit_backoff=(0.0,),
-    )
+    runner = ContainerE2ERunner(_make_config(tmp_path))
     session = AsyncMock()
     session.call_tool.return_value = _tool_result(RATE_LIMITED_PAYLOAD)
 
@@ -307,12 +307,7 @@ def test_rate_limit_delay_honours_an_advertised_retry_after(runner: ContainerE2E
 def test_rate_limit_delay_walks_the_backoff_table_and_holds_its_last_entry(tmp_path: Path):
     """Attempt 1 gets the first delay, and attempts past the table get the last one."""
     runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        rate_limit_backoff=(5.0, 10.0),
+        _make_config(tmp_path, pacing=PacingConfig(rate_limit_backoff=(5.0, 10.0), read_delay=0.0))
     )
     assert runner._rate_limit_delay({}, attempt=1) == 5.0
     assert runner._rate_limit_delay({}, attempt=2) == 10.0
@@ -395,8 +390,8 @@ async def test_run_preflight_fails_on_missing_tools(runner: ContainerE2ERunner):
     with (
         patch.object(runner, "check_endpoint_readiness", return_value=True),
         patch.object(runner, "check_health", return_value=True),
-        patch("scripts.run_container_e2e.streamable_http_client") as mock_client,
-        patch("scripts.run_container_e2e.ClientSession") as mock_session_cls,
+        patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
+        patch("scripts.container_e2e_transport.ClientSession") as mock_session_cls,
     ):
         mock_client.return_value.__aenter__.return_value = (mock_read, mock_write)
         mock_session_cls.return_value.__aenter__.return_value = mock_session
@@ -465,8 +460,8 @@ async def test_run_success_read_only(runner: ContainerE2ERunner):
     with (
         patch.object(runner, "check_endpoint_readiness", return_value=True),
         patch.object(runner, "check_health", return_value=True),
-        patch("scripts.run_container_e2e.streamable_http_client") as mock_client,
-        patch("scripts.run_container_e2e.ClientSession") as mock_session_cls,
+        patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
+        patch("scripts.container_e2e_transport.ClientSession") as mock_session_cls,
     ):
         mock_client.return_value.__aenter__.return_value = (mock_read, mock_write)
         mock_session_cls.return_value.__aenter__.return_value = mock_session
@@ -593,6 +588,43 @@ class TestE2EWorkflowReadinessWait:
             assert f"bash scripts/wait_for_container_ready.sh {port} {container}" in step["run"]
             assert "seq 1 30" not in step["run"], f"{prefix} still carries its own readiness loop"
 
+    @staticmethod
+    def _run_wait_script(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str]:
+        """Run the readiness script with ``curl``, ``docker`` and ``sleep`` stubbed on PATH."""
+        script = Path(__file__).resolve().parents[2] / "scripts" / "wait_for_container_ready.sh"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stubs = {
+            "curl": curl_body,
+            "docker": "#!/usr/bin/env bash\nexit 0\n",
+            "sleep": "#!/usr/bin/env bash\nexit 0\n",
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+        return subprocess.run(
+            ["bash", str(script), "12345", "test-container"],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_empty_curl_status_is_not_ready(self, tmp_path: Path):
+        """A curl that fails before emitting %{http_code} must not report ready (WORK-481)."""
+        result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nexit 7\n")
+        assert "Container is ready" not in result.stdout
+        assert result.returncode == 1
+
+    def test_a_real_http_status_still_reports_ready(self, tmp_path: Path):
+        """A non-empty status other than 000 keeps the existing ready path."""
+        result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nprintf '200'\nexit 0\n")
+        assert "Container is ready (HTTP 200" in result.stdout
+        assert result.returncode == 0
+
 
 class TestE2EWorkflowLiveSerialization:
     """The live suite is serialized per ref; refs never cancel each other.
@@ -715,14 +747,7 @@ def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
     mock_call_res.content = [TextContent(type="text", text='{"data": []}')]
     session.call_tool.return_value = mock_call_res
 
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=True,
-        plot_profile="plotpid",
-        artifacts_dir=tmp_path,
-        read_delay=0.0,
-    )
+    runner = ContainerE2ERunner(_make_config(tmp_path, allow_live_writes=True, plot_profile="plotpid"))
     asyncio.run(runner._run_plot_sweep(session, "plotpid"))
     metrics = [call.kwargs["arguments"]["metric"] for call in session.call_tool.call_args_list]
     assert metrics == list(ai_e2e_common.PLOT_METRICS)
@@ -737,14 +762,7 @@ def test_plot_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_pa
     mock_call_res.content = [TextContent(type="text", text='{"data": []}')]
     session.call_tool.return_value = mock_call_res
 
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=True,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        read_delay=0.0,
-    )
+    runner = ContainerE2ERunner(_make_config(tmp_path, allow_live_writes=True))
     asyncio.run(runner._run_plot_sweep(session, "reporter-profile"))
     calls = session.call_tool.call_args_list
     assert len(calls) == 9
@@ -760,14 +778,7 @@ def test_dashboard_sweep_runs_on_supplied_profile_when_instance_state_is_unset(t
     mock_call_res.content = [TextContent(type="text", text='{"data": []}')]
     session.call_tool.return_value = mock_call_res
 
-    runner = ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=True,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        read_delay=0.0,
-    )
+    runner = ContainerE2ERunner(_make_config(tmp_path, allow_live_writes=True))
     asyncio.run(runner._run_dashboard_sweep(session, "reporter-profile"))
     calls = session.call_tool.call_args_list
     assert len(calls) == 12
@@ -782,25 +793,25 @@ def test_load_spec_once_parses_each_path_once(tmp_path: Path, monkeypatch):
     each); the memo keeps one parse while a monkeypatched SPEC_PATH still gets
     its own fresh parse rather than a stale memo.
     """
-    from scripts import run_container_e2e as rce
+    from scripts import container_e2e_validation as validation
 
     calls = {"n": 0}
-    real_load = rce.load_openapi_spec
+    real_load = validation.load_openapi_spec
 
     def counting_load(path: str):
         calls["n"] += 1
         return real_load(path)
 
-    monkeypatch.setattr(rce, "load_openapi_spec", counting_load)
+    monkeypatch.setattr(validation, "load_openapi_spec", counting_load)
     spec_a = tmp_path / "a.yaml"
     spec_a.write_text("paths: {}\n", encoding="utf-8")
     spec_b = tmp_path / "b.yaml"
     spec_b.write_text("paths: {}\n", encoding="utf-8")
 
-    first = rce._load_spec_once(spec_a)
-    second = rce._load_spec_once(spec_a)
+    first = validation._load_spec_once(spec_a)
+    second = validation._load_spec_once(spec_a)
     assert first is second
-    other = rce._load_spec_once(spec_b)
+    other = validation._load_spec_once(spec_b)
     assert other is not first
     assert calls["n"] == 2
 
@@ -993,8 +1004,8 @@ async def test_run_stops_when_preflight_fails(runner: ContainerE2ERunner):
     with (
         patch.object(runner, "check_endpoint_readiness", return_value=True),
         patch.object(runner, "check_health", return_value=True),
-        patch("scripts.run_container_e2e.streamable_http_client") as mock_client,
-        patch("scripts.run_container_e2e.ClientSession") as mock_session_cls,
+        patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
+        patch("scripts.container_e2e_transport.ClientSession") as mock_session_cls,
         patch.object(runner, "_preflight", new=mock_preflight),
         patch.object(runner, "_provision_profile") as mock_provision,
     ):
@@ -1018,8 +1029,8 @@ async def test_run_stops_when_profile_provisioning_fails(runner: ContainerE2ERun
     with (
         patch.object(runner, "check_endpoint_readiness", return_value=True),
         patch.object(runner, "check_health", return_value=True),
-        patch("scripts.run_container_e2e.streamable_http_client") as mock_client,
-        patch("scripts.run_container_e2e.ClientSession") as mock_session_cls,
+        patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
+        patch("scripts.container_e2e_transport.ClientSession") as mock_session_cls,
         patch.object(runner, "_preflight", new=mock_preflight),
         patch.object(runner, "_provision_profile", new=mock_provision),
         patch.object(runner, "_run_read_checks") as mock_read_checks,
@@ -1044,3 +1055,38 @@ def test_parse_args(monkeypatch):
         assert args.endpoint == "http://test:8000/mcp"
         assert args.variant == "alpine"
         assert args.allow_live_writes is True
+        assert args.mode is RunMode.SUITE
+
+
+def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
+    """--health-only and --generative-ui-only are mutually exclusive (exit 2)."""
+    for var in ("HEALTH_ONLY", "GENERATIVE_UI_ONLY"):
+        monkeypatch.delenv(var, raising=False)
+
+    with (
+        patch("sys.argv", ["run_container_e2e.py", "--health-only", "--generative-ui-only"]),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        parse_args()
+    assert exc_info.value.code == 2
+
+
+def test_parse_args_rejects_conflicting_mode_env_vars(monkeypatch):
+    """HEALTH_ONLY=true together with GENERATIVE_UI_ONLY=true is rejected (exit 2)."""
+    monkeypatch.setenv("HEALTH_ONLY", "true")
+    monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
+
+    with patch("sys.argv", ["run_container_e2e.py"]), pytest.raises(SystemExit) as exc_info:
+        parse_args()
+    assert exc_info.value.code == 2
+
+
+def test_parse_args_explicit_mode_flag_overrides_single_env_var(monkeypatch):
+    """An explicit CLI mode flag wins over a single mode env var from the shell."""
+    monkeypatch.setenv("HEALTH_ONLY", "true")
+    monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
+
+    with patch("sys.argv", ["run_container_e2e.py", "--generative-ui-only"]):
+        assert parse_args().mode is RunMode.GENERATIVE_UI_ONLY
+    with patch("sys.argv", ["run_container_e2e.py"]):
+        assert parse_args().mode is RunMode.HEALTH_ONLY

@@ -18,7 +18,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 - Generate tools from `src/nextdns_mcp/nextdns-openapi.yaml` with FastMCP's parser and this server's transport. Do not use `FastMCP.from_openapi()` or add a parallel hand-written endpoint surface. `plotAnalytics`, `dohLookup`, and `overviewDashboard` are the declared composite exceptions. Keep catalog/document drift checks in the container E2E. See ADR 0001.
 - Use environment-variable-first configuration, such as `NEXTDNS_API_KEY`.
 - Keep imports free of environment mutation, `.env` loading, and server construction. Use `configure()` for the shared server and defaults; never mutate FastMCP's live settings. See ADR 0004.
-- Register every long-lived client with its server's `ServerResources`. `server_lifespan` must attempt every close, including the redirect client under its fetch lock. See ADR 0004.
+- Register every long-lived client with its server's `ServerResources`. `server_lifespan` must attempt every close, including the redirect pool once its in-flight chains drain. See ADR 0004.
 - Keep `/health` a real NextDNS readiness probe with a binary response body and no credential-validity details. See ADR 0009 before changing it.
 - Hand-written tool wrappers must re-declare their private `_impl` parameters and forward every argument by keyword. Cover these invariants in `tests/unit/test_plotting.py` and `tests/unit/test_doh_lookup.py`.
 - Preserve the dashboard package and neutral chart-module boundaries. Cross package boundaries through public names, keep metadata imports free of Prefab UI, and keep `charts.py` pure. See ADR 0005.
@@ -43,7 +43,11 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 ## Development and quality rules
 
 - Add pytest-based unit tests for new functionality. Unit tests live in `tests/unit/`; `tests/integration/` holds no tests. The container E2E (`scripts/run_container_e2e.py`) exercises the real MCP endpoint and `/health`.
-- Do not add pytest tests for GitHub Actions workflows, Dockerfiles, or other repository infrastructure. The sole exception is a specific security risk that could expose secrets; `tests/unit/test_container_checkout_credentials.py` is the retained example. Use actionlint, Docker builds, and E2E checks for infrastructure validation.
+- Do not add pytest tests for GitHub Actions workflows, Dockerfiles, or other repository infrastructure. Put new infrastructure assertions in a validator instead: actionlint at a pinned version, the planned `unit-tests` guard step (WORK-465), container builds, or the container E2E (`scripts/run_container_e2e.py`). The retained exceptions are the closed set below, kept because no current validator covers them:
+  - `tests/unit/test_container_checkout_credentials.py` and `TestE2EWorkflowSecretHandling` in `tests/unit/test_run_container_e2e.py` — secret exposure (checkout credentials in PR container builds; live E2E API key handling and profile write protection).
+  - `tests/unit/test_http_origin_protection.py` and `test_both_images_default_to_the_bundled_renderer` in `tests/unit/test_renderer_delivery.py` — image `ENV` defaults (`FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto` and `PREFAB_BUNDLED_RENDERER=1`); the origin-protection test runs the Dockerfile environment through the real application to observe the HTTP 421 rebinding rejection, and no Docker build or container E2E asserts either default.
+  - `tests/unit/test_repo_hygiene.py` — `.gitignore`, ruff `extend-exclude`, and `.env.example` rules that no validator checks.
+  - `TestE2EWorkflowReadinessWait` and `TestE2EWorkflowLiveSerialization` in `tests/unit/test_run_container_e2e.py` — project-specific workflow invariants (the shared readiness script and `WORK-381` per-ref concurrency) that actionlint cannot express.
 - All tests must pass with 100% statement and branch coverage, project-wide and per file. Check that `Miss` and `BrPart` are both zero.
 - Coverage exclusions require `# pragma: no cover` plus a why-comment, or `# pragma: no branch` for an impossible branch.
 - Every Python block, module, and the project average in `src/` and `scripts/` must have xenon grade A (cyclomatic complexity at most 5). Refactor violations and never narrow the gate's paths.

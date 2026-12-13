@@ -37,6 +37,10 @@ class TestTimeValues:
             ("-86400", "-86400s"),
             ("now-1d", "-1d"),
             ("now - 7d", "-7d"),
+            # ``NOW_OFFSET_RE`` allows any whitespace before the unit letter, so
+            # the rewrite strips all of it; a tab used to survive as "-1\td" (issue #979).
+            ("now - 1\td", "-1d"),
+            ("now - 1\n d", "-1d"),
             ("NOW-30m", "-30m"),
             ("now", "now"),
         ],

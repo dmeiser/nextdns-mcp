@@ -9,8 +9,8 @@ responsibility, one concern per module:
 - ``retention`` - the per-server download registry and its eviction past
   ``MAX_RETAINED_DOWNLOADS``, shutdown reclaim, and temp-file removal.
 - ``guard`` - SSRF vetting of the redirect chain (https-only, globally
-  routable hosts, fail-closed resolution) and the pinned resolver that makes
-  the dialled address the vetted address (issue #266).
+  routable hosts, fail-closed resolution) and the per-connection network
+  backend that dials only the vetted address (issue #266, issue #963).
 - ``preview`` - the pure text accounting for the bounded preview (line and
   byte caps); no httpx, no os, no I/O.
 - ``stream`` - streaming the response body to disk under the total-size cap,
@@ -37,12 +37,10 @@ the client itself is per-server state on ``ServerResources`` (issue #774).
 
 from ...errors import BODY_SLICE_BYTES
 from .guard import (
-    _PIN_FETCH_LOCK,  # noqa: F401
     ALLOWED_DOWNLOAD_HOSTS,
     DownloadRedirectRefusedError,
     _check_download_redirect_target,  # noqa: F401
     _is_public_address,  # noqa: F401
-    _pinned_dns,  # noqa: F401
 )
 from .preview import DOWNLOAD_PREVIEW_MAX_BYTES, DOWNLOAD_PREVIEW_MAX_LINES
 from .redirects import (
