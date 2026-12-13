@@ -46,10 +46,17 @@ class CallLogMiddleware(Middleware):
         return bool(self._path) and name not in self._writes
 
     def _cache_endpoint_write(self, name: str) -> None:
-        """An endpoint-backed tool is answered by its route map outright."""
+        """A write route settles the flag; a read route leaves it to the tool.
+
+        The route map says what the request method is, and a write method is a
+        write whatever the tool claims. A read method is not: ``downloadLogs``
+        is a GET whose tool declares ``read_only_hint=False`` because the call
+        writes a CSV, so caching a GET as a read here would skip the annotation
+        lookup and log a mutation as a read.
+        """
         endpoint = self._endpoints.get(name)
-        if endpoint is not None:
-            self._writes[name] = is_write_operation(endpoint[0])
+        if endpoint is not None and is_write_operation(endpoint[0]):
+            self._writes[name] = True
 
     async def _note_annotation_write(self, context: MiddlewareContext, name: str) -> None:
         """Resolve and cache the write flag for a tool with no endpoint.

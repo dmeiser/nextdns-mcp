@@ -354,6 +354,46 @@ class TestCallLogMiddleware:
         assert mw._writes == {"lateWrite": True}
         assert [row["write"] for row in _rows(path)] == [False, False, True]
 
+    @pytest.mark.asyncio
+    async def test_a_get_route_annotated_as_a_write_is_not_cached_as_a_read(self, tmp_path):
+        """A GET route whose tool declares readOnlyHint=False is a write on the log too.
+
+        ``downloadLogs`` is a GET that writes a CSV, so spec_tools sets
+        readOnlyHint=False on it. The middleware used to cache a GET as a
+        read and skip the annotation lookup, so the persisted row said
+        write:false. The shared classifier must win for the persisted row.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        path = tmp_path / "calls.jsonl"
+        mw = CallLogMiddleware(path=str(path), endpoints={"downloadLogs": ("GET", "/profiles/{profile_id}/logs")})
+        write_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=False))
+        read_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=True))
+        fastmcp = SimpleNamespace(get_tool=AsyncMock(side_effect=[write_tool, read_tool]))
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="downloadLogs", arguments={"profile_id": "abc123"}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp),
+        )
+
+        async def call_next(ctx):
+            return SimpleNamespace(is_error=False, structured_content=None)
+
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {"downloadLogs": True}
+        assert _rows(path)[0]["write"] is True
+
+        path2 = tmp_path / "calls2.jsonl"
+        mw2 = CallLogMiddleware(path=str(path2), endpoints={"getLogs": ("GET", "/profiles/{profile_id}/logs")})
+        fastmcp2 = SimpleNamespace(get_tool=AsyncMock(return_value=read_tool))
+        context2 = SimpleNamespace(
+            message=SimpleNamespace(name="getLogs", arguments={"profile_id": "abc123"}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp2),
+        )
+        await mw2.on_call_tool(context2, call_next)
+        assert mw2._writes == {"getLogs": False}
+        assert _rows(path2)[0]["write"] is False
+
 
 class TestFileIsSensitiveByDefault:
     """The rows carry account data, so the file is private from creation.
