@@ -141,9 +141,12 @@ def _pie_chart(chart_data: list[dict[str, Any]]) -> PieChart:
 
     Upstream counts can arrive netted below zero, and the pie's aggregation
     validation rejects negative values, so every row's count is clamped to
-    zero or above here (issue FUNC-5 / WORK-324).
+    zero or above here (issue FUNC-5 / WORK-324). It is read through
+    ``item_queries`` first because a row can also carry ``"queries": None`` -
+    present but null - which reached ``max`` as ``max(None, 0)`` and raised
+    ``TypeError`` inside the card builder (issue #979).
     """
-    clamped = [{**row, "queries": max(row.get("queries", 0), 0)} for row in chart_data]
+    clamped = [{**row, "queries": max(item_queries(row), 0)} for row in chart_data]
     return PieChart(
         data=cap_chart_categories(clamped),
         dataKey="queries",

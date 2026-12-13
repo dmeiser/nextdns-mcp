@@ -268,6 +268,19 @@ def current_time() -> float:
     return time.time()
 
 
+def _relative_offset_seconds(match: re.Match[str]) -> int:
+    """One relative match as whole seconds, with the multiply kept in ``int``.
+
+    A ``float`` sign converts the amount to a double before the unit multiplies,
+    so a ~305-digit offset finishes past the float range and answers
+    ``inf``/``-inf`` with no ``OverflowError`` for the caller to catch
+    (issue #979). Python ints overflow nothing, so only the caller's final
+    ``now + offset`` can raise.
+    """
+    sign = -1 if match.group(1) else 1
+    return sign * int(match.group(2)) * RELATIVE_UNIT_SECONDS[match.group(3)]
+
+
 def _relative_time_seconds(text: str, now: float) -> float | None:
     """Resolve ``now`` and relative offsets (``-1d``, ``+2h``) to Unix seconds.
 
@@ -277,17 +290,23 @@ def _relative_time_seconds(text: str, now: float) -> float | None:
     CPython's 4300-digit integer-string limit (issue #544) ``int()`` itself
     raises ``ValueError`` on the same kind of input, and the same None is
     the answer.
+
+    The multiplication stays in ``int`` all the way to the addition (see
+    ``_relative_offset_seconds``), and the ``isfinite`` read-back covers the
+    window where the amount itself is still a representable double but the sum
+    is not - an ``inf`` range would have reached ``series_budget_error`` as
+    malformed diagnostics.
     """
     if text.lower() == "now":
         return now
     match = _RELATIVE_TIME_RE.match(text)
     if not match:
         return None
-    sign = -1.0 if match.group(1) else 1.0
     try:
-        return now + sign * int(match.group(2)) * RELATIVE_UNIT_SECONDS[match.group(3)]
+        resolved = now + _relative_offset_seconds(match)
     except (ValueError, OverflowError):
         return None
+    return resolved if math.isfinite(resolved) else None
 
 
 def _absolute_or_iso_seconds(text: str) -> float | None:

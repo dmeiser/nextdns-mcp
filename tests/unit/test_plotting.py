@@ -1168,5 +1168,42 @@ class TestUnresolvableExtremeTimes:
         """
         assert charts_module.resolve_time_point("-" + "9" * 5000 + "d", now=1_700_000_000.0) is None
 
+    @pytest.mark.parametrize("offset", ["-" + "9" * 305 + "y", "9" * 305 + "y", "-" + "9" * 305 + "d", "9" * 307 + "y"])
+    def test_a_relative_offset_that_overflows_the_float_range_is_unresolved(self, offset):
+        """A ~305-digit offset used to answer ``inf``, not None, because the sign was a float.
+
+        ``int()`` succeeded under CPython's 4300-digit limit and the multiply
+        finished in double precision, so past the float range Python answers
+        ``inf``/``-inf`` instead of raising the ``OverflowError`` the except
+        clause watched for (issue #979). The whole offset now stays an ``int``
+        and only the final addition can overflow.
+        """
+        assert charts_module.resolve_time_point(offset, now=1_700_000_000.0) is None
+
+    def test_an_offset_inside_the_float_range_that_overflows_the_addition_is_unresolved(self):
+        """The ``isfinite`` read-back is the second half of the same bound.
+
+        ``now`` is the caller's float and a 308-digit offset is still inside the
+        double range, so the addition answers ``inf`` with no exception at all.
+        """
+        assert charts_module.resolve_time_point("9" * 308 + "s", now=1.7e308) is None
+
+    def test_the_inf_window_is_rejected_as_an_unreadable_range(self):
+        """The overflowed window reaches the callers as the typed refusal, never as ``inf``.
+
+        Before the fix ``analytics_range_error`` saw a finite-looking ``-inf``
+        window and answered None (no error), and ``series_budget_error`` built
+        budget diagnostics around an infinite span (issue #979).
+        """
+        from_time = "-" + "9" * 305 + "y"
+        assert charts_module.analytics_range_error(from_time, "now", now=1_700_000_000.0) is not None
+
+        budget = charts_module.series_budget_error(from_time, "now", 3600, now=1_700_000_000.0)
+        assert budget is not None
+        assert budget["code"] == "invalid_argument"
+        assert "Could not interpret the requested time range" in budget["error"]
+        assert "resolved_from" not in budget and "resolved_to" not in budget
+        assert "inf" not in budget["error"]
+
     def test_a_numeric_string_past_the_float_range_is_unresolved(self):
         assert charts_module.resolve_time_point("1" + "0" * 400, now=1_700_000_000.0) is None
