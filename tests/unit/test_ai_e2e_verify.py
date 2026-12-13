@@ -146,15 +146,19 @@ def test_settings_read_reports_the_rest_read(h: Any, ok: bool):
 @pytest.mark.parametrize(
     ("body", "ok", "expected"),
     [
-        ({"data": {"dnssec": True}}, {"dnssec": True}, "passed"),
-        ({"dnssec": True}, {"dnssec": True}, "passed"),
-        ({"data": {"dnssec": False}}, {"dnssec": True}, "failed"),
-        ({"data": {}}, {"dnssec": True}, "failed"),
+        ({"data": {"threatIntelligenceFeeds": True}}, {"threatIntelligenceFeeds": True}, "passed"),
+        ({"threatIntelligenceFeeds": True}, {"threatIntelligenceFeeds": True}, "passed"),
+        ({"data": {"threatIntelligenceFeeds": False}}, {"threatIntelligenceFeeds": True}, "failed"),
+        ({"data": {}}, {"threatIntelligenceFeeds": True}, "failed"),
     ],
 )
 def test_settings_update_matches_expected_fields(h: Any, body: dict, ok: bool, expected: str):
-    client = _FakeClient(by_path={"/profiles/pid1/dnssec": {"status": 200, "ok": ok, "body": body}})
-    step = _step(h, "settings_update", {"cat": "dnssec", "spec": {"path": "/dnssec", "assert": {"dnssec": True}}})
+    client = _FakeClient(by_path={"/profiles/pid1/security": {"status": 200, "ok": ok, "body": body}})
+    step = _step(
+        h,
+        "settings_update",
+        {"cat": "security", "spec": {"path": "/security", "assert": {"threatIntelligenceFeeds": True}}},
+    )
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", step, _run(h)))
     assert status == expected
     assert rest["verified"] is (expected == "passed")
@@ -269,8 +273,8 @@ def test_rewrite_add_checks_the_record_name(h: Any, rows: list, expected: str):
             {"from": "-1d", "to": "now", "type": "countries"},
         ),
         (
-            {"metric": "queries", "series": True},
-            "/profiles/pid1/analytics/queries;series",
+            {"metric": "status", "series": True},
+            "/profiles/pid1/analytics/status;series",
             {"from": "-1d", "to": "now", "interval": 3600},
         ),
     ],
@@ -334,7 +338,15 @@ def test_logs_get_reads_ten_recent_logs(h: Any, ok: bool):
 
 def test_logs_download_passes_with_retained_logs_on_the_target_profile(h: Any, monkeypatch: Any):
     monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
-    client = _FakeClient(by_path={"/profiles/pid1/logs": {"status": 200, "ok": True, "body": {"data": ["1.1.1.1"]}}})
+    client = _FakeClient(
+        by_path={
+            "/profiles/pid1/logs": {
+                "status": 200,
+                "ok": True,
+                "body": {"data": [{"id": "abc", "queried": "example.com"}]},
+            }
+        }
+    )
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "logs_download"), _run(h)))
     assert status == "passed" and rest["has_logs"] is True
     assert rest["endpoint"] == "GET /profiles/pid1/logs"

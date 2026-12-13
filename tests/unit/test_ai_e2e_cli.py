@@ -170,8 +170,10 @@ def test_env_file_supplies_and_overrides_the_api_key(
     assert "Report written to" not in out and "total" in out
 
 
-def test_missing_api_key_skips_and_writes_the_skip_report(h: Any, monkeypatch: Any, tmp_path: Path, capsys: Any):
+def test_missing_api_key_skips_and_writes_the_skip_report(monkeypatch: Any, tmp_path: Path, capsys: Any):
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_REPO_ROOT", tmp_path, raising=False)
     report_path = tmp_path / "skip.jsonl"
     run = AsyncMock()
     monkeypatch.setattr(ai_e2e_run, "run_harness", run)
@@ -183,9 +185,10 @@ def test_missing_api_key_skips_and_writes_the_skip_report(h: Any, monkeypatch: A
     run.assert_not_awaited()
 
 
-def test_missing_api_key_with_stdout_report_writes_no_file(h: Any, monkeypatch: Any, tmp_path: Path, capsys: Any):
+def test_missing_api_key_with_stdout_report_writes_no_file(monkeypatch: Any, tmp_path: Path, capsys: Any):
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_REPO_ROOT", tmp_path, raising=False)
     assert cli.main(["--report", "-"]) == 0
     assert "SKIP: NEXTDNS_API_KEY is not set" in capsys.readouterr().out
     assert list(tmp_path.iterdir()) == []
