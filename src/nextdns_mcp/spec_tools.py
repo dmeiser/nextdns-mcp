@@ -170,15 +170,8 @@ class SpecApiTool(Tool):
         """The payload when this call's path arguments must not be sent at all."""
         unsafe = unsafe_path_arguments(self._route, args)
         if unsafe:
-            # The record names this tool and the published argument names, both from
-            # the shipped document. The refused values never reach it: one can carry
-            # a credential, and the caller-facing payload already reports them.
-            logger.warning("Spec tool %s refused unsafe path arguments: %s", self.name, ", ".join(unsafe))
             return self._unsafe_path_payload(unsafe)
-        payload = malformed_profile_id_payload(self._route, args)
-        if payload is not None:
-            logger.warning("Spec tool %s refused a malformed profile_id", self.name)
-        return payload
+        return malformed_profile_id_payload(self._route, args)
 
     async def _dispatch_rendered(self, path: str, query: dict[str, Any], body: Any, args: dict[str, Any]) -> ToolResult:
         unfilled = PATH_PLACEHOLDER.findall(path)

@@ -425,18 +425,8 @@ _LINK_COMPONENT_TYPE = "Link"
 _RESERVED_STATE_PREFIX = "$"
 
 
-def _reject_tree(rule: str, reason: str | None = None) -> None:
-    """Refuse a generated tree, and make the refusal visible in the log.
-
-    Only ``rule`` reaches the record. It is this module's own wording, optionally
-    qualified by a context word the call site passes as a literal. The
-    caller-facing message additionally quotes the rejected value so a caller can
-    fix its payload - and a rejected value can carry a credential outright (URL
-    userinfo survives query stripping, and any of these fields can hold a token),
-    so the value stays out of every log record.
-    """
-    logger.warning("Generated UI tree refused: %s", rule)
-    raise ValueError(f"Generated UI rejected: {reason if reason is not None else rule}")
+def _reject_tree(reason: str) -> None:
+    raise ValueError(f"Generated UI rejected: {reason}")
 
 
 def _is_reserved_state_key(value: Any) -> bool:
@@ -445,15 +435,12 @@ def _is_reserved_state_key(value: Any) -> bool:
 
 def _require_https_url(value: Any, context: str) -> None:
     if not isinstance(value, str) or not value.strip().lower().startswith("https://"):
-        _reject_tree(f"{context} must be an https:// URL", f"{context} must be an https:// URL, got {value!r}")
+        _reject_tree(f"{context} must be an https:// URL, got {value!r}")
 
 
 def _reject_reserved_key(value: Any, context: str) -> None:
     if _is_reserved_state_key(value):
-        _reject_tree(
-            "state key uses the reserved '$' state-key prefix",
-            f"{context} {value!r} uses the reserved '$' state-key prefix",
-        )
+        _reject_tree(f"{context} {value!r} uses the reserved '$' state-key prefix")
 
 
 def _check_reserved_state_map(state: Any) -> None:
@@ -468,10 +455,7 @@ def _check_component_type(node: dict[str, Any]) -> None:
         # string component types are checkable here.
         return
     if node_type in _BLOCKED_COMPONENT_TYPES:
-        _reject_tree(
-            "component type is not allowed in generated UIs",
-            f"component type {node_type!r} is not allowed in generated UIs",
-        )
+        _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
 
 
 def _check_link_target(node: dict[str, Any]) -> None:
@@ -484,7 +468,7 @@ def _check_action(node: dict[str, Any]) -> None:
     if not isinstance(action, str):
         return
     if action in _BLOCKED_ACTIONS:
-        _reject_tree("action is not allowed in generated UIs", f"action {action!r} is not allowed in generated UIs")
+        _reject_tree(f"action {action!r} is not allowed in generated UIs")
     if action == _OPEN_LINK_ACTION:
         _require_https_url(node.get("url"), "openLink action url")
     _reject_reserved_key(node.get("key"), f"{action} action state key")
