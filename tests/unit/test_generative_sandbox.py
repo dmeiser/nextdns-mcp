@@ -1640,6 +1640,79 @@ async def test_cancelled_cache_seal_waits_for_thread_and_invalidates_marker(
     assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
 
 
+@pytest.mark.asyncio
+async def test_invalidate_cache_after_seal_handles_no_seal_and_repeat_cancel(isolated_sandbox_deno_dir):
+    """Rollback covers a pre-seal failure and a repeated cancel while the seal thread settles."""
+    cache = sandbox_module._sandbox_deno_dir()
+    marker = cache / sandbox_module._SANDBOX_CACHE_READY_MARKER
+    marker.write_text("populated\n")
+
+    await sandbox_module._invalidate_cache_after_seal(None, cache)
+    assert not marker.exists()
+
+    marker.write_text("populated\n")
+    seal_task = asyncio.create_task(asyncio.sleep(0.05))
+    current = asyncio.current_task()
+    assert current is not None
+    asyncio.get_running_loop().call_later(0.01, current.cancel)
+    await sandbox_module._invalidate_cache_after_seal(seal_task, cache)
+
+    assert not marker.exists()
+    assert os.access(cache, os.W_OK)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_start_waits_for_seal_and_teardown_rollback(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """A concurrent start cannot trust a mid-seal marker before the first start's seal/teardown settles."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    real_seal = sandbox_module._seal_sandbox_cache
+    marker_written = threading.Event()
+    release_failure = threading.Event()
+    grants: list[bool] = []
+
+    async def fake_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        grants.append(cache_writable)
+        proc = _StubProcess()
+        self._process = proc
+        return proc
+
+    def flaky_seal(cache_dir):
+        if len(grants) == 1:
+            real_seal(cache_dir)
+            marker_written.set()
+            release_failure.wait(timeout=5)
+            raise OSError("seal failed after marker")
+        real_seal(cache_dir)
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", fake_spawn_and_ready)
+    monkeypatch.setattr(sandbox_module, "_seal_sandbox_cache", flaky_seal)
+
+    first = asyncio.create_task(sandbox_module.DenoPyodideSandbox()._start())
+    while not await asyncio.to_thread(marker_written.wait, 0.05):
+        pass
+
+    second_sandbox = sandbox_module.DenoPyodideSandbox()
+    second = asyncio.create_task(second_sandbox._start())
+    await asyncio.sleep(0.05)
+    # Without holding the populate lock across the readiness check, the second
+    # start would have spawned an execution worker off the half-sealed cache.
+    assert grants == [True]
+    assert not second.done()
+
+    release_failure.set()
+    with pytest.raises(OSError, match="seal failed after marker"):
+        await first
+
+    second_worker = await second
+    second_sandbox.stop()
+    assert grants == [True, True, False]
+    assert second_worker.terminated
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+    assert not os.access(cache, os.W_OK)
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
+
+
 def test_remove_sandbox_tree_unseals_nested_read_only_dirs_in_writable_scratch(tmp_path):
     """A read-only subdirectory inside a 0700 scratch dir cannot survive cleanup."""
     scratch = tmp_path / "scratch"

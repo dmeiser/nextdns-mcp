@@ -201,6 +201,23 @@ def _invalidate_sandbox_cache(cache_dir: Path) -> None:
     marker.unlink(missing_ok=True)
 
 
+async def _invalidate_cache_after_seal(seal_task: "asyncio.Task[None] | None", cache_dir: Path) -> None:
+    """Wait for any in-flight seal thread to settle, then drop cache readiness uninterruptibly."""
+
+    async def _rollback() -> None:
+        if seal_task is not None:
+            await asyncio.gather(seal_task, return_exceptions=True)
+        await asyncio.to_thread(_invalidate_sandbox_cache, cache_dir)
+
+    rollback_task = asyncio.create_task(_rollback())
+    while not rollback_task.done():
+        try:
+            await asyncio.shield(rollback_task)
+        except asyncio.CancelledError:
+            continue
+    await rollback_task
+
+
 def _create_sandbox_scratch_dir() -> Path:
     """Fresh private temp directory that is one worker's only writable path.
 
@@ -716,34 +733,33 @@ class DenoPyodideSandbox:
             raise
 
     async def _start_with_cache(self, scratch_dir: Path) -> subprocess.Popen[bytes]:
-        """Ensure the shared cache is read-only, then start a scratch-only execution worker."""
+        """Ensure the shared cache is read-only, then start a scratch-only execution worker.
+
+        The populate lock is held through the readiness check and any
+        bootstrap/seal/rollback so a concurrent start never trusts a marker
+        written before the first start's seal and teardown finished.
+        """
         cache_dir = _sandbox_deno_dir()
-        if not (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file():
-            async with _sandbox_cache_populate_lock():
-                cache_dir = _sandbox_deno_dir()
-                if not (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file():
-                    await self._populate_and_seal_cache(cache_dir, scratch_dir)
+        async with _sandbox_cache_populate_lock():
+            if not (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file():
+                await self._populate_and_seal_cache(cache_dir, scratch_dir)
         return await self._spawn_and_ready(cache_dir, scratch_dir)
 
     async def _populate_and_seal_cache(self, cache_dir: Path, scratch_dir: Path) -> None:
-        """Populate the cache in a throwaway worker so user code never gets a cache write grant."""
+        """Populate the cache in a throwaway worker, reap it, and publish the sealed cache last."""
         bootstrap = await self._spawn_and_ready(cache_dir, scratch_dir, cache_writable=True)
-        seal_task = asyncio.create_task(asyncio.to_thread(_seal_sandbox_cache, cache_dir))
+        seal_task: asyncio.Task[None] | None = None
         try:
-            try:
-                await asyncio.shield(seal_task)
-            finally:
-                with self._state_lock:
-                    owned = self._process is bootstrap
-                    if owned:
-                        self._process = None
+            with self._state_lock:
+                owned = self._process is bootstrap
                 if owned:
-                    await asyncio.to_thread(_reap_process, bootstrap)
+                    self._process = None
+            if owned:
+                await asyncio.to_thread(_reap_process, bootstrap)
+            seal_task = asyncio.create_task(asyncio.to_thread(_seal_sandbox_cache, cache_dir))
+            await asyncio.shield(seal_task)
         except BaseException:
-            # A cancelled to_thread leaves its OS thread running; let it settle
-            # before invalidating the marker so the two never race.
-            await asyncio.gather(seal_task, return_exceptions=True)
-            await asyncio.to_thread(_invalidate_sandbox_cache, cache_dir)
+            await _invalidate_cache_after_seal(seal_task, cache_dir)
             raise
 
     async def _spawn_and_ready(
