@@ -497,10 +497,10 @@ async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monk
     session.call_tool.side_effect = [_tool_result(RATE_LIMITED_PAYLOAD), _tool_result({"id": "p1"})]
 
     @asynccontextmanager
-    async def _fake_open_session(_endpoint: str):
+    async def _fake_open_session():
         yield session
 
-    monkeypatch.setattr(phases, "open_session", _fake_open_session)
+    monkeypatch.setattr(r, "_open_session", _fake_open_session)
     await phases.cleanup_profile(r, "p1")
 
     assert session.call_tool.call_count == 2
@@ -531,10 +531,10 @@ async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: P
     session.call_tool.return_value = _tool_result(RATE_LIMITED_PAYLOAD)
 
     @asynccontextmanager
-    async def _fake_open_session(_endpoint: str):
+    async def _fake_open_session():
         yield session
 
-    monkeypatch.setattr(phases, "open_session", _fake_open_session)
+    monkeypatch.setattr(r, "_open_session", _fake_open_session)
     await phases.cleanup_profile(r, "p1")
 
     assert session.call_tool.call_count == DEFAULT_MAX_RETRIES + 1
@@ -1471,3 +1471,35 @@ def test_parse_args_explicit_mode_flag_overrides_single_env_var(monkeypatch):
         assert parse_args().mode is RunMode.GENERATIVE_UI_ONLY
     with patch("sys.argv", ["run_container_e2e.py"]):
         assert parse_args().mode is RunMode.HEALTH_ONLY
+
+
+@pytest.mark.asyncio
+async def test_cleanup_profile_opens_through_the_runner_session_entry_point(tmp_path: Path):
+    """Teardown must wire its transport through ``runner._open_session()``, not ``open_session``.
+
+    The PM gate names ``ContainerE2ERunner._open_session()`` as the shared entry
+    point; a cleanup path that opens the transport itself bypasses it and is
+    the bypass WORK-457 was opened to remove. The delete keeps its extra
+    retries and artifact handling either way, so this pins only the entry point.
+    """
+    from scripts import container_e2e_phases
+
+    r = ContainerE2ERunner(_make_config(tmp_path))
+    entry_point = MagicMock(name="_open_session")
+    entry_point.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+    entry_point.return_value.__aexit__ = AsyncMock(return_value=False)
+    transport_open = MagicMock(name="open_session")
+    transport_open.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
+    transport_open.return_value.__aexit__ = AsyncMock(return_value=False)
+    profile_file = r.artifacts_dir / "test_profile_id.txt"
+    profile_file.write_text("deadbeef\n")
+
+    with (
+        patch.object(r, "_open_session", entry_point),
+        patch("scripts.container_e2e_phases.open_session", transport_open, create=True),
+    ):
+        await container_e2e_phases.cleanup_profile(r, "deadbeef")
+
+    entry_point.assert_called_once()
+    transport_open.assert_not_called()
+    assert not profile_file.exists()
