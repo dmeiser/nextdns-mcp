@@ -217,7 +217,7 @@ A merge to `main` publishes tags only when the merged PR carries a release label
 
 #### Primary (`python:3.15-slim`) tags
 
-- `:latest`: Floating tag that tracks the most recent release merge on the `main` branch. It is refreshed when a release merge lands on `main` (building that release commit), by the nightly scheduled rebuild for base-image updates (building the current `main` HEAD, which may include unreleased commits merged after the last release), and by manual rebuilds (`workflow_dispatch`, building the selected ref's SHA even when it is not `main`).
+- `:latest`: The floating slim tag. It is refreshed when a release merge lands on `main` (building that release commit), by the nightly scheduled rebuild for base-image updates (building the current `main` HEAD, which may include unreleased commits merged after the last release), and by manual rebuilds (`workflow_dispatch`, building the selected ref's SHA even when it is not `main`) — so the build it points at is not necessarily a release build.
 - `:nightly`: Floating tag published only by the nightly scheduled rebuild against the floating base channel (which also upgrades OS packages and installs the newest Deno), so it can advance between release merges.
 - `:<major>`: Floating tag for the most recent release build in a given major series (e.g., `:2`). It is updated when a release merge lands on `main` or when a manual rebuild runs from `refs/heads/main`, and is not rebuilt nightly.
 - `:<major>.<minor>`: Floating tag for the most recent release build in a given minor series (e.g., `:2.0`). Like `:<major>`, it is updated by release merges and manual rebuilds from `refs/heads/main`, and is not rebuilt nightly.
@@ -225,7 +225,7 @@ A merge to `main` publishes tags only when the merged PR carries a release label
 
 #### Alpine tags
 
-- `:alpine`: Floating tag for the most recent Alpine release build from `main`, refreshed by the same three paths as `:latest` — release merges on `main`, nightly rebuilds of current `main` HEAD, and manual rebuilds of the selected ref's SHA.
+- `:alpine`: The floating Alpine tag, refreshed by the same three paths as `:latest` — release merges on `main`, nightly rebuilds of current `main` HEAD, and manual rebuilds of the selected ref's SHA — so the build it points at is not necessarily a release build.
 - `:nightly-alpine`: Floating Alpine tag published only by the nightly scheduled rebuild, matching `:nightly`.
 - `:<major>-alpine`: Floating tag for the most recent Alpine release build in a major series (e.g., `:2-alpine`).
 - `:<major>.<minor>-alpine`: Floating tag for the most recent Alpine release build in a minor series (e.g., `:2.0-alpine`).
