@@ -13,7 +13,7 @@ from tests.unit._log_download_guard_support import (  # noqa: F401  # shared log
 
 
 @pytest.fixture(scope="session")
-def h():
+def harness():
     """The E2E harness entry module, ``scripts.ai_e2e_harness``.
 
     Session-scoped on purpose: every test file patches attributes on this one
