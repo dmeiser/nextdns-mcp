@@ -34,6 +34,7 @@ from pydantic import PrivateAttr
 from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .config import is_read_only
+from .constants import RENDERER_RESOURCE_URI
 from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
     EXECUTION_TIMEOUT,
@@ -975,10 +976,17 @@ def _renderer_html() -> str:
 
 
 def _build_renderer_resource(csp: Any) -> TextResource:
-    """Build the Generative UI iframe renderer HTML resource."""
+    """Build the renderer HTML resource the generative tool points at.
+
+    Published at ``RENDERER_RESOURCE_URI``, the URI the composite app tools
+    advertise too: upstream's ``prefab_generative.RESOURCE_URI`` resolves to a
+    second URI over a byte-identical copy of this document, so a host that
+    rendered a composite result and a generated result transferred the same
+    multi-megabytes twice, with no URI its cache could deduplicate.
+    """
     resource_config = AppConfig(csp=csp)
     return TextResource(
-        uri=prefab_generative.RESOURCE_URI,  # type: ignore[arg-type]
+        uri=RENDERER_RESOURCE_URI,  # type: ignore[arg-type]
         name="Prefab Generative Renderer",
         text=_renderer_html(),
         mime_type=UI_MIME_TYPE,
@@ -1039,7 +1047,7 @@ class PrefabGenerativeUI(Provider):
         include_generate_tool: bool = True,
     ) -> None:
         super().__init__()
-        app_config = AppConfig(resource_uri=prefab_generative.RESOURCE_URI)
+        app_config = AppConfig(resource_uri=RENDERER_RESOURCE_URI)
         self._tools: list[Tool] = []
         if include_generate_tool:
             self._tools.append(_build_generate_tool(tool_name, app_config, self._run_in_sandbox))

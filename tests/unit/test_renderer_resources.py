@@ -9,13 +9,19 @@ the advertised URI failed with ``Resource not found``.
 ``build_mcp_server`` registers the renderer explicitly; these tests pin that
 listing and reading work under every disclosure mode, that the disclosed tool
 catalog is untouched, and that the registered URI is the one the tools
-advertise on the wire.
+advertise on the wire. The final test extends that guarantee to the whole
+catalog: with the generative provider mounted there is still exactly one
+renderer document, so no host transfers the same bundle twice.
 """
+
+from typing import Any
 
 import pytest
 from fastmcp import Client
+from fastmcp.tools import Tool
 from fastmcp.utilities.mime import UI_MIME_TYPE
 
+from nextdns_mcp.constants import RENDERER_RESOURCE_URI
 from nextdns_mcp.server import build_mcp_server
 
 _RENDERER_URI = "ui://nextdns/renderer.html"
@@ -23,6 +29,16 @@ _RENDERER_URI = "ui://nextdns/renderer.html"
 
 def _renderer_uris(uris: list[str]) -> list[str]:
     return [uri for uri in uris if uri == _RENDERER_URI]
+
+
+def _all_renderer_uris(resources: list[Any]) -> list[str]:
+    """Every listed resource the server publishes as a renderer document."""
+    return [str(resource.uri) for resource in resources if resource.mime_type == UI_MIME_TYPE]
+
+
+def _advertised_renderer_uris(tools: list[Tool]) -> set[str]:
+    """Every renderer URI a published tool points a host at."""
+    return {str(tool.meta["ui"]["resourceUri"]) for tool in tools if tool.meta and "ui" in tool.meta}
 
 
 class TestCompositeRendererResource:
@@ -88,3 +104,35 @@ class TestCompositeRendererResource:
         }
         assert len(advertised) == 1, "both app tools share one renderer configuration"
         assert _renderer_uris([str(resource.uri) for resource in listed]) == list(advertised)
+
+
+@pytest.mark.asyncio
+async def test_catalog_publishes_one_renderer_document(mock_api_key, monkeypatch):
+    """Every renderer URI the catalog advertises resolves to one document, read once.
+
+    The composite app tools and ``generate_prefab_ui`` display the same bundled
+    Prefab document, and the generative provider published it a second time
+    under upstream's own ``ui://prefab/generative.html``. A host that rendered a
+    composite result and a generated result transferred 13,978,246 bytes for one
+    6,989,123-byte document, and a resource cache keyed by URI could not
+    deduplicate the pair.
+    """
+    monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+    monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+
+    server = build_mcp_server()
+    async with Client(server) as client:
+        advertised = _advertised_renderer_uris(await client.list_tools())
+        listed = _all_renderer_uris(await client.list_resources())
+        payloads = [(await client.read_resource(uri))[0].text for uri in sorted(advertised)]
+
+    assert advertised == {RENDERER_RESOURCE_URI}, f"tools advertise {sorted(advertised)}"
+    assert listed == [_RENDERER_URI], f"resources/list publishes {sorted(listed)}"
+
+    read_bytes = sum(len(payload.encode("utf-8")) for payload in payloads)
+    distinct_documents = {payload for payload in payloads}
+    assert len(distinct_documents) == 1, "every advertised renderer URI resolves to the same bytes"
+    assert read_bytes == len(distinct_documents.pop().encode("utf-8")) > 1024 * 1024, (
+        "one read of the bundled renderer, and it is the bundle"
+    )
