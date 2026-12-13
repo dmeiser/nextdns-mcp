@@ -874,3 +874,34 @@ class TestDashboardConsolidatedHelpers:
         assert isinstance(full_page, ToolResult)
         assert constants_mod.ROOT_DOMAINS_DESCRIPTION in descriptions(widget)
         assert constants_mod.ROOT_DOMAINS_DESCRIPTION in descriptions(full_page)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("section", ["domains", "root_domains", "gafam", "kpi"])
+    async def test_object_data_field_returns_typed_error_without_leaking_rows(self, section, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        malformed = {"domain": "leak.example", "queries": 999}
+
+        async def fake_fetch(pid, endpoint, params=None):
+            return {"data": malformed}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        res = await dash_module.overviewDashboard(profile_id="abc123", section=section)
+
+        assert isinstance(res, dict)
+        assert res["code"] == "internal_error"
+        assert "data" not in res
+        assert "leak.example" not in str(res)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [{}, {"data": None}])
+    async def test_missing_data_field_still_renders_empty_card(self, payload, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+
+        async def fake_fetch(pid, endpoint, params=None):
+            return payload, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        res = await dash_module.overviewDashboard(profile_id="abc123", section="domains")
+
+        assert isinstance(res, ToolResult)
+        assert "No resolved domains available for this period." in str(res.structured_content)

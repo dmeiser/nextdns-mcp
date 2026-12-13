@@ -100,14 +100,14 @@ class _CardSpec:
 
 async def _unwrap_card_data(
     fetch: Awaitable[tuple[list[dict[str, Any]] | None, dict[str, Any] | None]],
-) -> list[dict[str, Any]] | dict[str, Any]:
-    """Await one card fetch, returning its rows or the typed failure payload."""
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Await one card fetch and split it into ``(rows, None)`` or ``([], error)``."""
     data, err = await fetch
     if err:
-        return err
+        return [], err
     if data is None:
-        return error_payload(ErrorCode.INTERNAL_ERROR, "Card data fetch returned no data or error")
-    return data
+        return [], error_payload(ErrorCode.INTERNAL_ERROR, "Card data fetch returned no data or error")
+    return data, None
 
 
 async def _card_analytics_impl(
@@ -119,16 +119,16 @@ async def _card_analytics_impl(
     view_type: DashboardViewType = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Fetch, word, and render the single card described by ``spec``."""
-    fetched = await _unwrap_card_data(
+    data, err = await _unwrap_card_data(
         fetch_card_data(
             profile_id, spec.endpoint, from_time=from_time, to_time=to_time, limit=limit, **spec.fetch_extra
         )
     )
-    if isinstance(fetched, dict):
-        return fetched
-    items = spec.items(fetched)
+    if err is not None:
+        return err
+    items = spec.items(data)
     summary = format_items_summary(spec.summary_title, spec.summary_noun, items, sum(q for _, q in items))
-    return _wrap_card_result(spec.build_card(fetched, items, view_type), summary)
+    return _wrap_card_result(spec.build_card(data, items, view_type), summary)
 
 
 _RESOLVED_DOMAINS_SPEC = _CardSpec(
@@ -216,12 +216,12 @@ async def _gafam_analytics_impl(
     view_type: DashboardViewType = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Render the GAFAM dominance donut chart and table."""
-    fetched = await _unwrap_card_data(
+    data, err = await _unwrap_card_data(
         fetch_card_data(profile_id, "destinations", from_time=from_time, to_time=to_time, limit=limit, type="gafam")
     )
-    if isinstance(fetched, dict):
-        return fetched
-    chart_data, table_rows = gafam_rows(fetched)
+    if err is not None:
+        return err
+    chart_data, table_rows = gafam_rows(data)
     items = gafam_summary_items(chart_data)
     summary = format_items_summary("GAFAM Dominance", None, items, sum(q for _, q in items))
     return _wrap_card_result(build_gafam_card(chart_data, table_rows, view_type=view_type), summary)
@@ -261,10 +261,10 @@ async def _kpi_analytics_impl(
     view_type: DashboardViewType = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Render top KPI metric cards."""
-    fetched = await _unwrap_card_data(fetch_card_data(profile_id, "status", from_time=from_time, to_time=to_time))
-    if isinstance(fetched, dict):
-        return fetched
-    kpis = calculate_status_kpis(fetched)
+    data, err = await _unwrap_card_data(fetch_card_data(profile_id, "status", from_time=from_time, to_time=to_time))
+    if err is not None:
+        return err
+    kpis = calculate_status_kpis(data)
     summary = (
         f"[Rendered NextDNS KPI Metrics: {kpis['total']:,} queries, {kpis['blocked']:,} blocked ({kpis['rate']:.2f}%)]"
     )

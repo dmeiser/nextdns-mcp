@@ -318,10 +318,18 @@ def _overview_interval(from_time: str | int, to_time: str | int) -> int:
 def _validate_card_data(
     payload: dict[str, Any] | None, endpoint: str, pid: str
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
-    """Extract list data from payload or return typed no-data error."""
-    data = payload_data(payload)
+    """Extract list data from payload or return a typed failure."""
     if payload is None:
         return None, error_payload(ErrorCode.NO_DATA, f"No {endpoint} data available", profile_id=pid)
+    data = payload.get("data")
+    if data is None:
+        return [], None
+    if not isinstance(data, list):
+        return None, error_payload(
+            ErrorCode.INTERNAL_ERROR,
+            f"Invalid {endpoint} data: expected a list of rows",
+            profile_id=pid,
+        )
     return data, None
 
 
