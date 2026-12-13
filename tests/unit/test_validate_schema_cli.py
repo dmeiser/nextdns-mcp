@@ -40,8 +40,9 @@ def test_iter_path_items_and_duplicate_operation_ids() -> None:
 
 
 def test_validation_errors_handles_non_dict_unresolvable_and_recursion(monkeypatch: pytest.MonkeyPatch) -> None:
-    spec = {"components": {"schemas": {}}}
-    assert vs._validation_errors(spec, "not-a-dict", {}) == []
+    spec: dict[str, Any] = {"components": {"schemas": {}}}
+    non_dict_schema: Any = "not-a-dict"
+    assert vs._validation_errors(spec, non_dict_schema, {}) == []
 
     class _UnresolvableValidator:
         def __init__(self, *a: Any, **kw: Any) -> None:

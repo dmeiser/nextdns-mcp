@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -22,6 +23,23 @@ import pytest
 
 def _run_mod(h: Any) -> Any:
     return sys.modules["ai_e2e_run"]
+
+
+def _recording_step(order: list[str], name: str) -> Callable[..., Awaitable[None]]:
+    async def _step(*args: object) -> None:
+        order.append(name)
+
+    return _step
+
+
+def _scratch_stub(path: Path) -> Callable[[], Path]:
+    def _prepare() -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        os.environ["TMPDIR"] = str(path)
+        tempfile.tempdir = str(path)
+        return path
+
+    return _prepare
 
 
 def _make_step(
@@ -219,7 +237,10 @@ async def test_setup_heal_and_adopt_profile(h: Any, tmp_path: Path, monkeypatch:
     await run_mod._adopt_profile_id(state, client)
     assert state.pid == ""
 
-    client.find_profile = lambda name: asyncio.sleep(0, result={"id": "pid-other"} if name == "P" else None)
+    async def _find_other(name: str) -> dict[str, str] | None:
+        return {"id": "pid-other"} if name == "P" else None
+
+    monkeypatch.setattr(client, "find_profile", _find_other)
     await run_mod._adopt_profile_id(state, client)
     assert state.pid == ""
     assert "has no createProfile receipt from this run" in state.report.notes[-1]
@@ -470,10 +491,10 @@ async def test_run_one_step_and_run_steps_with_client(h: Any, tmp_path: Path, mo
             order.append("exit")
 
     monkeypatch.setattr(h, "MeasureClient", lambda key: _Client())
-    monkeypatch.setattr(run_mod, "_setup_test_profile", lambda s, m: order.append("setup") or asyncio.sleep(0))
-    monkeypatch.setattr(run_mod, "_resolve_plot_profile", lambda s, m: order.append("plot") or asyncio.sleep(0))
-    monkeypatch.setattr(run_mod, "_teardown_profiles", lambda s, m: order.append("teardown") or asyncio.sleep(0))
-    monkeypatch.setattr(run_mod, "_run_one_step", lambda s, m, i, st: order.append("step") or asyncio.sleep(0))
+    monkeypatch.setattr(run_mod, "_setup_test_profile", _recording_step(order, "setup"))
+    monkeypatch.setattr(run_mod, "_resolve_plot_profile", _recording_step(order, "plot"))
+    monkeypatch.setattr(run_mod, "_teardown_profiles", _recording_step(order, "teardown"))
+    monkeypatch.setattr(run_mod, "_run_one_step", _recording_step(order, "step"))
 
     await run_mod._run_steps_with_client(state, "sk-test")
     assert order == ["enter", "setup", "plot", "step", "teardown", "exit"]
@@ -512,16 +533,7 @@ def test_restore_temp_environment(h: Any, tmp_path: Path, monkeypatch: pytest.Mo
 async def test_run_harness_scoped_end_to_end(h: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run_mod = _run_mod(h)
     scratch = tmp_path / "scratch"
-    monkeypatch.setattr(
-        h,
-        "_prepare_scratch_dir",
-        lambda: (
-            scratch.mkdir(),
-            os.environ.__setitem__("TMPDIR", str(scratch)),
-            setattr(tempfile, "tempdir", str(scratch)),
-            scratch,
-        )[-1],
-    )
+    monkeypatch.setattr(h, "_prepare_scratch_dir", _scratch_stub(scratch))
     monkeypatch.setattr(h, "select_steps", lambda steps, sel: list(enumerate(steps[:2], 1)))
     seen: list[str] = []
 
@@ -545,16 +557,7 @@ async def test_run_harness_scoped_end_to_end(h: Any, tmp_path: Path, monkeypatch
 
         # Explicit workdir path + failure inside the run still cleans scratch and restores env.
         explicit = tmp_path / "explicit"
-        monkeypatch.setattr(
-            h,
-            "_prepare_scratch_dir",
-            lambda: (
-                scratch.mkdir(),
-                os.environ.__setitem__("TMPDIR", str(scratch)),
-                setattr(tempfile, "tempdir", str(scratch)),
-                scratch,
-            )[-1],
-        )
+        monkeypatch.setattr(h, "_prepare_scratch_dir", _scratch_stub(scratch))
 
         async def _boom(state: Any, api_key: str) -> None:
             raise RuntimeError("run failed")
@@ -624,16 +627,7 @@ async def test_remaining_orchestration_branches(h: Any, tmp_path: Path, monkeypa
 
     # run_harness_scoped without an ambient TMPDIR restores it to absent and logs targeted selection.
     scratch = tmp_path / "scratch2"
-    monkeypatch.setattr(
-        h,
-        "_prepare_scratch_dir",
-        lambda: (
-            scratch.mkdir(),
-            os.environ.__setitem__("TMPDIR", str(scratch)),
-            setattr(tempfile, "tempdir", str(scratch)),
-            scratch,
-        )[-1],
-    )
+    monkeypatch.setattr(h, "_prepare_scratch_dir", _scratch_stub(scratch))
     monkeypatch.setattr(h, "select_steps", lambda steps, sel: [(1, steps[0])])
     monkeypatch.setattr(run_mod, "_run_steps_with_client", AsyncMock())
     monkeypatch.delenv("TMPDIR", raising=False)
@@ -647,28 +641,10 @@ async def test_remaining_orchestration_branches(h: Any, tmp_path: Path, monkeypa
 
     # Full unfiltered selection takes the len(selected) == total branch.
     scratch = tmp_path / "scratch3"
-    monkeypatch.setattr(
-        h,
-        "_prepare_scratch_dir",
-        lambda: (
-            scratch.mkdir(),
-            os.environ.__setitem__("TMPDIR", str(scratch)),
-            setattr(tempfile, "tempdir", str(scratch)),
-            scratch,
-        )[-1],
-    )
+    monkeypatch.setattr(h, "_prepare_scratch_dir", _scratch_stub(scratch))
     monkeypatch.undo()
     # Re-apply the scratch stub after undo so the real _prepare_scratch_dir never touches $HOME.
-    monkeypatch.setattr(
-        h,
-        "_prepare_scratch_dir",
-        lambda: (
-            scratch.mkdir(),
-            os.environ.__setitem__("TMPDIR", str(scratch)),
-            setattr(tempfile, "tempdir", str(scratch)),
-            scratch,
-        )[-1],
-    )
+    monkeypatch.setattr(h, "_prepare_scratch_dir", _scratch_stub(scratch))
     monkeypatch.setattr(sys.modules["ai_e2e_run"], "_run_steps_with_client", AsyncMock())
     try:
         await run_mod.run_harness_scoped("sk-test", h.HarnessConfig())
