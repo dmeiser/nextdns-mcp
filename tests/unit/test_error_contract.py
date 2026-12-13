@@ -1057,13 +1057,18 @@ class TestUpstreamAndPayloadBounds:
     def test_final_payload_cap_bounds_non_bmp_nested_essentials(self):
         from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
 
-        emoji = "\U0001f600"
-        nested_error = {(emoji * 2047) + str(index): emoji * 2047 for index in range(3)}
+        # Non-BMP keys escape to 12 ASCII characters each. Every essential is a
+        # dict of four such keys whose values are themselves dicts, so the 512-
+        # character pass keeps all four keys (over cap) and only the tight
+        # per-value pass with a nested-key cap brings the result under it. At
+        # the pre-fix head this document serialized to ~25,000 characters.
+        emoji = "\U0001d400"
+        nested = {(emoji * 480) + str(index): {"z": "v"} for index in range(4)}
         document = {
-            "error": nested_error,
-            "code": emoji * 2048,
-            "status_code": emoji * 2048,
-            "upstream_code": emoji * 2048,
+            "error": nested,
+            "code": nested,
+            "status_code": nested,
+            "upstream_code": nested,
         }
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock(status_code=400, content=b'{"error":{}}', json=MagicMock(return_value=document))
