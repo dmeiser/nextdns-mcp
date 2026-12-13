@@ -4,11 +4,17 @@ on:
   pull_request:
     types: [labeled]
 
+# Least privilege for the whole workflow: only `apply-bump` asks for write, and
+# that job runs no PR-controlled code (#964).
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  bump-version:
+  # Unprivileged leg: everything that touches PR-supplied files, including
+  # `uv lock`, which resolves metadata through a PR-supplied PEP 517 build
+  # backend. It keeps no Git credential and no write token, so a backend that
+  # reads `.git/config` finds nothing usable.
+  compute-bump:
     if: |
       (github.event.label.name == 'bump-patch' || 
        github.event.label.name == 'bump-minor' || 
@@ -17,18 +23,27 @@ jobs:
       !github.event.pull_request.head.repo.fork &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      head_sha: ${{ steps.make_patch.outputs.head_sha }}
+      has_changes: ${{ steps.make_patch.outputs.has_changes }}
+      next_version: ${{ steps.update_version.outputs.next_version }}
     steps:
       - name: Checkout PR Branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.head_ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Checkout Main (Baseline)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: main-ref
+          persist-credentials: false
 
       # Load the action from main, not PR code running with contents:write.
       - name: Set up Python and uv
@@ -54,21 +69,108 @@ jobs:
       - name: Refresh Lockfile
         run: uv lock
 
-      - name: Commit and Push
-        env:
-          HEAD_REF: ${{ github.head_ref }}
-          NEXT_VERSION: ${{ steps.update_version.outputs.next_version }}
-          BUMP_LABEL: ${{ github.event.label.name }}
+      - name: Build Bump Patch
+        id: make_patch
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          set -euo pipefail
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # Keep in sync with VERSION_FILES in main-ref/scripts/version_sync.py plus uv.lock.
           git add pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock
-          
-          # Check if there are any staged changes before committing
+
+          # Check if there are any staged changes before handing a patch over.
           if git diff --cached --quiet; then
-            echo "No changes to commit; skipping commit and push."
+            echo "No changes to commit; skipping patch, commit and push."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          
+
+          git diff --cached --binary > "$RUNNER_TEMP/version-bump.patch"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Bump Patch
+        if: steps.make_patch.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: version-bump-patch
+          path: ${{ runner.temp }}/version-bump.patch
+          if-no-files-found: error
+
+  # Trusted leg: the only job with contents: write. It applies the patch the
+  # unprivileged leg produced and pushes it; it installs nothing from the tree,
+  # so no PR-supplied build backend runs while a write token exists.
+  apply-bump:
+    needs: compute-bump
+    if: needs.compute-bump.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Bump Patch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: version-bump-patch
+          path: ${{ runner.temp }}
+
+      - name: Apply Patch
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.compute-bump.outputs.head_sha }}
+          NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing malformed head_sha output: '$EXPECTED_HEAD_SHA'" >&2
+            exit 1
+          fi
+          if [ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "PR head moved since the patch was generated ($EXPECTED_HEAD_SHA -> $HEAD_SHA); refusing to push." >&2
+            exit 1
+          fi
+          if [[ ! "$NEXT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.+-]*)$ ]]; then
+            echo "Refusing malformed version output: $NEXT_VERSION" >&2
+            exit 1
+          fi
+
+          git apply --index --binary "$RUNNER_TEMP/version-bump.patch"
+
+          # Trust is not transitive: re-assert the allowlist in the privileged leg.
+          # --no-renames lists both sides of a rename so a rename source outside the allowlist cannot hide.
+          # Keep in sync with VERSION_FILES in main-ref/scripts/version_sync.py plus uv.lock.
+          STAGED=$(git diff --cached --no-renames --name-only)
+          UNEXPECTED=$(printf '%s\n' "$STAGED" | grep -vxF -e pyproject.toml -e src/nextdns_mcp/__init__.py -e Dockerfile -e Dockerfile.alpine -e uv.lock | grep -v '^$' || true)
+          if [ -n "$UNEXPECTED" ]; then
+            echo "Patch touches files outside the version-bump allowlist:" >&2
+            echo "$UNEXPECTED" >&2
+            exit 1
+          fi
+
+      - name: Commit Bump
+        env:
+          NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}
+          BUMP_LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: bump version to $NEXT_VERSION ($BUMP_LABEL)"
+
+      - name: Push Bump
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Authenticate only the push; keep the write token out of .git/config.
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_HEADER" \
           git push origin "$HEAD_REF"
