@@ -105,20 +105,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _join_selection(selection: str, span: str) -> str:
-    return ",".join(part for part in (selection, span) if part)
-
-
 def _selection_from_args(args: Any, step_count: int) -> str:
-    selection = args.steps or ""
     span = step_range(args.start_step, args.end_step, step_count)
-    return _join_selection(selection, span)
-
-
-def _chosen_ids(chosen: list[Any]) -> str:
-    if len(chosen) <= 12:
-        return ", ".join(step.id for _, step in chosen)
-    return f"{chosen[0][1].id} .. {chosen[-1][1].id}"
+    return common._join_selection(args.steps or "", span)
 
 
 def _report_selection(cli_steps: list[Any], selection: str) -> int | None:
@@ -129,7 +118,7 @@ def _report_selection(cli_steps: list[Any], selection: str) -> int | None:
         print(f"error: {exc}", file=sys.stderr)
         print(render_step_catalog(cli_steps))
         return 2
-    _progress(f"targeted selection: {len(chosen)} of {len(cli_steps)} steps ({_chosen_ids(chosen)})")
+    _progress(f"targeted selection: {len(chosen)} of {len(cli_steps)} steps ({common._selection_ids_text(chosen)})")
     return None
 
 

@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from nextdns_mcp.config import get_api_base, get_api_key, is_generative_ui_enabled, is_read_only
+from nextdns_mcp.constants import SYNTHETIC_TOOL_NAMES
 from nextdns_mcp.errors import ConfigurationError
 from nextdns_mcp.profile_access import normalized_profile_ids
 from scripts import ai_e2e_common as common
@@ -64,8 +65,12 @@ def allowed_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
     )
 
 
-_BUILTIN_TOOLS = frozenset(
-    {"execute", "glob", "read", "write", "edit", "bash", "search", "websearch", "patch", "search_tools", "call_tool"}
+# The actor-side tool names that are not part of the server catalog: opencode's
+# own built-ins plus this server's progressive-disclosure pair, derived from
+# ``nextdns_mcp.constants.SYNTHETIC_TOOL_NAMES`` so the pair is named once (issue #1009).
+_BUILTIN_TOOLS = (
+    frozenset({"execute", "glob", "read", "write", "edit", "bash", "search", "websearch", "patch"})
+    | SYNTHETIC_TOOL_NAMES
 )
 
 
@@ -410,10 +415,7 @@ class HarnessConfig:
 
     def step_selection(self, total: int) -> str:
         """The selection string for a checklist of ``total`` steps."""
-        parts = [self.steps] if self.steps.strip() else []
-        if part := self._range_part(total):
-            parts.append(part)
-        return ",".join(parts)
+        return common._join_selection(self.steps if self.steps.strip() else "", self._range_part(total))
 
     @classmethod
     def load(cls, path: str | None) -> HarnessConfig:

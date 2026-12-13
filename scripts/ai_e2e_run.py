@@ -56,6 +56,7 @@ from scripts.ai_e2e_measure import (
     _created_ids_from_records,
     _deletable_by_this_run,
     _ensure_plot_profile,
+    _find_profile_or_rename,
     _harness_delete_profile,
     _harness_provision_profile,
     _profile_gone,
@@ -229,7 +230,7 @@ async def _setup_test_profile(state: _RunState) -> None:
 
 
 def _needs_plot_profile(state: _RunState) -> bool:
-    return any(step.section in {"plots", "dashboard"} or step.id == "logs.download" for _, step in state.selected)
+    return any(_targets_plot_profile(step) for _, step in state.selected)
 
 
 def _reprotect_plot_profile(state: _RunState) -> None:
@@ -245,6 +246,18 @@ def _reprotect_plot_profile(state: _RunState) -> None:
         # selection (and only this selection) instead of inheriting it.
         set_run_plot_profile(state.config, state.plot_profile)
         write_mcp_config(state.config, state.workdir)
+
+
+# The read-only steps run against the data-bearing plot profile instead of the
+# freshly created (query-less) test profile; the predicate is consulted both
+# when resolving that profile and when rendering each step's prompt (issue #1009).
+_PLOT_SECTIONS = frozenset({"plots", "dashboard"})
+_LOGS_DOWNLOAD_STEP = "logs.download"
+
+
+def _targets_plot_profile(step: Any) -> bool:
+    """Whether this step reads the plot profile instead of the test profile."""
+    return step.section in _PLOT_SECTIONS or step.id == _LOGS_DOWNLOAD_STEP
 
 
 async def _resolve_plot_profile(state: _RunState, client: Any) -> None:
@@ -294,7 +307,7 @@ async def _heal_profile(state: _RunState, client: Any) -> None:
 def _render_step_prompt(state: _RunState, step: Any) -> tuple[str, str]:
     """The step's prompt with the profile id it should act on rendered in."""
     prompt_pid = state.pid
-    if (step.section in {"plots", "dashboard"} or step.id == "logs.download") and state.plot_profile:
+    if _targets_plot_profile(step) and state.plot_profile:
         prompt_pid = state.plot_profile
     return step.prompt.replace("{profile_id}", prompt_pid), prompt_pid
 
@@ -431,13 +444,8 @@ def _child_path(expect: dict[str, Any], pid: str) -> str:
 
 
 async def _read_child_truth(client: Any, path: str) -> Any:
-    rest = await client.rest_get(path)
-    if not isinstance(rest, dict) or not rest.get("ok"):
-        return None
-    body = rest.get("body")
-    if not isinstance(body, dict):
-        return None
-    return body.get("data")
+    body = common._ok_body(await client.rest_get(path))
+    return body.get("data") if body is not None else None
 
 
 async def _attempt_step(
@@ -561,9 +569,7 @@ async def _adopt_profile_id(state: _RunState, client: Any) -> None:
     # and its id is a created_ids member; when nobody in this run
     # created it, the lookup is ambiguity - it is not adopted, not
     # written to, and never deleted.
-    prof = await client.find_profile(state.targets.profile_name) or await client.find_profile(
-        state.targets.renamed_name
-    )
+    prof = await _find_profile_or_rename(client, state.targets)
     pid = _proven_created_id(prof, state.created_ids)
     state.pid = pid
     if prof is not None and not pid:
@@ -668,15 +674,6 @@ async def _run_one_step(state: _RunState, client: Any, i: int, step: Any) -> Non
     _note_instrument_read(state, att.run)
     _report_step(state, step, att, prompt, attempt, transients)
     await _adopt_after_step(state, client, step)
-
-
-def _select_reported(selection: list[tuple[int, Any]]) -> str:
-    """How a targeted selection is named on the progress line."""
-    return (
-        ", ".join(s.id for _, s in selection)
-        if len(selection) <= 12
-        else f"{selection[0][1].id} .. {selection[-1][1].id}"
-    )
 
 
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
@@ -810,7 +807,7 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     selected = select_steps(steps, config.step_selection(len(steps)))
     total = len(steps)
     if len(selected) < total:
-        _progress(f"targeted run: {len(selected)} of {total} steps ({_select_reported(selected)})")
+        _progress(f"targeted run: {len(selected)} of {total} steps ({common._selection_ids_text(selected)})")
     _progress(f"profile name: {targets.profile_name}  ({len(selected)} of {total} steps)")
     # Before any temp file is created (the workdir's mkdtemp and every
     # per-step server's tempfile use TMPDIR), move scratch off the quota'd

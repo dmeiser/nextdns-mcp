@@ -1105,6 +1105,20 @@ def test_settings_write_payloads_are_the_shared_table():
         assert by_tool[tool] == expected, f"{cat}: the {tool} payload drifted from SETTINGS_CATEGORIES"
 
 
+def test_settings_write_tools_come_from_the_shared_catalog():
+    """Issue #1009: the container suite no longer restates the update operation ids.
+
+    The seven write tools are the update half of ``ai_e2e_common._SETTINGS_OPS``;
+    this script keeps only its own category order. The pin fails if a parallel
+    tool table reappears.
+    """
+    from scripts import container_e2e_validation
+
+    assert [tool for tool, _ in container_e2e_validation._settings_write_cases()] == [
+        ai_e2e_common._SETTINGS_OPS[cat][1] for cat in container_e2e_validation._SETTINGS_WRITE_ORDER
+    ]
+
+
 def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
     """The plot sweep iterates the server's own nine chartable metrics, not a copy."""
 

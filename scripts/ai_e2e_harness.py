@@ -49,10 +49,7 @@ from scripts.ai_e2e_actor import (
     run_actor,
 )
 from scripts.ai_e2e_checklist import (
-    _ANALYTICS_TOOLS,
-    _LIST_TOOLS,
     _PARENT_READ,
-    _SETTINGS_OPS,
     ANY_PROFILE,
     CALL_LOG_NAME,
     PLOT_PROFILE,
@@ -113,6 +110,7 @@ from scripts.ai_e2e_measure import (
     _created_ids_from_records,
     _deletable_by_this_run,
     _ensure_plot_profile,
+    _find_profile_or_rename,
     _harness_delete_profile,
     _harness_provision_profile,
     _never_delete_ids,
@@ -140,6 +138,11 @@ SERIES_METRICS = common.SERIES_METRICS
 PLOT_METRICS = common.PLOT_METRICS
 LIST_ENTRIES = common.LIST_ENTRIES
 _LIST_SPECS = common._LIST_SPECS
+_SETTINGS_OPS = common._SETTINGS_OPS
+_LIST_TOOLS = common._LIST_TOOLS
+_ANALYTICS_TOOLS = common._ANALYTICS_TOOLS
+_join_selection = common._join_selection
+_selection_ids_text = common._selection_ids_text
 CheckResult = common.CheckResult
 Report = common.Report
 check_from_call = common.check_from_call
@@ -215,6 +218,7 @@ __all__ = [
     "_extract_error_events",
     "_failure_modes",
     "_feedback_block",
+    "_find_profile_or_rename",
     "_harness_delete_profile",
     "_harness_provision_profile",
     "_identifiers_from_answers",

@@ -16,9 +16,11 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
+from nextdns_mcp.constants import SYNTHETIC_TOOL_NAMES
 from nextdns_mcp.errors import ConfigurationError
 from scripts.ai_e2e_actor import ActorRun, ToolCall, _event_error_message, _parse_event_line
 from scripts.ai_e2e_checklist import Step, _server_calls_text
+from scripts.ai_e2e_common import STATUS_TAG
 from scripts.ai_e2e_config import _BUILTIN_TOOLS, allowed_tools
 
 
@@ -238,8 +240,9 @@ TRANSIENT_ATTEMPTS = {
 
 
 _ACTOR_SAMPLE = 4
-_DISCOVERY_TOOLS = ("search_tools", "call_tool")
-_STATUS_TAG = {"passed": "PASS", "failed": "FAIL", "skipped": "SKIP"}
+# The progressive-disclosure pair the actor may use to find a tool, named once
+# by ``nextdns_mcp.constants.SYNTHETIC_TOOL_NAMES`` (issue #1009).
+_DISCOVERY_TOOLS = SYNTHETIC_TOOL_NAMES
 
 
 def _display_catalog(env: Mapping[str, str] | None) -> frozenset[str]:
@@ -349,7 +352,7 @@ def _verify_line(rest_v: dict[str, Any]) -> str:
 
 def _result_line(status: str, error: str, reason: str) -> str:
     why = error or reason
-    return f"  RESULT  : {_STATUS_TAG[status]}" + (f"  — {why}" if why else "")
+    return f"  RESULT  : {STATUS_TAG[status]}" + (f"  — {why}" if why else "")
 
 
 def _feedback_block(
