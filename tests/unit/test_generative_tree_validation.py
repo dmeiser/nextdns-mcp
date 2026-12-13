@@ -604,6 +604,35 @@ def test_validate_generated_tree_checks_a_mixed_row_list():
     _validate_generated_tree(_wire_app(mixed_data))
 
 
+def _dotted_column_wire(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """A DataTable whose column reads a nested row value: ``accessorKey="meta.badge"``."""
+    table = DataTable(columns=[DataTableColumn(key="meta.badge", header="Badge")], rows=[{"domain": "x"}])
+    wire = PrefabApp(view=table).to_json()
+    wire["view"]["children"][0]["rows"] = rows
+    return wire
+
+
+def test_validate_generated_tree_checks_nested_cells_reached_by_dotted_columns():
+    """TanStack resolves a dotted ``accessorKey`` through nested row objects."""
+    forbidden_style = [{"domain": "x", "meta": {"badge": {"type": "Div", "style": {"color": "red"}}}}]
+    with pytest.raises(ValueError, match="per-node inline style is not allowed"):
+        _validate_generated_tree(_wire_app(_dotted_column_wire(forbidden_style)))
+    forbidden_media = [{"domain": "x", "meta": {"badge": {"type": "Image", "src": "http://evil/nested"}}}]
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(_wire_app(_dotted_column_wire(forbidden_media)))
+    ordinary_nested_data = [{"domain": "x", "meta": {"badge": {"type": "MX", "value": "mail"}, "note": ["a", "b"]}}]
+    _validate_generated_tree(_wire_app(_dotted_column_wire(ordinary_nested_data)))
+
+
+def test_validate_generated_tree_leaves_unrelated_state_lists_alone():
+    """A list no table reads as rows is ordinary state, even with a ``_detail`` key."""
+    wire = {
+        "view": {"type": "Text", "content": "hello"},
+        "state": {"history": [{"_detail": "kept for the audit log"}, {"meta": {"note": "x"}}]},
+    }
+    _validate_generated_tree(_wire_app(wire))
+
+
 def _expandable_table(detail: Component) -> DataTable:
     return DataTable(
         columns=[DataTableColumn(key="domain", header="Domain")],
