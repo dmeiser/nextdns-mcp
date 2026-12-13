@@ -3,11 +3,17 @@
 ``instructions`` is the one text every client puts in front of the model before the
 first tool call, so it is contract, not decoration: it has to describe the catalog the
 server actually publishes, stay true whichever size that catalog is, and never drift
-into coaching a particular client or instructing a model how to behave.
+into coaching a particular client or instructing a model how to behave. One directive
+is the exception: with progressive disclosure on, the instructions tell the caller to
+search for the exact tool name and schema before calling. #919 shipped that directive
+together with raising ``ADVERTISE_CATALOG_MAX_TOOLS`` from 12 to 1000 so all 81 shipped
+tool names are advertised, after both measured 100/100 in live-model sweeps.
 
 SPDX-License-Identifier: MIT
 """
 
+from nextdns_mcp.catalog import composite_tool_names
+from nextdns_mcp.spec_routes import spec_tool_names
 from nextdns_mcp.usage import ADVERTISE_CATALOG_MAX_TOOLS, server_instructions
 
 
@@ -50,7 +56,7 @@ class TestCatalogSizeDecidesWhatIsAdvertised:
         assert "search_tools" in text
 
     def test_a_large_catalog_points_at_search_instead_of_naming_tools(self):
-        names = [f"tool{i}" for i in range(ADVERTISE_CATALOG_MAX_TOOLS + 1)]
+        names = [f"tool{i}" for i in range(1001)]
         text = server_instructions("bm25", names)
         assert "does not advertise tool names" in text
         assert "tool0" not in text
@@ -60,12 +66,21 @@ class TestCatalogSizeDecidesWhatIsAdvertised:
         text = server_instructions("bm25", [])
         assert "does not advertise tool names" in text
 
-    def test_the_boundary_is_the_advertise_constant(self):
-        """The threshold is a number in the code, and the behaviour changes exactly there."""
-        at_limit = [f"tool{i}" for i in range(ADVERTISE_CATALOG_MAX_TOOLS)]
+    def test_the_boundary_is_1000_tools_named_and_1001_not_named(self):
+        """Pin the shipped threshold in literals: 1000 tools named, 1001 not named."""
+        at_limit = [f"tool{i}" for i in range(1000)]
         over_limit = [*at_limit, "one_more"]
         assert "`tool0`" in server_instructions("bm25", at_limit)
         assert "tool0" not in server_instructions("bm25", over_limit)
+
+    def test_the_limit_covers_the_shipped_81_tool_catalog(self):
+        """78 OpenAPI operations plus 3 composite tools must all be named under disclosure."""
+        shipped_catalog = [*spec_tool_names(), *composite_tool_names()]
+        assert len(shipped_catalog) == 81
+        assert ADVERTISE_CATALOG_MAX_TOOLS >= len(shipped_catalog)
+        text = server_instructions("bm25", shipped_catalog)
+        for name in shipped_catalog:
+            assert f"`{name}`" in text, f"{name} should be named in the shipped catalog"
 
 
 class TestInstructionsStayTheServersBusiness:
@@ -75,12 +90,29 @@ class TestInstructionsStayTheServersBusiness:
             assert marker not in blob, f"instructions mention {marker!r}"
 
     def test_no_behaviour_instructions(self):
-        """A DNS server's instructions say what it exposes, not how to behave.
+        """Only the #919 search-first directive is present; client coaching is not.
 
-        A line like "never guess a name" or "do not undo your own writes" is a
-        particular caller's failure mode speaking through the product, and it does
-        not belong in a protocol field every client receives.
+        With progressive disclosure on, the instructions direct the caller to
+        search for the exact tool name and schema before calling. Beyond that one
+        directive, a particular caller's failure mode — a line like "never guess a
+        name" or "do not undo your own writes" — or a client name does not belong
+        in a protocol field every client receives.
         """
-        blob = " ".join(server_instructions(mode) for mode in ("off", "bm25", "regex")).casefold()
-        for marker in ("never guess", "do not", "instead of repeating", "you should", "must not"):
-            assert marker not in blob, f"instructions instruct behaviour with {marker!r}"
+        off_blob = server_instructions("off").casefold()
+        disclosure_blob = " ".join(server_instructions(mode) for mode in ("bm25", "regex")).casefold()
+        assert "must first call" in disclosure_blob
+        assert "always search first" in disclosure_blob
+        assert "must first call" not in off_blob
+        for blob in (off_blob, disclosure_blob):
+            for marker in (
+                "opencode",
+                "claude",
+                "code mode",
+                "do not undo your own writes",
+                "you should",
+                "never guess",
+                "do not",
+                "instead of repeating",
+                "must not",
+            ):
+                assert marker not in blob, f"instructions instruct behaviour with {marker!r}"
