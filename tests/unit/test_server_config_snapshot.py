@@ -98,17 +98,17 @@ def test_snapshot_keeps_each_servers_default_profile(monkeypatch) -> None:
     assert resources_a.config.default_profile == "aaa111"
     assert resources_b.config.default_profile == "bbb222"
 
-    token = state.server_config.set(resources_a.config)
+    token = state.ambient_resources.set(resources_a)
     try:
         assert resolve_profile_id()[0] == "aaa111"
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
-    token = state.server_config.set(resources_b.config)
+    token = state.ambient_resources.set(resources_b)
     try:
         assert resolve_profile_id()[0] == "bbb222"
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
 
 def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch, tmp_path) -> None:
@@ -236,25 +236,27 @@ def test_served_request_config_beats_the_ambient_lifespan_config(monkeypatch) ->
     served = ServerConfig.from_env()
     ambient = ServerConfig.from_env()
     resources = ServerResources(config=served)
+    sibling = ServerResources(config=ambient)
 
     class RequestCtx:
         lifespan_context: ClassVar[dict[str, Any]] = {state.RESOURCES_LIFESPAN_KEY: resources}
 
-    token = state.server_config.set(ambient)
+    token = state.ambient_resources.set(sibling)
     monkeypatch.setattr(state, "fastmcp_request_ctx", SimpleNamespace(get=lambda: RequestCtx()))
     try:
         assert state.current_server_config() is served
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
 
 def test_current_server_config_falls_back_to_ambient_lifespan() -> None:
     ambient = ServerConfig.from_env()
-    token = state.server_config.set(ambient)
+    resources = ServerResources(config=ambient)
+    token = state.ambient_resources.set(resources)
     try:
         assert state.current_server_config() is ambient
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
 
 def test_current_server_config_is_none_outside_a_server() -> None:
@@ -376,9 +378,12 @@ async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_
     monkeypatch.setattr(redirects.guard, "_PIN_FETCH_LOCK", asyncio.Lock())
 
     async with server_lifespan(mcp):
-        payload = await redirects._follow_redirects_to_tempfile(
-            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-        )
+        # The autouse redirect fixture publishes a config-less override, which wins
+        # over the ambient lifespan (issue #954): publish this snapshot's own owner.
+        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
+            payload = await redirects._follow_redirects_to_tempfile(
+                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+            )
         assert payload["size"] == 6
         assert redirect.construct_timeouts == [7.5]
         assert redirect.request_timeouts == [7.5]

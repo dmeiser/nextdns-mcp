@@ -1,6 +1,6 @@
 """Fails if a reported cross-module private import is restored (issue #783).
 
-The checklist finding PRIN-3 named seven import sites that reached into a
+The checklist finding PRIN-3 named six import sites that reached into a
 sibling module's ``_``-prefixed names, contradicting the public-name boundary
 rule the error package and the dashboard package already enforce
 (``test_error_boundaries.py``, ``test_dashboard_boundaries.py``). A private
@@ -14,6 +14,10 @@ precedents: it parses each reported importer - deferred imports included - and
 fails if one of the reported private names is imported from its reported
 source again, and it checks the public name is really the owning module's own
 definition, not an alias parked beside a surviving private one.
+
+``lifespan.py`` no longer imports ``download_registry`` at all: the lifespan
+publishes the whole ``ServerResources`` in one ambient var rather than writing
+each holder's override var (issue #954).
 
 Out of scope here, per the finding: the compatibility re-export blocks
 (``config``, ``tool_search``, ``tools/logs``) and the private imports the
@@ -33,7 +37,6 @@ REPORTED_PRIVATE_IMPORTS: dict[str, dict[str, frozenset[str]]] = {
     "generative.py": {"chart_placement": frozenset({"_validate_chart_placement"})},
     "utils.py": {"config": frozenset({"_BOOL_FALSE_TOKENS", "_BOOL_TRUE_TOKENS"})},
     "transport.py": {"client": frozenset({"_log_safe_error", "_redacted"})},
-    "lifespan.py": {"tools.logs": frozenset({"_download_registry"})},
     "spec_tools.py": {
         "spec_arguments": frozenset({"_PATH_PLACEHOLDER", "_malformed_profile_id_payload", "_unsafe_path_arguments"}),
         "spec_descriptions": frozenset({"_required"}),

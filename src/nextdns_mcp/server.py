@@ -52,6 +52,7 @@ from .spec_tools import (
     spec_routes,
     spec_tool_names,
 )
+from .state import publish_owner
 from .tools import logs as _logs
 from .transport import is_error_payload
 from .typed_error_tool import TypedArgumentTool
@@ -253,11 +254,8 @@ def current_mcp_server_owner() -> McpServerOwner:
 @contextmanager
 def mcp_server_owned(owner: McpServerOwner) -> Iterator[McpServerOwner]:
     """Publish ``owner`` as the current context's MCP server owner for the block."""
-    token = mcp_server_owner.set(owner)
-    try:
-        yield owner
-    finally:
-        mcp_server_owner.reset(token)
+    with publish_owner(mcp_server_owner, owner) as published:
+        yield published
 
 
 def published_tool_names(generative_ui_enabled: bool | None = None, read_only: bool | None = None) -> list[str]:
