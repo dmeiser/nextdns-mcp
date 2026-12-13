@@ -116,6 +116,7 @@ class PaceController:
         self.config = config
         self.pace_seconds = config.read_delay
         self._has_executed_call = False
+        self._rate_limit_wait_spent = 0.0
 
     async def pace_call(self) -> None:
         """Space sequential tool calls after the first to avoid burst rate limits."""
@@ -140,32 +141,41 @@ class PaceController:
 
         A payload that advertises its own ``retry_after`` (in seconds) or a
         future ``rate_limit_reset`` epoch is obeyed up to
-        ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run holds the repo-wide
-        live-API lease lock while it sleeps, so an extreme value is a
-        stall, not a hint; otherwise the bounded ``rate_limit_backoff`` table
-        is walked, holding its last entry once attempts outrun the table.
+        ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run occupies the
+        repo-wide concurrency group while it sleeps, so an extreme value is
+        a stall, not a hint; otherwise the bounded ``rate_limit_backoff``
+        table is walked, holding its last entry once attempts outrun the
+        table. Either way the wait is clamped to the suite-wide
+        ``rate_limit_wait_budget_seconds``.
         """
         advertised_delay = _advertised_retry_delay(payload)
         reset_delay = _rate_limit_reset_delay(payload)
         candidates = [d for d in (advertised_delay, reset_delay) if d is not None and d > 0]
         if candidates:
-            return min(max(candidates), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
-        backoff = self.config.rate_limit_backoff
-        return backoff[min(attempt - 1, len(backoff) - 1)]
+            delay = min(max(candidates), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
+        else:
+            backoff = self.config.rate_limit_backoff
+            delay = backoff[min(attempt - 1, len(backoff) - 1)]
+        remaining = self.config.rate_limit_wait_budget_seconds - self._rate_limit_wait_spent
+        return max(0.0, min(delay, remaining))
 
     async def retry_if_rate_limited(self, tool_name: str, result: Any, attempt: int, max_retries: int) -> bool:
         """True when this result was an upstream 429 that the caller should retry.
 
-        Waits the advertised or tabulated delay before returning True. On the
-        last attempt it returns False and leaves the payload in place, so
-        ``_call_failure`` records the honest upstream message instead of a
-        retry loop that reports success it never got.
+        Waits the advertised or tabulated delay (clamped to the suite-wide
+        429 wait budget) before returning True. On the last attempt, or once
+        the budget is exhausted, it returns False and leaves the payload in
+        place, so ``_call_failure`` records the honest upstream message.
         """
         _text, _has_image, parsed = parse_response_content(result)
         if not is_rate_limited(parsed) or attempt >= max_retries:
             return False
         self.bump_pace()
         delay = self.rate_limit_delay(parsed, attempt)
+        if delay <= 0 and self._rate_limit_wait_spent >= self.config.rate_limit_wait_budget_seconds:
+            log_warn(f"  {tool_name}: upstream 429 on attempt {attempt}/{max_retries}; suite 429 wait budget exhausted")
+            return False
+        self._rate_limit_wait_spent += delay
         log_warn(f"  {tool_name}: upstream 429 on attempt {attempt}/{max_retries}; waiting {delay:.0f}s...")
         await asyncio.sleep(delay)
         return True

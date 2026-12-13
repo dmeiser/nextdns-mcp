@@ -338,16 +338,68 @@ def test_rate_limit_delay_ignores_a_past_or_unparseable_rate_limit_reset(runner:
 def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: ContainerE2ERunner):
     """An absurd Retry-After is a stall, not a hint: the delay is capped.
 
-    While a retry sleeps the run holds the repo-wide ``nextdns-live-api``
-    lease lock, so an uncapped advertised delay (hours or days) would
-    freeze every other suite, not just this one.
+    While a retry sleeps the queued ``nextdns-live-api`` group holds behind
+    this run, so an uncapped advertised delay (hours or days) would freeze
+    every suite queued behind it, not just this one.
     """
     from scripts.run_container_e2e import MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
-    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 1800.0
+    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 600.0
     assert runner._rate_limit_delay({"retry_after": 3600}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
-    assert runner._rate_limit_delay({"retry_after": 1800}, attempt=1) == 1800.0
-    assert runner._rate_limit_delay({"retry_after": 1800.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
+    assert runner._rate_limit_delay({"retry_after": 600}, attempt=1) == 600.0
+    assert runner._rate_limit_delay({"retry_after": 600.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
+
+
+def test_rate_limit_delay_is_clamped_to_the_suite_wide_wait_budget(tmp_path: Path):
+    """429 waits share one suite budget, not a fresh ladder per tool call."""
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(90.0,),
+                rate_limit_wait_budget_seconds=30.0,
+                read_delay=0.0,
+            ),
+        )
+    )
+    assert r._rate_limit_delay({}, attempt=1) == 30.0
+    r.pacing._rate_limit_wait_spent = 30.0
+    assert r._rate_limit_delay({}, attempt=1) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_retry_stops_when_the_suite_wait_budget_is_exhausted(tmp_path: Path, monkeypatch):
+    """A throttled call fails fast once the suite-wide 429 budget is spent."""
+    from mcp.types import TextContent
+
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(30.0,),
+                rate_limit_wait_budget_seconds=30.0,
+                read_delay=0.0,
+            ),
+        )
+    )
+    session = AsyncMock()
+
+    class _Result:
+        def __init__(self, payload: dict) -> None:
+            self.is_error = False
+            self.content = [TextContent(type="text", text=json.dumps(payload))]
+
+    limited = {"error": "rate limited", "status_code": 429, "upstream_code": "rateLimit"}
+    session.call_tool.side_effect = [_Result(limited), _Result(limited)]
+    ok, _ = await r.execute_call(session, "updatePrivacySettings", {"profile_id": "p1"}, max_retries=2)
+    assert ok is False
+    assert sleep_calls == [30.0]
 
 
 def test_generative_ui_tool_names_come_from_the_server_catalog():
@@ -648,21 +700,22 @@ class TestE2EWorkflowReadinessWait:
 
 
 class TestE2EWorkflowLiveSerialization:
-    """Refs never cancel each other; the live suite serializes via a git-ref lease.
+    """Refs never cancel each other; the live suite serializes via queue.
 
-    A single constant concurrency group (the previous shape) held one pending
-    run repo-wide, so ANY ref's arrival — a merge to main, another PR's push,
-    another lane's dispatch — superseded a pending run belonging to a
-    different ref. Under parallel PR load every pending run was cancelled
-    before its jobs started (``conclusion: cancelled, jobs: []``), which made
-    the required E2E contexts unattainable for every PR head (WORK-381).
-    Keying the group to ``${{ github.ref }}`` confines supersession to the
-    same ref: only a newer run for that ref replaces its pending run.
-    Cross-ref overlap is instead prevented by ``scripts/live_api_lock.py``,
-    whose atomic git-ref lease queues live suites without cancelling or
-    superseding any ref's pending required check (and without a GitHub
-    environment, which neither serializes on its own nor completes required
-    checks without human reviewer approval).
+    A single constant concurrency group with the default ``queue: single``
+    held one pending run repo-wide, so ANY ref's arrival — a merge to main,
+    another PR's push, another lane's dispatch — superseded a pending run
+    belonging to a different ref. Under parallel PR load every pending run
+    was cancelled before its jobs started (``conclusion: cancelled,
+    jobs: []``), which made the required E2E contexts unattainable for every
+    PR head (WORK-381). Keying the group to ``${{ github.ref }}`` confines
+    that supersession to the same ref but lets different branches' live
+    suites overlap on the shared NextDNS account and 429 each other.
+    ``queue: max`` (GA May 2026) allows up to 100 pending runs per group, so
+    a repo-wide group with ``cancel-in-progress: false`` queues later
+    arrivals instead of cancelling any pending required check (and without
+    a GitHub environment, which neither serializes on its own nor completes
+    required checks without human reviewer approval).
     """
 
     WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -676,10 +729,11 @@ class TestE2EWorkflowLiveSerialization:
     def _job(self) -> dict:
         return self._doc()["jobs"]["e2e"]
 
-    def test_the_workflow_queues_per_ref(self):
+    def test_the_workflow_queues_live_runs_repo_wide(self):
         concurrency = self._doc().get("concurrency")
         assert concurrency is not None, "the E2E workflow has no concurrency group; supersession is undefined"
-        assert concurrency["group"] == "nextdns-live-api-${{ github.ref }}"
+        assert concurrency["group"] == "nextdns-live-api"
+        assert concurrency["queue"] == "max"
 
     def test_the_workflow_never_cancels_a_suite_in_progress(self):
         assert self._doc()["concurrency"]["cancel-in-progress"] is False
@@ -695,19 +749,17 @@ class TestE2EWorkflowLiveSerialization:
         # let an unattended required check complete past required reviewers.
         assert "environment" not in self._job()
 
-    def test_the_live_suite_is_wrapped_by_the_git_ref_lease_lock(self):
+    def test_the_live_suite_runs_under_the_repo_wide_queue_without_a_lease(self):
         steps = self._job()["steps"]
         names = [s.get("name", "") for s in steps]
-        acquire_idx = next(i for i, n in enumerate(names) if n.startswith("Acquire live-API lease"))
         suite_idx = next(i for i, n in enumerate(names) if n.startswith("Run E2E validation"))
-        release_idx = next(i for i, n in enumerate(names) if n.startswith("Release live-API lease"))
-        assert acquire_idx < suite_idx < release_idx
-        assert "scripts/live_api_lock.py acquire" in steps[acquire_idx]["run"]
-        assert "scripts/live_api_lock.py release" in steps[release_idx]["run"]
-        assert "always()" in steps[release_idx]["if"]
-        assert steps[acquire_idx]["timeout-minutes"] == 75
+        assert not any("live_api_lock" in str(s.get("run", "")) for s in steps)
+        # The suite step times out well before the job cap, so a timeout
+        # lands as a clean failure instead of eating every queued run's
+        # pending slot.
+        assert steps[suite_idx]["timeout-minutes"] == 60
         assert self._job()["timeout-minutes"] == 120
-        assert self._job()["permissions"] == {"contents": "write"}
+        assert self._job().get("permissions", {}).get("contents") != "write"
 
     def test_only_e2e_workflow_holds_the_live_api_concurrency_group(self):
         import yaml

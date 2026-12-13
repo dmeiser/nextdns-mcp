@@ -21,12 +21,14 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 
 RATE_LIMIT_BACKOFF: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0, 600.0)
 DEFAULT_MAX_RETRIES: int = len(RATE_LIMIT_BACKOFF) + 1
-# This run holds the repo-wide live-API lease (renewed by heartbeat) while
-# sleeping; an extreme upstream Retry-After would otherwise stall every
-# queued suite. The 30-minute cap still outlasts a hot quota slice, which
-# a 10-minute cap did not (2026-12-13: repeated table waits with no
-# advertised hint exhausted the old ladder at 510s).
-MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = 1800.0
+# A single advertised Retry-After is a stall, not a hint: the suite holds a
+# queued run in the ``nextdns-live-api`` concurrency group while it sleeps,
+# so an extreme value would delay every ref queued behind it.
+MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = 600.0
+# Suite-wide ceiling on time spent sleeping inside 429 retries. The ladder
+# above is per tool call; without a suite ceiling, five throttled tools
+# could each burn the whole ladder and exhaust the job's timeout budget.
+RATE_LIMIT_WAIT_BUDGET_SECONDS: float = 1200.0
 READ_PACE_SECONDS: float = 0.15
 WRITE_PACE_SECONDS: float = 0.35
 PHASE_COOLDOWN_SECONDS: float = 3.0
@@ -72,6 +74,7 @@ class PacingConfig:
     """Inter-call pacing and upstream 429 backoff settings."""
 
     rate_limit_backoff: tuple[float, ...] = RATE_LIMIT_BACKOFF
+    rate_limit_wait_budget_seconds: float = RATE_LIMIT_WAIT_BUDGET_SECONDS
     read_delay: float = READ_PACE_SECONDS
     write_delay: float = WRITE_PACE_SECONDS
     phase_cooldown: float = PHASE_COOLDOWN_SECONDS
