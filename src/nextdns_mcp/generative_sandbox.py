@@ -201,6 +201,16 @@ def _invalidate_sandbox_cache(cache_dir: Path) -> None:
     marker.unlink(missing_ok=True)
 
 
+async def _await_uninterruptible(task: "asyncio.Task[Any]") -> None:
+    """Wait for a started task to finish even if the caller is cancelled repeatedly."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    await task
+
+
 async def _reap_process_off_loop(process: subprocess.Popen[bytes]) -> None:
     """Reap a worker off the event loop; once started, wait for exit even if cancelled."""
     reap_task = asyncio.create_task(asyncio.to_thread(_reap_process, process))
@@ -209,12 +219,7 @@ async def _reap_process_off_loop(process: subprocess.Popen[bytes]) -> None:
     except BaseException:
         # A cancelled to_thread leaves its OS thread running (or unstarted in a
         # busy executor); never release the cache lock while the worker lives.
-        while not reap_task.done():
-            try:
-                await asyncio.shield(reap_task)
-            except asyncio.CancelledError:
-                continue
-        await reap_task
+        await _await_uninterruptible(reap_task)
         raise
 
 
@@ -226,13 +231,7 @@ async def _invalidate_cache_after_seal(seal_task: "asyncio.Task[None] | None", c
             await asyncio.gather(seal_task, return_exceptions=True)
         await asyncio.to_thread(_invalidate_sandbox_cache, cache_dir)
 
-    rollback_task = asyncio.create_task(_rollback())
-    while not rollback_task.done():
-        try:
-            await asyncio.shield(rollback_task)
-        except asyncio.CancelledError:
-            continue
-    await rollback_task
+    await _await_uninterruptible(asyncio.create_task(_rollback()))
 
 
 def _create_sandbox_scratch_dir() -> Path:
@@ -641,6 +640,10 @@ class DenoPyodideSandbox:
         self._state_lock = threading.Lock()
         self._closed = False
         self._scratch_dir: Path | None = None
+        # Signalled whenever a stop()-owned reap finishes, so a cold start that
+        # lost the bootstrap slot still waits for the writable worker to exit.
+        self._stopped_reap_done = threading.Event()
+        self._stopped_reap_done.set()
 
     async def start(self) -> None:
         """Cold-start the worker, outside the user-code execution timeout."""
@@ -659,10 +662,15 @@ class DenoPyodideSandbox:
             self._closed = True
             process, self._process = self._process, None
             scratch_dir, self._scratch_dir = self._scratch_dir, None
-        if process is not None:
-            _reap_process(process)
-        if scratch_dir is not None:
-            _remove_sandbox_tree(scratch_dir)
+            if process is not None:
+                self._stopped_reap_done.clear()
+        try:
+            if process is not None:
+                _reap_process(process)
+            if scratch_dir is not None:
+                _remove_sandbox_tree(scratch_dir)
+        finally:
+            self._stopped_reap_done.set()
 
     async def run(self, code: str, *, data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute Prefab code and return the wire protocol dict.
@@ -770,16 +778,25 @@ class DenoPyodideSandbox:
             if owned:
                 self._process = None
             closed = self._closed
+            stopped_reap_done = self._stopped_reap_done
         seal_task: asyncio.Task[None] | None = None
         try:
-            if not owned or closed:
-                raise _WorkerGone("Sandbox is shut down")
-            await _reap_process_off_loop(bootstrap)
+            await self._settle_bootstrap_teardown(bootstrap, owned, closed, stopped_reap_done)
             seal_task = asyncio.create_task(asyncio.to_thread(_seal_sandbox_cache, cache_dir))
             await asyncio.shield(seal_task)
         except BaseException:
             await _invalidate_cache_after_seal(seal_task, cache_dir)
             raise
+
+    async def _settle_bootstrap_teardown(
+        self, bootstrap: subprocess.Popen[bytes], owned: bool, closed: bool, stopped_reap_done: threading.Event
+    ) -> None:
+        """Wait for the bootstrap worker to exit, whether startup or a concurrent stop() owns the reap."""
+        if not owned or closed:
+            if not stopped_reap_done.is_set():
+                await _await_uninterruptible(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
+            raise _WorkerGone("Sandbox is shut down")
+        await _reap_process_off_loop(bootstrap)
 
     async def _spawn_and_ready(
         self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False

@@ -1773,6 +1773,72 @@ async def test_bootstrap_teardown_refuses_to_seal_if_sandbox_was_stopped_concurr
 
 
 @pytest.mark.asyncio
+async def test_stop_owned_bootstrap_reap_finishes_before_releasing_cache_lock(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path
+):
+    """A second start waits for a stop()-owned bootstrap reap before launching a writable worker."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    real_reap = sandbox_module._reap_process
+    real_register = sandbox_module.DenoPyodideSandbox._register_worker
+    reap_started = threading.Event()
+    finish_reap = threading.Event()
+    alive_writable_workers = 0
+    grants: list[bool] = []
+
+    def fake_spawn(env, _cache, _scratch, *, cache_writable=False):
+        nonlocal alive_writable_workers
+        if cache_writable and len(grants) == 1:
+            assert alive_writable_workers == 0, "a second writable bootstrap started during stop-owned reap"
+        grants.append(cache_writable)
+        proc = _StubProcess()
+        if cache_writable:
+            alive_writable_workers += 1
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    def register_and_stop(self, proc):
+        registered = real_register(self, proc)
+        if registered and len(grants) == 1:
+            assert alive_writable_workers > 0
+            threading.Thread(target=self.stop).start()
+            assert reap_started.wait(timeout=5)
+        return registered
+
+    def slow_reap(proc):
+        nonlocal alive_writable_workers
+        if len(grants) == 1:
+            reap_started.set()
+            finish_reap.wait(timeout=5)
+        real_reap(proc)
+        if proc.terminated:
+            alive_writable_workers = max(0, alive_writable_workers - 1)
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock())
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_register_worker", register_and_stop)
+    monkeypatch.setattr(sandbox_module, "_reap_process", slow_reap)
+
+    first_sandbox = sandbox_module.DenoPyodideSandbox()
+    first = asyncio.create_task(first_sandbox._start())
+    second_sandbox = sandbox_module.DenoPyodideSandbox()
+    second = asyncio.create_task(second_sandbox._start())
+
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await first
+    assert not second.done()
+
+    finish_reap.set()
+    second_worker = await second
+    second_sandbox.stop()
+    assert grants == [True, True, False]
+    assert second_worker.terminated
+    assert not os.access(cache, os.W_OK)
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
 async def test_concurrent_start_waits_for_seal_and_teardown_rollback(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
     """A concurrent start cannot trust a mid-seal marker before the first start's seal/teardown settles."""
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
