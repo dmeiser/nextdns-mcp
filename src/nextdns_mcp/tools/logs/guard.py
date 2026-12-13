@@ -1,4 +1,4 @@
-"""SSRF vetting of the log-download redirect chain and the pinned resolver (issue #266).
+"""SSRF vetting of the log-download redirect chain and per-connection dialing (issue #266).
 
 The follow-up fetch is unauthenticated, so a ``Location`` from the API
 response is checked before any request is made to it: a hop is refused when
@@ -10,33 +10,32 @@ other than the API origin. The scheme check applies to pinned hosts too, so a
 pin can never allow a plaintext fetch.
 
 Known properties of this reachability check:
-- The vetted address IS the dialled address (issue #266 review): while the
-  hop is fetched, ``socket.getaddrinfo`` is pinned to the answer that was
-  vetted (``_pinned_dns``), so httpcore connects to the vetted IP instead of
-  resolving the name again — the DNS-rebinding / TOCTOU window between
-  "vetted" and "dialled" is closed rather than accepted. The request URL,
-  TLS SNI, certificate verification and the Host header all stay hostname-
-  based; only the dialled address is pinned. The patch is process-global for
-  the duration of one hop's fetch (``socket`` is the only resolver httpcore
-  reaches through); other names resolve normally during the window, and the
-  pinned name resolves to addresses already vetted as public.
-- A resolution failure REFUSES the hop (fail closed, see
+- The vetted address IS the dialled address (issue #266 review, issue #963):
+  ``_PinnedNetworkBackend.connect_tcp`` resolves a hop's host, refuses the
+  connection if any answer is not globally routable, and dials one of those
+  vetted addresses directly. Resolution and vetting happen per TCP connection
+  with no process-global lock or ``socket.getaddrinfo`` monkeypatch, so
+  concurrent downloads neither serialize across their CSV body streams nor
+  park default-executor threads on a lock acquire. The request URL, TLS SNI,
+  certificate verification and the Host header all stay hostname-based; only
+  the dialled address is pinned.
+- A resolution failure REFUSES the connection (fail closed, see
   ``_resolve_public_addresses``): the guard does not degrade to
   allow when DNS misbehaves.
 
-Stdlib plus ``httpx.URL``; nothing here fetches, streams, or touches disk.
+Stdlib plus ``httpx``/``httpcore`` transport primitives; nothing here
+streams a response body or touches disk.
 
 SPDX-License-Identifier: MIT
 """
 
 import asyncio
-import contextlib
 import ipaddress
 import socket
-import threading
-from collections.abc import Iterator
-from typing import Any, Self
+from collections.abc import Iterable
+from typing import Any
 
+import httpcore
 import httpx
 
 ALLOWED_DOWNLOAD_SCHEMES = {"https"}
@@ -61,10 +60,11 @@ def _is_public_address(address: str | int) -> bool:
     return parsed.is_global and not parsed.is_multicast and not parsed.is_reserved
 
 
-async def _resolve_public_addresses(host: str) -> list[Any] | None:
-    """The vetted addrinfo entries for ``host``, or None when the hop must be refused.
+async def _resolve_public_addresses(host: str, port: int | None = None) -> list[Any] | None:
+    """The vetted addrinfo entries for ``(host, port)``, or None when refused.
 
-    Resolution runs off the event loop because it can block on DNS.
+    Resolution runs off the event loop because it can block on DNS. Passing
+    ``port`` through keeps the caller's port in every returned ``sockaddr``.
 
     Fails closed: a name that does not resolve - resolver down, NXDOMAIN,
     empty answer - is refused, not waved through. The old fail-open reading
@@ -74,12 +74,12 @@ async def _resolve_public_addresses(host: str) -> list[Any] | None:
     DNS misbehaves is not a guard. The redirect can wait for a working
     resolver; the metadata endpoint cannot wait for anything.
 
-    Returning the vetted entries (not just a bool) is what lets the fetch
-    connect to *these* addresses via ``_pinned_dns`` instead of resolving the
-    name a second time and hoping the answer held still.
+    Returning the vetted entries (not just a bool) is what lets
+    ``_PinnedNetworkBackend`` dial *these* addresses instead of resolving
+    the name a second time and hoping the answer held still.
     """
     try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, host, None, type=socket.SOCK_STREAM)
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
     except OSError:
         return None
     if not infos or not all(_is_public_address(info[4][0]) for info in infos):
@@ -87,134 +87,113 @@ async def _resolve_public_addresses(host: str) -> list[Any] | None:
     return list(infos)
 
 
-# The process-global resolver pin must cover vetting through body streaming;
-# concurrent swaps could otherwise restore out of order or leave a hop
-# unpinned (issue #266).
-class _Handoff:
-    """Who releases a lock whose acquire was abandoned mid-flight.
+class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Vet and dial only public addresses for each new TCP connection (issue #963).
 
-    A cancelled waiter's worker thread can still finish the acquire after the
-    waiter is gone - including when the whole event loop is torn down and
-    cancels the shielded task itself, which the shield cannot protect against.
-    The worker and the abandoning waiter decide under one mutex, one at a
-    time: whichever decision comes second releases, so the process-global lock
-    can neither leak nor have a hold released that this waiter never took.
+    Resolution, vetting, and dialing happen together per connection, closing
+    the DNS-rebinding window without a process-global lock or resolver patch.
+    Pinned allow hosts skip resolution entirely; every other host must
+    resolve to exclusively globally routable addresses, and the connection
+    is opened against those vetted addresses rather than re-resolving the
+    name.
     """
+
+    def __init__(self, delegate: httpcore.AsyncNetworkBackend | None = None) -> None:
+        self._delegate = httpcore.AnyIOBackend() if delegate is None else delegate
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[tuple[Any, ...]] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        if host in ALLOWED_DOWNLOAD_HOSTS:
+            return await self._delegate.connect_tcp(
+                host, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+            )
+        infos = await _resolve_public_addresses(host, port)
+        if infos is None:
+            raise DownloadRedirectRefusedError(
+                f"Refusing log download redirect to https://{host}: host is not publicly routable"
+            )
+        return await self._dial_vetted(infos, port, timeout, local_address, socket_options)
+
+    async def _dial_vetted(
+        self,
+        infos: list[Any],
+        port: int,
+        timeout: float | None,
+        local_address: str | None,
+        socket_options: Iterable[tuple[Any, ...]] | None,
+    ) -> httpcore.AsyncNetworkStream:
+        last_error: Exception | None = None
+        for info in infos:
+            try:
+                return await self._delegate.connect_tcp(
+                    info[4][0],
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (OSError, httpcore.NetworkError) as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[tuple[Any, ...]] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self._delegate.connect_unix_socket(path, timeout=timeout, socket_options=socket_options)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._delegate.sleep(seconds)
+
+
+class _PinnedTransport(httpx.AsyncHTTPTransport):
+    """An httpx connection pool that vets and dials public IPs per TCP connection."""
 
     def __init__(self) -> None:
-        self._mutex = threading.Lock()
-        self._abandoned = False
-        self._held = False
-
-    def worker_took_the_lock(self) -> bool:
-        """Record the worker's acquire; report whether it must give it back."""
-        with self._mutex:
-            self._held = True
-            return self._abandoned
-
-    def abandon(self) -> bool:
-        """Record the waiter's abandonment; report whether it must release."""
-        with self._mutex:
-            self._abandoned = True
-            return self._held
+        super().__init__()
+        # httpx takes no network_backend; install the pinned backend on the pool
+        # before any connection is opened.
+        limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+        self._pool = httpcore.AsyncConnectionPool(
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            network_backend=_PinnedNetworkBackend(),
+        )
 
 
-class _CrossLoopLock:
-    """An async lock with no event-loop affinity, safe from any loop or thread.
+class _BorrowedTransport(httpx.AsyncBaseTransport):
+    """A per-download view of an owner's pool that leaves pool lifetime to the owner."""
 
-    The critical section it guards (the pinned resolver) is process-global,
-    so the lock is built on ``threading.Lock`` - the one lock primitive whose
-    scope matches. Acquiring blocks, so the wait is offloaded to a worker
-    thread: the event loop stays responsive while another loop's fetch holds
-    the section, and two tasks on one loop cannot deadlock each other the
-    way a bare ``threading.Lock.acquire()`` on the loop would.
-    """
+    def __init__(self, shared: _PinnedTransport) -> None:
+        self._shared = shared
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._shared.handle_async_request(request)
 
-    def _acquire_and_hand_off(self, handoff: _Handoff) -> None:
-        self._lock.acquire()
-        if handoff.worker_took_the_lock():
-            # The waiter was abandoned - cancelled by its caller, or by the
-            # event loop tearing down around it - before this acquire
-            # completed, so nobody is left to use the section: give it back.
-            self._lock.release()
-
-    async def __aenter__(self) -> Self:
-        handoff = _Handoff()
-        acquiring = asyncio.ensure_future(asyncio.to_thread(self._acquire_and_hand_off, handoff))
-        try:
-            await asyncio.shield(acquiring)
-        except BaseException:
-            # Pair abandonment with the worker under the handoff mutex: if it
-            # already acquired, release here; otherwise the worker releases
-            # after its acquire. A worker that never ran owns nothing, so this
-            # path must not release another server's hold.
-            if handoff.abandon():
-                self._lock.release()
-            raise
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        self._lock.release()
+    async def aclose(self) -> None:
+        """Per-download clients never close the shared pool."""
 
 
-_PIN_FETCH_LOCK = _CrossLoopLock()
+def _check_download_redirect_target(next_url: httpx.URL) -> None:
+    """Vet one redirect hop's scheme before any request is made to it.
 
-
-@contextlib.contextmanager
-def _pinned_dns(host: str | None, infos: list[Any] | None) -> Iterator[None]:
-    """Make ``socket.getaddrinfo`` return the vetted ``infos`` for ``host``.
-
-    Installed for the duration of one hop's fetch, so the connection httpcore
-    opens dials the address that was vetted, closing the rebinding window
-    (module note above). httpcore resolves through the event loop, which
-    reaches ``socket.getaddrinfo`` by module attribute at call time - the only
-    hook available without replacing the transport stack. The swap is
-    process-global while active, so the caller must hold
-    :data:`_PIN_FETCH_LOCK` across check-and-fetch: with the lock, no other
-    download's swap can interleave, restore out of order, or leave this
-    window unpinned. Other name lookups (any host but ``host``) pass through
-    to the real resolver while the pin is installed. A no-op for pinned
-    allow hosts (``infos is None``), which skip resolution entirely.
-    """
-    if host is None or infos is None:
-        yield
-        return
-    real = socket.getaddrinfo
-
-    def pinned(name: Any, *args: Any, **kwargs: Any) -> Any:
-        resolved_name = name.decode() if isinstance(name, (bytes, bytearray)) else str(name)
-        if resolved_name == host:
-            return infos
-        return real(name, *args, **kwargs)
-
-    socket.getaddrinfo = pinned  # type: ignore[assignment]  # typeshed overloads are narrower than the swap
-    try:
-        yield
-    finally:
-        socket.getaddrinfo = real
-
-
-async def _check_download_redirect_target(next_url: httpx.URL) -> list[Any] | None:
-    """Vet one redirect hop; return its vetted addresses, or None for a pinned host.
+    Host resolution and public-address vetting happen per connection in
+    ``_PinnedNetworkBackend.connect_tcp``, atomically with dialing.
 
     Raises:
         DownloadRedirectRefusedError: If the scheme is not in
-            :data:`ALLOWED_DOWNLOAD_SCHEMES`, or the host is not pinned in
-            :data:`ALLOWED_DOWNLOAD_HOSTS` and does not resolve to only globally
-            routable addresses.
+            :data:`ALLOWED_DOWNLOAD_SCHEMES`.
     """
     if next_url.scheme not in ALLOWED_DOWNLOAD_SCHEMES:
         raise DownloadRedirectRefusedError(
             f"Refusing log download redirect to {next_url.scheme}://{next_url.host}: scheme not allowed"
         )
-    if next_url.host in ALLOWED_DOWNLOAD_HOSTS:
-        return None
-    infos = await _resolve_public_addresses(next_url.host)
-    if infos is None:
-        raise DownloadRedirectRefusedError(
-            f"Refusing log download redirect to {next_url.scheme}://{next_url.host}: host is not publicly routable"
-        )
-    return infos

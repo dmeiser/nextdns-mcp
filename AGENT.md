@@ -18,7 +18,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 - Generate tools from `src/nextdns_mcp/nextdns-openapi.yaml` with FastMCP's parser and this server's transport. Do not use `FastMCP.from_openapi()` or add a parallel hand-written endpoint surface. `plotAnalytics`, `dohLookup`, and `overviewDashboard` are the declared composite exceptions. Keep catalog/document drift checks in the container E2E. See ADR 0001.
 - Use environment-variable-first configuration, such as `NEXTDNS_API_KEY`.
 - Keep imports free of environment mutation, `.env` loading, and server construction. Use `configure()` for the shared server and defaults; never mutate FastMCP's live settings. See ADR 0004.
-- Register every long-lived client with its server's `ServerResources`. `server_lifespan` must attempt every close, including the redirect client under its fetch lock. See ADR 0004.
+- Register every long-lived client with its server's `ServerResources`. `server_lifespan` must attempt every close, including the redirect pool once its in-flight chains drain. See ADR 0004.
 - Keep `/health` a real NextDNS readiness probe with a binary response body and no credential-validity details. See ADR 0009 before changing it.
 - Hand-written tool wrappers must re-declare their private `_impl` parameters and forward every argument by keyword. Cover these invariants in `tests/unit/test_plotting.py` and `tests/unit/test_doh_lookup.py`.
 - Preserve the dashboard package and neutral chart-module boundaries. Cross package boundaries through public names, keep metadata imports free of Prefab UI, and keep `charts.py` pure. See ADR 0005.
