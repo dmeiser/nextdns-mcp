@@ -141,22 +141,26 @@ jobs:
       - name: Lint GitHub Actions workflows
         env:
           ACTIONLINT_VERSION: '1.7.12'
-          ACTIONLINT_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+          ACTIONLINT_SHA256_AMD64: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+          ACTIONLINT_SHA256_ARM64: '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'
+          ACTIONLINT_SHA256_386: '72a44b32c2d032700e6d0c23ca2f540b67519ec68db098ddfcfa96059e61f723'
         run: |
           set -euo pipefail
-          # actionlint is published for linux/amd64 only; this required job runs
-          # on ubuntu-latest (x86_64). Fail self-explanatorily on any other arch.
-          if [ "$(uname -m)" != "x86_64" ]; then
-            echo "actionlint step requires x86_64 (got $(uname -m))" >&2
-            exit 1
-          fi
-          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          # Map the runner architecture to its actionlint tarball and pinned
+          # checksum (from the official v1.7.12 checksums manifest).
+          case "$(uname -m)" in
+            x86_64) arch=amd64; expected_sha="$ACTIONLINT_SHA256_AMD64" ;;
+            aarch64 | arm64) arch=arm64; expected_sha="$ACTIONLINT_SHA256_ARM64" ;;
+            i386 | i486 | i586 | i686) arch=386; expected_sha="$ACTIONLINT_SHA256_386" ;;
+            *) echo "unsupported architecture for actionlint: $(uname -m)" >&2; exit 1 ;;
+          esac
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
           tmpdir="$(mktemp -d)"
           trap 'rm -rf "$tmpdir"' EXIT
           curl -fsSL --retry 3 \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" \
             -o "$tmpdir/$archive"
-          echo "${ACTIONLINT_SHA256}  $tmpdir/$archive" | sha256sum -c -
+          echo "${expected_sha}  $tmpdir/$archive" | sha256sum -c -
           tar -xzf "$tmpdir/$archive" -C "$tmpdir" actionlint
           # Picks up .github/actionlint.yaml from the repository root. actionlint
           # only reads local-action metadata when the directory exists on disk at
@@ -232,7 +236,7 @@ jobs:
               if "permissions" not in top:
                   errors.append(f"{path}:1: missing top-level permissions block (got {sorted(top)!r})")
 
-              if path.name == "docker-publish.yml":
+              if path.stem == "docker-publish" and path.suffix in {".yml", ".yaml"}:
                   perms = as_map(top.get("permissions"))
                   contents = perms.get("contents")
                   if contents is None or contents.value != "read":
@@ -258,23 +262,34 @@ jobs:
                   publish_needs = publish.get("needs")
                   if isinstance(publish_needs, yaml.SequenceNode):
                       needs_values = {n.value for n in publish_needs.value if isinstance(n, yaml.ScalarNode)}
+                      rendered_needs = ", ".join(sorted(needs_values)) or "empty needs"
                   elif isinstance(publish_needs, yaml.ScalarNode):
                       needs_values = {publish_needs.value}
+                      rendered_needs = publish_needs.value
                   else:
                       needs_values = set()
+                      rendered_needs = "missing needs" if publish_needs is None else repr(publish_needs.value)
                   if not {"quality", "gate"} <= needs_values:
                       line = publish_needs.start_mark.line + 1 if publish_needs is not None else 1
-                      actual = publish_needs.value if publish_needs is not None else "missing needs"
-                      errors.append(f"{path}:{line}: docker-publish job needs must include quality and gate: {actual!r}")
+                      errors.append(f"{path}:{line}: docker-publish job needs must include quality and gate: {rendered_needs!r}")
                   publish_if = publish.get("if")
                   publish_condition = " ".join(publish_if.value.split()) if publish_if is not None else ""
-                  if "needs.gate.outputs.is_release == 'true'" not in publish_condition:
+                  marker = "github.event_name == 'workflow_run'"
+                  start = publish_condition.find(marker)
+                  end = publish_condition.find(")", start + len(marker)) if start != -1 else -1
+                  branch = publish_condition[start:end] if start != -1 and end != -1 else ""
+                  try:
+                      if marker not in branch:
+                          raise ValueError("docker-publish job is missing the workflow_run branch")
+                      gate_conjuncts(branch)
+                      if "needs.gate.outputs.is_release == 'true'" not in gate_conjuncts(branch):
+                          raise ValueError("docker-publish job's workflow_run branch must require needs.gate.outputs.is_release == 'true'")
+                  except ValueError as error:
                       line = publish_if.start_mark.line + 1 if publish_if is not None else 1
-                      actual = publish_condition if publish_condition else "missing if"
-                      errors.append(f"{path}:{line}: docker-publish job must gate on needs.gate.outputs.is_release == 'true': {actual!r}")
+                      errors.append(f"{path}:{line}: {error} in {publish_condition or 'missing if'!r}")
 
           if not docker_publish_seen:
-              errors.append(f"{root / 'workflows' / 'docker-publish.yml'}:1: docker-publish.yml is missing; fork-gate invariant cannot be verified")
+              errors.append(f"{root / 'workflows' / 'docker-publish.{yml,yaml}'}:1: docker-publish workflow is missing; fork-gate invariant cannot be verified")
 
           if errors:
               print("\n".join(errors), file=sys.stderr)
