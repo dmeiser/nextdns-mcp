@@ -470,6 +470,22 @@ class TestTheGenericVerbGate:
     when a second query word also reaches that tool.
     """
 
+    @staticmethod
+    def _catalog(*, generic_verbs: frozenset[str] = frozenset()):
+        from nextdns_mcp.tool_search_rank import CatalogWords
+
+        return CatalogWords(
+            names={},
+            vocabulary={},
+            leading={},
+            generic_verbs=generic_verbs,
+            scope=set(),
+            raw_names=set(),
+            name_shared=set(),
+            vocab_shared=set(),
+            flat_names={},
+        )
+
     def test_a_generic_verb_alone_scores_nothing(self):
         from nextdns_mcp.tool_search_rank import _words_score
 
@@ -477,14 +493,12 @@ class TestTheGenericVerbGate:
             {"get", "rewrite"},
             {"get", "privacy", "settings"},
             {"profile", "id"},
-            {"profile"},
-            {"profile", "id"},
             "get",
         )
-        gated = _words_score(*args, frozenset({"get"}))
+        gated = _words_score(*args, self._catalog(generic_verbs=frozenset({"get"})))
         assert gated == 0
-        # Omitting the generic set leaves the leading verb ungated.
-        assert _words_score(*args) == 3
+        # An empty generic set leaves the leading verb ungated.
+        assert _words_score(*args, self._catalog()) == 3
 
     def test_a_second_word_the_tool_carries_restores_the_verb(self):
         from nextdns_mcp.tool_search_rank import _words_score
@@ -493,10 +507,8 @@ class TestTheGenericVerbGate:
             {"get", "privacy"},
             {"get", "privacy", "settings"},
             {"profile", "id"},
-            {"profile"},
-            {"profile", "id"},
             "get",
-            frozenset({"get"}),
+            self._catalog(generic_verbs=frozenset({"get"})),
         )
         assert score == 5
 
@@ -510,7 +522,14 @@ class TestTheGenericVerbGate:
     def test_a_tool_with_no_name_words_scores_nothing(self):
         from nextdns_mcp.tool_search_rank import _words_score
 
-        assert _words_score({"x"}, None, None, set(), set(), "") == 0
+        assert _words_score({"x"}, None, None, "", self._catalog()) == 0
+
+    def test_catalog_words_is_frozen(self):
+        from dataclasses import FrozenInstanceError
+
+        catalog = self._catalog()
+        with pytest.raises(FrozenInstanceError):
+            catalog.name_shared = {"other"}  # type: ignore[misc]
 
 
 class TestTieBreakOnUndiscountedNameOverlap:
