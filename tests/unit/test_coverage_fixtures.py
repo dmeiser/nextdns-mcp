@@ -7,33 +7,14 @@ regression in that behavior fails the test instead of the suite merely
 confirming a fixture returned a value.
 """
 
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
 from nextdns_mcp import config
 from nextdns_mcp.tools import doh as doh_module
-
-
-class _JsonResponse:
-    """Minimal stand-in for an httpx.Response carrying a JSON body."""
-
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        return None
-
-    def json(self):
-        return self._payload
-
-
-class _FakeDohClient:
-    """Async client answering every GET with the given DNS JSON payload."""
-
-    def __init__(self, payload):
-        self._payload = payload
-        self.requests = []
-
-    async def get(self, doh_url, params=None, headers=None):
-        self.requests.append({"url": doh_url, "params": params, "headers": headers})
-        return _JsonResponse(dict(self._payload))
 
 
 def _allow_all_access() -> config.ProfileAccessControl:
@@ -41,7 +22,7 @@ def _allow_all_access() -> config.ProfileAccessControl:
     return config.ProfileAccessControl(read_only=False, readable=frozenset(), writable=frozenset())
 
 
-def test_api_key_file_fixture_loads_through_config(monkeypatch, temp_api_key_file):
+def test_api_key_file_fixture_loads_through_config(monkeypatch: pytest.MonkeyPatch, temp_api_key_file: Path) -> None:
     """The temp key file must be readable via the Docker-secret env path."""
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(temp_api_key_file))
     assert config.get_api_key() == "test_api_key_12345"
@@ -50,7 +31,9 @@ def test_api_key_file_fixture_loads_through_config(monkeypatch, temp_api_key_fil
     assert config.get_api_key() is None
 
 
-def test_env_api_key_fixture_and_profiles_drive_access_gate(set_env_api_key, mock_profile_id, mock_profiles_response):
+def test_env_api_key_fixture_and_profiles_drive_access_gate(
+    set_env_api_key: str, mock_profile_id: str, mock_profiles_response: dict[str, Any]
+) -> None:
     """set_env_api_key must reach the config layer, and the profile ids from
     mock_profiles_response must be honored by the read gate."""
     assert config.get_api_key() == "test_api_key_12345"
@@ -64,14 +47,23 @@ def test_env_api_key_fixture_and_profiles_drive_access_gate(set_env_api_key, moc
     assert allow_one.can_read(other_id) is False
 
 
-async def test_doh_response_fixture_drives_lookup(mock_profile_id, mock_doh_response, mock_nextdns_base_url):
+async def test_doh_response_fixture_drives_lookup(
+    mock_profile_id: str, mock_doh_response: dict[str, Any], mock_nextdns_base_url: str
+) -> None:
     """A fixture DoH answer must survive doh_lookup's parsing and metadata
     mapping - these assertions fail if the status-code mapping or the answer
     shape regress."""
-    fake = _FakeDohClient(mock_doh_response)
-    with doh_module.doh_client_owned(doh_module.DohClientOwner(client=fake)):
-        doh_url = f"{mock_nextdns_base_url}/{mock_profile_id}/dns-query"
-        result = await doh_module.doh_lookup(doh_url, "google.com", "A", mock_profile_id, _allow_all_access())
+    sent_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_requests.append(request)
+        return httpx.Response(200, json=mock_doh_response)
+
+    transport = httpx.MockTransport(handler)
+    doh_url = f"{mock_nextdns_base_url}/{mock_profile_id}/dns-query"
+    async with httpx.AsyncClient(transport=transport) as client:
+        with doh_module.doh_client_owned(doh_module.DohClientOwner(client=client)):
+            result = await doh_module.doh_lookup(doh_url, "google.com", "A", mock_profile_id, _allow_all_access())
 
     assert result["data"] == mock_doh_response
     metadata = result["_metadata"]
@@ -81,7 +73,7 @@ async def test_doh_response_fixture_drives_lookup(mock_profile_id, mock_doh_resp
     assert metadata["status_description"] == "NOERROR - Success"
     assert metadata["doh_endpoint"] == f"{doh_url}?name=google.com&type=A"
 
-    (sent,) = fake.requests
-    assert sent["url"] == doh_url
-    assert sent["params"] == {"name": "google.com", "type": "A"}
-    assert sent["headers"] == {"accept": "application/dns-json"}
+    (sent,) = sent_requests
+    assert str(sent.url.copy_with(query=None)) == doh_url
+    assert dict(sent.url.params) == {"name": "google.com", "type": "A"}
+    assert sent.headers["accept"] == "application/dns-json"
