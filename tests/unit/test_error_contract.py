@@ -1080,12 +1080,12 @@ class TestUpstreamAndPayloadBounds:
         assert payload["response_body_truncated"] is True
 
     def test_final_payload_cap_bounds_wide_integer_essentials(self):
-        import sys
-
         from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
 
-        sys.set_int_max_str_digits(100000)
-        huge = int("9" * 16000)
+        # 4200-digit integers stay within Python's default 4300-digit limit
+        # (no interpreter-wide state change); four of them serialize to
+        # ~16,800 characters, past the cap unless the number bounder cuts them.
+        huge = int("9" * 4200)
         document = {
             "error": huge,
             "code": huge,
