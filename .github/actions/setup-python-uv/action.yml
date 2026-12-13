@@ -38,10 +38,11 @@ runs:
           # workspace. version-bumper.yml loads this action from a side baseline
           # checkout precisely so the trusted uv pin comes from main rather than
           # the PR head. uv_release_sync.py validates both version and digest
-          # with the standard library only, so it runs before uv is installed.
+          # with the standard library only, so it runs before uv is installed;
+          # re-assert the exact version shape before exporting it.
           UV_VERSION_VALUE="$(python3 "$GITHUB_ACTION_PATH/../../../scripts/uv_release_sync.py" --print-version || true)"
-          if [ -z "$UV_VERSION_VALUE" ]; then
-            echo "Could not resolve a valid uv version" >&2
+          if [[ ! "$UV_VERSION_VALUE" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+            echo "Could not resolve a valid uv version from the manifest" >&2
             exit 1
           fi
           echo "UV_VERSION=$UV_VERSION_VALUE" >> "$GITHUB_ENV"
