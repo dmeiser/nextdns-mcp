@@ -9,6 +9,7 @@ execution half lives in ``test_dashboard.py``.
 import asyncio
 import inspect
 from collections.abc import Mapping
+from typing import get_args, get_type_hints
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,6 +17,7 @@ from fastmcp.tools.base import ToolResult
 
 from nextdns_mcp import utils as utils_mod
 from nextdns_mcp.tools import dashboard as dash_module
+from nextdns_mcp.tools.dashboard import constants as constants_mod
 from nextdns_mcp.tools.dashboard import data as data_mod
 from nextdns_mcp.tools.dashboard import formatters as fmt
 from nextdns_mcp.tools.dashboard import tool as tool_mod
@@ -819,3 +821,56 @@ class TestSanitizeLabel:
     def test_summaries_escape_existing_backslashes_before_brackets(self):
         summary = fmt.format_items_summary("Devices", "devices", [(r"Office \[Guest]", 5)], 5)
         assert summary == r"[Rendered Devices (1 devices, 5 queries): Office \\\[Guest\] (5)]"
+
+
+class TestDashboardConsolidatedHelpers:
+    """Shared shapers, view-type aliases, and domain-card metadata stay single-sourced."""
+
+    def test_shape_items_pairs_label_with_coerced_query_count(self):
+        rows = [{"domain": "a.example", "queries": "7"}, {"domain": "b.example", "queries": "bad"}]
+        assert data_mod.shape_items(rows, data_mod.domain_label) == [("a.example", 7), ("b.example", 0)]
+
+    def test_ip_summary_items_delegates_to_shape_items(self, monkeypatch):
+        monkeypatch.setattr(fmt, "shape_items", lambda rows, label: [(label(rows[0]), 1)])
+        assert fmt.ip_summary_items([{"ip": "1.2.3.4", "queries": 9}]) == [("1.2.3.4", 1)]
+
+    def test_view_type_aliases_are_the_published_annotations(self):
+        hints = get_type_hints(tool_mod.overviewDashboard)
+        assert hints["view_type"] == constants_mod.DashboardViewType
+        assert hints["domain_view"] == constants_mod.DomainViewType
+        assert get_args(constants_mod.DashboardViewType) == ("auto", "bar", "table", "pie")
+        assert get_args(constants_mod.DomainViewType) == ("table", "bar", "pie")
+
+    @pytest.mark.asyncio
+    async def test_root_domains_description_matches_between_widget_and_all(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+
+        async def fake_fetch(pid, endpoint, params=None):
+            if endpoint == "status":
+                return {"data": [{"status": "default", "queries": 10}]}, None
+            return {"data": [{"domain": "example.com", "queries": 10}]}, None
+
+        def descriptions(res: ToolResult) -> set[str]:
+            found: set[str] = set()
+
+            def walk(node):
+                if isinstance(node, dict):
+                    if node.get("type") == "CardDescription":
+                        found.add(node["content"])
+                    for value in node.values():
+                        walk(value)
+                elif isinstance(node, list):
+                    for item in node:
+                        walk(item)
+
+            walk(res.structured_content)
+            return found
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        widget = await dash_module.overviewDashboard(profile_id="abc123", section="root_domains")
+        full_page = await dash_module.overviewDashboard(profile_id="abc123", section="all")
+
+        assert isinstance(widget, ToolResult)
+        assert isinstance(full_page, ToolResult)
+        assert constants_mod.ROOT_DOMAINS_DESCRIPTION in descriptions(widget)
+        assert constants_mod.ROOT_DOMAINS_DESCRIPTION in descriptions(full_page)

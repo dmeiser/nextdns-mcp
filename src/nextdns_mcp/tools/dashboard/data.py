@@ -11,7 +11,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from itertools import islice
 from typing import Any, NamedTuple
 
@@ -96,6 +96,11 @@ def item_queries(item: dict[str, Any]) -> int:
         return int(item.get("queries") or 0)
     except (ValueError, TypeError, OverflowError):
         return 0
+
+
+def shape_items(rows: list[dict[str, Any]], label: Callable[[dict[str, Any]], str]) -> list[tuple[str, int]]:
+    """Shape one section's labels once, for both its card and any summary."""
+    return [(label(row), item_queries(row)) for row in rows]
 
 
 def _blocked_queries(item: dict[str, Any]) -> int:
