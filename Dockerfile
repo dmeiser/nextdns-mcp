@@ -20,7 +20,7 @@ COPY pyproject.toml uv.lock ./
 
 # /install avoids coupling the runtime COPY to the builder's Python minor version.
 RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirements.txt && \
-    uv pip install --target /install --requirement /tmp/requirements.txt
+    uv pip install --target /install --requirement /tmp/requirements.txt --require-hashes
 
 ARG FLOATING_CHANNEL
 COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
@@ -80,7 +80,7 @@ COPY src/ /app/src/
 
 COPY --from=builder /deno/deno /usr/local/bin/deno
 
-RUN useradd --create-home appuser
+RUN useradd --create-home --shell /usr/sbin/nologin appuser
 USER appuser
 
 ENV PYTHONPATH=/install:/app/src \
