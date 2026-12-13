@@ -628,6 +628,67 @@ class TestSearchAnswerAsName:
         assert "/profiles" in json.dumps(getattr(result, "structured_content", None) or {})
 
 
+class TestANestedSearchAnswerIsRefusedNotResolved:
+    """A list inside a search answer is not another answer the server will read.
+
+    The answer this server renders is a flat list of tool objects, so the name
+    a call uses is read one level: a caller-built nest cannot walk off the
+    recursion limit, and no name buried under a wrap becomes the name the call
+    runs. What the write gate counts is the whole answer, nests included, so
+    wrapping siblings in a list cannot cut a write down to one candidate.
+    """
+
+    @staticmethod
+    def _nested(depth: int) -> list:
+        value: list = [[]]
+        for _ in range(depth):
+            value = [value]
+        return value
+
+    def test_a_deep_nest_reads_as_no_name_at_all(self):
+        assert search_shape._name_from_search_answer(self._nested(500)) == ""
+        assert search_shape._named_entries(self._nested(500)) == []
+        assert search_shape._answer_candidates(self._nested(500)) == []
+
+    def test_a_double_wrapped_answer_resolves_to_no_name(self):
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
+        assert search_shape._named_entries(answer) == []
+        assert search_shape._name_from_search_answer(answer) == ""
+
+    def test_the_write_gate_counts_every_name_the_answer_carries(self):
+        double_wrapped = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
+        mixed = [{"name": "deleteProfile"}, [{"name": "getProfile"}]]
+        assert search_shape._answer_candidates(double_wrapped) == ["deleteProfile", "getProfile"]
+        assert search_shape._answer_candidates(mixed) == ["deleteProfile", "getProfile"]
+
+    def test_a_nested_entry_is_not_a_name_beside_a_flat_one(self):
+        answer = [[{"name": "deleteProfile"}], {"name": "listProfiles"}, "getProfile"]
+        assert search_shape._named_entries(answer) == ["listProfiles", "getProfile"]
+
+    def test_the_flat_readings_still_resolve(self):
+        assert (
+            search_shape._name_from_search_answer([{"name": "listProfiles"}, {"name": "getProfile"}]) == "listProfiles"
+        )
+        assert search_shape._name_from_search_answer(["listProfiles"]) == "listProfiles"
+        assert search_shape._name_from_search_answer({"name": " getProfile "}) == "getProfile"
+
+    @pytest.fixture(autouse=True)
+    def _server_env(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+
+    async def test_a_deep_nest_fails_the_schema_instead_of_crashing_the_call(self):
+        """The middleware reads nothing, so the schema rejection fires unchanged."""
+        from fastmcp import Client
+
+        async with Client(build_mcp_server()) as client:
+            with pytest.raises(Exception) as raised:
+                await client.call_tool("call_tool", {"name": self._nested(500), "arguments": {}})
+        assert not isinstance(raised.value, RecursionError), raised.value
+        assert "depth" in str(raised.value)
+
+
 class TestMistypedToolName:
     """A name typed from memory, not copied from a search result.
 

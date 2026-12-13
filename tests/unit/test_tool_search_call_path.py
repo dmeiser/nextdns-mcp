@@ -809,6 +809,84 @@ class TestMultiEntryAnswerWriteGate:
         assert resolved == "deleteProfile"
         assert target is deleter
 
+    async def test_a_double_wrapped_answer_is_refused_not_run_on_its_buried_head(self):
+        """Nesting does not hide a candidate from the write gate.
+
+        Counting one level let ``[[{deleteProfile}, {getProfile}]]`` collapse
+        to one candidate, which is the case the gate lets through, so the write
+        ran on an answer that named two tools.
+        """
+        from fastmcp.exceptions import ToolError
+
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "getProfile": ("GET", "/p")}
+        )
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
+        with pytest.raises(ToolError, match="deleteProfile") as raised:
+            await middleware._resolve_tool_name(answer, [self._tool("deleteProfile"), self._tool("getProfile")])
+        message = str(raised.value)
+        assert "getProfile" in message
+        assert "write" in message
+
+    async def test_a_mixed_answer_headed_by_a_write_is_refused_and_never_dispatched(self):
+        """A flat write at the head with a sibling buried one level down: refused.
+
+        The base counted the buried sibling and refused, so resolving this to
+        the one entry still visible would be a weaker gate than the code it
+        replaced. The stub write records dispatch; dispatch never happens.
+        """
+        from types import SimpleNamespace
+
+        from fastmcp.exceptions import ToolError
+        from fastmcp.tools.base import Tool
+
+        invoked: list[str] = []
+
+        def _delete() -> None:
+            invoked.append("deleteProfile")
+
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "getProfile": ("GET", "/p")}
+        )
+        catalog = [Tool.from_function(_delete, name="deleteProfile"), self._tool("getProfile")]
+        answer = [{"name": "deleteProfile"}, [{"name": "getProfile"}]]
+        with pytest.raises(ToolError, match="getProfile") as raised:
+            await middleware._resolve_tool_name(answer, catalog)
+        assert "write" in str(raised.value)
+
+        async def _call_next(context):
+            invoked.append(str(context.message.arguments["name"]))
+            return "dispatched"
+
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="call_tool", arguments={"name": answer, "arguments": {}}),
+            fastmcp_context=object(),
+        )
+        with pytest.raises(ToolError):
+            await middleware.on_call_tool(context, _call_next)
+        assert invoked == []
+
+    async def test_a_deeply_nested_answer_is_a_rejection_not_a_crash(self):
+        """No recursion limit on the caller's shape: a 500-deep list reads as no name."""
+        nested: list = [[]]
+        for _ in range(500):
+            nested = [nested]
+        middleware = ts.CallToolShapeMiddleware(endpoints={"deleteProfile": ("DELETE", "/p")})
+        resolved, target = await middleware._resolve_tool_name(nested, [self._tool("deleteProfile")])
+        assert resolved == ""
+        assert target is None
+
+    async def test_a_nested_entry_does_not_outvote_the_flat_answer(self):
+        """What the caller placed at the answer's head still decides."""
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "listProfiles": ("GET", "/profiles")}
+        )
+        lister = self._tool("listProfiles")
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}], {"name": "listProfiles"}]
+        resolved, target = await middleware._resolve_tool_name(answer, [self._tool("deleteProfile"), lister])
+        assert resolved == "listProfiles"
+        assert target is lister
+
     async def test_a_name_absent_from_the_endpoint_map_reads(self):
         """plotAnalytics/dohLookup are not spec routes; the gate must not treat them as writes."""
         middleware = ts.CallToolShapeMiddleware(endpoints={"deleteProfile": ("DELETE", "/p")})
@@ -1011,6 +1089,37 @@ def test_a_piped_answer_headed_by_generate_prefab_ui_is_refused_on_a_live_server
         assert result.is_error
         text = " ".join(getattr(block, "text", "") for block in (result.content or []))
         assert "generate_prefab_ui" in text
+        assert "write" in text
+
+    asyncio.run(main())
+
+
+def test_a_double_wrapped_answer_headed_by_a_write_is_refused_on_a_live_server(monkeypatch):
+    """The nesting exploit end to end: the write the caller buried never runs.
+
+    ``[[{deleteProfile}, {getProfile}]]`` is what a client that wraps the whole
+    answer an extra time sends. The base read it as one candidate and
+    dispatched the write; at this head the answer is refused before dispatch.
+    """
+    import asyncio
+
+    from fastmcp import Client
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+    monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+
+    async def main():
+        async with Client(build_mcp_server()) as client:
+            result = await client.call_tool(
+                "call_tool",
+                {"name": [[{"name": "deleteProfile"}, {"name": "getProfile"}]], "arguments": {"profile_id": "x"}},
+                raise_on_error=False,
+            )
+        assert result.is_error
+        text = " ".join(getattr(block, "text", "") for block in (result.content or []))
+        assert "deleteProfile" in text
+        assert "getProfile" in text
         assert "write" in text
 
     asyncio.run(main())
