@@ -667,9 +667,19 @@ def test_chart_names_come_from_one_shared_constant():
 
 
 def test_build_renderer_resource():
-    resource = _build_renderer_resource({"resourceDomains": ["example.com"]})
+    resource = _build_renderer_resource(ResourceCSP(resource_domains=["example.com"]))
     assert resource.name == "Prefab Generative Renderer"
     assert resource.mime_type == "text/html;profile=mcp-app"
+    assert resource.meta is not None
+    assert resource.meta["ui"]["csp"]["resourceDomains"] == ["example.com"]
+
+
+def test_bundled_renderer_matches_upstream_generative_renderer():
+    """One shared cache serves both surfaces only while upstream's two getters agree (ADR 0008)."""
+    from prefab_ui.renderer import get_generative_renderer_html
+
+    bundled_renderer_html.cache_clear()
+    assert get_generative_renderer_html(mode="bundled") == bundled_renderer_html()
 
 
 def test_renderer_csp_admits_no_external_origins():

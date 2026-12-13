@@ -19,6 +19,8 @@ def bundled_renderer_html() -> str:
     ``prefab_ui`` stays lazily imported so catalog-only processes never load the
     Prefab UI tree (issue #780), and memoizing keeps both UI surfaces from
     re-reading and UTF-8-decoding the multi-megabyte bundle per fetch.
+    Upstream's ``get_generative_renderer_html`` delegates directly to
+    ``get_renderer_html``; a unit test pins that equivalence (ADR 0008).
     """
     from prefab_ui.renderer import get_renderer_html
 
