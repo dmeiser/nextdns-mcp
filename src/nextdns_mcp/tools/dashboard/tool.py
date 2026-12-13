@@ -15,7 +15,7 @@ SPDX-License-Identifier: MIT
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, NamedTuple, Protocol, get_args
+from typing import Any, Literal, NamedTuple, Protocol, get_args
 
 from fastmcp.tools.base import ToolResult
 from prefab_ui.components import Card, Column
@@ -38,18 +38,7 @@ from .components import (
     build_reasons_card,
     build_security_card,
 )
-from .constants import (
-    BLOCKED_DOMAINS_DESCRIPTION,
-    BLOCKED_DOMAINS_TITLE,
-    DASHBOARD_SECTIONS,
-    RESOLVED_DOMAINS_DESCRIPTION,
-    RESOLVED_DOMAINS_TITLE,
-    ROOT_DOMAINS_DESCRIPTION,
-    ROOT_DOMAINS_TITLE,
-    DashboardSection,
-    DashboardViewType,
-    DomainViewType,
-)
+from .constants import DASHBOARD_SECTIONS, DashboardSection
 from .data import (
     build_analytics_params,
     calc_rate,
@@ -61,11 +50,11 @@ from .data import (
     fetch_overview_payloads,
     fetch_security_payloads,
     gafam_rows,
+    item_queries,
     payload_data,
     prepare_extra_sections,
     prepare_queries_series,
     reason_label,
-    shape_items,
 )
 from .formatters import (
     format_items_summary,
@@ -98,47 +87,40 @@ class _CardSpec:
     fetch_extra: Mapping[str, Any] = field(default_factory=dict)
 
 
-async def _unwrap_card_data(
-    fetch: Awaitable[tuple[list[dict[str, Any]] | None, dict[str, Any] | None]],
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Await one card fetch and split it into ``(rows, None)`` or ``([], error)``."""
-    data, err = await fetch
-    if err:
-        return [], err
-    if data is None:
-        return [], error_payload(ErrorCode.INTERNAL_ERROR, "Card data fetch returned no data or error")
-    return data, None
-
-
 async def _card_analytics_impl(
     spec: _CardSpec,
     profile_id: str,
     from_time: str | int = "-30d",
     to_time: str | int = "now",
     limit: int = 10,
-    view_type: DashboardViewType = "auto",
+    view_type: Literal["auto", "bar", "table", "pie"] = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Fetch, word, and render the single card described by ``spec``."""
-    data, err = await _unwrap_card_data(
-        fetch_card_data(
-            profile_id, spec.endpoint, from_time=from_time, to_time=to_time, limit=limit, **spec.fetch_extra
-        )
+    data, err = await fetch_card_data(
+        profile_id, spec.endpoint, from_time=from_time, to_time=to_time, limit=limit, **spec.fetch_extra
     )
-    if err is not None:
+    if err:
         return err
+    if data is None:
+        return error_payload(ErrorCode.INTERNAL_ERROR, "Card data fetch returned no data or error")
     items = spec.items(data)
     summary = format_items_summary(spec.summary_title, spec.summary_noun, items, sum(q for _, q in items))
     return _wrap_card_result(spec.build_card(data, items, view_type), summary)
 
 
+def _domain_items(data: list[dict[str, Any]]) -> list[tuple[str, int]]:
+    """Shape domain rows once, for both the card and the summary text."""
+    return [(domain_label(item), item_queries(item)) for item in data]
+
+
 _RESOLVED_DOMAINS_SPEC = _CardSpec(
     endpoint="domains",
-    summary_title=RESOLVED_DOMAINS_TITLE,
+    summary_title="Resolved Domains",
     summary_noun="domains",
-    items=lambda data: shape_items(data, domain_label),
+    items=_domain_items,
     build_card=lambda _data, items, view_type: build_domains_card(
-        RESOLVED_DOMAINS_TITLE,
-        RESOLVED_DOMAINS_DESCRIPTION,
+        "Resolved Domains",
+        "Domains that resolved without being blocked.",
         items,
         view_type=view_type,
     ),
@@ -147,12 +129,12 @@ _RESOLVED_DOMAINS_SPEC = _CardSpec(
 
 _BLOCKED_DOMAINS_SPEC = _CardSpec(
     endpoint="domains",
-    summary_title=BLOCKED_DOMAINS_TITLE,
+    summary_title="Blocked Domains",
     summary_noun="domains",
-    items=lambda data: shape_items(data, domain_label),
+    items=_domain_items,
     build_card=lambda _data, items, view_type: build_domains_card(
-        BLOCKED_DOMAINS_TITLE,
-        BLOCKED_DOMAINS_DESCRIPTION,
+        "Blocked Domains",
+        "Domains blocked by security, privacy, or parental controls.",
         items,
         view_type=view_type,
         color="#ef4444",
@@ -162,12 +144,12 @@ _BLOCKED_DOMAINS_SPEC = _CardSpec(
 
 _ROOT_DOMAINS_SPEC = _CardSpec(
     endpoint="domains",
-    summary_title=ROOT_DOMAINS_TITLE,
+    summary_title="Root Domains",
     summary_noun="domains",
-    items=lambda data: shape_items(data, domain_label),
+    items=_domain_items,
     build_card=lambda _data, items, view_type: build_domains_card(
-        ROOT_DOMAINS_TITLE,
-        ROOT_DOMAINS_DESCRIPTION,
+        "Root Domains",
+        "Aggregate queries for root domains and subdomains.",
         items,
         view_type=view_type,
     ),
@@ -178,7 +160,7 @@ _REASONS_SPEC = _CardSpec(
     endpoint="reasons",
     summary_title="Reasons for Blocking",
     summary_noun="blocklists",
-    items=lambda data: shape_items(data, reason_label),
+    items=lambda data: [(reason_label(item), item_queries(item)) for item in data],
     build_card=lambda _data, items, view_type: build_reasons_card(items, view_type=view_type),
 )
 
@@ -186,7 +168,7 @@ _DEVICES_SPEC = _CardSpec(
     endpoint="devices",
     summary_title="Device Analytics",
     summary_noun="devices",
-    items=lambda data: shape_items(data, device_label),
+    items=lambda data: [(device_label(item), item_queries(item)) for item in data],
     build_card=lambda data, items, view_type: build_devices_card(data, items, view_type=view_type),
 )
 
@@ -202,7 +184,7 @@ _COUNTRIES_SPEC = _CardSpec(
     endpoint="destinations",
     summary_title="Traffic Destinations",
     summary_noun="countries",
-    items=lambda data: shape_items(data, destination_label),
+    items=lambda data: [(destination_label(item), item_queries(item)) for item in data],
     build_card=lambda data, items, view_type: build_destinations_card(data, items, view_type=view_type),
     fetch_extra={"type": "countries"},
 )
@@ -213,14 +195,16 @@ async def _gafam_analytics_impl(
     from_time: str | int = "-30d",
     to_time: str | int = "now",
     limit: int = 10,
-    view_type: DashboardViewType = "auto",
+    view_type: Literal["auto", "pie", "bar", "table"] = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Render the GAFAM dominance donut chart and table."""
-    data, err = await _unwrap_card_data(
-        fetch_card_data(profile_id, "destinations", from_time=from_time, to_time=to_time, limit=limit, type="gafam")
+    data, err = await fetch_card_data(
+        profile_id, "destinations", from_time=from_time, to_time=to_time, limit=limit, type="gafam"
     )
-    if err is not None:
+    if err:
         return err
+    if data is None:
+        return error_payload(ErrorCode.INTERNAL_ERROR, "Card data fetch returned no data or error")
     chart_data, table_rows = gafam_rows(data)
     items = gafam_summary_items(chart_data)
     summary = format_items_summary("GAFAM Dominance", None, items, sum(q for _, q in items))
@@ -232,7 +216,7 @@ async def _security_analytics_impl(
     from_time: str | int = "-30d",
     to_time: str | int = "now",
     limit: int = 10,
-    view_type: DashboardViewType = "auto",
+    view_type: Literal["auto", "bar", "table", "pie"] = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Render the security analytics cards (Encrypted DNS and DNSSEC rates)."""
     params = build_analytics_params(from_time=from_time, to_time=to_time)
@@ -258,12 +242,14 @@ async def _kpi_analytics_impl(
     from_time: str | int = "-30d",
     to_time: str | int = "now",
     limit: int = 10,
-    view_type: DashboardViewType = "auto",
+    view_type: Literal["auto", "bar", "table", "pie"] = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Render top KPI metric cards."""
-    data, err = await _unwrap_card_data(fetch_card_data(profile_id, "status", from_time=from_time, to_time=to_time))
-    if err is not None:
+    data, err = await fetch_card_data(profile_id, "status", from_time=from_time, to_time=to_time)
+    if err:
         return err
+    if data is None:
+        return error_payload(ErrorCode.INTERNAL_ERROR, "Card data fetch returned no data or error")
     kpis = calculate_status_kpis(data)
     summary = (
         f"[Rendered NextDNS KPI Metrics: {kpis['total']:,} queries, {kpis['blocked']:,} blocked ({kpis['rate']:.2f}%)]"
@@ -278,7 +264,7 @@ class _WidgetHandler(Protocol):
         from_time: str | int = "-30d",
         to_time: str | int = "now",
         limit: int = 10,
-        view_type: DashboardViewType = "auto",
+        view_type: Literal["auto", "bar", "table", "pie"] = "auto",
     ) -> Awaitable[dict[str, Any] | ToolResult]: ...
 
 
@@ -315,9 +301,9 @@ _check_section_parity(set(DASHBOARD_SECTIONS), set(_PAGE_SECTIONS), set(_WIDGET_
 
 
 def _resolve_domain_view(
-    domain_view: DomainViewType,
-    view_type: DashboardViewType,
-) -> DomainViewType:
+    domain_view: Literal["table", "bar", "pie"],
+    view_type: Literal["auto", "bar", "table", "pie"],
+) -> Literal["table", "bar", "pie"]:
     """Resolve active domain view format.
 
     Only the domain cards read this: an explicit ``view_type`` overrides the
@@ -334,8 +320,8 @@ async def _render_overview_page(
     to_time: str | int,
     limit: int,
     section: str,
-    domain_view: DomainViewType = "table",
-    view_type: DashboardViewType = "auto",
+    domain_view: Literal["table", "bar", "pie"] = "table",
+    view_type: Literal["auto", "bar", "table", "pie"] = "auto",
 ) -> dict[str, Any] | ToolResult:
     """Fetch payloads, assemble layout, and return ToolResult for overview or all.
 
@@ -358,8 +344,8 @@ async def _render_overview_page(
     eff_domain_view = _resolve_domain_view(domain_view, view_type)
     kpis = calculate_status_kpis(payload_data(status_payload))
     series_chart = prepare_queries_series(series_payload)
-    resolved_items = shape_items(resolved_data, domain_label)
-    blocked_items = shape_items(blocked_data, domain_label)
+    resolved_items = _domain_items(resolved_data)
+    blocked_items = _domain_items(blocked_data)
     view = assemble_overview_layout(kpis, series_chart, resolved_items, blocked_items, domain_view=eff_domain_view)
     if include_extra and extra_payloads is not None:
         append_extra_cards(
@@ -390,8 +376,8 @@ def _validate_overview_dashboard_args(section: Any, view_type: Any, domain_view:
     """Validate overview dashboard arguments; return an error payload or None."""
     for name, value, allowed in (
         ("section", section, DashboardSection),
-        ("view_type", view_type, DashboardViewType),
-        ("domain_view", domain_view, DomainViewType),
+        ("view_type", view_type, Literal["auto", "bar", "table", "pie"]),
+        ("domain_view", domain_view, Literal["table", "bar", "pie"]),
     ):
         err = _validate_dashboard_arg(name, value, allowed)
         if err is not None:
@@ -453,8 +439,8 @@ async def _overview_dashboard_impl(
     to_time: str | int = "now",
     limit: int = 10,
     section: DashboardSection = "overview",
-    view_type: DashboardViewType = "auto",
-    domain_view: DomainViewType = "table",
+    view_type: Literal["auto", "bar", "table", "pie"] = "auto",
+    domain_view: Literal["table", "bar", "pie"] = "table",
 ) -> dict[str, Any] | ToolResult:
     """Render one dashboard section. See ``overviewDashboard`` for the published documentation."""
     arg_err = _validate_overview_dashboard_args(section, view_type, domain_view)
@@ -483,8 +469,8 @@ async def overviewDashboard(
     to_time: str | int = "now",
     limit: int = 10,
     section: DashboardSection = "overview",
-    view_type: DashboardViewType = "auto",
-    domain_view: DomainViewType = "table",
+    view_type: Literal["auto", "bar", "table", "pie"] = "auto",
+    domain_view: Literal["table", "bar", "pie"] = "table",
 ) -> dict[str, Any] | ToolResult:
     """Render interactive visual Prefab UI analytics dashboards and specialized widgets.
 
