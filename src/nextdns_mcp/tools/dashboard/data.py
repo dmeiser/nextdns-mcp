@@ -551,10 +551,12 @@ def _unpack_overview_results(
     blocked_payload, blocked_err = results["blocked_domains"]
     err = _first_error(status_err, series_err, resolved_err, blocked_err)
     if err:
-        return OverviewPayloads({}, {}, [], [], None, err)
+        return OverviewPayloads(status={}, series={}, resolved_domains=[], blocked_domains=[], extra=None, error=err)
     extra_payloads, extra_err = _extract_extra_payloads(results, include_extra)
     if extra_err:
-        return OverviewPayloads({}, {}, [], [], None, extra_err)
+        return OverviewPayloads(
+            status={}, series={}, resolved_domains=[], blocked_domains=[], extra=None, error=extra_err
+        )
     return OverviewPayloads(
         status=(status_payload or {}),
         series=(series_payload or {}),
@@ -581,7 +583,9 @@ async def fetch_overview_payloads(
     interval = _overview_interval(from_time, to_time)
     budget_err = series_budget_error(from_time, to_time, interval)
     if budget_err:
-        return OverviewPayloads({}, {}, [], [], None, budget_err)
+        return OverviewPayloads(
+            status={}, series={}, resolved_domains=[], blocked_domains=[], extra=None, error=budget_err
+        )
 
     params = build_analytics_params(from_time=from_time, to_time=to_time)
     dom_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=limit, status="default")
