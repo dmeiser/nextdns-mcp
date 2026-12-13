@@ -12,11 +12,13 @@ subprocess driver (``run_actor``). Split out of ``ai_e2e_harness.py``.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -290,6 +292,8 @@ class _EventParser:
 
     def _retain_calls(self, new_calls: list[ToolCall]) -> None:
         for call in new_calls:
+            if self.calls_truncated:
+                return
             cost = len(call.result_text) + len(str(call.args))
             if len(self.tool_calls) >= _MAX_TOOL_CALLS or self._call_chars + cost > _MAX_CALL_CHARS:
                 self.calls_truncated = True
@@ -410,8 +414,9 @@ class _StreamCapture:
     def _scan_transient(self, chunk: bytes) -> None:
         if self.transient_seen:
             return
-        text = (self._carry + chunk).decode("utf-8", errors="replace").lower()
-        self._carry = chunk[-_TRANSIENT_CARRY_BYTES:]
+        window = self._carry + chunk
+        self._carry = window[-_TRANSIENT_CARRY_BYTES:]
+        text = window.decode("utf-8", errors="replace").lower()
         self.transient_seen = any(tok in text for tok in _TRANSIENT_TOKENS)
 
     def note_stream_error(self, exc: Exception) -> None:
@@ -474,19 +479,34 @@ async def _collect_streams(
             return
         try:
             while True:
-                chunk = await stream.readline()
+                try:
+                    chunk = await stream.readline()
+                except ValueError:
+                    # One line exceeded the StreamReader limit: readline() has
+                    # already dropped that line (LimitOverrunError, or a plain
+                    # ValueError on newer Pythons). Skip only that line and
+                    # keep parsing the rest of the stream.
+                    capture.truncated = True
+                    continue
                 if not chunk:
                     return
                 capture.feed_stdout(chunk)
         except Exception as exc:  # noqa: BLE001 - the gather swallows task errors; surface them on the run
             capture.note_stream_error(exc)
+            capture.truncated = True
             await _drain_remainder(stream)
 
     async def _drain_stderr(stream: asyncio.StreamReader | None) -> None:
         if stream is None:
             return
         while True:
-            chunk = await stream.read(65536)
+            try:
+                chunk = await stream.read(65536)
+            except Exception as exc:  # noqa: BLE001 - record, then keep the pipe drained
+                capture.note_stream_error(exc)
+                capture.truncated = True
+                await _drain_remainder(stream)
+                return
             if not chunk:
                 return
             capture.feed_stderr(chunk)
@@ -631,7 +651,7 @@ async def _record_event_stream(
     # the end. A timed-out attempt used to discard every event the actor had
     # already produced, so the one question that matters most on a timeout -
     # where did the model stop? - was the one the report could not answer.
-    spool_path = workdir / f"actor-stream-{time.monotonic_ns()}.jsonl"
+    spool_path = workdir / "actor-streams" / f"actor-stream-{time.monotonic_ns()}.jsonl"
     spool = _open_spool(spool_path, run)
     try:
         capture, timed_out = await _collect_streams(proc, timeout_s, spool)
@@ -649,15 +669,27 @@ async def _record_event_stream(
     _apply_capture(run, capture, spool_path)
     run.duration_ms = int((time.monotonic() - started) * 1000)
     if timed_out:
-        run.error = f"actor harness timed out after {timeout_s:.0f}s"
+        timeout_note = f"actor harness timed out after {timeout_s:.0f}s"
+        run.error = f"{run.error}; {timeout_note}" if run.error else timeout_note
     return timed_out
 
 
 def _open_spool(path: Path, run: ActorRun) -> BinaryIO | None:
-    """Open the raw spool file, or record why the attempt runs without one."""
+    """Open a private 0600 raw spool file, or record why the attempt runs without one."""
     try:
-        return path.open("wb")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except OSError as exc:
+        run.spool_error = f"{type(exc).__name__}: {exc}"
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "spool is not a regular file", os.fspath(path))
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        return os.fdopen(fd, "wb")
+    except OSError as exc:
+        os.close(fd)
         run.spool_error = f"{type(exc).__name__}: {exc}"
         return None
 

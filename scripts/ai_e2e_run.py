@@ -280,15 +280,31 @@ def _call_log_offset(state: _RunState) -> int:
 
 
 _CALLS_TRUNCATED_NOTE = "actor tool-call capture hit its memory bound: only the first parsed calls were observed"
-_SPOOL_DEGRADED_NOTE = "actor raw-stream spool failed: bounded capture continued without the disk spool"
+_OUTPUT_TRUNCATED_NOTE = "actor raw output exceeded a capture bound: only the trailing raw lines and stderr were kept"
+_SPOOL_DEGRADED_NOTE = "actor raw-stream spool error: bounded capture continued with in-memory tails"
+_RAW_SPOOL_NOTE = "actor raw event stream spooled at "
+
+
+def _note_once(state: _RunState, note: str) -> None:
+    if note not in state.report.notes:
+        state.report.notes.append(note)
+
+
+def _note_spool_error(state: _RunState, spool_error: str) -> None:
+    if not any(n.startswith(_SPOOL_DEGRADED_NOTE) for n in state.report.notes):
+        state.report.notes.append(f"{_SPOOL_DEGRADED_NOTE} ({spool_error})")
 
 
 def _note_capture_bounds(state: _RunState, run: Any) -> None:
-    """Record when a capture bound made the run's observation partial."""
-    if run.calls_truncated and _CALLS_TRUNCATED_NOTE not in state.report.notes:
-        state.report.notes.append(_CALLS_TRUNCATED_NOTE)
-    if run.spool_error and _SPOOL_DEGRADED_NOTE not in state.report.notes:
-        state.report.notes.append(_SPOOL_DEGRADED_NOTE)
+    """Record when a capture bound made the run's observation partial, and where the spool lives."""
+    if run.calls_truncated:
+        _note_once(state, _CALLS_TRUNCATED_NOTE)
+    if run.output_truncated:
+        _note_once(state, _OUTPUT_TRUNCATED_NOTE)
+    if run.spool_error:
+        _note_spool_error(state, run.spool_error)
+    if run.raw_log_path:
+        _note_once(state, f"{_RAW_SPOOL_NOTE}{run.raw_log_path}")
 
 
 def _record_attempt(state: _RunState, run: Any, log_offset: int) -> list[dict[str, Any]]:

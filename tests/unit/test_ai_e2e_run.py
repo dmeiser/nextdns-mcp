@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -457,9 +458,11 @@ class TestActorStreamCollection:
     def test_open_spool_records_an_open_error(self, h, tmp_path):
         actor_mod = sys.modules["scripts.ai_e2e_actor"]
         run = h.ActorRun()
-        spool = actor_mod._open_spool(tmp_path / "missing-dir" / "spool.jsonl", run)
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a dir")
+        spool = actor_mod._open_spool(blocker / "spool.jsonl", run)
         assert spool is None
-        assert "FileNotFoundError" in run.spool_error
+        assert "blocker" in run.spool_error
 
         class _FlushError:
             def close(self) -> None:
@@ -478,10 +481,19 @@ class TestActorStreamCollection:
     def test_capture_bounds_are_recorded_once_in_report_notes(self, h):
         report = h.Report()
         state = type("_State", (), {"report": report})()
-        run = h.ActorRun(calls_truncated=True, spool_error="OSError: disk full")
+        run = h.ActorRun(
+            calls_truncated=True,
+            output_truncated=True,
+            spool_error="OSError: disk full",
+            raw_log_path="/tmp/spool.jsonl",
+        )
         run_mod._note_capture_bounds(state, run)
         run_mod._note_capture_bounds(state, run)
-        assert len(report.notes) == 2
+        assert len(report.notes) == 4
+        assert any("only the first parsed calls" in n for n in report.notes)
+        assert any("only the trailing raw lines and stderr" in n for n in report.notes)
+        assert any("OSError: disk full" in n for n in report.notes)
+        assert any("/tmp/spool.jsonl" in n for n in report.notes)
 
     async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, h, tmp_path, monkeypatch):
         """A noisy actor must not retain its whole stdout/stderr in memory.
@@ -587,6 +599,96 @@ class TestActorStreamCollection:
         calls, final = h.parse_actor_events(lines)
         assert calls == []
         assert final == "ok"
+
+    def test_transient_token_split_across_three_chunks_is_detected(self, h):
+        capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture()
+        capture.feed_stderr(b"ECON")
+        capture.feed_stderr(b"NR")
+        capture.feed_stderr(b"ESET")
+        assert capture.transient_seen is True
+
+    def test_tool_call_retention_stops_at_first_refused_call(self, h, monkeypatch):
+        actor_mod = sys.modules["scripts.ai_e2e_actor"]
+        monkeypatch.setattr(actor_mod, "_MAX_CALL_CHARS", 2000)
+        parser = actor_mod._EventParser()
+        for name, size in (("first", 1500), ("too_big", 1500), ("after_gap", 100)):
+            parser.feed(
+                json.dumps(
+                    {
+                        "type": "tool_use",
+                        "part": {"tool": name, "state": {"status": "completed", "input": {"q": "x" * size}}},
+                    }
+                )
+            )
+        assert parser.calls_truncated is True
+        assert [c.name for c in parser.tool_calls] == ["first"]
+
+    async def test_an_oversized_event_line_is_skipped_without_losing_later_events(self, h, tmp_path):
+        script = (
+            "import json;"
+            "print('x' * (17 * 1024 * 1024));"
+            "print(json.dumps({'type':'tool_use','part':{'tool':'search_tools',"
+            "'state':{'status':'completed','input':{},'output':'[]'}}}));"
+            "print(json.dumps({'type':'text','part':{'text':'done'}}))"
+        )
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok, run.error
+        assert [call.name for call in run.tool_calls] == ["search_tools"]
+        assert run.final_text == "done"
+        assert run.output_truncated is True
+
+    async def test_stderr_drain_error_is_recorded_and_pipe_kept_drained(self, h):
+        actor_mod = sys.modules["scripts.ai_e2e_actor"]
+
+        class _BrokenStderr:
+            def __init__(self):
+                self.calls = 0
+
+            async def read(self, n: int) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("stderr pipe broken")
+                return b""
+
+        out = asyncio.StreamReader()
+        out.feed_eof()
+        proc = type("_Proc", (), {"stdout": out, "stderr": _BrokenStderr(), "pid": 999999})()
+        proc.wait = lambda: asyncio.sleep(0)
+        capture, timed_out = await actor_mod._collect_streams(proc, 5)
+        assert timed_out is False
+        assert "actor event stream failed" in capture.error
+        assert "OSError" in capture.error
+        assert capture.truncated is True
+
+    async def test_spool_is_private_and_lives_outside_the_project_root(self, h, tmp_path):
+        script = "import json; print(json.dumps({'type':'text','part':{'text':'hi'}}))"
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok, run.error
+        spool_path = Path(run.raw_log_path)
+        assert spool_path.parent == tmp_path / "actor-streams"
+        assert os.stat(spool_path).st_mode & 0o777 == 0o600
+
+        actor_mod = sys.modules["scripts.ai_e2e_actor"]
+        target = tmp_path / "target.jsonl"
+        link = tmp_path / "link.jsonl"
+        link.symlink_to(target)
+        err_run = h.ActorRun()
+        assert actor_mod._open_spool(link, err_run) is None
+        assert "link.jsonl" in err_run.spool_error
+        assert not target.exists()
+
+    async def test_timeout_appends_to_a_specific_stream_error(self, h, tmp_path):
+        script = (
+            "import json,sys,time;"
+            "print(json.dumps({'type':'tool_use','part':{'tool':'t','state':'partial'}}), flush=True);"
+            "time.sleep(30)"
+        )
+        cfg = self._config(h, script, timeout_s=2)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert "actor event stream failed" in run.error
+        assert "timed out" in run.error
 
 
 class TestScratchIsolation:
