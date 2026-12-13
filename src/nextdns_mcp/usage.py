@@ -3,11 +3,13 @@
 SPDX-License-Identifier: MIT
 
 The instructions field is the spec's own server-to-client channel: clients put it in
-the model's context, so this is where the server describes itself — what it exposes
-and what its responses look like. It stays client-agnostic and it does not instruct
-a model how to behave; that is not a DNS server's business, and a line like "do not
-undo your own writes" would be a test harness's failure mode speaking through the
-product.
+the model's context, so this is where the server describes itself — what it exposes,
+what its responses look like, and one directive under progressive disclosure: search
+before calling, because a guessed tool name fails. PR #919 added that directive and
+raised ``ADVERTISE_CATALOG_MAX_TOOLS`` from 12 to 1000 after measured 100/100
+live-model sweeps. It stays client-agnostic — no client names or harness rules; a
+line like "do not undo your own writes" would be a test harness's failure mode
+speaking through the product.
 
 The detailed guide this module used to publish (as a prompt and a ``nextdns://usage``
 resource) walked the eight grouped tools and their ``operation`` argument. That
@@ -26,7 +28,8 @@ def _catalog_advertisement(tool_names: Sequence[str]) -> list[str]:
     """Instruction lines telling a disclosing client where tool names live.
 
     A catalog of ``ADVERTISE_CATALOG_MAX_TOOLS`` or fewer gets its names stated
-    outright; above that the instructions point at ``search_tools``.
+    outright; above that the instructions point at ``search_tools``. Either way,
+    ``server_instructions`` appends the directive to search before calling.
     """
     if tool_names and len(tool_names) <= ADVERTISE_CATALOG_MAX_TOOLS:
         listed = textwrap.fill(
@@ -57,8 +60,11 @@ def server_instructions(tool_search_mode: str, tool_names: Sequence[str] = ()) -
     state than the search every caller would otherwise have to make to find them,
     so they are stated. Above that, the instructions point at ``search_tools``,
     whose answers carry the exact names and schemas; ``tools/list`` publishes the
-    catalog only when discovery is off (``NEXTDNS_TOOL_SEARCH=off``). Either way
-    this is the server choosing what it advertises about itself.
+    catalog only when discovery is off (``NEXTDNS_TOOL_SEARCH=off``). Under either
+    threshold the disclosure text closes with one directive — search before
+    calling, because a guessed tool name fails — which #919 measured into the
+    contract alongside raising the threshold from 12 to 1000. Either way this is
+    the server choosing what it advertises about itself.
 
     ``tool_search_mode`` is the resolved NEXTDNS_TOOL_SEARCH value, so the
     discovery mechanism is only described when discovery is actually required.

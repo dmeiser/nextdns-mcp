@@ -95,12 +95,15 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   and in the log, and an answer whose head is a write is refused rather than run
   (`src/nextdns_mcp/tool_search_shape.py`). Its load-bearing position in the
   middleware chain is specified below.
-- The `initialize` instructions describe the catalog by name only when it is small enough
-  for that to be cheaper than the search every caller would otherwise run — 12 tools or
-  fewer. Above that they point at `search_tools`: exact names and schemas come back in a
-  search answer, while `tools/list` publishes the catalog only when
-  `NEXTDNS_TOOL_SEARCH=off` (`src/nextdns_mcp/usage.py`,
-  `src/nextdns_mcp/server_factory.py`).
+- The `initialize` instructions describe the catalog by name when it is at or below
+  `ADVERTISE_CATALOG_MAX_TOOLS` (`src/nextdns_mcp/usage.py`), and the same text still
+  directs the caller to `search_tools` for exact schemas. Above that only
+  `search_tools` is named: exact names and schemas come back in a search answer, while
+  `tools/list` publishes the catalog only when `NEXTDNS_TOOL_SEARCH=off`
+  (`src/nextdns_mcp/usage.py`, `src/nextdns_mcp/server_factory.py`). The threshold was
+  originally 12; #919 raised it to 1000 so all 81 shipped tool names are advertised,
+  and added the closing directive to call `search_tools` first because a guessed name
+  fails, after measured 100/100 live-model sweeps.
 - Disclosure hides names; it does not grant or withhold permission. The ACL, the
   destination allow-list, redaction, and the typed error contract live on the client every
   call path goes through, so a hidden tool is still callable and a visible tool is still
@@ -177,3 +180,6 @@ treat that failure as a chain-order question before changing logging behavior.
   `generate_prefab_ui`.
 - `6df1cd5` (#590): the `fastmcp` pin becomes a `>=4.1.8` floor — the version the borrowed
   search-transform surface is pinned against.
+- `c07e77ad` (#919, re-merged in `da452529` / #931): `ADVERTISE_CATALOG_MAX_TOOLS`
+  raised 12 → 1000 so all 81 tool names are advertised in `initialize`, plus the
+  `search_tools`-first directive, after measured 100/100 live-model sweeps.
