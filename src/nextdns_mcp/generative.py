@@ -1172,7 +1172,11 @@ class PrefabGenerativeUI(Provider):
         async with self._semaphore:
             worker, prestarted = self._checkout_worker()
             try:
-                if not prestarted:
+                if not prestarted or not worker.has_live_worker():
+                    # A pooled worker may die in the queue; its replacement boots
+                    # on the cold-start budget, never inside EXECUTION_TIMEOUT (#996).
+                    if prestarted:
+                        logger.warning("Pooled Generative UI sandbox worker died while idle; it was re-started")
                     await _start_within_budget(worker)
                 return await _execute_within_budget(code, data, worker)
             finally:

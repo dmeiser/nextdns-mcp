@@ -825,17 +825,32 @@ class _SpyFuture(asyncio.Future):
 
 
 @pytest.mark.asyncio
-async def test_start_cancellation_registers_reclaim(monkeypatch):
+async def test_start_cancellation_waits_for_the_spawn_and_its_reap(monkeypatch):
+    """A cancelled cold start keeps the child owned until it is reaped (issue #996).
+
+    The spawn runs in an executor thread, so cancelling the start cannot stop
+    ``Popen``. If the reap were left to a detached done-callback, the caller
+    could return while the child was still starting; the start must stay alive
+    through the spawn resolving and the reap finishing.
+    """
     pending = _SpyFuture()
+    proc = _StubProcess()
+    reaped: list[object] = []
     monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env, _cache, _scratch, *, cache_writable=False: pending)
+    monkeypatch.setattr(sandbox_module, "_reap_process", lambda process: reaped.append(process))
     sandbox = sandbox_module.DenoPyodideSandbox()
 
     task = asyncio.ensure_future(sandbox._start())
     await asyncio.sleep(0)
     task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done(), "the cancelled start returned before its spawn resolved"
+    assert reaped == []
+
+    pending.set_result(proc)
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert pending.recorded_callbacks
+    assert reaped == [proc]
 
 
 @pytest.mark.asyncio
@@ -1030,34 +1045,47 @@ def test_deno_command_raises_when_deno_missing(monkeypatch, tmp_path):
         sandbox_module._deno_command(tmp_path, tmp_path)
 
 
-async def _wait_for_reap(stopped: list[object], expected: list[object]) -> None:
-    """The default executor runs the scheduled reap asynchronously; give it a bounded window."""
-    for _ in range(200):
-        if stopped == expected:
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"executor never ran the reap: {stopped!r}")
+@pytest.mark.asyncio
+async def test_reap_cancelled_startup_survives_repeated_cancellation(monkeypatch):
+    """Further cancels of the waiter must not abandon a spawn still running in the executor."""
+    pending: asyncio.Future = asyncio.get_running_loop().create_future()
+    proc = _StubProcess()
+    reaped: list[object] = []
+    monkeypatch.setattr(sandbox_module, "_reap_process", lambda process: reaped.append(process))
+
+    waiter = asyncio.create_task(sandbox_module._reap_cancelled_startup(pending))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0.02)
+    waiter.cancel()
+    await asyncio.sleep(0.02)
+    assert not waiter.done(), "the waiter gave up on a spawn that had not resolved"
+    assert reaped == []
+
+    pending.set_result(proc)
+    await asyncio.wait_for(waiter, timeout=5)
+    assert reaped == [proc]
 
 
 @pytest.mark.asyncio
-async def test_discard_startup_reclaims_only_completed_workers():
-    """A cancelled or failed start is left alone; a completed one is reaped off the loop."""
+async def test_reap_cancelled_startup_reclaims_only_a_resolved_spawn():
+    """A cancelled or failed spawn reclaims nothing; a resolved one is reaped off the loop."""
     stopped: list[object] = []
     fake_proc = MagicMock(name="proc")
     with patch.object(sandbox_module, "_reap_process", lambda p: stopped.append(p)):
         done: asyncio.Future = asyncio.get_running_loop().create_future()
         done.set_result(fake_proc)
-        sandbox_module._discard_startup(done)
-        await _wait_for_reap(stopped, [fake_proc])
+        await sandbox_module._reap_cancelled_startup(done)
+        assert stopped == [fake_proc]
 
         cancelled: asyncio.Future = asyncio.get_running_loop().create_future()
         cancelled.cancel()
-        sandbox_module._discard_startup(cancelled)
+        await sandbox_module._reap_cancelled_startup(cancelled)
         assert stopped == [fake_proc]
 
         failed: asyncio.Future = asyncio.get_running_loop().create_future()
         failed.set_exception(RuntimeError("spawn error"))
-        sandbox_module._discard_startup(failed)
+        await sandbox_module._reap_cancelled_startup(failed)
         assert stopped == [fake_proc]
 
 
@@ -1443,6 +1471,7 @@ async def test_sandbox_scratch_is_removed_on_startup_cancellation(isolated_sandb
     await asyncio.sleep(0)
     assert len(list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*"))) == 1
     task.cancel()
+    pending.set_result(_StubProcess())
     with pytest.raises(asyncio.CancelledError):
         await task
     assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []

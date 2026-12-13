@@ -11,6 +11,7 @@ import ast
 import asyncio
 import inspect
 import json
+import tempfile
 import threading
 import time
 from typing import Any
@@ -722,6 +723,7 @@ def _stub_worker(name: str = "worker") -> MagicMock:
     """A worker double exposing the lifecycle surface the provider calls."""
     worker = MagicMock(name=name)
     worker.start = AsyncMock()
+    worker.has_live_worker = MagicMock(return_value=True)
     return worker
 
 
@@ -1185,6 +1187,115 @@ async def test_lifespan_exit_cancels_inflight_warmup_and_reaps_idle_workers_off_
         worker.stop.assert_called_once()
     assert len(stopped_on) == len(created)
     assert all(thread is not threading.current_thread() for thread in stopped_on)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sandbox_cache_dir(monkeypatch, tmp_path):
+    """Pin the sandbox cache to ``tmp_path`` so a stubbed start never seals the real one."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(sandbox_module, "_sandbox_deno_dir_path", None)
+    yield tmp_path
+    sandbox_module._drop_sandbox_deno_dir()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_exit_waits_for_a_gated_warmup_spawn_and_its_reap(monkeypatch):
+    """Teardown cannot return while a warm-up's Deno spawn, and that spawn's reap, are in flight.
+
+    Cancelling a warm-up surfaced immediately while ``Popen`` still ran on an
+    executor thread and its reclaim was left to a detached done-callback, so the
+    lifespan finished over a child that was still starting (issue #996). The
+    spawn below is gated: shutdown must stay inside the warm-up task until the
+    gate releases and the process it produced is reaped.
+    """
+    gen_ui = PrefabGenerativeUI()
+    spawns: list[asyncio.Future[MagicMock]] = []
+    reaped: list[object] = []
+
+    def gated_spawn(env: Any, _cache: Any, _scratch: Any, *, cache_writable: bool = False) -> asyncio.Future[MagicMock]:
+        pending: asyncio.Future[MagicMock] = asyncio.get_running_loop().create_future()
+        spawns.append(pending)
+        return pending
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", gated_spawn)
+    monkeypatch.setattr(sandbox_module, "_reap_process", lambda process: reaped.append(process))
+    cache = sandbox_module._sandbox_deno_dir()
+    (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).touch()
+
+    lifespan = gen_ui.lifespan()
+    await lifespan.__aenter__()
+    for _ in range(50):
+        if spawns:
+            break
+        await asyncio.sleep(0.01)
+    assert spawns, "the warm-up never reached the gated spawn"
+
+    exit_task = asyncio.create_task(lifespan.__aexit__(None, None, None))
+    await asyncio.sleep(0.05)
+    assert not exit_task.done(), "lifespan returned while the gated spawn was still starting"
+    assert reaped == []
+
+    for pending in spawns:
+        pending.set_result(MagicMock(name="spawned-proc"))
+    await asyncio.wait_for(exit_task, timeout=5)
+    assert len(reaped) == len(spawns)
+    assert gen_ui._active_workers == set()
+    assert gen_ui._warm_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_dead_pooled_worker_boots_on_the_startup_budget_not_the_execution_budget(caplog):
+    """A pooled worker that died idle is re-started before the execution clock runs.
+
+    Queue membership alone skipped the cold-start step, so the replacement's
+    boot was charged to ``EXECUTION_TIMEOUT``: a boot longer than the execution
+    deadline failed a valid render even though it fits ``SANDBOX_START_TIMEOUT``
+    (issue #996). The boot below is gated past a shrunken execution deadline and
+    the render still succeeds.
+    """
+    import logging
+
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    created: list[MagicMock] = []
+
+    def make_worker() -> MagicMock:
+        worker = _stub_worker(f"worker-{len(created)}")
+        created.append(worker)
+        return worker
+
+    boot_gate = asyncio.Event()
+
+    async def slow_start() -> None:
+        await boot_gate.wait()
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        patch.object(gen_ui, "_new_worker", side_effect=make_worker),
+        patch.object(generative_module, "EXECUTION_TIMEOUT", 0.05),
+        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+    ):
+        mock_exec.return_value = _passive_app()
+        async with gen_ui.lifespan():
+            await _wait_for_pool(gen_ui, WORKER_POOL_SIZE)
+            dead = created[0]
+            dead.has_live_worker = MagicMock(return_value=False)
+            dead.start = AsyncMock(side_effect=slow_start)
+
+            render = asyncio.create_task(gen_tool.fn(code="print('hi')"))
+            await asyncio.sleep(0.2)
+            assert not render.done(), "the render finished while the replacement was still booting"
+            assert mock_exec.await_count == 0, "execution started on a worker whose boot had not finished"
+            assert dead.start.await_count == 1
+
+            boot_gate.set()
+            rendered = await asyncio.wait_for(render, timeout=5)
+            assert isinstance(rendered, RenderedApp)
+            assert rendered.to_json() == mock_exec.return_value.to_json()
+            assert mock_exec.call_args.kwargs["sandbox"] is dead
+            assert "died while idle" in caplog.text
+
+    dead.stop.assert_called_once()
 
 
 @pytest.mark.asyncio

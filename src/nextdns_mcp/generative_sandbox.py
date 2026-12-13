@@ -329,15 +329,28 @@ def _reap_process(process: subprocess.Popen[bytes]) -> None:
             _close_pipe(stream)
 
 
-def _discard_startup(future: "asyncio.Future[subprocess.Popen[bytes]]") -> None:
-    """Reclaim a worker whose start was cancelled before it completed.
+async def _reap_cancelled_startup(starting: "asyncio.Future[subprocess.Popen[bytes]]") -> None:
+    """Wait out a cancelled spawn, then reap the worker it produced, if any.
 
-    Done callbacks run on the event loop, and reaping blocks for up to ~5s, so
-    the reap is handed to the default executor instead of stalling the loop.
+    Cancelling the start cannot cancel ``Popen`` itself: the spawn runs in an
+    executor thread, so the child either still appears or the spawn fails. The
+    caller keeps ownership until the child is reaped, which is what lets a
+    provider's teardown finish only after every subprocess it started is gone
+    (issue #996): a reap scheduled as a detached done-callback would run after
+    the provider had already returned from shutdown.
     """
-    if future.cancelled() or future.exception() is not None:
+    while not starting.done():
+        try:
+            await asyncio.gather(asyncio.shield(starting), return_exceptions=True)
+        except asyncio.CancelledError:
+            # Re-shield and keep waiting: the caller's cancellation must not
+            # abandon a child that still lives in the executor thread.
+            continue
+    if starting.cancelled() or starting.exception() is not None:
+        # A cancelled or failed spawn produced no process, so there is nothing
+        # to reap; the caller re-raises the cancellation that reached the start.
         return
-    future.get_loop().run_in_executor(None, _reap_process, future.result())
+    await _reap_process_off_loop(starting.result())
 
 
 def _startup_error(stderr_lines: list[str]) -> RuntimeError:
@@ -660,6 +673,17 @@ class DenoPyodideSandbox:
         async with self._lock:
             await self._ensure_worker()
 
+    def has_live_worker(self) -> bool:
+        """True when a worker this sandbox started is still running.
+
+        A queued pre-started worker can die while it waits, and the caller must
+        re-start it on the cold-start budget instead of discovering the death
+        inside the execution budget (issue #996).
+        """
+        with self._state_lock:
+            worker = self._worker
+        return worker is not None and worker.process.poll() is None
+
     def stop(self) -> None:
         """Discard the worker, remove its scratch directory, and close this sandbox.
 
@@ -816,8 +840,9 @@ class DenoPyodideSandbox:
         try:
             process = await asyncio.shield(starting)
         except asyncio.CancelledError:
-            # Popen may still be running in its executor thread; reclaim it.
-            starting.add_done_callback(_discard_startup)
+            # Popen may still be running in its executor thread; reclaim it and
+            # hold ownership until that reap is done before surfacing the cancel.
+            await _reap_cancelled_startup(starting)
             raise
         try:
             await _await_ready(process)
