@@ -386,7 +386,7 @@ class TestAbnormalExitKillsTheProcessGroup:
     def test_timeout_kills_the_group(self, h):
         async def go():
             proc = await self._spawn()
-            _out, _err, timed_out = await h._collect_streams(proc, 0.3)
+            _capture, timed_out = await h._collect_streams(proc, 0.3)
             assert timed_out
             await asyncio.wait_for(proc.wait(), 5)
             self._assert_group_reaped(proc.pid)

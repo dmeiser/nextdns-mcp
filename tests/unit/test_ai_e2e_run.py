@@ -13,6 +13,7 @@ SPDX-License-Identifier: MIT
 import asyncio
 import json
 import os
+import sys
 import tempfile
 
 import pytest
@@ -391,6 +392,111 @@ class TestActorStreamCollection:
         run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert "timed out" in run.error
         assert run.tool_calls == []
+
+    async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, h, tmp_path, monkeypatch):
+        """A noisy actor must not retain its whole stdout/stderr in memory.
+
+        Every line stays well under the 16 MiB per-line reader limit while the
+        cumulative stream exceeds the spool cap, the raw-line tail, and the
+        stderr tail. Events before, inside, and after the noise must still be
+        parsed incrementally, and error events evicted from the raw tail must
+        remain visible to ``_extract_error_events``.
+        """
+        actor_mod = sys.modules["scripts.ai_e2e_actor"]
+        monkeypatch.setattr(actor_mod, "_RAW_SPOOL_BYTES", 64 * 1024)
+        script = (
+            "import json,sys;"
+            "print(json.dumps({'type':'error','error':{'message':'Specified function in account is not found'}}));"
+            "print(json.dumps({'type':'tool_use','part':{'tool':'search_tools',"
+            "'state':{'status':'completed','input':{'query':'x'},'output':'[]'}}}));"
+            "[print(json.dumps({'type':'step','blob':'x'*16000})) for _ in range(64)];"
+            "sys.stdout.flush();"
+            "[sys.stderr.write('e'*4096) for _ in range(32)];"
+            "sys.stderr.flush();"
+            "print(json.dumps({'type':'text','part':{'text':'done'}}))"
+        )
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok, run.error
+        assert [call.name for call in run.tool_calls] == ["search_tools"]
+        assert run.final_text == "done"
+        assert h._extract_error_events(run) == ["Specified function in account is not found"]
+        assert run.output_truncated is True
+        assert 32 * 1024 < os.path.getsize(run.raw_log_path) <= 64 * 1024
+        assert sum(len(ln.encode()) for ln in run.raw_lines) <= 256 * 1024
+        assert 0 < len(run.raw_lines) < 64
+        assert 0 < len(run.stderr.encode()) <= 64 * 1024
+        assert run.stderr.endswith("e" * 64)
+
+    async def test_a_single_line_above_the_tail_limit_is_kept(self, h, tmp_path):
+        script = (
+            "import json;"
+            "print(json.dumps({'type':'text','part':{'text':'first'}}));"
+            "print(json.dumps({'type':'text','part':{'text':'y'*300000}}))"
+        )
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok, run.error
+        assert len(run.raw_lines) == 1
+        assert len(run.final_text) == 300000
+        assert run.output_truncated is True
+        assert os.path.getsize(run.raw_log_path) > 300000
+
+    async def test_a_run_with_no_output_leaves_no_empty_spool(self, h, tmp_path):
+        cfg = self._config(h, "pass", timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok, run.error
+        assert run.raw_log_path == ""
+        assert run.output_truncated is False
+        assert list(tmp_path.glob("actor-stream-*.jsonl")) == []
+
+    async def test_collect_streams_without_a_spool_keeps_bounded_capture(self, h):
+        proc = await asyncio.create_subprocess_exec(
+            "python3",
+            "-c",
+            "print('hello')",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        capture, timed_out = await h._collect_streams(proc, 5)
+        assert timed_out is False
+        assert capture.spool is None
+        assert capture.spool_bytes == 0
+        assert capture.truncated is False
+        assert [line for _, line in capture.lines] == ["hello"]
+
+    def test_byte_tail_drops_oldest_bytes_and_handles_oversized_chunks(self, h):
+        tail_mod = sys.modules["scripts.ai_e2e_actor"]._ByteTail
+        tail = tail_mod(10)
+        assert tail.append(b"0123456789") is False
+        assert bytes(tail) == b"0123456789"
+        assert tail.append(b"abc") is True
+        assert bytes(tail) == b"3456789abc"
+        assert tail.append(b"0123456789XYZ") is True
+        assert bytes(tail) == b"3456789XYZ"
+        assert tail.append(b"q") is True
+        assert bytes(tail) == b"456789XYZq"
+
+        whole_chunks = tail_mod(10)
+        assert whole_chunks.append(b"abcd") is False
+        assert whole_chunks.append(b"efgh") is False
+        assert whole_chunks.append(b"ijklmn") is True
+        assert bytes(whole_chunks) == b"efghijklmn"
+
+    def test_incremental_parser_bounds_error_events_and_accepts_iterables(self, h):
+        parser = sys.modules["scripts.ai_e2e_actor"]._EventParser()
+        parser.feed(json.dumps({"type": "error", "error": {"message": ""}}))
+        parser.feed(json.dumps({"type": "error", "error": {"message": "x" * 9000}}))
+        assert parser.error_events == []
+        for i in range(40):
+            parser.feed(json.dumps({"type": "error", "error": "err-" + str(i)}))
+        assert len(parser.error_events) == 32
+        assert parser.error_events[0] == "err-0"
+
+        lines = iter(["", "not json", "[1,2]", json.dumps({"type": "text", "part": {"text": "ok"}})])
+        calls, final = h.parse_actor_events(lines)
+        assert calls == []
+        assert final == "ok"
 
 
 class TestScratchIsolation:

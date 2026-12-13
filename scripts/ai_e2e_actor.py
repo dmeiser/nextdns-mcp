@@ -18,10 +18,11 @@ import re
 import shutil
 import signal
 import time
-from collections.abc import Callable, Iterator
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from scripts.ai_e2e_common import _content_texts
 from scripts.ai_e2e_config import (
@@ -62,6 +63,9 @@ class ActorRun:
     error: str = ""
     stderr: str = ""
     raw_lines: list[str] = field(default_factory=list)
+    error_events: list[str] = field(default_factory=list)
+    raw_log_path: str = ""
+    output_truncated: bool = False
     duration_ms: int = 0
 
     def tools_used(self) -> list[str]:
@@ -150,18 +154,25 @@ def _tool_event_name(part: dict[str, Any]) -> str:
 _OK_STATUSES = ("completed", "success", "succeeded")
 
 
-def _iter_events(lines: list[str]) -> Iterator[dict[str, Any]]:
-    """The JSON-object events of a raw stream, skipping anything unparseable."""
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            ev = json.loads(line)
-        except (ValueError, TypeError):
-            continue
-        if isinstance(ev, dict):
-            yield ev
+def _parse_event_line(line: Any) -> dict[str, Any] | None:
+    """The JSON-object event on one raw line, or None when unparseable."""
+    if not isinstance(line, str):
+        return None
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        ev = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    return ev if isinstance(ev, dict) else None
+
+
+def _event_error_message(ev: dict[str, Any]) -> str:
+    """The message carried by an ``{"type": "error"}`` event, or ""."""
+    error = ev.get("error") or {}
+    message = error.get("message") if isinstance(error, dict) else str(error)
+    return str(message or "")
 
 
 def _tool_call(name: str, raw_args: Any, result_text: str, status: str) -> ToolCall:
@@ -253,7 +264,34 @@ _EVENT_HANDLERS: dict[str, _EventHandler] = {
 }
 
 
-def parse_actor_events(lines: list[str]) -> tuple[list[ToolCall], str]:
+class _EventParser:
+    """Incremental event parser keeping tool calls, final text, and bounded error messages."""
+
+    def __init__(self) -> None:
+        self.tool_calls: list[ToolCall] = []
+        self.final_text = ""
+        self.error_events: list[str] = []
+        self._error_chars = 0
+
+    def feed(self, line: str) -> None:
+        ev = _parse_event_line(line)
+        if ev is None:
+            return
+        new_calls, text = _handler_for(ev.get("type"))(ev)
+        self.tool_calls.extend(new_calls)
+        self.final_text = text or self.final_text
+        if ev.get("type") == "error":
+            self._record_error(_event_error_message(ev))
+
+    def _record_error(self, message: str) -> None:
+        full = len(self.error_events) >= _MAX_ERROR_EVENTS or self._error_chars + len(message) > _MAX_ERROR_CHARS
+        if not message or full:
+            return
+        self.error_events.append(message)
+        self._error_chars += len(message)
+
+
+def parse_actor_events(lines: Iterable[str]) -> tuple[list[ToolCall], str]:
     """Parse a harness ``--format json``-style event stream.
 
     Recognises the two shapes we support out of the box:
@@ -266,19 +304,92 @@ def parse_actor_events(lines: list[str]) -> tuple[list[ToolCall], str]:
     This is the *measuring* side reading what the *actor* did. It is best
     effort: the verdict never depends on it.
     """
-    calls: list[ToolCall] = []
-    final_text = ""
-    for ev in _iter_events(lines):
-        new_calls, text = _handler_for(ev.get("type"))(ev)
-        calls.extend(new_calls)
-        final_text = text or final_text
-    return calls, final_text
+    parser = _EventParser()
+    for line in lines:
+        parser.feed(line)
+    return parser.tool_calls, parser.final_text
 
 
 def _handler_for(event_type: Any) -> Any:
     if not isinstance(event_type, str):
         return _no_event
     return _EVENT_HANDLERS.get(event_type, _no_event)
+
+
+_STDERR_TAIL_BYTES = 64 * 1024
+_RAW_TAIL_BYTES = 256 * 1024
+_RAW_SPOOL_BYTES = 32 * 1024 * 1024
+_MAX_ERROR_EVENTS = 32
+_MAX_ERROR_CHARS = 8192
+
+
+class _ByteTail:
+    """Keep only the trailing ``limit`` bytes of a byte stream."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._chunks: deque[bytes] = deque()
+        self._size = 0
+
+    def append(self, chunk: bytes) -> bool:
+        """Append ``chunk``; return True when bytes were dropped to stay within ``limit``."""
+        if len(chunk) >= self.limit:
+            dropped = bool(self._size) or len(chunk) > self.limit
+            self._chunks.clear()
+            self._chunks.append(chunk[-self.limit :])
+            self._size = self.limit
+            return dropped
+        self._chunks.append(chunk)
+        self._size += len(chunk)
+        dropped = False
+        while self._size > self.limit:
+            excess = self._size - self.limit
+            oldest = self._chunks.popleft()
+            if len(oldest) <= excess:
+                self._size -= len(oldest)
+            else:
+                self._chunks.appendleft(oldest[excess:])
+                self._size -= excess
+            dropped = True
+        return dropped
+
+    def __bytes__(self) -> bytes:
+        return b"".join(self._chunks)
+
+
+class _StreamCapture:
+    """Bounded actor stream capture: incremental events, capped raw spool, and byte tails."""
+
+    def __init__(self, spool: BinaryIO | None = None) -> None:
+        self.parser = _EventParser()
+        self.lines: deque[tuple[int, str]] = deque()
+        self.line_bytes = 0
+        self.err_tail = _ByteTail(_STDERR_TAIL_BYTES)
+        self.spool = spool
+        self.spool_bytes = 0
+        self.truncated = False
+
+    def feed_stdout(self, chunk: bytes) -> None:
+        self._spool_chunk(chunk)
+        line = chunk.decode("utf-8", errors="replace").rstrip("\r\n")
+        self.parser.feed(line)
+        self.lines.append((len(chunk), line))
+        self.line_bytes += len(chunk)
+        while self.line_bytes > _RAW_TAIL_BYTES and len(self.lines) > 1:
+            size, _ = self.lines.popleft()
+            self.line_bytes -= size
+            self.truncated = True
+
+    def feed_stderr(self, chunk: bytes) -> None:
+        if self.err_tail.append(chunk):
+            self.truncated = True
+
+    def _spool_chunk(self, chunk: bytes) -> None:
+        if self.spool is None or self.spool_bytes + len(chunk) > _RAW_SPOOL_BYTES:
+            self.truncated = self.truncated or self.spool is not None
+            return
+        self.spool.write(chunk)
+        self.spool_bytes += len(chunk)
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -301,33 +412,44 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
-async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -> tuple[list[bytes], list[bytes], bool]:
+async def _collect_streams(
+    proc: asyncio.subprocess.Process, timeout_s: float, spool: BinaryIO | None = None
+) -> tuple[_StreamCapture, bool]:
     """Drain the actor's stdout and stderr while it runs, up to ``timeout_s``.
 
-    Returns (stdout lines, stderr chunks, timed_out). On a timeout whatever the
-    actor had already written is returned with it: the event stream is what
-    shows whether the model stalled before its first tool call or in the middle
-    Every abnormal exit — timeout, task cancellation (Ctrl-C arrives as
-    :class:`asyncio.CancelledError` inside the loop), or a
+    Returns (capture, timed_out). Events are parsed as lines arrive, raw stdout
+    is spooled up to ``_RAW_SPOOL_BYTES``, and only bounded byte tails are kept
+    in memory. On a timeout whatever the actor had already written is kept: the
+    event stream is what shows whether the model stalled before its first tool
+    call or in the middle. Every abnormal exit — timeout, task cancellation
+    (Ctrl-C arrives as :class:`asyncio.CancelledError` inside the loop), or a
     :class:`KeyboardInterrupt` — kills the actor's whole process group before
     propagating, so neither the actor nor the MCP server it spawned survives
     teardown to keep writing state or call records.
     """
-    out: list[bytes] = []
-    err: list[bytes] = []
+    capture = _StreamCapture(spool)
 
-    async def _drain(stream: asyncio.StreamReader | None, sink: list[bytes]) -> None:
+    async def _drain_stdout(stream: asyncio.StreamReader | None) -> None:
         if stream is None:
             return
         while True:
             chunk = await stream.readline()
             if not chunk:
                 return
-            sink.append(chunk)
+            capture.feed_stdout(chunk)
+
+    async def _drain_stderr(stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return
+            capture.feed_stderr(chunk)
 
     drains = [
-        asyncio.create_task(_drain(proc.stdout, out)),
-        asyncio.create_task(_drain(proc.stderr, err)),
+        asyncio.create_task(_drain_stdout(proc.stdout)),
+        asyncio.create_task(_drain_stderr(proc.stderr)),
     ]
     timed_out = False
     try:
@@ -350,7 +472,7 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
         raise
-    return out, err, timed_out
+    return capture, timed_out
 
 
 def _is_transient(err: str) -> bool:
@@ -423,7 +545,7 @@ async def _actor_attempt(
     if proc is None:
         return run, True
 
-    timed_out = await _record_event_stream(run, proc, timeout_s, started)
+    timed_out = await _record_event_stream(run, proc, timeout_s, started, workdir)
     if not timed_out:
         _settle_exit(run, proc)
     return run, _retry_after_attempt(run)
@@ -454,13 +576,15 @@ async def _spawn_actor(
 
 
 async def _record_event_stream(
-    run: ActorRun, proc: asyncio.subprocess.Process, timeout_s: float, started: float
+    run: ActorRun, proc: asyncio.subprocess.Process, timeout_s: float, started: float, workdir: Path
 ) -> bool:
-    # Read the event stream as it arrives rather than buffering to the end.
-    # A timed-out attempt used to discard every event the actor had already
-    # produced, so the one question that matters most on a timeout - where
-    # did the model stop? - was the one the report could not answer.
-    out_lines, err_chunks, timed_out = await _collect_streams(proc, timeout_s)
+    # Read and parse the event stream as it arrives rather than buffering to
+    # the end. A timed-out attempt used to discard every event the actor had
+    # already produced, so the one question that matters most on a timeout -
+    # where did the model stop? - was the one the report could not answer.
+    spool_path = workdir / f"actor-stream-{time.monotonic_ns()}.jsonl"
+    with spool_path.open("wb") as spool:
+        capture, timed_out = await _collect_streams(proc, timeout_s, spool)
     # Nothing the actor spawned outlives the attempt - on EVERY exit shape,
     # not only abnormal ones. Reproduced live: an actor that exits 0 can
     # leave the MCP server it spawned running, and the nonzero-exit-only
@@ -470,9 +594,15 @@ async def _record_event_stream(
     # so unconditional teardown costs nothing on the clean path.
     _kill_process_group(proc)
 
-    run.stderr = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
-    run.raw_lines = [line.decode("utf-8", errors="replace").rstrip("\r\n") for line in out_lines]
-    run.tool_calls, run.final_text = parse_actor_events(run.raw_lines)
+    run.raw_log_path = str(spool_path) if capture.spool_bytes else ""
+    if not capture.spool_bytes:
+        spool_path.unlink(missing_ok=True)
+    run.stderr = bytes(capture.err_tail).decode("utf-8", errors="replace").strip()
+    run.raw_lines = [line for _, line in capture.lines]
+    run.tool_calls = capture.parser.tool_calls
+    run.final_text = capture.parser.final_text
+    run.error_events = capture.parser.error_events
+    run.output_truncated = capture.truncated
     run.duration_ms = int((time.monotonic() - started) * 1000)
     if timed_out:
         run.error = f"actor harness timed out after {timeout_s:.0f}s"
