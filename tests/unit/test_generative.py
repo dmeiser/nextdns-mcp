@@ -24,6 +24,7 @@ from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp import lifespan as lifespan_module
+from nextdns_mcp.catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from nextdns_mcp.chart_placement import validate_chart_placement
 from nextdns_mcp.chart_ui import RenderedApp
 from nextdns_mcp.constants import RENDERER_RESOURCE_URI
@@ -755,6 +756,23 @@ async def test_prefab_generative_ui_publishes_its_tools():
         assert mock_exec.call_args[1]["data"] == {"a": 1}
         worker.start.assert_awaited_once()
         worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_default_tool_names_derive_from_the_catalog():
+    gen_ui = PrefabGenerativeUI()
+
+    tools = await _tool_map(gen_ui)
+    assert set(tools) == set(generative_ui_content_tool_names()) | set(generative_ui_data_tool_names())
+
+
+@pytest.mark.asyncio
+async def test_explicit_tool_names_override_the_catalog_defaults():
+    gen_ui = PrefabGenerativeUI(tool_name="custom_generate", components_tool_name="custom_search")
+
+    tools = await _tool_map(gen_ui)
+    assert "custom_generate" in tools
+    assert "custom_search" in tools
 
 
 @pytest.mark.asyncio
