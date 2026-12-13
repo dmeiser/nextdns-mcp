@@ -61,12 +61,14 @@ def _account_preview(
 ) -> tuple[int, str, bool]:
     """Fold one decoded piece into the preview window and its record state."""
     piece, preview_carry = _preview._previewable(preview_carry, text)
+    # Resolve the piece first: its whole lines precede preview_carry in stream
+    # order, so an overflowing carry must not mark them as a dropped record.
+    piece, dropping_record = _preview._skip_dropped_record_tail(piece, dropping_record)
     if len(preview_carry) > _preview.DOWNLOAD_PREVIEW_MAX_BYTES:
         # Skip later chunk tails too, or they would reappear in the preview as
         # new records.
         preview_carry = ""
         dropping_record = True
-    piece, dropping_record = _preview._skip_dropped_record_tail(piece, dropping_record)
     return _preview._append_preview(preview_lines, preview_bytes, piece), preview_carry, dropping_record
 
 
