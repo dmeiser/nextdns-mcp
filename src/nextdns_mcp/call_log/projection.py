@@ -75,13 +75,28 @@ def project_result(structured: Any) -> Any:
     return _project_value(structured)
 
 
+def _bounded_text(raw: str, cap: int) -> str:
+    """Keep a dump that fits, or wrap a prefix of it in the envelope.
+
+    json.dumps of a string can double it (quote/backslash escaping), so the
+    head takes at most half the budget minus the envelope. The prefix lives
+    inside that envelope as a JSON string value, so cutting it cannot leave
+    the column unparseable the way slicing the column itself would.
+    """
+    if len(raw) <= cap:
+        return raw
+    return json.dumps({"truncated": True, "head": raw[: (cap - 64) // 2]}, sort_keys=True)
+
+
 def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
     """Bounded text form of a tool result, for matching read outcomes.
 
     Always valid JSON, even when bounded: a slice cut mid-document is what a
     verifying reader (the harness json.loads-es this column) would choke on,
     so an over-cap result records a ``{"truncated": true, "head": ...}``
-    envelope instead of a fragment.
+    envelope instead of a fragment. Both shapes a result can take - a
+    structured payload and a content-only list of block kinds - go through
+    that one envelope.
     """
     structured = getattr(result, "structured_content", None)
     if structured is not None:
@@ -89,14 +104,9 @@ def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
         # whole row once, so sorting this intermediate dump would serialize
         # twice for nothing (same reasoning as the ``args`` column).
         raw = json.dumps(_json_safe(project_result(structured)), default=str, allow_nan=False)
-        if len(raw) <= cap:
-            return raw
-        # json.dumps of a string can double it (quote/backslash escaping), so
-        # the head takes at most half the budget minus the envelope.
-        return json.dumps({"truncated": True, "head": raw[: (cap - 64) // 2]}, sort_keys=True)
-    blocks = getattr(result, "content", None) or []
-    kinds = [getattr(b, "type", type(b).__name__) for b in blocks]
-    return json.dumps({"content": kinds}, sort_keys=True)[:cap]
+        return _bounded_text(raw, cap)
+    kinds = [getattr(b, "type", type(b).__name__) for b in getattr(result, "content", None) or []]
+    return _bounded_text(json.dumps({"content": kinds}, sort_keys=True), cap)
 
 
 def code_sha256(arguments: Mapping[str, Any] | str) -> str:

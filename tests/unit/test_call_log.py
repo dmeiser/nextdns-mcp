@@ -765,6 +765,38 @@ def test_an_over_cap_result_is_a_valid_truncation_envelope():
     assert parsed["head"]
 
 
+def test_a_content_only_result_keeps_its_block_kinds():
+    """Under cap, the content-only fallback still records every block type."""
+    from types import SimpleNamespace
+
+    from nextdns_mcp.call_log.projection import result_text
+
+    result = SimpleNamespace(
+        structured_content=None, content=[SimpleNamespace(type="text"), SimpleNamespace(type="image")]
+    )
+    assert json.loads(result_text(result)) == {"content": ["text", "image"]}
+
+
+def test_an_over_cap_content_only_result_is_a_valid_truncation_envelope():
+    """The fallback is bounded through the envelope, not by slicing the column.
+
+    Three hundred ``text`` blocks dump to far more than the cap; slicing that
+    dump cut inside a string and left the row column unparseable, which is
+    what the harness ``json.loads`` trips over.
+    """
+    from types import SimpleNamespace
+
+    from nextdns_mcp.call_log.projection import RESULT_CHARS, result_text
+
+    result = SimpleNamespace(structured_content=None, content=[SimpleNamespace(type="text") for _ in range(300)])
+    text = result_text(result)
+    assert len(text) <= RESULT_CHARS
+    parsed = json.loads(text)
+    assert parsed["truncated"] is True
+    assert parsed["head"].startswith('{"content": ["text"')
+    assert not text.endswith(",")
+
+
 class TestEvidenceColumn:
     """Identity facts survive result truncation in a dedicated bounded field."""
 
