@@ -677,7 +677,7 @@ def _check_interpolation_fields(node: dict[str, Any]) -> None:
     """
     for key, value in node.items():
         if key in _INTERPOLATION_SENSITIVE_KEYS and isinstance(value, str) and _has_interpolation(value):
-            _reject_tree(f"{key} {value!r} uses reactive interpolation")
+            _reject_tree("field uses reactive interpolation", f"{key} {value!r} uses reactive interpolation")
 
 
 def _check_let_bindings(node: dict[str, Any]) -> None:
@@ -688,14 +688,16 @@ def _check_let_bindings(node: dict[str, Any]) -> None:
     for binding in bindings:
         _reject_reserved_key(binding, "let binding")
         if isinstance(binding, str) and _has_interpolation(binding):
-            _reject_tree(f"let binding {binding!r} uses reactive interpolation")
+            _reject_tree(
+                "let binding uses reactive interpolation", f"let binding {binding!r} uses reactive interpolation"
+            )
 
 
 def _check_action_node(node: dict[str, Any]) -> None:
     """An action reached through an action property has to be a display-only one."""
     action = node.get("action")
     if not isinstance(action, str) or action not in _ALLOWED_ACTIONS:
-        _reject_tree(f"action {action!r} is not allowed in generated UIs")
+        _reject_tree("action is not allowed in generated UIs", f"action {action!r} is not allowed in generated UIs")
     if action == _OPEN_LINK_ACTION:
         _require_https_url(node.get("url"), "openLink action url")
     _reject_reserved_key(node.get("key"), f"{action} action state key")
@@ -703,7 +705,7 @@ def _check_action_node(node: dict[str, Any]) -> None:
 
 def _check_action_property_value(key: str, value: Any) -> None:
     if value is not None and not isinstance(value, (dict, list, tuple)):
-        _reject_tree(f"{key} is not an action object")
+        _reject_tree("action property is not an action object", f"{key} is not an action object")
 
 
 def _check_action_property_values(node: dict[str, Any]) -> None:
@@ -767,7 +769,9 @@ def _check_scalar_node(node: Any, position: str) -> None:
     if node is None:
         return
     if position == _POS_ACTION:
-        _reject_tree(f"action chain entry {node!r} is not an action object")
+        _reject_tree(
+            "action chain entry is not an action object", f"action chain entry {node!r} is not an action object"
+        )
     if position == _POS_COMPONENT:
         _reject_tree("every component in a generated UI must be an object")
 
@@ -875,7 +879,10 @@ def _check_media_src(node: dict[str, Any], node_type: str) -> None:
 def _check_node_style(node: dict[str, Any], node_type: str) -> None:
     """A per-node ``style`` dict is inline CSS, which the tool description refuses."""
     if node.get("style") is not None:
-        _reject_tree(f"{node_type} per-node inline style is not allowed in generated UIs")
+        _reject_tree(
+            "component per-node inline style is not allowed in generated UIs",
+            f"{node_type} per-node inline style is not allowed in generated UIs",
+        )
 
 
 def _check_component_node(node: dict[str, Any]) -> None:
@@ -886,7 +893,10 @@ def _check_component_node(node: dict[str, Any]) -> None:
         # component, so a non-string type selects nothing and is left to it.
         return
     if node_type not in _ALLOWED_COMPONENT_TYPES:
-        _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
+        _reject_tree(
+            "component type is not allowed in generated UIs",
+            f"component type {node_type!r} is not allowed in generated UIs",
+        )
     _check_media_src(node, node_type)
     _check_node_style(node, node_type)
 

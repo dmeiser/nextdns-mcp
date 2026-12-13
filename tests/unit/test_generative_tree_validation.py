@@ -8,6 +8,7 @@ provider half lives in ``test_generative.py`` and the sandbox worker in
 ``test_generative_sandbox.py``.
 """
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -772,6 +773,33 @@ def test_validate_generated_tree_covers_a_let_aliased_row_source(row: dict[str, 
     else:
         with pytest.raises(ValueError, match=match):
             _validate_generated_tree(app)
+
+
+def test_validate_generated_tree_keeps_rejected_values_out_of_the_log(caplog: pytest.LogCaptureFixture):
+    """The caller sees the value it sent; the warning log carries only the static rule."""
+    secret = "s3cr3t-credential"
+    payloads = [
+        {
+            "view": {
+                "type": "Button",
+                "onClick": {"action": "openLink", "url": f"https://example.com/{{{{ {secret} }}}}"},
+            }
+        },
+        {"view": {"type": "Button", "onClick": {"action": f"toolCall-{secret}"}}},
+        {"view": {"type": "Div", "let": {f"{{{{ {secret} }}}}": "x"}}},
+        {"view": {"type": "Text", "content": "x", "onMount": f"{secret}"}},
+        {"view": {"type": "Button", "onClick": [{"action": "showToast"}, f"{secret}"]}},
+        {"view": {"type": "Text", "content": "x", "style": {"content": secret}}},
+        {"view": {"type": "Div", "children": [f"{secret}"]}},
+    ]
+    for wire in payloads:
+        with (
+            pytest.raises(ValueError, match="Generated UI rejected"),
+            caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        ):
+            _validate_generated_tree(_wire_app(wire))
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert secret not in logged
 
 
 def _expandable_table(detail: Component) -> DataTable:
