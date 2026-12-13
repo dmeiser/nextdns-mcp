@@ -159,17 +159,19 @@ def _normalized_request_path(url: str) -> str | None:
     base URL: a path without a leading "/" is treated as rooted at the base
     (e.g. "profiles/abc123" -> "/profiles/abc123"). Returns None whenever
     :func:`_relative_request_path` reports no classifiable path, or when the
-    path contains a "." or ".." segment (literal or percent-encoded, which
-    httpx decodes while parsing): httpx resolves dot-segments when joining
-    the base URL, so normalizing them here would let the ACL judge a
-    different target than the one sent upstream.
+    path contains a "." segment or any ".." sequence (literal or
+    percent-encoded, which httpx decodes while parsing): httpx resolves
+    dot-segments when joining the base URL, and upstream handling of
+    ambiguous suffixes such as "..;" is not guaranteed, so normalizing or
+    forwarding them would let the ACL judge a different target than the one
+    sent upstream.
     """
     path = _relative_request_path(url)
     if path is None:
         return None
     if not path.startswith("/"):
         path = "/" + path
-    if any(segment in (".", "..") for segment in path.split("/")):
+    if ".." in path or "/./" in (path + "/"):
         return None
     return path
 

@@ -482,8 +482,10 @@ class TestAccessControlledClientFailsClosed:
             "./profiles/DEF456/settings",
             "/profiles/abc123/./settings",
             "/profiles/abc123/%2e%2e/DEF456/settings",
+            "/profiles/abc123/..;/DEF456/settings",
+            "/profiles/abc123/.../DEF456/settings",
         ],
-        ids=["leading-dot", "relative-leading-dot", "inner-dot", "encoded-dotdot"],
+        ids=["leading-dot", "relative-leading-dot", "inner-dot", "encoded-dotdot", "dotdot-semicolon", "triple-dot"],
     )
     async def test_denies_dot_segment_paths_even_when_all_profiles_readable(
         self, mock_super_request: Any, clean_env: Callable[[str, str], None], url: str
