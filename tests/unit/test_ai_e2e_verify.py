@@ -281,9 +281,9 @@ def test_rewrite_add_checks_the_record_name(h: Any, rows: list, expected: str):
     ],
 )
 def test_analytics_queries_the_metric_with_expected_params(h: Any, vdata: dict, path: str, params: dict):
-    client = _FakeClient(
-        by_path={path: {"status": 200, "ok": True, "body": {"data": [{"domain": "example.com", "queries": 3}]}}}
-    )
+    series = bool(vdata.get("series"))
+    body_data = [{"queries": [3, 5]}] if series else [{"domain": "example.com", "queries": 3}]
+    client = _FakeClient(by_path={path: {"status": 200, "ok": True, "body": {"data": body_data}}})
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "analytics", vdata), _run(h)))
     assert status == "passed"
     assert client.got == [(path, params)]
@@ -347,7 +347,16 @@ def test_logs_download_passes_with_retained_logs_on_the_target_profile(h: Any, m
                 "status": 200,
                 "ok": True,
                 "body": {
-                    "data": [{"domain": "example.com", "status": "allowed", "protocol": "DNS", "time": 1234567890}]
+                    "data": [
+                        {
+                            "device": "device-1",
+                            "domain": "example.com",
+                            "root": "example.com",
+                            "type": "A",
+                            "status": "allowed",
+                            "timestamp": "2026-01-01T00:00:00Z",
+                        }
+                    ]
                 },
             }
         }
