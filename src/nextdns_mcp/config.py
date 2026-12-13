@@ -330,6 +330,8 @@ _SERVER_CONFIG_ENV_KEYS = (
     "NEXTDNS_DEFAULT_PROFILE",
     "NEXTDNS_GENERATIVE_UI",
     "NEXTDNS_TOOL_SEARCH",
+    "NEXTDNS_READ_ONLY",
+    "NEXTDNS_CALL_LOG",
 )
 
 
@@ -347,7 +349,11 @@ class ServerConfig:
 
     The caller can supply the one generative-UI decision already made for the
     build; that avoids a second read of the same setting when the server
-    assembles its catalog and provider.
+    assembles its catalog and provider. The build-time ``NEXTDNS_READ_ONLY``
+    and ``NEXTDNS_CALL_LOG`` settings are likewise read from the snapshot, so
+    rebuilding from the same snapshot under a different environment produces
+    the same catalog and call-log destination; per-request access checks still
+    read the live environment (ADR 0004).
 
     One deliberate exception to the freeze is a key sourced from
     ``NEXTDNS_API_KEY_FILE``: the path is frozen, but the file is re-read when
@@ -394,6 +400,19 @@ class ServerConfig:
     @property
     def tool_search_mode(self) -> str:
         return get_tool_search_mode(self._environ)
+
+    @property
+    def read_only(self) -> bool:
+        """The snapshot's build-time read-only decision; per-request ACL checks stay dynamic."""
+        return is_read_only(self._environ)
+
+    @property
+    def call_log_path(self) -> str:
+        """The snapshot's build-time call-log path, or "" when call logging was off."""
+        # Keep this import lazy: call_log's package init reaches tool_search_shape -> utils -> config.
+        from .call_log import call_log_path
+
+        return call_log_path(self._environ)
 
 
 def _log_api_key_error() -> None:

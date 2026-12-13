@@ -20,6 +20,7 @@ from fastmcp import FastMCP
 from nextdns_mcp import catalog, config, generative, state
 from nextdns_mcp import client as client_module
 from nextdns_mcp import server as server_module
+from nextdns_mcp.call_log import CallLogMiddleware, call_log_path
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.lifespan import ServerResources, server_lifespan, server_resources
 from nextdns_mcp.openapi import create_mcp_server
@@ -148,6 +149,23 @@ def test_snapshot_can_carry_the_builds_generative_decision(monkeypatch) -> None:
     assert snapshot.generative_ui_enabled is True
 
 
+def test_snapshot_freezes_read_only_and_call_log_path(monkeypatch, tmp_path) -> None:
+    first_log = tmp_path / "first.jsonl"
+    second_log = tmp_path / "second.jsonl"
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(first_log))
+
+    snapshot = ServerConfig.from_env()
+
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "off")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(second_log))
+
+    assert snapshot.read_only is True
+    assert snapshot.call_log_path == str(first_log)
+    assert config.is_read_only() is False
+    assert call_log_path() == str(second_log)
+
+
 def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     reads = 0
 
@@ -158,14 +176,14 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
 
     read_only_reads = 0
 
-    def counted_read_only() -> bool:
+    def counted_read_only(environ: Any = None) -> bool:
         nonlocal read_only_reads
         read_only_reads += 1
         return False
 
     providers: list[Any] = []
     monkeypatch.setattr(server_module, "is_generative_ui_enabled", counted)
-    monkeypatch.setattr(server_module, "is_read_only", counted_read_only)
+    monkeypatch.setattr(config, "is_read_only", counted_read_only)
     monkeypatch.setattr(
         server_module,
         "register_generative_ui_provider",
@@ -178,6 +196,79 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     assert read_only_reads == 1
     assert providers == [(mcp, True, False)]
     assert catalog.enabled_generative_ui_tool_names(True) == catalog.generative_ui_tool_names()
+
+
+def _call_log_paths(mcp: FastMCP) -> list[str]:
+    return [mw._path for mw in mcp.middleware if isinstance(mw, CallLogMiddleware)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_read_only", [True, False])
+async def test_build_mcp_server_uses_snapshot_read_only_and_call_log_after_env_mutation(
+    monkeypatch, tmp_path, snapshot_read_only: bool
+) -> None:
+    snapshot_log = tmp_path / "snapshot.jsonl"
+    ambient_log = tmp_path / "ambient.jsonl"
+    monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on" if snapshot_read_only else "off")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(snapshot_log))
+
+    snapshot = ServerConfig.from_env()
+
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "off" if snapshot_read_only else "on")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(ambient_log))
+
+    mcp = build_mcp_server(config=snapshot)
+    names = {tool.name for tool in await mcp.list_tools()}
+
+    assert ("generate_prefab_ui" in names) is (not snapshot_read_only)
+    assert "search_prefab_components" in names
+    assert _call_log_paths(mcp) == [str(snapshot_log)]
+    assert config.load_profile_access_control().read_only is (not snapshot_read_only)
+
+
+@pytest.mark.parametrize("snapshot_path", ["", "configured"])
+def test_create_mcp_server_uses_snapshot_call_log_path_after_env_mutation(
+    monkeypatch, tmp_path, snapshot_path: str
+) -> None:
+    configured_log = tmp_path / "configured.jsonl"
+    ambient_log = tmp_path / "ambient.jsonl"
+    expected = str(configured_log) if snapshot_path else ""
+    if snapshot_path:
+        monkeypatch.setenv("NEXTDNS_CALL_LOG", str(configured_log))
+    else:
+        monkeypatch.delenv("NEXTDNS_CALL_LOG", raising=False)
+
+    snapshot = ServerConfig.from_env()
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(ambient_log))
+
+    mcp = create_mcp_server(config=snapshot)
+
+    assert _call_log_paths(mcp) == ([expected] if expected else [])
+
+
+def test_snapshot_read_only_typo_still_raises_on_snapshot_read(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "not-a-bool")
+    snapshot = ServerConfig.from_env()
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
+
+    assert config.is_read_only() is True
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        _ = snapshot.read_only
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        build_mcp_server(config=snapshot)
+
+
+def test_per_request_acl_reads_remain_dynamic_after_snapshot(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "off")
+    monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
+    snapshot = ServerConfig.from_env()
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
+
+    assert snapshot.read_only is False
+    assert config.load_profile_access_control().can_write("abc123") is False
+    assert config.can_write_profile("abc123") is False
 
 
 def test_generative_ui_enabled_names_include_provider_tools_when_env_on(monkeypatch) -> None:

@@ -34,7 +34,6 @@ from .config import (
     get_api_base,
     get_http_timeout,
     is_generative_ui_enabled,
-    is_read_only,
     validate_configuration,
 )
 from .errors import StateOwnershipError
@@ -298,7 +297,7 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     snapshot = config
     if snapshot is None:
         snapshot = ServerConfig.from_env(generative_ui_enabled=is_generative_ui_enabled())
-    read_only = is_read_only()
+    read_only = snapshot.read_only
     logger.info(f"Creating HTTP client for {snapshot.api_base}")
     routes = spec_routes()
     server = create_mcp_server(

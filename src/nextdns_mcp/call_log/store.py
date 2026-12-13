@@ -14,6 +14,7 @@ import logging
 import os
 import stat
 import threading
+from collections.abc import Mapping
 from typing import Any
 
 from ..private_fs import open_private_file
@@ -25,9 +26,10 @@ CALL_LOG_ENV = "NEXTDNS_CALL_LOG"
 _write_lock = threading.Lock()
 
 
-def call_log_path() -> str:
-    """The configured log path, or "" when call logging is off."""
-    return os.environ.get(CALL_LOG_ENV, "").strip()
+def call_log_path(environ: Mapping[str, str] | None = None) -> str:
+    """The log path in ``environ`` (the process environment by default), or "" when call logging is off."""
+    env = os.environ if environ is None else environ
+    return env.get(CALL_LOG_ENV, "").strip()
 
 
 def _parse_log_line(line: str) -> Any:
