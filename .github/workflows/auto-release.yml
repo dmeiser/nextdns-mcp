@@ -7,11 +7,11 @@ on:
     branches: [main, "post-merge-validate/*"]
 
 concurrency:
-  # Serialize all releases: keying on head_sha would not serialize a
-  # validation-ref release against a main-push release landing mid-release
-  # (different SHAs), so both could pass getReleaseByTag and the loser fail red
-  # on 422 already_exists. Releases are infrequent, so one shared group is fine.
-  group: auto-release
+  # Serialize duplicate runs for the same commit. (A single global group would
+  # also collapse two *different* commits' pending releases: GitHub keeps only
+  # one pending run per group, silently cancelling the older one. The cross-SHA
+  # overlap is instead handled idempotently via 422 already_exists below.)
+  group: auto-release-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 permissions:
@@ -64,11 +64,17 @@ jobs:
           while [ "$SECONDS" -lt "$deadline" ]; do
             # Keep query errors visible: a hard error (bad workflow id, revoked
             # token, rate limit) must not masquerade as "run not created yet".
+            err_file=$(mktemp)
             if ! run_json=$(gh api "repos/${REPO}/actions/workflows/unit-tests.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
-              --jq '[.workflow_runs[] | select(.head_sha == "'"$HEAD_SHA"'")] | .[0]' 2>&1); then
-              echo "⚠️ Unit Tests run query failed for $HEAD_SHA: ${run_json}; waiting 30s..." >&2
-              run_json=""
+              --jq '[.workflow_runs[] | select(.head_sha == "'"$HEAD_SHA"'")] | .[0]' 2>"$err_file"); then
+              # Transient API errors get their own log, never enter the JSON
+              # parser, and don't count toward the "run never appeared" bound.
+              echo "⚠️ Unit Tests run query failed for $HEAD_SHA: $(tr '\n\r' '  ' < "$err_file"); waiting 30s..." >&2
+              rm -f "$err_file"
+              sleep 30
+              continue
             fi
+            rm -f "$err_file"
             if [ -n "$run_json" ] && [ "$run_json" != "null" ]; then
               no_run_polls=0
               status=$(echo "$run_json" | jq -r '.status // empty')
@@ -203,6 +209,12 @@ jobs:
 
               console.log(`✅ Successfully created release ${tagName}`);
             } catch (error) {
+              // Idempotent under concurrent runs on different SHAs that share a
+              // version: if the tag already points at this commit, it's a no-op.
+              if (error.status === 422 && /already_exists|already been taken/i.test(error.message || '')) {
+                console.log(`⚠️ Release ${tagName} was created concurrently (already_exists); treating as idempotent no-op.`);
+                return;
+              }
               console.error(`❌ Failed to create release: ${error.message}`);
               core.setFailed(error.message);
             }
@@ -222,7 +234,7 @@ jobs:
             if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}" 2>&1); then
               case "$out" in
                 *"Reference does not exist"*|*"Not Found"*) : ;; # already gone
-                *) echo "::warning::Failed to delete ${HEAD_BRANCH}: $out" ; echo "⚠️ Failed to delete ${HEAD_BRANCH}: $out" >&2 ;;
+                *) msg=$(printf '%s' "$out" | tr '\n\r' '  '); echo "::warning::Failed to delete ${HEAD_BRANCH}: ${msg}"; echo "⚠️ Failed to delete ${HEAD_BRANCH}: $out" >&2 ;;
               esac
             fi
           fi
