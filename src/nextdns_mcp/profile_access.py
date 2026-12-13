@@ -52,9 +52,18 @@ def _parse_bool_env(value: str) -> bool | None:
     return None
 
 
+def _strict_bool_env(name: str, default: str) -> bool:
+    """Read one boolean env variable, failing closed on an unrecognized token."""
+    raw = os.getenv(name, default)
+    parsed = _parse_bool_env(raw)
+    if parsed is None:
+        raise ConfigurationError(f"Invalid {name}: {raw!r}. Expected one of {sorted(_BOOL_TOKENS - {''})}.")
+    return parsed
+
+
 def _read_only_from_env() -> bool:
-    """Read NEXTDNS_READ_ONLY once."""
-    return _parse_bool_env(os.getenv("NEXTDNS_READ_ONLY", "")) is True
+    """Read NEXTDNS_READ_ONLY once, failing closed on an unrecognized token."""
+    return _strict_bool_env("NEXTDNS_READ_ONLY", "")
 
 
 def is_read_only() -> bool:

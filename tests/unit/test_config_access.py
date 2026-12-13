@@ -158,7 +158,6 @@ def test_readonly_mode_blocks_all_writes(monkeypatch):
         ("0", False),
         ("no", False),
         ("", False),
-        ("anything-else", False),
         (None, False),
     ],
 )
@@ -184,6 +183,34 @@ def test_readonly_mode_values(monkeypatch, value, expected):
     else:
         assert get_writable_profiles() == {"profile1"}
         assert can_write_profile("profile1") is True
+
+
+@pytest.mark.parametrize("value", ["tru", "ture", "anything-else"])
+def test_readonly_unrecognized_token_raises(monkeypatch, value):
+    """An unrecognized read-only token fails closed instead of enabling writes."""
+    from nextdns_mcp.config import ConfigurationError, load_profile_access_control
+
+    monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", value)
+
+    for read in (is_read_only, load_profile_access_control, get_writable_profiles):
+        with pytest.raises(ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+            read()
+    with pytest.raises(ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        can_write_profile("abc123")
+
+
+def test_readonly_post_startup_typo_does_not_enable_writes(monkeypatch):
+    """Mutating NEXTDNS_READ_ONLY to a typo after startup refuses writes."""
+    from nextdns_mcp.config import ConfigurationError
+
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
+    monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
+    assert can_write_profile("abc123") is False
+
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "tru")
+    with pytest.raises(ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        can_write_profile("abc123")
 
 
 class TestProtectedProfiles:

@@ -35,6 +35,7 @@ from .profile_access import (
     ALLOW_ALL_PROFILES,
     ProfileAccessControl,
     _parse_bool_env,
+    _strict_bool_env,
     can_read_profile,
     can_write_profile,
     get_protected_profiles,
@@ -275,9 +276,18 @@ def is_generative_ui_enabled(environ: Mapping[str, str] | None = None) -> bool:
 
     Opt-in beta feature (disabled by default). Can be enabled by setting
     NEXTDNS_GENERATIVE_UI to 'true', '1', 'on', or 'yes'.
+
+    Raises:
+        ConfigurationError: If NEXTDNS_GENERATIVE_UI holds an unrecognized token.
     """
     env = _effective_environ(environ)
-    return _parse_bool_env(env.get("NEXTDNS_GENERATIVE_UI", "off")) is True
+    raw = env.get("NEXTDNS_GENERATIVE_UI", "off")
+    parsed = _parse_bool_env(raw)
+    if parsed is None:
+        raise ConfigurationError(
+            f"Invalid NEXTDNS_GENERATIVE_UI: {raw!r}. Expected one of {sorted(_BOOL_TOKENS - {''})}."
+        )
+    return parsed
 
 
 TOOL_SEARCH_MODES: tuple[str, ...] = ("off", "bm25")
@@ -456,12 +466,7 @@ def validate_configuration() -> None:
     get_download_max_bytes()
     get_api_base()
     get_tool_search_mode()
-    for env_name, default in (
-        ("NEXTDNS_READ_ONLY", ""),
-        ("NEXTDNS_GENERATIVE_UI", "off"),
-    ):
-        raw = os.getenv(env_name, default)
-        if _parse_bool_env(raw) is None:
-            raise ConfigurationError(f"Invalid {env_name}: {raw!r}. Expected one of {sorted(_BOOL_TOKENS - {''})}.")
+    _strict_bool_env("NEXTDNS_READ_ONLY", "")
+    _strict_bool_env("NEXTDNS_GENERATIVE_UI", "off")
 
     _log_access_control_settings()
