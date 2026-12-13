@@ -167,7 +167,7 @@ def _apply_cli_overrides(config: Any, args: Any) -> None:
     """Apply the CLI arguments that override a field of the loaded config."""
     for arg_name, config_attr, kind in _ARG_OVERRIDES:
         value = getattr(args, arg_name)
-        if value:
+        if value is not None:
             setattr(config, config_attr, _as_argv(value) if kind == "argv" else value)
 
 
@@ -179,9 +179,10 @@ def _config_from_args(args: Any) -> tuple[Any, int | None]:
         print(f"error: {exc}", file=sys.stderr)
         return None, 2
     _apply_cli_overrides(config, args)
-    config.steps = args.steps or ""
-    config.start_step = args.start_step or ""
-    config.end_step = args.end_step or ""
+    for arg_name, config_attr in (("steps", "steps"), ("start_step", "start_step"), ("end_step", "end_step")):
+        value = getattr(args, arg_name)
+        if value is not None:
+            setattr(config, config_attr, value)
     config.verbose = bool(args.verbose)
     config.codemode = args.codemode == "on"
     return config, None

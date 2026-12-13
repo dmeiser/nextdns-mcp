@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -188,6 +189,97 @@ class TestStepRangeCli:
             ]
         )
         assert seen == {"steps": "20-21,profiles.delete", "start": "logs.get", "end": "99"}
+
+
+class TestCliConfigOverrides:
+    """CLI flags override a --config JSON only when the flag was actually given."""
+
+    def _write_config(self, tmp_path: Path) -> Path:
+        cfg_file = tmp_path / "run.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "steps": "profiles.delete",
+                    "start_step": "logs.get",
+                    "end_step": "99",
+                    "timeout_s": 120,
+                    "step_timeout_s": 45,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cfg_file
+
+    def _capture_config(self, h, monkeypatch) -> dict[str, object]:
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        seen: dict[str, object] = {}
+
+        async def fake_run(api_key, config):
+            seen["steps"] = config.steps
+            seen["start"] = config.start_step
+            seen["end"] = config.end_step
+            seen["timeout_s"] = config.timeout_s
+            seen["step_timeout_s"] = config.step_timeout_s
+            return h.Report(started_at=1.0, finished_at=2.0)
+
+        monkeypatch.setattr(run_mod, "run_harness", fake_run)
+        return seen
+
+    def test_omitted_step_flags_keep_config_filters_and_zero_timeouts_apply(self, h, monkeypatch, tmp_path):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--budget",
+                    "0",
+                    "--step-timeout",
+                    "0",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen == {
+            "steps": "profiles.delete",
+            "start": "logs.get",
+            "end": "99",
+            "timeout_s": 0.0,
+            "step_timeout_s": 0.0,
+        }
+
+    def test_partial_cli_overrides_keep_unspecified_config_fields(self, h, monkeypatch, tmp_path):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--steps",
+                    "20-21",
+                    "--budget",
+                    "10",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen == {
+            "steps": "20-21",
+            "start": "logs.get",
+            "end": "99",
+            "timeout_s": 10.0,
+            "step_timeout_s": 45.0,
+        }
 
 
 class TestFailureModeSummary:
