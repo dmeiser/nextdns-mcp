@@ -481,19 +481,26 @@ class TestActorStreamCollection:
     def test_capture_bounds_are_recorded_once_in_report_notes(self, h):
         report = h.Report()
         state = type("_State", (), {"report": report})()
-        run = h.ActorRun(
-            calls_truncated=True,
-            output_truncated=True,
-            spool_error="OSError: disk full",
-            raw_log_path="/tmp/spool.jsonl",
-        )
+        run = h.ActorRun(calls_truncated=True, output_truncated=True)
         run_mod._note_capture_bounds(state, run)
         run_mod._note_capture_bounds(state, run)
-        assert len(report.notes) == 4
-        assert any("only the first parsed calls" in n for n in report.notes)
-        assert any("only the trailing raw lines and stderr" in n for n in report.notes)
+        assert len(report.notes) == 2
+        assert any("first parsed calls" in n for n in report.notes)
+        assert any("bounded tails of raw output and stderr" in n for n in report.notes)
+
+        degraded = h.ActorRun(output_truncated=True, spool_error="OSError: disk full")
+        run_mod._note_capture_bounds(state, degraded)
+        run_mod._note_capture_bounds(state, degraded)
+        assert len(report.notes) == 3
         assert any("OSError: disk full" in n for n in report.notes)
-        assert any("/tmp/spool.jsonl" in n for n in report.notes)
+        assert sum("bounded tails" in n for n in report.notes) == 1
+
+    def test_a_clean_attempt_spool_adds_no_report_note(self, h):
+        report = h.Report()
+        state = type("_State", (), {"report": report})()
+        run = h.ActorRun(raw_log_path="/tmp/actor-streams/actor-stream-1.jsonl")
+        run_mod._note_capture_bounds(state, run)
+        assert report.notes == []
 
     async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, h, tmp_path, monkeypatch):
         """A noisy actor must not retain its whole stdout/stderr in memory.

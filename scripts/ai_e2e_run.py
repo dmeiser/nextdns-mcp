@@ -280,9 +280,8 @@ def _call_log_offset(state: _RunState) -> int:
 
 
 _CALLS_TRUNCATED_NOTE = "actor tool-call capture hit its memory bound: only the first parsed calls were observed"
-_OUTPUT_TRUNCATED_NOTE = "actor raw output exceeded a capture bound: only the trailing raw lines and stderr were kept"
+_OUTPUT_TRUNCATED_NOTE = "actor stream capture hit a bound: only bounded tails of raw output and stderr were kept"
 _SPOOL_DEGRADED_NOTE = "actor raw-stream spool error: bounded capture continued with in-memory tails"
-_RAW_SPOOL_NOTE = "actor raw event stream spooled at "
 
 
 def _note_once(state: _RunState, note: str) -> None:
@@ -296,15 +295,13 @@ def _note_spool_error(state: _RunState, spool_error: str) -> None:
 
 
 def _note_capture_bounds(state: _RunState, run: Any) -> None:
-    """Record when a capture bound made the run's observation partial, and where the spool lives."""
+    """Record when a capture bound made the run's observation partial."""
     if run.calls_truncated:
         _note_once(state, _CALLS_TRUNCATED_NOTE)
-    if run.output_truncated:
+    if run.output_truncated and not run.spool_error:
         _note_once(state, _OUTPUT_TRUNCATED_NOTE)
     if run.spool_error:
         _note_spool_error(state, run.spool_error)
-    if run.raw_log_path:
-        _note_once(state, f"{_RAW_SPOOL_NOTE}{run.raw_log_path}")
 
 
 def _record_attempt(state: _RunState, run: Any, log_offset: int) -> list[dict[str, Any]]:

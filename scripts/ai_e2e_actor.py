@@ -12,13 +12,11 @@ subprocess driver (``run_actor``). Split out of ``ai_e2e_harness.py``.
 from __future__ import annotations
 
 import asyncio
-import errno
 import json
 import os
 import re
 import shutil
 import signal
-import stat
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -26,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from nextdns_mcp.private_fs import open_private_file
 from scripts.ai_e2e_common import _content_texts
 from scripts.ai_e2e_config import (
     PLACEHOLDER_CONFIG_FILE,
@@ -675,21 +674,11 @@ async def _record_event_stream(
 
 
 def _open_spool(path: Path, run: ActorRun) -> BinaryIO | None:
-    """Open a private 0600 raw spool file, or record why the attempt runs without one."""
+    """Open the raw spool through the shared fail-closed private open, or record why it is absent."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        return open_private_file(path, "wb")
     except OSError as exc:
-        run.spool_error = f"{type(exc).__name__}: {exc}"
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "spool is not a regular file", os.fspath(path))
-        os.fchmod(fd, 0o600)
-        os.ftruncate(fd, 0)
-        return os.fdopen(fd, "wb")
-    except OSError as exc:
-        os.close(fd)
         run.spool_error = f"{type(exc).__name__}: {exc}"
         return None
 
