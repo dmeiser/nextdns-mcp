@@ -21,67 +21,14 @@ from pathlib import Path
 import pytest
 
 from scripts import ai_e2e_run as run_mod
+from tests.unit._ai_e2e_support import FakeMeasureClient as _FakeClient
+from tests.unit._ai_e2e_support import install_probe_httpx_stub
 
 
 @pytest.fixture(autouse=True)
-def _stub_probe_httpx(monkeypatch):
-    """The profile-protection probe's HTTP answer is faked for the whole module.
-
-    The probe fails closed, so an unstubbed probe would abort every config
-    load in tests that set NEXTDNS_API_KEY (and would hit the real network).
-    Tests that exercise probe behaviour install their own fake, which
-    overrides this one.
-    """
-
-    class _Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"data": []}
-
-    monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
-
-
-class _FakeClient:
-    """A stand-in for MeasureClient that serves canned REST responses."""
-
-    def __init__(self, profiles=None, by_path=None, delete_ok=True, post_result=None):
-        self._profiles = profiles or []
-        self._by_path = by_path or {}
-        self._delete_ok = delete_ok
-        self._post_result = post_result
-        self.deleted: list[str] = []
-        self.got: list[tuple[str, dict | None]] = []
-        self.posted: list[tuple[str, dict]] = []
-
-    async def rest_get(self, path, params=None):
-        self.got.append((path, params))
-        if path in self._by_path:
-            return self._by_path[path]
-        if path == "/profiles":
-            # The listing answer: `_readable_rows` demands a `data` list, and
-            # absence verdicts are only proven from a readable listing.
-            return {"status": 200, "ok": True, "body": {"data": list(self._profiles)}}
-        return {"status": 200, "ok": True, "body": {}}
-
-    async def rest_post(self, path, json_body=None):
-        self.posted.append((path, json_body or {}))
-        if self._post_result is not None:
-            return self._post_result
-        return {"status": 200, "ok": True, "body": {"data": {"id": "pid-new"}}}
-
-    async def rest_delete(self, path):
-        self.deleted.append(path)
-        if self._delete_ok:
-            return {"status": 200, "ok": True, "body": {}}
-        return {"status": 500, "ok": False, "body": "boom"}
-
-    async def find_profile(self, name):
-        for p in self._profiles:
-            if p.get("name") == name:
-                return p
-        return None
+def _stub_probe_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake the profile-protection probe's HTTP answer for the whole module."""
+    install_probe_httpx_stub(monkeypatch)
 
 
 class TestHarnessProfileLifecycle:
