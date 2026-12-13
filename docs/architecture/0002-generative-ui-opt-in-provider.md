@@ -81,7 +81,8 @@ obligations down instead of assuming them.**
   the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py`).
   The shared Deno/Pyodide dependency cache is populated once on first boot by a
   throwaway worker and then sealed read-only, each execution gets its own writable scratch directory removed
-  in `finally`, and worker file writes are capped at 64 MiB (`RLIMIT_FSIZE`)
+  in `finally`, and worker file writes are capped at 64 MiB (`RLIMIT_FSIZE`). Hosts without POSIX
+  file-size limits refuse sandbox startup rather than run uncapped
   (`src/nextdns_mcp/generative_sandbox.py`).
 - A failure mode that was observed is refused before execution: an AST walk rejects a
   chart nested inside a `Tab`, because tab panels initialize at 0 px width and the chart

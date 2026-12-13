@@ -1554,6 +1554,92 @@ async def test_failed_cache_seal_reaps_bootstrap_and_leaves_cache_writable(
     assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
 
 
+@pytest.mark.asyncio
+async def test_failed_root_seal_removes_marker_and_allows_retry(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """A failure after marker creation (final root chmod) invalidates the marker so retry re-seals."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    calls: list[bool] = []
+
+    async def fake_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        calls.append(cache_writable)
+        proc = _StubProcess()
+        self._process = proc
+        return proc
+
+    real_chmod = Path.chmod
+
+    def fail_root_seal(path, mode):
+        if path == cache and mode == 0o555:
+            raise OSError("root chmod failed")
+        return real_chmod(path, mode)
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", fake_spawn_and_ready)
+    monkeypatch.setattr(Path, "chmod", fail_root_seal)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    with pytest.raises(OSError, match="root chmod failed"):
+        await sandbox._start()
+
+    assert not (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).exists()
+    assert os.access(cache, os.W_OK)
+
+    monkeypatch.setattr(Path, "chmod", real_chmod)
+    retry = sandbox_module.DenoPyodideSandbox()
+    await retry._start()
+    retry.stop()
+    assert calls == [True, True, False]
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cache_seal_waits_for_thread_and_invalidates_marker(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path
+):
+    """Cancelling cold start mid-seal waits for the seal thread to settle, then drops its marker."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    real_seal = sandbox_module._seal_sandbox_cache
+    entered_seal = threading.Event()
+    finish_seal = threading.Event()
+    calls: list[bool] = []
+
+    async def fake_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        calls.append(cache_writable)
+        proc = _StubProcess()
+        self._process = proc
+        return proc
+
+    def slow_seal(cache_dir):
+        real_seal(cache_dir)
+        entered_seal.set()
+        finish_seal.wait(timeout=5)
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", fake_spawn_and_ready)
+    monkeypatch.setattr(sandbox_module, "_seal_sandbox_cache", slow_seal)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    start_task = asyncio.create_task(sandbox._start())
+    while not await asyncio.to_thread(entered_seal.wait, 0.05):
+        pass
+    start_task.cancel()
+    finish_seal.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    assert not (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).exists()
+    assert os.access(cache, os.W_OK)
+    assert calls == [True]
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
+
+    monkeypatch.setattr(sandbox_module, "_seal_sandbox_cache", real_seal)
+    retry = sandbox_module.DenoPyodideSandbox()
+    await retry._start()
+    retry.stop()
+    assert calls == [True, True, False]
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
 def test_remove_sandbox_tree_unseals_nested_read_only_dirs_in_writable_scratch(tmp_path):
     """A read-only subdirectory inside a 0700 scratch dir cannot survive cleanup."""
     scratch = tmp_path / "scratch"
@@ -1591,13 +1677,20 @@ async def test_prepare_scratch_dir_removes_replaced_scratch(isolated_sandbox_den
     assert not second.exists()
 
 
-def test_deno_command_without_posix_rlimit_execs_deno_directly(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
-    """Hosts without the POSIX ``resource`` module still launch Deno instead of crashing in the wrapper."""
+@pytest.mark.asyncio
+async def test_non_posix_host_refuses_uncapped_sandbox_startup(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """Hosts without POSIX RLIMIT_FSIZE refuse startup rather than run without a write ceiling."""
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda _name: "/usr/local/bin/deno")
     monkeypatch.setattr(sandbox_module, "_IS_POSIX", False)
-    cmd = sandbox_module._deno_command(isolated_sandbox_deno_dir, tmp_path)
-    assert cmd[0] == "/usr/local/bin/deno"
-    assert sandbox_module._RLIMIT_LAUNCHER not in cmd
+
+    with pytest.raises(RuntimeError, match="requires a POSIX host"):
+        sandbox_module._deno_command(isolated_sandbox_deno_dir, tmp_path)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    with pytest.raises(RuntimeError, match="requires a POSIX host"):
+        await sandbox.start()
+    assert sandbox._process is None
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
 
 
 def test_bounded_stderr_rolls_bytes_across_lines_to_the_latest_tail():

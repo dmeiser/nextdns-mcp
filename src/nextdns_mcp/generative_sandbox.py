@@ -181,8 +181,8 @@ def _sandbox_cache_populate_lock() -> asyncio.Lock:
 def _seal_sandbox_cache(cache_dir: Path) -> None:
     """Mark the populated dependency cache read-only so no later worker can mutate it.
 
-    The ready marker is written after the child walk so an interrupted seal is
-    never mistaken for a populated cache.
+    The ready marker is written after the child walk, and the root is sealed
+    last so an interrupted seal is never mistaken for a populated cache.
     """
     for entry in cache_dir.rglob("*"):
         entry.chmod(0o555 if entry.is_dir() else 0o444)
@@ -190,6 +190,15 @@ def _seal_sandbox_cache(cache_dir: Path) -> None:
     marker.write_text("populated\n")
     marker.chmod(0o444)
     cache_dir.chmod(0o555)
+
+
+def _invalidate_sandbox_cache(cache_dir: Path) -> None:
+    """Drop a failed or cancelled seal's ready marker and restore directory write access."""
+    marker = cache_dir / _SANDBOX_CACHE_READY_MARKER
+    if marker.exists():
+        marker.chmod(0o644)
+    _unseal_sandbox_cache(cache_dir)
+    marker.unlink(missing_ok=True)
 
 
 def _create_sandbox_scratch_dir() -> Path:
@@ -212,10 +221,15 @@ def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = 
     # confined to the per-execution scratch directory (dmeiser/nextdns-mcp#593).
     # Only a throwaway bootstrap worker may write the cache, before the runner
     # revokes permissions (dmeiser/nextdns-mcp#958). RLIMIT_FSIZE caps every file
-    # the worker writes on POSIX; setting it via exec avoids preexec_fn in a
-    # threaded server, and platforms without ``resource`` exec Deno directly.
+    # the worker writes; setting it via exec avoids preexec_fn in a threaded
+    # server. Hosts without POSIX resource limits are refused rather than run
+    # uncapped.
+    if not _IS_POSIX:
+        raise RuntimeError(
+            "Generative UI sandbox requires a POSIX host to enforce the file-size write ceiling (RLIMIT_FSIZE)"
+        )
     write_paths = f"{cache_dir},{scratch_dir}" if cache_writable else str(scratch_dir)
-    launcher = [sys.executable, "-c", _RLIMIT_LAUNCHER, str(MAX_SANDBOX_WRITE_BYTES)] if _IS_POSIX else []
+    launcher = [sys.executable, "-c", _RLIMIT_LAUNCHER, str(MAX_SANDBOX_WRITE_BYTES)]
     return [
         *launcher,
         deno,
@@ -714,18 +728,23 @@ class DenoPyodideSandbox:
     async def _populate_and_seal_cache(self, cache_dir: Path, scratch_dir: Path) -> None:
         """Populate the cache in a throwaway worker so user code never gets a cache write grant."""
         bootstrap = await self._spawn_and_ready(cache_dir, scratch_dir, cache_writable=True)
+        seal_task = asyncio.create_task(asyncio.to_thread(_seal_sandbox_cache, cache_dir))
         try:
-            await asyncio.to_thread(_seal_sandbox_cache, cache_dir)
-        except BaseException:
-            await asyncio.to_thread(_unseal_sandbox_cache, cache_dir)
-            raise
-        finally:
-            with self._state_lock:
-                owned = self._process is bootstrap
+            try:
+                await asyncio.shield(seal_task)
+            finally:
+                with self._state_lock:
+                    owned = self._process is bootstrap
+                    if owned:
+                        self._process = None
                 if owned:
-                    self._process = None
-            if owned:
-                await asyncio.to_thread(_reap_process, bootstrap)
+                    await asyncio.to_thread(_reap_process, bootstrap)
+        except BaseException:
+            # A cancelled to_thread leaves its OS thread running; let it settle
+            # before invalidating the marker so the two never race.
+            await asyncio.gather(seal_task, return_exceptions=True)
+            await asyncio.to_thread(_invalidate_sandbox_cache, cache_dir)
+            raise
 
     async def _spawn_and_ready(
         self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
