@@ -705,6 +705,8 @@ class TestE2EWorkflowLiveSerialization:
         assert "scripts/live_api_lock.py acquire" in steps[acquire_idx]["run"]
         assert "scripts/live_api_lock.py release" in steps[release_idx]["run"]
         assert "always()" in steps[release_idx]["if"]
+        assert steps[acquire_idx]["timeout-minutes"] == 75
+        assert self._job()["timeout-minutes"] == 120
         assert self._job()["permissions"] == {"contents": "write"}
 
     def test_only_e2e_workflow_holds_the_live_api_concurrency_group(self):

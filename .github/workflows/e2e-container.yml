@@ -40,6 +40,7 @@ jobs:
   e2e:
     name: E2E Container (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     # contents: write is needed only by the live-API lease steps below
     # (creating/deleting the lock ref); checkout persists no token to disk.
     permissions:
@@ -195,9 +196,12 @@ jobs:
 
       - name: Acquire live-API lease (${{ matrix.variant }})
         if: steps.check-secrets.outputs.has_secret == 'true'
+        timeout-minutes: 75
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: uv run python scripts/live_api_lock.py acquire
+        run: |
+          uv run python scripts/live_api_lock.py acquire
+          nohup uv run python scripts/live_api_lock.py heartbeat --pid-file "${RUNNER_TEMP}/live-api-lock.pid" > "${RUNNER_TEMP}/live-api-lock-heartbeat.log" 2>&1 &
 
       - name: Run E2E validation against container (${{ matrix.variant }})
         if: steps.check-secrets.outputs.has_secret == 'true'
@@ -219,7 +223,9 @@ jobs:
         if: always() && steps.check-secrets.outputs.has_secret == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: uv run python scripts/live_api_lock.py release
+        run: |
+          kill "$(cat "${RUNNER_TEMP}/live-api-lock.pid")" 2>/dev/null || true
+          uv run python scripts/live_api_lock.py release || true
 
       - name: Collect container logs and stop container (${{ matrix.variant }})
         if: always() && steps.check-secrets.outputs.has_secret == 'true'
