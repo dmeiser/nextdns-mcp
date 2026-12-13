@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..constants import is_write_operation
-from ..payload import error_field_text
+from ..payload import typed_error_text
 from .evidence import EVIDENCE_MAX_ID_CHARS, result_evidence
 from .projection import ERROR_CHARS, args_text, code_sha256, result_text
 
@@ -23,13 +23,14 @@ logger = logging.getLogger(__name__)
 
 
 def result_error(res: Any) -> str:
-    """Error text of a tool result: raised, or an error payload in the body.
+    """Error text of a tool result: raised, or a typed error payload in the body.
 
-    The server's error contract returns ``{"error": ...}`` bodies rather than
-    raising, so ``is_error`` alone is not enough to tell success from failure.
+    The server's error contract returns ``{"code": ..., "error": ...}`` bodies
+    rather than raising, so ``is_error`` alone is not enough to tell success
+    from failure. A body carrying no ``code`` or carrying ``data`` is data,
+    matching ``transport.is_error_payload`` (ADR 0010).
     """
-    structured = getattr(res, "structured_content", None)
-    text = error_field_text(structured)
+    text = typed_error_text(getattr(res, "structured_content", None))
     if text is not None:
         return text
     if getattr(res, "is_error", False):

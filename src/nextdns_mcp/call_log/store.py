@@ -14,6 +14,7 @@ import logging
 import os
 import stat
 import threading
+from collections.abc import Mapping
 from typing import Any
 
 from ..private_fs import open_private_file
@@ -25,9 +26,10 @@ CALL_LOG_ENV = "NEXTDNS_CALL_LOG"
 _write_lock = threading.Lock()
 
 
-def call_log_path() -> str:
-    """The configured log path, or "" when call logging is off."""
-    return os.environ.get(CALL_LOG_ENV, "").strip()
+def call_log_path(environ: Mapping[str, str] | None = None) -> str:
+    """The log path in ``environ`` (the process environment by default), or "" when call logging is off."""
+    env = os.environ if environ is None else environ
+    return env.get(CALL_LOG_ENV, "").strip()
 
 
 def _parse_log_line(line: str) -> Any:
@@ -63,14 +65,20 @@ def read_call_log_rows(path: str, offset: int = 0) -> list[dict[str, Any]]:
 
     The shared reader for anything verifying against the log (the server's own
     ``get_call_log`` and any harness reading it back): one place decides what a
-    row is - a JSON object on its own line - so a malformed or partial trailing
-    line is skipped identically everywhere. ``offset`` supports reading only
-    what a run appended after capturing the file's previous end.
+    row is - a JSON object on its own line - so a malformed, non-UTF-8 or
+    partial trailing line is skipped identically everywhere. ``offset`` supports
+    reading only what a run appended after capturing the file's previous end.
     """
     rows: list[dict[str, Any]] = []
-    with os.fdopen(_checked_fd(path, os.O_RDONLY), "r", encoding="utf-8") as fh:
+    # surrogateescape keeps universal newlines (\r, \r\n, \n) and byte offsets;
+    # a line holding escaped bytes fails strict re-encoding and is skipped.
+    with os.fdopen(_checked_fd(path, os.O_RDONLY), "r", encoding="utf-8", errors="surrogateescape") as fh:
         fh.seek(offset)
         for line in fh:
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
             row = _parse_log_line(line)
             if isinstance(row, dict):
                 rows.append(row)

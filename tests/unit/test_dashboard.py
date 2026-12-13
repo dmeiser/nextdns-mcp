@@ -300,6 +300,13 @@ class TestDashboardHelpers:
         chart = ui._pie_chart([{"label": "a", "queries": -1}, {"label": "b", "queries": 20}])
         assert [row["queries"] for row in chart.data] == [0, 20]
 
+    def test_pie_chart_reads_a_null_count_as_zero(self):
+        # A row can carry "queries" present but null; ``max(None, 0)`` raised
+        # TypeError inside the card builder (issue #979). The count is read
+        # through the dashboard's own coercion, so it prices at zero.
+        chart = ui._pie_chart([{"label": "a", "queries": None}, {"label": "b", "queries": 12}])
+        assert [row["queries"] for row in chart.data] == [0, 12]
+
     def test_share_cells_sort_numerically_in_every_share_table(self):
         # Issue #800: the Share cells carried pre-formatted ``"10.0%"`` strings,
         # so an ascending sort put 10.0% before 2.0%. The cells now carry the

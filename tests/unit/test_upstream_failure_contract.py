@@ -11,6 +11,7 @@ error payload rather than success.
 
 import gzip
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
@@ -22,7 +23,14 @@ from fastmcp import Client
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import spec_series, spec_tools, transport
-from nextdns_mcp.errors import NextDNSAuthError, NextDNSError, NextDNSRateLimitError, NextDNSServerError
+from nextdns_mcp.constants import CONTROL_CHARS_PATTERN
+from nextdns_mcp.errors import (
+    ErrorCode,
+    NextDNSAuthError,
+    NextDNSError,
+    NextDNSRateLimitError,
+    NextDNSServerError,
+)
 from nextdns_mcp.server import build_mcp_server
 from nextdns_mcp.tools import plots as plots_module
 from nextdns_mcp.tools.dashboard import data as dashboard_module
@@ -73,9 +81,9 @@ async def stub_nextdns_api(monkeypatch, request):
             "/profiles/abc123/rewrites": (200, json.dumps({"data": []})),
             "/profiles/abc123/logs": (200, json.dumps({"data": []})),
             "/profiles/abc123/analytics/status;series": (200, json.dumps({"data": []})),
-            "/upstream/rate-limited": (429, '{"error":"rate limit exceeded","retryAfter":30}'),
-            "/upstream/unavailable": (503, '{"error":"upstream unavailable"}'),
-            "/upstream/unauthorized": (401, '{"error":"invalid api key"}'),
+            "/profiles/abc123/upstream/rate-limited": (429, '{"error":"rate limit exceeded","retryAfter":30}'),
+            "/profiles/abc123/upstream/unavailable": (503, '{"error":"upstream unavailable"}'),
+            "/profiles/abc123/upstream/unauthorized": (401, '{"error":"invalid api key"}'),
         }
     )
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstream)
@@ -113,9 +121,9 @@ def _serve(status: int, body: str | bytes) -> None:
 @pytest.mark.parametrize(
     ("path", "expected_type", "expected_status"),
     [
-        ("/upstream/rate-limited", NextDNSRateLimitError, 429),
-        ("/upstream/unavailable", NextDNSServerError, 503),
-        ("/upstream/unauthorized", NextDNSAuthError, 401),
+        ("/profiles/abc123/upstream/rate-limited", NextDNSRateLimitError, 429),
+        ("/profiles/abc123/upstream/unavailable", NextDNSServerError, 503),
+        ("/profiles/abc123/upstream/unauthorized", NextDNSAuthError, 401),
     ],
 )
 @pytest.mark.asyncio
@@ -231,6 +239,47 @@ async def test_the_payload_surface_types_the_ceiling_refusal(stub_nextdns_api):
 
 
 @pytest.mark.asyncio
+async def test_response_cap_refusal_logs_a_redacted_warning(stub_nextdns_api, caplog):
+    """The streaming cap refusal logs a WARNING with the query string stripped."""
+    _serve(200, "[" * 200_000)
+    url = "/profiles/abc123/settings?token=supersecret&cursor=abc"
+
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.transport"):
+        payload = await transport.api_request_payload("GET", url, max_response_bytes=10_000)
+
+    assert payload["code"] == "response_too_large"
+    warnings = [
+        r.getMessage() for r in caplog.records if r.name == "nextdns_mcp.transport" and r.levelno == logging.WARNING
+    ]
+    assert any("response ceiling" in msg and "GET" in msg for msg in warnings)
+    for msg in warnings:
+        assert "supersecret" not in msg
+        assert "token=" not in msg
+        assert not CONTROL_CHARS_PATTERN.search(msg)
+
+
+@pytest.mark.asyncio
+async def test_response_cap_refusal_on_the_exception_surface_also_logs(stub_nextdns_api, caplog):
+    """Direct ``_api_request`` callers get the same sanitized warning before the raise."""
+    _serve(200, "[" * 200_000)
+    url = "/profiles/abc123/settings?token=supersecret"
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.transport"),
+        pytest.raises(transport.NextDNSResponseTooLargeError),
+    ):
+        await transport._api_request("GET", url, max_response_bytes=10_000)
+
+    warnings = [
+        r.getMessage() for r in caplog.records if r.name == "nextdns_mcp.transport" and r.levelno == logging.WARNING
+    ]
+    assert any("response ceiling" in msg for msg in warnings)
+    for msg in warnings:
+        assert "supersecret" not in msg
+        assert "token=" not in msg
+
+
+@pytest.mark.asyncio
 async def test_a_response_under_the_cap_parses_unchanged(stub_nextdns_api):
     payload = await transport.api_request_payload("GET", "/profiles", max_response_bytes=10_000)
     assert payload == {"data": [{"id": "abc123", "name": "Home Network"}]}
@@ -241,7 +290,9 @@ async def test_an_error_status_under_the_cap_keeps_its_typed_error(stub_nextdns_
     """The capped (streamed) path re-exposes the body as a normal response:
     status handling and the error payload are unchanged below the cap."""
     _serve(503, '{"error":"upstream unavailable"}')
-    payload = await transport.api_request_payload("GET", "/upstream/unavailable", max_response_bytes=10_000)
+    payload = await transport.api_request_payload(
+        "GET", "/profiles/abc123/upstream/unavailable", max_response_bytes=10_000
+    )
     assert payload["code"] == "http_error"
     assert payload["status_code"] == 503
 
@@ -338,7 +389,7 @@ class TestSeriesCeilingIsMeasuredOnce:
         recorder, result = await self._call_series_tool(monkeypatch)
 
         payload = result.structured_content
-        assert payload["code"] == "invalid_argument"
+        assert payload["code"] == ErrorCode.RESPONSE_TOO_LARGE
         assert "series response ceiling" in payload["error"]
         assert payload["max_response_bytes"] == transport.MAX_SERIES_RESPONSE_BYTES
         assert "response_bytes" not in payload, "the refusal came from the wire, which names no size"

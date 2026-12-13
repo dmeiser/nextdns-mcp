@@ -23,14 +23,10 @@ list and a lookup dict would be.
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from scripts import ai_e2e_common as common
-    from scripts import ai_e2e_harness as harness
-else:
-    import ai_e2e_common as common
-    import ai_e2e_harness as harness
+from scripts import ai_e2e_common as common
+from scripts.ai_e2e_measure import _profile_gone
 
 _PLOT_VERIFIERS = ("plots", "dashboard")
 
@@ -108,7 +104,7 @@ def _profile_gone_without_id() -> tuple[str, str, str, dict[str, Any]]:
 async def _profile_gone_check(m: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
     if not pid:
         return _profile_gone_without_id()
-    gone, verdict = await harness._profile_gone(m, pid, targets)
+    gone, verdict = await _profile_gone(m, pid, targets)
     return _outcome(
         gone,
         f"profile {pid} not confirmed deleted ({verdict})",

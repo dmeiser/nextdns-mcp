@@ -23,7 +23,7 @@ from nextdns_mcp.generative import (
     _validated_payload,
 )
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, WirePayload
-from tests.unit.test_generative_sandbox import _StubProcess
+from tests.unit.test_generative_sandbox import _attach_worker, _StubProcess
 
 _WIRE_VIEW = {"type": "Text", "props": {"text": "hello"}}
 
@@ -98,7 +98,7 @@ async def test_run_does_not_serialize_a_guarded_payload_a_second_time(monkeypatc
     monkeypatch.setattr(sandbox_module, "json", SimpleNamespace(dumps=_no_dict_dumps, loads=json.loads))
     sandbox = sandbox_module.DenoPyodideSandbox()
     proc = _StubProcess()
-    sandbox._process = proc  # type: ignore[assignment]
+    _attach_worker(sandbox, proc)
 
     assert await sandbox.run("print(1)", data=WirePayload({"k": "v"}, '{"k": "v"}')) == {"view": "ok"}
     assert proc.requests[0]["data"] == {"k": "v"}
@@ -182,19 +182,25 @@ def test_cached_payload_is_copied_for_each_reader():
     assert "_meta" not in app.to_json()
 
 
-def test_rendered_app_tags_the_rendered_app_and_hands_on_anything_else():
-    """The tag re-tags the same instance, and is taken only by a rendered app."""
+def test_rendered_app_copies_fields_without_mutating_the_input_and_hands_on_anything_else():
+    """The wrapper carries the app's fields without re-tagging the input or writing its ``__dict__``."""
     app = PrefabApp.from_json({"view": _WIRE_VIEW, "state": {"n": 1}, "mode": "dark"})
     before = app.model_dump(by_alias=True)
     fields_set = app.model_fields_set
-    private = app.__pydantic_private__
+    app_dict_before = dict(app.__dict__)
+    wire = app.to_json()
 
     tagged = generative_module._rendered_app(app)
 
-    assert tagged is app
+    assert isinstance(tagged, generative_module.RenderedApp)
+    assert tagged is not app
+    assert type(app) is PrefabApp
+    assert app.__dict__ == app_dict_before
     assert tagged.model_dump(by_alias=True) == before
     assert tagged.model_fields_set == fields_set
-    assert tagged.__pydantic_private__ is private
+    assert tagged.to_json() == wire
+    assert "_wire_payload" not in tagged.__dict__, "the cached payload must live in Pydantic private state"
+    assert tagged._wire_payload == wire
     assert generative_module._rendered_app(tagged) is tagged
     stub = object()
     assert generative_module._rendered_app(stub) is stub  # type: ignore[arg-type]

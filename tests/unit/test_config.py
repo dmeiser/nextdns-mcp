@@ -4,6 +4,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 
 class TestGetApiKey:
     """Test the get_api_key() function."""
@@ -184,3 +186,24 @@ class TestGenerativeUIConfig:
         for val in ("true", "1", "on", "yes", "ON"):
             monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", val)
             assert is_generative_ui_enabled() is True
+
+    def test_unrecognized_token_raises(self, monkeypatch):
+        from nextdns_mcp.config import ConfigurationError, is_generative_ui_enabled
+
+        for val in ("tru", "ture", "anything-else"):
+            monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", val)
+            with pytest.raises(ConfigurationError, match="Invalid NEXTDNS_GENERATIVE_UI"):
+                is_generative_ui_enabled()
+
+    def test_post_startup_typo_raises_on_env_and_snapshot(self, monkeypatch):
+        from nextdns_mcp.config import ConfigurationError, ServerConfig, is_generative_ui_enabled
+
+        monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
+        assert is_generative_ui_enabled() is True
+        assert ServerConfig.from_env().generative_ui_enabled is True
+
+        monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "ture")
+        with pytest.raises(ConfigurationError, match="Invalid NEXTDNS_GENERATIVE_UI"):
+            is_generative_ui_enabled()
+        with pytest.raises(ConfigurationError, match="Invalid NEXTDNS_GENERATIVE_UI"):
+            _ = ServerConfig.from_env().generative_ui_enabled

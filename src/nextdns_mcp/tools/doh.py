@@ -87,7 +87,8 @@ def current_doh_client_owner() -> DohClientOwner:
     """Return the owner of the DoH client state for the current context.
 
     Resolution order: an owner published with :func:`doh_client_owned`, then
-    the resources of the FastMCP server serving this request.
+    the resources of the FastMCP server serving this request, then the
+    resources of the server lifespan this task runs in.
 
     Raises:
         StateOwnershipError: When no owner is active. Code reached outside a

@@ -971,4 +971,6 @@ async def test_generate_ui_returns_validated_passive_tree():
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = passive
-        assert await gen_tool.fn(code="print(1)") is passive
+        rendered = await gen_tool.fn(code="print(1)")
+        assert isinstance(rendered, generative_module.RenderedApp)
+        assert rendered.to_json() == passive.to_json()

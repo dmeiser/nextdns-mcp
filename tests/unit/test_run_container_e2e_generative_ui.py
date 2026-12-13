@@ -20,11 +20,33 @@ from scripts.run_container_e2e import (
     PREFAB_VIEW_CODE,
     SEARCH_COMPONENTS_TOOL,
     ContainerE2ERunner,
+    ContainerTarget,
+    PacingConfig,
+    RunMode,
+    RunnerConfig,
     _generative_ui_failure,
     _missing_generative_ui_tools,
     _search_components_failure,
     parse_args,
 )
+
+
+def _make_config(
+    tmp_path: Path,
+    *,
+    mode: RunMode = RunMode.SUITE,
+    allow_live_writes: bool = False,
+    plot_profile: str = "",
+    pacing: PacingConfig | None = None,
+) -> RunnerConfig:
+    """Build a grouped RunnerConfig with pacing off for deterministic tests."""
+    return RunnerConfig(
+        target=ContainerTarget(endpoint="http://127.0.0.1:8000/mcp", variant="slim", artifacts_dir=tmp_path),
+        mode=mode,
+        allow_live_writes=allow_live_writes,
+        plot_profile=plot_profile,
+        pacing=pacing or PacingConfig(rate_limit_backoff=(0.0,), read_delay=0.0, write_delay=0.0, phase_cooldown=0.0),
+    )
 
 
 @pytest.fixture
@@ -35,17 +57,7 @@ def runner(tmp_path: Path) -> ContainerE2ERunner:
     behaviour, not elapsed time, and a suite of ~127 calls must not spend
     minutes waiting for a wall clock it is not testing.
     """
-    return ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8000/mcp",
-        variant="slim",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        rate_limit_backoff=(0.0,),
-        read_delay=0.0,
-        write_delay=0.0,
-        phase_cooldown=0.0,
-    )
+    return ContainerE2ERunner(_make_config(tmp_path))
 
 
 def _tool_result(payload: dict) -> MagicMock:
@@ -79,14 +91,7 @@ class TestRateLimitPacingAndFullBackoff:
             sleep_calls.append(secs)
 
         monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
-        r = ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-            read_delay=0.0,
-        )
+        r = ContainerE2ERunner(_make_config(tmp_path, pacing=PacingConfig(read_delay=0.0)))
         session = AsyncMock()
         session.call_tool.return_value = _tool_result(RATE_LIMITED_PAYLOAD)
 
@@ -106,15 +111,15 @@ class TestRateLimitPacingAndFullBackoff:
 
         monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
         r = ContainerE2ERunner(
-            endpoint="http://127.0.0.1:8000/mcp",
-            variant="slim",
-            allow_live_writes=False,
-            plot_profile="",
-            artifacts_dir=tmp_path,
-            rate_limit_backoff=(5.0,),
-            read_delay=0.2,
-            write_delay=0.5,
-            phase_cooldown=2.5,
+            _make_config(
+                tmp_path,
+                pacing=PacingConfig(
+                    rate_limit_backoff=(5.0,),
+                    read_delay=0.2,
+                    write_delay=0.5,
+                    phase_cooldown=2.5,
+                ),
+            )
         )
         session = AsyncMock()
         session.call_tool.side_effect = [
@@ -247,13 +252,15 @@ def test_missing_generative_ui_tools_reports_the_pair():
 def _ui_runner(tmp_path: Path) -> ContainerE2ERunner:
     """A runner in generative-UI-only mode against the credential-free container."""
     return ContainerE2ERunner(
-        endpoint="http://127.0.0.1:8002/mcp",
-        variant="alpine",
-        allow_live_writes=False,
-        plot_profile="",
-        artifacts_dir=tmp_path,
-        expect_health_ok=False,
-        generative_ui_only=True,
+        RunnerConfig(
+            target=ContainerTarget(
+                endpoint="http://127.0.0.1:8002/mcp",
+                variant="alpine",
+                artifacts_dir=tmp_path,
+                expect_health_ok=False,
+            ),
+            mode=RunMode.GENERATIVE_UI_ONLY,
+        )
     )
 
 
@@ -416,6 +423,7 @@ async def test_generative_ui_only_says_so_when_schema_validation_could_not_run(t
     """With no spec loaded the check neither fails nor claims the payload was validated."""
     runner = _ui_runner(tmp_path)
     runner.spec = {}
+    runner.executor.spec = {}
     session = AsyncMock()
     session.list_tools.return_value = SimpleNamespace(
         tools=[SimpleNamespace(name=t) for t in (PREFAB_UI_TOOL, SEARCH_COMPONENTS_TOOL)]
@@ -426,7 +434,7 @@ async def test_generative_ui_only_says_so_when_schema_validation_could_not_run(t
     with (
         patch.object(runner, "check_endpoint_readiness", AsyncMock(return_value=True)),
         patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, '503 {"status": "error"}')),
-        patch("scripts.run_container_e2e.log_success") as log_success,
+        patch("scripts.container_e2e_phases.log_success") as log_success,
         patch.object(runner, "_open_session") as open_session,
     ):
         open_session.return_value.__aenter__ = AsyncMock(return_value=session)
@@ -452,14 +460,39 @@ async def test_generative_ui_only_needs_no_endpoint_and_no_credential(tmp_path):
 
 
 def test_parse_args_generative_ui(monkeypatch):
-    """--generative-ui-only is off by default and settable from the environment or CLI."""
+    """--generative-ui-only maps to RunMode.GENERATIVE_UI_ONLY from the environment or CLI."""
     monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
+    monkeypatch.delenv("HEALTH_ONLY", raising=False)
     with patch("sys.argv", ["run_container_e2e.py"]):
-        assert parse_args().generative_ui_only is False
+        assert parse_args().mode is RunMode.SUITE
+
+    with patch("sys.argv", ["run_container_e2e.py", "--generative-ui-only"]):
+        assert parse_args().mode is RunMode.GENERATIVE_UI_ONLY
 
     monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
     with patch("sys.argv", ["run_container_e2e.py"]):
-        assert parse_args().generative_ui_only is True
+        assert parse_args().mode is RunMode.GENERATIVE_UI_ONLY
+
+
+def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
+    """Passing both single-mode flags on the CLI exits with code 2."""
+    monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
+    monkeypatch.delenv("HEALTH_ONLY", raising=False)
+    with (
+        patch("sys.argv", ["run_container_e2e.py", "--health-only", "--generative-ui-only"]),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        parse_args()
+    assert exc_info.value.code == 2
+
+
+def test_parse_args_rejects_conflicting_mode_env(monkeypatch):
+    """Setting both single-mode env vars to true exits with code 2."""
+    monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
+    monkeypatch.setenv("HEALTH_ONLY", "true")
+    with patch("sys.argv", ["run_container_e2e.py"]), pytest.raises(SystemExit) as exc_info:
+        parse_args()
+    assert exc_info.value.code == 2
 
 
 def test_execute_call_names_the_deno_regression_for_the_prefab_tool(runner):

@@ -17,7 +17,7 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from functools import cache
-from typing import Any, NoReturn
+from typing import Any
 
 import prefab_ui.generative as prefab_generative
 from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
@@ -29,6 +29,7 @@ from fastmcp.tools.base import ToolAnnotations, ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
+from pydantic import PrivateAttr
 
 from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
@@ -384,12 +385,19 @@ class RenderedApp(PrefabApp):
     payload is what ``to_json`` would have returned with one. That premise is
     pinned by ``test_wire_built_payload_ignores_the_tool_resolver``.
 
-    The cache lives in the model's instance dictionary, not in a field, so it
+    The cache lives in a Pydantic private attribute, not in a field, so it
     reaches neither ``model_dump`` nor the wire payload. Only a serialization
     without a resolver is cached: that is the one the size guard measures. A
     caller that brings a resolver before the guard does (nothing in this server
     does) still reaches Prefab's serializer with it forwarded.
     """
+
+    _wire_payload: dict[str, Any] | None = PrivateAttr(default=None)
+
+    @classmethod
+    def from_app(cls, app: PrefabApp) -> "RenderedApp":
+        """Build a fresh ``RenderedApp`` carrying ``app``'s fields, leaving ``app`` untouched."""
+        return cls.model_construct(**{name: getattr(app, name) for name in app.model_fields_set})
 
     def to_json(self, *, tool_resolver: Callable[..., Any] | None = None) -> dict[str, Any]:
         """Serialize on the first call; give every reader its own top-level dict.
@@ -400,26 +408,25 @@ class RenderedApp(PrefabApp):
         bytes the guard measured or what a later reader sees. Nested values
         remain shared, so those must not be mutated by consumers.
         """
-        payload: dict[str, Any] | None = self.__dict__.get("_wire_payload")
+        payload = self._wire_payload
         if payload is None:
             payload = super().to_json(tool_resolver=tool_resolver)
             if tool_resolver is None:
-                self.__dict__["_wire_payload"] = payload
+                self._wire_payload = payload
         return dict(payload)
 
 
 def _rendered_app(app: PrefabApp) -> PrefabApp:
-    """Tag the app one render produced, so its payload is serialized once.
+    """Wrap the app one render produced, so its payload is serialized once.
 
-    The app is re-tagged in place, not rebuilt: no field, extra or private state
-    is copied or dropped, and the view is not walked a second time. Anything that
-    is not a plain :class:`PrefabApp` (a stub injected by a test, or an app
-    already tagged) is handed on untouched.
+    A fresh :class:`RenderedApp` carries the app's fields across explicitly,
+    rather than re-tagging ``app``'s class in place or writing into its instance
+    dictionary. Anything that is not a plain :class:`PrefabApp` (a stub injected
+    by a test, or an app already wrapped) is handed on untouched.
     """
     if type(app) is not PrefabApp:
         return app
-    app.__class__ = RenderedApp
-    return app
+    return RenderedApp.from_app(app)
 
 
 # PrefabApp.from_json uses model_construct, bypassing pydantic validation
@@ -591,8 +598,18 @@ _LINK_COMPONENT_TYPE = "Link"
 _RESERVED_STATE_PREFIX = "$"
 
 
-def _reject_tree(reason: str) -> NoReturn:
-    raise ValueError(f"Generated UI rejected: {reason}")
+def _reject_tree(rule: str, reason: str | None = None) -> None:
+    """Refuse a generated tree, and make the refusal visible in the log.
+
+    Only ``rule`` reaches the record. It is this module's own wording, optionally
+    qualified by a context word the call site passes as a literal. The
+    caller-facing message additionally quotes the rejected value so a caller can
+    fix its payload - and a rejected value can carry a credential outright (URL
+    userinfo survives query stripping, and any of these fields can hold a token),
+    so the value stays out of every log record.
+    """
+    logger.warning("Generated UI tree refused: %s", rule)
+    raise ValueError(f"Generated UI rejected: {reason if reason is not None else rule}")
 
 
 def _has_interpolation(value: str) -> bool:
@@ -605,12 +622,15 @@ def _is_reserved_state_key(value: Any) -> bool:
 
 def _require_https_url(value: Any, context: str) -> None:
     if not isinstance(value, str) or not value.strip().lower().startswith("https://"):
-        _reject_tree(f"{context} must be an https:// URL, got {value!r}")
+        _reject_tree(f"{context} must be an https:// URL", f"{context} must be an https:// URL, got {value!r}")
 
 
 def _reject_reserved_key(value: Any, context: str) -> None:
     if _is_reserved_state_key(value):
-        _reject_tree(f"{context} {value!r} uses the reserved '$' state-key prefix")
+        _reject_tree(
+            "state key uses the reserved '$' state-key prefix",
+            f"{context} {value!r} uses the reserved '$' state-key prefix",
+        )
 
 
 def _check_reserved_state_map(state: Any) -> None:
@@ -626,8 +646,15 @@ def _check_active_component_type(node: dict[str, Any]) -> None:
     ``type`` fields (a DNS record type is a list), which select no component.
     """
     node_type = node.get("type")
-    if isinstance(node_type, str) and node_type in _ACTIVE_COMPONENT_TYPES:
-        _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
+    if not isinstance(node_type, str):
+        # Data rows and state values may carry non-string "type" fields; only
+        # string component types are checkable here.
+        return
+    if node_type in _ACTIVE_COMPONENT_TYPES:
+        _reject_tree(
+            "component type is not allowed in generated UIs",
+            f"component type {node_type!r} is not allowed in generated UIs",
+        )
 
 
 def _check_link_target(node: dict[str, Any]) -> None:

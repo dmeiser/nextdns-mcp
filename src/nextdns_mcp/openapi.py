@@ -13,7 +13,7 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from .call_log import CallLogMiddleware, call_log_path
+from .call_log import CallLogMiddleware
 from .compat import register_compat_routes
 from .config import ServerConfig
 from .health import register_health_route
@@ -64,7 +64,7 @@ def create_mcp_server(
 
     mcp.add_middleware(StripExtraFieldsMiddleware(tool_names=tool_names))
 
-    _add_call_log_middleware(mcp, endpoints)
+    _add_call_log_middleware(mcp, endpoints, snapshot)
 
     logger.info("MCP server created successfully")
     register_server_resources(mcp, ServerResources(config=snapshot))
@@ -122,19 +122,20 @@ def _build_fastmcp_instance(
     return mcp, endpoints
 
 
-def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, str]]) -> None:
-    """Attach the call log when a path is configured (see ``nextdns_mcp.call_log``).
+def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, str]], config: ServerConfig) -> None:
+    """Attach the call log when the snapshot configures a path (see ``nextdns_mcp.call_log``).
 
     Record what this server actually executed. A read leaves no trace in the
     API, so a harness that verifies over REST cannot tell "the model read it"
     from "the model did nothing and the state was already right". The server
-    can say, and it does so here. The path is read from the environment once
-    and passed in, so the middleware cannot disagree with the "enabled" line
-    logged beside it, and the endpoint map arrives from the server's single
+    can say, and it does so here. The path is read from the server's frozen
+    configuration snapshot once and passed in, so the middleware cannot
+    disagree with the "enabled" line logged beside it or follow a later
+    environment change, and the endpoint map arrives from the server's single
     route parse rather than a registry this module would have to import and
     populate.
     """
-    log_path = call_log_path()
+    log_path = config.call_log_path
     if log_path:
         mcp.add_middleware(CallLogMiddleware(path=log_path, endpoints=endpoints))
         logger.info("Call log enabled: %s", log_path)

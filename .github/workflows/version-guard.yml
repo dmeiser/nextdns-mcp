@@ -392,9 +392,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "### 🔍 Extracting and Validating Versions..."
-          # Prefer the baseline's copy so a PR cannot weaken the guard by
-          # editing its own scripts/version_sync.py; fall back to the PR's copy
-          # until this change lands on main (bootstrap window).
+          # Run only the baseline's copy so a PR cannot weaken the guard by
+          # editing its own scripts/version_sync.py. Fail closed if the
+          # baseline checkout lacks it rather than executing PR code.
           SCRIPT="main/scripts/version_sync.py"
-          [ -f "$SCRIPT" ] || SCRIPT="pr/scripts/version_sync.py"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::error::$SCRIPT is missing from the baseline checkout; refusing to run the PR's copy" >&2
+            exit 1
+          fi
           python3 "$SCRIPT" check --root pr --baseline main
