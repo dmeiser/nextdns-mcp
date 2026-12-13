@@ -272,6 +272,25 @@ async def _finish_download_cleanup(
         await _finish_abandoned_download(path, next(iter(registrations), None))
 
 
+async def _settle_download_cleanup(
+    path: str,
+    registrations: list[asyncio.Future[dict[str, Any] | None]],
+    commits: list[bool],
+    settled: list[bool],
+) -> None:
+    """Run :func:`_finish_download_cleanup` at most once across both cleanup guards.
+
+    The call site that runs first (inside the slot when the body ran, outside
+    when slot acquisition never entered) claims the cell before awaiting, so
+    the reclaim settles exactly once and a return-early body still unwinds
+    through the outer guard only when its body never ran.
+    """
+    if settled[0]:
+        return
+    settled[0] = True
+    await _finish_download_cleanup(path, registrations, commits)
+
+
 @asynccontextmanager
 async def _download_slot(path: str) -> AsyncIterator[Callable[[int], None] | None]:
     """Bound concurrent downloads and in-flight bytes under the owning registry, when one exists."""
@@ -314,24 +333,31 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     downloaded = False
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
     commits: list[bool] = []
-    async with _download_slot(path) as account_bytes:
-        # Reclaim inside the slot: the reservation and semaphore free only
-        # once any partial CSV is gone, so a queued download never starts
-        # while a failed stream's file still occupies disk.
-        try:
-            payload, downloaded = await _download_logs_controlled(profile_id, path, account_bytes)
-            rejection = await _register_or_reject(path, downloaded, registrations, commits)
-            if rejection is not None:
-                return rejection
-            return payload
-        except retention.DownloadBudgetExceededError as e:
-            logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
-            return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
-        except httpx.HTTPError as e:
-            logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
-            return _http_error_payload(e)
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
-            return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
-        finally:
-            await _finish_download_cleanup(path, registrations, commits)
+    cleanup_settled = [False]
+    try:
+        async with _download_slot(path) as account_bytes:
+            # Reclaim inside the slot: the reservation and semaphore free only
+            # once any partial CSV is gone, so a queued download never starts
+            # while a failed stream's file still occupies disk.
+            try:
+                payload, downloaded = await _download_logs_controlled(profile_id, path, account_bytes)
+                rejection = await _register_or_reject(path, downloaded, registrations, commits)
+                if rejection is not None:
+                    return rejection
+                return payload
+            except retention.DownloadBudgetExceededError as e:
+                logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
+                return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
+            except httpx.HTTPError as e:
+                logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
+                return _http_error_payload(e)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
+                return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
+            finally:
+                await _settle_download_cleanup(path, registrations, commits, cleanup_settled)
+    finally:
+        # Covers cancellation or failure while acquiring the slot: the body
+        # and its reclaim never ran, but ``_create_download_path`` already
+        # made this directory. The once-guard skips this when the body ran.
+        await _settle_download_cleanup(path, registrations, commits, cleanup_settled)

@@ -36,6 +36,13 @@ from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
+# Per-server download bounds. MAX_IN_FLIGHT_DOWNLOAD_BYTES covers only bytes
+# reserved by streams currently holding a slot; a completed CSV keeps its disk
+# until evicted or reclaimed, so one server can hold up to
+# MAX_RETAINED_DOWNLOADS x NEXTDNS_DOWNLOAD_MAX_BYTES of retained CSVs on top
+# of this in-flight budget. Both limits are code-level; neither has an env hook,
+# and an explicit per-download cap above MAX_IN_FLIGHT_DOWNLOAD_BYTES raises
+# the aggregate floor to that cap (see ``effective_budget``).
 MAX_CONCURRENT_DOWNLOADS = 4
 MAX_IN_FLIGHT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 
@@ -97,7 +104,11 @@ class DownloadRegistry:
         max_in_flight_bytes: int | None = None,
     ) -> None:
         self.max_in_flight_bytes = max_in_flight_bytes
-        self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._max_concurrent = max_concurrent
+        # ``asyncio.Semaphore`` binds to a loop on its first blocking acquire,
+        # so it cannot outlive one; it is (re)built per running loop below.
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._reserved_bytes: dict[str, int] = {}
         self._reserved_total = 0
         self._paths: dict[str, None] = {}
@@ -119,6 +130,23 @@ class DownloadRegistry:
             return self.max_in_flight_bytes
         return max(MAX_IN_FLIGHT_DOWNLOAD_BYTES, per_download_cap)
 
+    def _slot_semaphore(self) -> asyncio.Semaphore:
+        """The slot semaphore of the running loop, built on first use.
+
+        A registry can outlive an event loop: an embedded server restarted in
+        one process, or one ``downloads_owned`` block spanning several
+        ``asyncio.run`` sessions. A semaphore's first contended acquire binds
+        it to that loop and any other loop's acquire then raises, so rebuild
+        when the loop changed. Downloads already inside a slot keep releasing
+        the semaphore they entered on their own loop.
+        """
+        loop = asyncio.get_running_loop()
+        with self._bytes_lock:
+            if self._semaphore is None or self._semaphore_loop is not loop:
+                self._semaphore = asyncio.Semaphore(self._max_concurrent)
+                self._semaphore_loop = loop
+            return self._semaphore
+
     @contextlib.asynccontextmanager
     async def download_slot(self, path: str, per_download_cap: int = 0) -> AsyncIterator[Callable[[int], None]]:
         """Hold one per-server concurrency slot and account ``path``'s in-flight bytes.
@@ -128,7 +156,7 @@ class DownloadRegistry:
         failed stream's file is still on disk, overshooting the budget.
         """
         budget = self.effective_budget(per_download_cap)
-        async with self._semaphore:
+        async with self._slot_semaphore():
             try:
                 yield lambda total_bytes: self.reserve_bytes(path, total_bytes, budget)
             finally:

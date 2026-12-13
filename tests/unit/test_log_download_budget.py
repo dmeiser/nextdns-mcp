@@ -1,6 +1,7 @@
 """Per-server concurrency and aggregate in-flight disk budget for ``downloadLogs`` (WORK-442)."""
 
 import asyncio
+import contextlib
 import os
 import socket
 import tempfile
@@ -368,7 +369,7 @@ async def test_separate_servers_do_not_share_slots_or_byte_budget() -> None:
     first = ServerResources()
     second = ServerResources()
     try:
-        assert first.downloads._semaphore is not second.downloads._semaphore
+        assert first.downloads._slot_semaphore() is not second.downloads._slot_semaphore()
         default_budget = first.downloads.effective_budget()
         assert default_budget == retention.MAX_IN_FLIGHT_DOWNLOAD_BYTES
         first.downloads.reserve_bytes("/a.csv", default_budget)
@@ -427,6 +428,87 @@ def test_partial_budget_reservation_fails_closed_without_mutating_total() -> Non
     assert registry._reserved_total == 60
     registry.release_bytes("/one.csv")
     assert registry._reserved_total == 0
+
+
+async def test_cancelling_slot_acquisition_removes_the_created_directory(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A download cancelled while queued on the slot must still remove its temp dir.
+
+    The reclaim ``finally`` lives inside the slot body, so cancellation during
+    semaphore acquisition is guarded by an outer settle. Proven by parking the
+    task on the semaphore (waiters non-empty) before cancelling.
+    """
+    registry = logs_module.DownloadRegistry(max_concurrent=1)
+    active_gate = _Gate()
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made = real_mkdtemp(*args, **kwargs)
+        created.append(made)
+        return made
+
+    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+    with install_owners(
+        registry,
+        [
+            _Response(API_URL, chunks=[b"host,reason\na.com,blocked\n"], gate=active_gate),
+            _Response(API_URL, chunks=[b"host,reason\nb.com,blocked\n"]),
+        ],
+    ):
+        active = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        await asyncio.wait_for(active_gate.entered.wait(), 1.0)
+        queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        while len(created) < 2 or not registry._slot_semaphore()._waiters:
+            await asyncio.sleep(0)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert created[1] and not os.path.exists(created[1])
+        active_gate.release.set()
+        assert (await asyncio.wait_for(active, 2.0))["row_count"] == 2
+    registry.cleanup()
+
+
+def test_registry_slots_rebind_to_a_new_event_loop() -> None:
+    """A contended acquire must queue, not raise, when the loop changed since binding.
+
+    ``asyncio.Semaphore`` binds on its first blocking acquire; a registry can
+    outlive a loop (embedded server restart, one ``downloads_owned`` spanning
+    several ``asyncio.run`` sessions).
+    """
+    registry = logs_module.DownloadRegistry(max_concurrent=1)
+
+    async def contended(held: str, queued_path: str) -> None:
+        async def queued() -> None:
+            async with registry.download_slot(queued_path):
+                pass
+
+        async with registry.download_slot(held):
+            waiter = asyncio.create_task(queued())
+            await asyncio.sleep(0.01)
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+
+    asyncio.run(contended("/held1.csv", "/queued1.csv"))
+
+    async def second_loop_parks() -> bool:
+        async def queued() -> None:
+            async with registry.download_slot("/queued2.csv"):
+                pass
+
+        async with registry.download_slot("/held2.csv"):
+            waiter = asyncio.create_task(queued())
+            await asyncio.sleep(0.01)
+            parked = bool(registry._slot_semaphore()._waiters) and not waiter.done()
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+            return parked
+
+    assert asyncio.run(second_loop_parks()), "contended acquire on a new loop did not queue"
 
 
 def test_byte_accounting_never_waits_on_the_registration_lock() -> None:
