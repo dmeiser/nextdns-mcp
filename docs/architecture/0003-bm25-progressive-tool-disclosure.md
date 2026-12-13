@@ -95,15 +95,21 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   and in the log, and an answer whose head is a write is refused rather than run
   (`src/nextdns_mcp/tool_search_shape.py`). Its load-bearing position in the
   middleware chain is specified below.
-- The `initialize` instructions describe the catalog by name when it is at or below
-  `ADVERTISE_CATALOG_MAX_TOOLS` (`src/nextdns_mcp/usage.py`), and the same text still
-  directs the caller to `search_tools` for exact schemas. Above that only
-  `search_tools` is named: exact names and schemas come back in a search answer, while
-  `tools/list` publishes the catalog only when `NEXTDNS_TOOL_SEARCH=off`
-  (`src/nextdns_mcp/usage.py`, `src/nextdns_mcp/server_factory.py`). The threshold was
-  originally 12; #919 raised it to 1000 so all 81 shipped tool names are advertised,
-  and added the closing directive to call `search_tools` first because a guessed name
-  fails, after measured 100/100 live-model sweeps.
+- The catalog block of the `initialize` instructions is emitted only with disclosure
+  on; `NEXTDNS_TOOL_SEARCH=off` omits it and the closing directive together. Under
+  disclosure, a non-empty catalog at or below `ADVERTISE_CATALOG_MAX_TOOLS`
+  (`src/nextdns_mcp/usage.py`) states every tool name by the exact name `call_tool`
+  takes. Above that — and for an empty catalog, where there is nothing to list — the
+  names are omitted and both discovery tools are described: `search_tools`, whose
+  answers carry the exact names and schemas, and `call_tool`, which runs one of them
+  by that exact name. `tools/list` publishes the catalog only when
+  `NEXTDNS_TOOL_SEARCH=off` (`src/nextdns_mcp/usage.py`, `src/nextdns_mcp/server_factory.py`).
+  The threshold was originally 12; #919 raised it to 1000 so all 81 shipped tool names
+  are advertised, and added the closing directive to call `search_tools` first. That
+  directive is instruction, not enforcement: `CallToolShapeMiddleware` executes a
+  well-formed `call_tool` call that already names a registered tool without a prior
+  search, and normalises some near-miss read names to the tool they match
+  (`src/nextdns_mcp/tool_search_shape.py`).
 - Disclosure hides names; it does not grant or withhold permission. The ACL, the
   destination allow-list, redaction, and the typed error contract live on the client every
   call path goes through, so a hidden tool is still callable and a visible tool is still
@@ -182,4 +188,5 @@ treat that failure as a chain-order question before changing logging behavior.
   search-transform surface is pinned against.
 - `c07e77ad` (#919, re-merged in `da452529` / #931): `ADVERTISE_CATALOG_MAX_TOOLS`
   raised 12 → 1000 so all 81 tool names are advertised in `initialize`, plus the
-  `search_tools`-first directive, after measured 100/100 live-model sweeps.
+  `search_tools`-first directive; the combined change measured 100/100 on both
+  live-model sweeps.
