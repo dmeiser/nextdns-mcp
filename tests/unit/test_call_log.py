@@ -58,10 +58,24 @@ class TestResultError:
             self.structured_content = structured
 
     def test_error_payload_counts_as_failure(self):
-        assert result_error(self._R(structured={"error": "notFound"})) == "notFound"
+        assert result_error(self._R(structured={"code": "notFound", "error": "notFound"})) == "notFound"
+
+    @pytest.mark.parametrize(
+        "structured",
+        [
+            pytest.param({"error": "an answer about a domain named error"}, id="no-code-error-key-is-data"),
+            pytest.param({"code": "partial", "error": "truncated", "data": []}, id="data-wins-over-a-code"),
+        ],
+    )
+    def test_non_failure_error_fields_are_not_logged_as_errors(self, structured):
+        assert result_error(self._R(structured=structured)) == ""
+
+    def test_non_failure_error_field_with_raised_error_still_reports_failure(self):
+        res = self._R(is_error=True, structured={"error": "an answer about a domain named error"})
+        assert result_error(res) == "tool reported an error"
 
     def test_raised_error_counts_as_failure(self):
-        assert result_error(self._R(is_error=True))
+        assert result_error(self._R(is_error=True)) == "tool reported an error"
 
     def test_success_has_no_error(self):
         assert result_error(self._R(structured={"data": []})) == ""

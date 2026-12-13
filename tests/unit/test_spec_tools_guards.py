@@ -19,6 +19,7 @@ import pytest
 
 from nextdns_mcp import server as server_module
 from nextdns_mcp import spec_arguments, spec_series, spec_tools, spec_validation, transport
+from nextdns_mcp.errors import ErrorCode
 
 
 def _fake_api(payload: dict[str, Any], calls: list[Any]):
@@ -378,7 +379,7 @@ class TestGeneratedSeriesBudget:
         monkeypatch.setattr(spec_tools, "api_request_payload", fat_api)
         tool = spec_tools.SpecApiTool({r.operation_id: r for r in spec_tools.spec_routes()}["getAnalyticsStatusSeries"])
         payload = (await tool.run({"profile_id": "abc123", "from": "-30d", "interval": 86400})).structured_content
-        assert payload["code"] == "invalid_argument"
+        assert payload["code"] == ErrorCode.RESPONSE_TOO_LARGE
         assert "series response ceiling" in payload["error"]
         assert payload["response_bytes"] > spec_tools.MAX_SERIES_RESPONSE_BYTES
         assert calls, "the guard bounds what is returned, after the bounded fetch"
@@ -437,7 +438,7 @@ class TestSeriesStreamCeilingWiring:
         tool = self._series_tool(monkeypatch, calls)
         monkeypatch.setattr(spec_tools, "api_request_payload", capped_transport)
         payload = (await tool.run({"profile_id": "abc123", "from": "-1d"})).structured_content
-        assert payload["code"] == "invalid_argument"
+        assert payload["code"] == ErrorCode.RESPONSE_TOO_LARGE
         assert "series response ceiling" in payload["error"]
         assert payload["max_response_bytes"] == spec_tools.MAX_SERIES_RESPONSE_BYTES
         assert "response_bytes" not in payload, "a mid-stream refusal has no measured size to claim"
@@ -543,7 +544,7 @@ class TestLegacyInjectedTransportCompatibility:
         payload = (await tool.run({"profile_id": "abc123", "from": "-1d"})).structured_content
 
         assert seen, "the legacy transport must be called with the legacy signature, not killed by the cap kwarg"
-        assert payload["code"] == "invalid_argument"
+        assert payload["code"] == ErrorCode.RESPONSE_TOO_LARGE
         assert "series response ceiling" in payload["error"]
         assert payload["response_bytes"] > spec_tools.MAX_SERIES_RESPONSE_BYTES
 
@@ -563,7 +564,7 @@ class TestLegacyInjectedTransportCompatibility:
         tool = spec_tools.SpecApiTool(route, transport=ignoring)
         payload = (await tool.run({"profile_id": "abc123", "from": "-1d"})).structured_content
 
-        assert payload["code"] == "invalid_argument"
+        assert payload["code"] == ErrorCode.RESPONSE_TOO_LARGE
         assert "series response ceiling" in payload["error"]
         assert payload["response_bytes"] > spec_tools.MAX_SERIES_RESPONSE_BYTES
 
