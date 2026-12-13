@@ -21,6 +21,7 @@ SPDX-License-Identifier: MIT
 
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .constants import SAFE_PROFILE_ID_PATTERN
@@ -52,23 +53,28 @@ def _parse_bool_env(value: str) -> bool | None:
     return None
 
 
-def _strict_bool_env(name: str, default: str) -> bool:
-    """Read one boolean env variable, failing closed on an unrecognized token."""
-    raw = os.getenv(name, default)
+def _strict_bool_env(name: str, default: str, environ: Mapping[str, str] | None = None) -> bool:
+    """Read one boolean env variable from ``environ`` (the process environment by default)."""
+    raw = os.getenv(name, default) if environ is None else environ.get(name, default)
     parsed = _parse_bool_env(raw)
     if parsed is None:
         raise ConfigurationError(f"Invalid {name}: {raw!r}. Expected one of {sorted(_BOOL_TOKENS - {''})}.")
     return parsed
 
 
-def _read_only_from_env() -> bool:
-    """Read NEXTDNS_READ_ONLY once, failing closed on an unrecognized token."""
-    return _strict_bool_env("NEXTDNS_READ_ONLY", "")
+def _read_only_from_env(environ: Mapping[str, str] | None = None) -> bool:
+    """Read NEXTDNS_READ_ONLY once from ``environ``, failing closed on an unrecognized token."""
+    return _strict_bool_env("NEXTDNS_READ_ONLY", "", environ)
 
 
-def is_read_only() -> bool:
-    """Check if read-only mode is enabled."""
-    return _read_only_from_env()
+def is_read_only(environ: Mapping[str, str] | None = None) -> bool:
+    """Check if read-only mode is enabled in ``environ`` (the process environment by default).
+
+    Per-request access checks call this without ``environ`` so a change to the
+    process environment still takes effect on the next request; a server build
+    passes its frozen configuration snapshot instead.
+    """
+    return _read_only_from_env(environ)
 
 
 def _is_empty_profile_list(profile_str: str) -> bool:

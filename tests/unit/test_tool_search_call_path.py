@@ -17,6 +17,17 @@ from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.server import build_mcp_server
 
 
+def _call_tool_context(name, arguments=None):
+    """A real middleware context for a ``call_tool`` request as a client sent it."""
+    from fastmcp.server.middleware import MiddlewareContext
+    from mcp.types import CallToolRequestParams
+
+    return MiddlewareContext(
+        message=CallToolRequestParams(name="call_tool", arguments={"name": name, "arguments": arguments or {}}),
+        fastmcp_context=object(),
+    )
+
+
 class TestRankingOnTheWordsTheCatalogOwns:
     """With `name: result.result` resolving to the top-ranked tool, ranking chooses the tool.
 
@@ -203,14 +214,7 @@ class TestATypedNameSaysWhichNamesThereAre:
 class TestExactPublishedCallsSkipTheCatalog:
     """PERF-9: an exact published name needs no catalog read to be resolved."""
 
-    @staticmethod
-    def _context(name: str):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            message=SimpleNamespace(name="call_tool", arguments={"name": name, "arguments": {}}),
-            fastmcp_context=object(),
-        )
+    _context = staticmethod(_call_tool_context)
 
     @pytest.mark.parametrize(
         "name",
@@ -271,7 +275,82 @@ class TestExactPublishedCallsSkipTheCatalog:
 
         assert await middleware.on_call_tool(context, call_next) == "ran"
         assert transform.calls == 1
-        assert context.message.arguments["name"] == "getProfile"
+        assert context.message.arguments["name"] == "get profile"
+
+
+class TestReshapedCallsGoDownstreamOnACopy:
+    """PRIN-2: shaping a call must not rewrite the request the chain received.
+
+    ``StripExtraFieldsMiddleware`` already passes its prepared arguments on a copy
+    of the context, so the call log, an earlier link, and a retry all see the call
+    as it arrived. The shape middleware resolves an alias and lifts flat
+    arguments, and used to assign ``context.message.arguments`` in place: every
+    link after it saw a call the client never sent.
+    """
+
+    @staticmethod
+    def _middleware(name: str):
+        from fastmcp.tools.base import Tool
+
+        class Transform:
+            async def get_tool_catalog(self, context):
+                return [Tool.from_function(lambda: None, name=name)]
+
+        return ts.CallToolShapeMiddleware(transform=Transform(), endpoints={name: ("GET", "/p")})
+
+    async def test_the_reshaped_arguments_reach_the_downstream_call(self):
+        middleware = self._middleware("getProfile")
+        context = _call_tool_context("get profile")
+        seen: list[dict] = []
+
+        async def call_next(ctx):
+            seen.append(dict(ctx.message.arguments or {}))
+            return "ran"
+
+        assert await middleware.on_call_tool(context, call_next) == "ran"
+        assert seen == [{"name": "getProfile", "arguments": {}}]
+
+    async def test_the_incoming_call_is_left_exactly_as_the_client_sent_it(self):
+        middleware = self._middleware("getProfile")
+        context = _call_tool_context("get profile")
+        sent = dict(context.message.arguments)
+
+        async def call_next(ctx):
+            return "ran"
+
+        assert await middleware.on_call_tool(context, call_next) == "ran"
+        assert context.message.arguments == sent
+        assert context.message.arguments["name"] == "get profile"
+
+    async def test_a_lifting_repair_also_leaves_the_incoming_call_untouched(self):
+        """The flat-argument repair writes into ``arguments``; it lands on the copy."""
+        from fastmcp.tools.base import Tool
+
+        def get_profile(profile_id: str) -> None:
+            return None
+
+        class Transform:
+            async def get_tool_catalog(self, context):
+                return [Tool.from_function(get_profile, name="getProfile")]
+
+        middleware = ts.CallToolShapeMiddleware(transform=Transform(), endpoints={"getProfile": ("GET", "/p")})
+        from fastmcp.server.middleware import MiddlewareContext
+        from mcp.types import CallToolRequestParams
+
+        sent = {"name": "get profile", "arguments": {}, "profile_id": "abc123"}
+        context = MiddlewareContext(
+            message=CallToolRequestParams(name="call_tool", arguments=dict(sent)),
+            fastmcp_context=object(),
+        )
+        seen: list[dict] = []
+
+        async def call_next(ctx):
+            seen.append(dict(ctx.message.arguments or {}))
+            return "ran"
+
+        assert await middleware.on_call_tool(context, call_next) == "ran"
+        assert seen == [{"name": "getProfile", "arguments": {"profile_id": "abc123"}}]
+        assert context.message.arguments == sent
 
 
 class TestUnknownNameReusesTheCatalogsWordData:
@@ -351,14 +430,9 @@ class TestUnknownNameReusesTheCatalogsWordData:
 
     @staticmethod
     async def _resolve(middleware, name):
-        from types import SimpleNamespace
-
         from fastmcp.exceptions import ToolError
 
-        context = SimpleNamespace(
-            message=SimpleNamespace(name="call_tool", arguments={"name": name, "arguments": {}}),
-            fastmcp_context=object(),
-        )
+        context = _call_tool_context(name)
 
         async def call_next(context):
             return "ran"
@@ -470,6 +544,22 @@ class TestTheGenericVerbGate:
     when a second query word also reaches that tool.
     """
 
+    @staticmethod
+    def _catalog(*, generic_verbs: frozenset[str] = frozenset()):
+        from nextdns_mcp.tool_search_rank import CatalogWords
+
+        return CatalogWords(
+            names={},
+            vocabulary={},
+            leading={},
+            generic_verbs=generic_verbs,
+            scope=set(),
+            raw_names=set(),
+            name_shared=set(),
+            vocab_shared=set(),
+            flat_names={},
+        )
+
     def test_a_generic_verb_alone_scores_nothing(self):
         from nextdns_mcp.tool_search_rank import _words_score
 
@@ -477,14 +567,12 @@ class TestTheGenericVerbGate:
             {"get", "rewrite"},
             {"get", "privacy", "settings"},
             {"profile", "id"},
-            {"profile"},
-            {"profile", "id"},
             "get",
         )
-        gated = _words_score(*args, frozenset({"get"}))
+        gated = _words_score(*args, self._catalog(generic_verbs=frozenset({"get"})))
         assert gated == 0
-        # Omitting the generic set leaves the leading verb ungated.
-        assert _words_score(*args) == 3
+        # An empty generic set leaves the leading verb ungated.
+        assert _words_score(*args, self._catalog()) == 3
 
     def test_a_second_word_the_tool_carries_restores_the_verb(self):
         from nextdns_mcp.tool_search_rank import _words_score
@@ -493,10 +581,8 @@ class TestTheGenericVerbGate:
             {"get", "privacy"},
             {"get", "privacy", "settings"},
             {"profile", "id"},
-            {"profile"},
-            {"profile", "id"},
             "get",
-            frozenset({"get"}),
+            self._catalog(generic_verbs=frozenset({"get"})),
         )
         assert score == 5
 
@@ -510,7 +596,14 @@ class TestTheGenericVerbGate:
     def test_a_tool_with_no_name_words_scores_nothing(self):
         from nextdns_mcp.tool_search_rank import _words_score
 
-        assert _words_score({"x"}, None, None, set(), set(), "") == 0
+        assert _words_score({"x"}, None, None, "", self._catalog()) == 0
+
+    def test_catalog_words_is_frozen(self):
+        from dataclasses import FrozenInstanceError
+
+        catalog = self._catalog()
+        with pytest.raises(FrozenInstanceError):
+            catalog.name_shared = {"other"}  # type: ignore[misc]
 
 
 class TestTieBreakOnUndiscountedNameOverlap:
@@ -809,6 +902,84 @@ class TestMultiEntryAnswerWriteGate:
         assert resolved == "deleteProfile"
         assert target is deleter
 
+    async def test_a_double_wrapped_answer_is_refused_not_run_on_its_buried_head(self):
+        """Nesting does not hide a candidate from the write gate.
+
+        Counting one level let ``[[{deleteProfile}, {getProfile}]]`` collapse
+        to one candidate, which is the case the gate lets through, so the write
+        ran on an answer that named two tools.
+        """
+        from fastmcp.exceptions import ToolError
+
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "getProfile": ("GET", "/p")}
+        )
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}]]
+        with pytest.raises(ToolError, match="deleteProfile") as raised:
+            await middleware._resolve_tool_name(answer, [self._tool("deleteProfile"), self._tool("getProfile")])
+        message = str(raised.value)
+        assert "getProfile" in message
+        assert "write" in message
+
+    async def test_a_mixed_answer_headed_by_a_write_is_refused_and_never_dispatched(self):
+        """A flat write at the head with a sibling buried one level down: refused.
+
+        The base counted the buried sibling and refused, so resolving this to
+        the one entry still visible would be a weaker gate than the code it
+        replaced. The stub write records dispatch; dispatch never happens.
+        """
+        from types import SimpleNamespace
+
+        from fastmcp.exceptions import ToolError
+        from fastmcp.tools.base import Tool
+
+        invoked: list[str] = []
+
+        def _delete() -> None:
+            invoked.append("deleteProfile")
+
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "getProfile": ("GET", "/p")}
+        )
+        catalog = [Tool.from_function(_delete, name="deleteProfile"), self._tool("getProfile")]
+        answer = [{"name": "deleteProfile"}, [{"name": "getProfile"}]]
+        with pytest.raises(ToolError, match="getProfile") as raised:
+            await middleware._resolve_tool_name(answer, catalog)
+        assert "write" in str(raised.value)
+
+        async def _call_next(context):
+            invoked.append(str(context.message.arguments["name"]))
+            return "dispatched"
+
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="call_tool", arguments={"name": answer, "arguments": {}}),
+            fastmcp_context=object(),
+        )
+        with pytest.raises(ToolError):
+            await middleware.on_call_tool(context, _call_next)
+        assert invoked == []
+
+    async def test_a_deeply_nested_answer_is_a_rejection_not_a_crash(self):
+        """No recursion limit on the caller's shape: a 500-deep list reads as no name."""
+        nested: list = [[]]
+        for _ in range(500):
+            nested = [nested]
+        middleware = ts.CallToolShapeMiddleware(endpoints={"deleteProfile": ("DELETE", "/p")})
+        resolved, target = await middleware._resolve_tool_name(nested, [self._tool("deleteProfile")])
+        assert resolved == ""
+        assert target is None
+
+    async def test_a_nested_entry_does_not_outvote_the_flat_answer(self):
+        """What the caller placed at the answer's head still decides."""
+        middleware = ts.CallToolShapeMiddleware(
+            endpoints={"deleteProfile": ("DELETE", "/p"), "listProfiles": ("GET", "/profiles")}
+        )
+        lister = self._tool("listProfiles")
+        answer = [[{"name": "deleteProfile"}, {"name": "getProfile"}], {"name": "listProfiles"}]
+        resolved, target = await middleware._resolve_tool_name(answer, [self._tool("deleteProfile"), lister])
+        assert resolved == "listProfiles"
+        assert target is lister
+
     async def test_a_name_absent_from_the_endpoint_map_reads(self):
         """plotAnalytics/dohLookup are not spec routes; the gate must not treat them as writes."""
         middleware = ts.CallToolShapeMiddleware(endpoints={"deleteProfile": ("DELETE", "/p")})
@@ -1011,6 +1182,37 @@ def test_a_piped_answer_headed_by_generate_prefab_ui_is_refused_on_a_live_server
         assert result.is_error
         text = " ".join(getattr(block, "text", "") for block in (result.content or []))
         assert "generate_prefab_ui" in text
+        assert "write" in text
+
+    asyncio.run(main())
+
+
+def test_a_double_wrapped_answer_headed_by_a_write_is_refused_on_a_live_server(monkeypatch):
+    """The nesting exploit end to end: the write the caller buried never runs.
+
+    ``[[{deleteProfile}, {getProfile}]]`` is what a client that wraps the whole
+    answer an extra time sends. The base read it as one candidate and
+    dispatched the write; at this head the answer is refused before dispatch.
+    """
+    import asyncio
+
+    from fastmcp import Client
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+    monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+
+    async def main():
+        async with Client(build_mcp_server()) as client:
+            result = await client.call_tool(
+                "call_tool",
+                {"name": [[{"name": "deleteProfile"}, {"name": "getProfile"}]], "arguments": {"profile_id": "x"}},
+                raise_on_error=False,
+            )
+        assert result.is_error
+        text = " ".join(getattr(block, "text", "") for block in (result.content or []))
+        assert "deleteProfile" in text
+        assert "getProfile" in text
         assert "write" in text
 
     asyncio.run(main())

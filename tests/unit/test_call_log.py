@@ -50,6 +50,17 @@ class TestCallLogConfig:
         path.write_text('{"tool": "x"}\nnot json\n\n[]\n', encoding="utf-8")
         assert get_call_log() == [{"tool": "x"}]
 
+    def test_get_call_log_skips_non_utf8_lines(self, monkeypatch, tmp_path):
+        """A corrupt byte sequence skips its line instead of raising ``UnicodeDecodeError``.
+
+        ``errors="replace"`` would turn corrupt bytes inside a JSON string into
+        U+FFFD and keep the row; a log reader must drop a non-UTF-8 line whole.
+        """
+        path = tmp_path / "calls.jsonl"
+        monkeypatch.setenv(CALL_LOG_ENV, str(path))
+        path.write_bytes(b'{"tool": "before"}\n\xff\xfe\n{"tool": "br\xffoken"}\n{"tool": "after"}\n')
+        assert get_call_log() == [{"tool": "before"}, {"tool": "after"}]
+
 
 class TestResultError:
     class _R:
@@ -58,10 +69,24 @@ class TestResultError:
             self.structured_content = structured
 
     def test_error_payload_counts_as_failure(self):
-        assert result_error(self._R(structured={"error": "notFound"})) == "notFound"
+        assert result_error(self._R(structured={"code": "notFound", "error": "notFound"})) == "notFound"
+
+    @pytest.mark.parametrize(
+        "structured",
+        [
+            pytest.param({"error": "an answer about a domain named error"}, id="no-code-error-key-is-data"),
+            pytest.param({"code": "partial", "error": "truncated", "data": []}, id="data-wins-over-a-code"),
+        ],
+    )
+    def test_non_failure_error_fields_are_not_logged_as_errors(self, structured):
+        assert result_error(self._R(structured=structured)) == ""
+
+    def test_non_failure_error_field_with_raised_error_still_reports_failure(self):
+        res = self._R(is_error=True, structured={"error": "an answer about a domain named error"})
+        assert result_error(res) == "tool reported an error"
 
     def test_raised_error_counts_as_failure(self):
-        assert result_error(self._R(is_error=True))
+        assert result_error(self._R(is_error=True)) == "tool reported an error"
 
     def test_success_has_no_error(self):
         assert result_error(self._R(structured={"data": []})) == ""
@@ -284,7 +309,6 @@ class TestCallLogMiddleware:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv(CALL_LOG_ENV, raising=False)
         path = tmp_path / "calls.jsonl"
-        monkeypatch.setattr("nextdns_mcp.openapi.call_log_path", lambda: str(path))
         create_mcp_server()
         assert not path.exists()
 
@@ -298,6 +322,34 @@ class TestCallLogMiddleware:
         """An explicitly empty path must not attempt to write."""
         mw = CallLogMiddleware(path="")
         assert mw._path == ""
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_tool_is_not_cached_and_late_registration_resolves(self, tmp_path):
+        """A catalog miss must not pin ``write=False`` for the process lifetime."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        path = tmp_path / "calls.jsonl"
+        mw = CallLogMiddleware(path=str(path), endpoints={})
+        fastmcp = SimpleNamespace(get_tool=AsyncMock(return_value=None))
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="lateWrite", arguments={}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp),
+        )
+
+        async def call_next(ctx):
+            return SimpleNamespace(is_error=False, structured_content=None)
+
+        await mw.on_call_tool(context, call_next)
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {}
+        assert fastmcp.get_tool.await_count == 2
+
+        late_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=False))
+        fastmcp.get_tool.return_value = late_tool
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {"lateWrite": True}
+        assert [row["write"] for row in _rows(path)] == [False, False, True]
 
 
 class TestFileIsSensitiveByDefault:
@@ -434,6 +486,34 @@ class TestOffsetReader:
         path = tmp_path / "calls.jsonl"
         path.write_text('{"tool": "ok"}\n{"tool": "cut', encoding="utf-8")
         assert read_call_log_rows(str(path)) == [{"tool": "ok"}]
+
+    def test_non_utf8_lines_are_skipped_before_and_after_a_byte_offset(self, tmp_path):
+        """Binary line splitting keeps byte offsets exact and never splits a UTF-8 sequence."""
+        from nextdns_mcp.call_log import read_call_log_rows
+
+        path = tmp_path / "calls.jsonl"
+        first = b'{"tool": "first"}\n'
+        corrupt = b'{"tool": "cut\xff"}\n\x80\n'
+        second = '{"tool": "s\u00e9cond"}\n'.encode()
+        path.write_bytes(first + corrupt + second)
+        expected = [{"tool": "s\u00e9cond"}]
+        assert read_call_log_rows(str(path)) == [{"tool": "first"}, *expected]
+        assert read_call_log_rows(str(path), offset=len(first)) == expected
+        assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
+
+    def test_universal_newlines_are_preserved_around_non_utf8_lines(self, tmp_path):
+        """Bare ``\r`` and mixed ``\r\n``/``\n`` boundaries still split rows at byte offsets."""
+        from nextdns_mcp.call_log import read_call_log_rows
+
+        path = tmp_path / "calls.jsonl"
+        first = b'{"tool": "first"}\r'
+        corrupt = b"\xff\r\n"
+        rest = b'{"tool": "second"}\n' + '{"tool": "s\u00e9cond"}\r{"tool": "third"}\r'.encode()
+        path.write_bytes(first + corrupt + rest)
+        expected = [{"tool": "second"}, {"tool": "s\u00e9cond"}, {"tool": "third"}]
+        assert read_call_log_rows(str(path)) == [{"tool": "first"}, *expected]
+        assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
+        assert get_call_log(str(path)) == [{"tool": "first"}, *expected]
 
 
 class TestLoggingCannotBreakACall:

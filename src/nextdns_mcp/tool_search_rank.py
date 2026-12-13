@@ -16,7 +16,7 @@ SPDX-License-Identifier: MIT
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -336,213 +336,7 @@ def _generic_leading_words(names: dict[str, set[str]]) -> set[str]:
     return {word for word, count in counts.items() if count > 1}
 
 
-def _matches_beyond_verb(
-    query_words: set[str],
-    name_words: set[str] | None,
-    vocabulary_words: set[str] | None,
-    leading_word: str,
-    name_shared: set[str],
-    vocab_shared: set[str],
-) -> bool:
-    """Whether the query reaches a tool on an INFORMATIVE word that is not its verb.
-
-    The second word must single the tool out, not just describe every tool:
-    "get profile" rides on `profile`, a word every tool's contract carries, and
-    says nothing about which tool the caller wants - that is the scope-word rule
-    again, so a shared word does not open the gate. A word in the tool's name or
-    accepted values that the rest of the catalog does not carry ("privacy" for
-    the privacy tools' updater, "performance" for updatePerformanceSettings) is
-    the query naming a subject.
-    """
-    informative = ((name_words or set()) - name_shared) | ((vocabulary_words or set()) - vocab_shared)
-    return bool((query_words - {leading_word}) & informative)
-
-
-def _verb_counts(
-    query_words: set[str],
-    name_words: set[str] | None,
-    vocabulary_words: set[str] | None,
-    leading_word: str,
-    generic_verbs: set[str] | frozenset[str],
-    name_shared: set[str],
-    vocab_shared: set[str],
-) -> bool:
-    """Whether a name's leading word carries weight for this query."""
-    if leading_word not in generic_verbs:
-        return True
-    return _matches_beyond_verb(query_words, name_words, vocabulary_words, leading_word, name_shared, vocab_shared)
-
-
-def _words_score(
-    query_words: set[str],
-    name_words: set[str] | None,
-    vocabulary_words: set[str] | None,
-    name_shared: set[str],
-    vocab_shared: set[str],
-    leading_word: str,
-    generic_verbs: set[str] | frozenset[str] = frozenset(),
-) -> int:
-    """How much of the caller's wording one tool's own words account for.
-
-    A name counts twice a vocabulary word, because a name is what the tool is for
-    while prose is what it talks about. The name's leading word counts once more
-    again: it is the verb, and the verb is the only thing two tools over the same
-    object differ on, so "add entry to denylist" has to answer ``addToDenylist``
-    rather than ``updateDenylistEntry`` on the strength of the word "add". A verb
-    generic to the catalog (`get`, `update`) earns that weight - its name hit and
-    its bonus - only when an informative second word also reaches the tool; a
-    query of verb plus shared scope word ("update profile") says what to do and
-    where, not to what, and must not lift every ``update*`` tool at once.
-    """
-    name_hits = query_words & (name_words - name_shared) if name_words else set()
-    verb_hit = leading_word in query_words
-    gate = _verb_counts(
-        query_words, name_words, vocabulary_words, leading_word, generic_verbs, name_shared, vocab_shared
-    )
-    if verb_hit and not gate:
-        name_hits -= {leading_word}
-        verb_hit = False
-    return len(name_hits) * 2 + int(verb_hit) + _overlap(query_words, vocabulary_words, vocab_shared)
-
-
-def _tool_named_by(
-    query_words: set[str],
-    name_words: set[str],
-    vocabulary_words: set[str] | None,
-    leading_word: str,
-    generic_verbs: set[str] | frozenset[str],
-    name_shared: set[str],
-    vocab_shared: set[str],
-) -> bool:
-    """Whether the caller's own words name this tool (see named_tools)."""
-    if (query_words & name_words) - {leading_word}:
-        return True
-    verb_match = leading_word in query_words and leading_word in name_words
-    return verb_match and _verb_counts(
-        query_words, name_words, vocabulary_words, leading_word, generic_verbs, name_shared, vocab_shared
-    )
-
-
-def named_tools(
-    query_words: set[str],
-    names: dict[str, set[str]],
-    vocabulary: dict[str, set[str]],
-    name_shared: set[str],
-    vocab_shared: set[str],
-    leading: Mapping[str, str],
-    generic_verbs: set[str] | frozenset[str],
-) -> set[str]:
-    """Tools the caller's own words reach by name, with the generic-verb gate.
-
-    Inclusion rides on the UNDISCOUNTED name overlap minus the leading verb:
-    a tool the caller worded, even with a catalog-shared word ("profile" in
-    deleteProfile), is never left out of the answer. A tool reached ONLY by a
-    verb generic to the catalog is, unless an informative second word also
-    reaches it - that verb reaches a dozen tools at once, and it used to drag
-    every ``get*`` tool into the answer for "get rewrites" while listRewrites,
-    the tool the query actually named, fought for its place.
-    """
-    return {
-        name
-        for name, name_words in names.items()
-        if _tool_named_by(
-            query_words,
-            name_words,
-            vocabulary.get(name),
-            leading.get(name, ""),
-            generic_verbs,
-            name_shared,
-            vocab_shared,
-        )
-    }
-
-
-def _word_scorer(
-    query_words: set[str],
-    names: dict[str, set[str]],
-    vocabulary: dict[str, set[str]],
-    shared: tuple[set[str], set[str]] | None = None,
-    leading: Mapping[str, str] | None = None,
-    generic: set[str] | frozenset[str] | None = None,
-) -> Callable[[str], int]:
-    """A scorer for how much of the query each tool's own words account for.
-
-    Binds the catalog-wide discounting (shared names/values), the per-name
-    leading word, and the generic-verb set once, so ranking callers score by
-    tool name alone. `shared` carries the precomputed ``(name_shared,
-    vocab_shared)``, and `leading`/`generic` the per-name leading words and
-    the catalog's generic leading verbs, when the caller already has them
-    (the catalog word memo stores all four); without them they are derived
-    here, which is what direct callers of this function expect.
-    """
-    name_shared, vocab_shared = _shared_word_sets(names, vocabulary) if shared is None else shared
-    leading_map = {name: _leading_word(name) for name in names} if leading is None else leading
-    generic_verbs = frozenset(_generic_leading_words(names)) if generic is None else frozenset(generic)
-    return lambda name: _words_score(
-        query_words,
-        names.get(name),
-        vocabulary.get(name),
-        name_shared,
-        vocab_shared,
-        leading_map.get(name, ""),
-        generic_verbs,
-    )
-
-
-def rank_by_name_overlap(
-    tools: Sequence[Tool],
-    query: str,
-    names: dict[str, set[str]] | None = None,
-    vocabulary: dict[str, set[str]] | None = None,
-    shared: tuple[set[str], set[str]] | None = None,
-    leading: Mapping[str, str] | None = None,
-    generic: set[str] | frozenset[str] | None = None,
-) -> list[Tool]:
-    """Order matched tools by how much of the query their own words account for.
-
-    BM25 ranks by prose similarity, so a long description can outrank the tool whose
-    name is literally what the caller asked for: "generate analytics plot" put the
-    analytics query tools above ``plotAnalytics``, and "delete profile" put four other
-    tools above ``deleteProfile``. Ties keep the underlying ranking.
-
-    A word much of the catalog carries is not counted, and a name counts for more than
-    a parameter or an accepted value; see :func:`_shared_word_sets` for which words
-    those are, and for the verb-first exception that keeps a family of tools over one
-    object sortable by what the caller asked to *do* to it.
-
-    A tie on the weighted score breaks on the UNDISCOUNTED name overlap - how many
-    of the caller's words the tool's name simply contains - before falling through
-    to the underlying rank: the shared-word discount made "delete profile" score
-    equal for deleteProfile and deleteRewrite (both match on the verb "delete",
-    "profile" is discounted), and only the raw name overlap says the caller also
-    spelled deleteProfile itself. `names`/`vocabulary`/`shared`/`leading`/`generic`
-    let the transform hand in its memoized catalog structures instead of
-    rebuilding them: without the last two, every warm rank re-derived each
-    name's leading word and the catalog's generic verbs - 162 regex splits at
-    the shipped 81-tool catalog, on every query.
-    """
-    names = _name_words(tools) if names is None else names
-    vocabulary = _vocabulary_words(tools) if vocabulary is None else vocabulary
-    query_words = comparable_words(query)
-    if not query_words:
-        return list(tools)
-    scorer = _word_scorer(query_words, names, vocabulary, shared, leading, generic)
-
-    def _key(pair: tuple[int, Tool]) -> tuple[int, int, int]:
-        index, tool = pair
-        raw_overlap = len(query_words & names.get(tool.name, set()))
-        return (-scorer(tool.name), -raw_overlap, index)
-
-    indexed = sorted(enumerate(tools), key=_key)
-    return [tool for _, tool in indexed]
-
-
-def _overlap(query_words: set[str], words: set[str] | None, shared: set[str]) -> int:
-    """How many of a tool's own words the caller used."""
-    return len(query_words & (words - shared)) if words else 0
-
-
-@dataclass
+@dataclass(frozen=True)
 class CatalogWords:
     """One catalog's word structures, computed once and reused on every query.
 
@@ -552,7 +346,8 @@ class CatalogWords:
     and a catalog under a different set of names rebuilds them. FastMCP's
     own content hash still detects re-registered descriptions for the BM25
     index; these memos deliberately key on names only, because names are
-    what these structures are keyed by.
+    what these structures are keyed by. Passed as one value through the
+    ranking chain so interchangeable word sets cannot swap positions.
     """
 
     names: dict[str, set[str]]
@@ -581,6 +376,167 @@ def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
         vocab_shared=vocab_shared,
         flat_names={tool.name: _flat_key(tool.name) for tool in tools},
     )
+
+
+def _matches_beyond_verb(
+    query_words: set[str],
+    name_words: set[str] | None,
+    vocabulary_words: set[str] | None,
+    leading_word: str,
+    catalog: CatalogWords,
+) -> bool:
+    """Whether the query reaches a tool on an INFORMATIVE word that is not its verb.
+
+    The second word must single the tool out, not just describe every tool:
+    "get profile" rides on `profile`, a word every tool's contract carries, and
+    says nothing about which tool the caller wants - that is the scope-word rule
+    again, so a shared word does not open the gate. A word in the tool's name or
+    accepted values that the rest of the catalog does not carry ("privacy" for
+    the privacy tools' updater, "performance" for updatePerformanceSettings) is
+    the query naming a subject.
+    """
+    informative = ((name_words or set()) - catalog.name_shared) | ((vocabulary_words or set()) - catalog.vocab_shared)
+    return bool((query_words - {leading_word}) & informative)
+
+
+def _verb_counts(
+    query_words: set[str],
+    name_words: set[str] | None,
+    vocabulary_words: set[str] | None,
+    leading_word: str,
+    catalog: CatalogWords,
+) -> bool:
+    """Whether a name's leading word carries weight for this query."""
+    if leading_word not in catalog.generic_verbs:
+        return True
+    return _matches_beyond_verb(query_words, name_words, vocabulary_words, leading_word, catalog)
+
+
+def _words_score(
+    query_words: set[str],
+    name_words: set[str] | None,
+    vocabulary_words: set[str] | None,
+    leading_word: str,
+    catalog: CatalogWords,
+) -> int:
+    """How much of the caller's wording one tool's own words account for.
+
+    A name counts twice a vocabulary word, because a name is what the tool is for
+    while prose is what it talks about. The name's leading word counts once more
+    again: it is the verb, and the verb is the only thing two tools over the same
+    object differ on, so "add entry to denylist" has to answer ``addToDenylist``
+    rather than ``updateDenylistEntry`` on the strength of the word "add". A verb
+    generic to the catalog (`get`, `update`) earns that weight - its name hit and
+    its bonus - only when an informative second word also reaches the tool; a
+    query of verb plus shared scope word ("update profile") says what to do and
+    where, not to what, and must not lift every ``update*`` tool at once.
+    """
+    name_hits = query_words & (name_words - catalog.name_shared) if name_words else set()
+    verb_hit = leading_word in query_words
+    gate = _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
+    if verb_hit and not gate:
+        name_hits -= {leading_word}
+        verb_hit = False
+    return len(name_hits) * 2 + int(verb_hit) + _overlap(query_words, vocabulary_words, catalog.vocab_shared)
+
+
+def _tool_named_by(
+    query_words: set[str],
+    name_words: set[str],
+    vocabulary_words: set[str] | None,
+    leading_word: str,
+    catalog: CatalogWords,
+) -> bool:
+    """Whether the caller's own words name this tool (see named_tools)."""
+    if (query_words & name_words) - {leading_word}:
+        return True
+    verb_match = leading_word in query_words and leading_word in name_words
+    return verb_match and _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
+
+
+def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:
+    """Tools the caller's own words reach by name, with the generic-verb gate.
+
+    Inclusion rides on the UNDISCOUNTED name overlap minus the leading verb:
+    a tool the caller worded, even with a catalog-shared word ("profile" in
+    deleteProfile), is never left out of the answer. A tool reached ONLY by a
+    verb generic to the catalog is, unless an informative second word also
+    reaches it - that verb reaches a dozen tools at once, and it used to drag
+    every ``get*`` tool into the answer for "get rewrites" while listRewrites,
+    the tool the query actually named, fought for its place.
+    """
+    return {
+        name
+        for name, name_words in catalog.names.items()
+        if _tool_named_by(
+            query_words,
+            name_words,
+            catalog.vocabulary.get(name),
+            catalog.leading.get(name, ""),
+            catalog,
+        )
+    }
+
+
+def _word_scorer(query_words: set[str], catalog: CatalogWords) -> Callable[[str], int]:
+    """A scorer for how much of the query each tool's own words account for.
+
+    Binds the catalog-wide word structures once, so ranking callers score by
+    tool name alone.
+    """
+    return lambda name: _words_score(
+        query_words,
+        catalog.names.get(name),
+        catalog.vocabulary.get(name),
+        catalog.leading.get(name, ""),
+        catalog,
+    )
+
+
+def rank_by_name_overlap(
+    tools: Sequence[Tool],
+    query: str,
+    catalog: CatalogWords | None = None,
+) -> list[Tool]:
+    """Order matched tools by how much of the query their own words account for.
+
+    BM25 ranks by prose similarity, so a long description can outrank the tool whose
+    name is literally what the caller asked for: "generate analytics plot" put the
+    analytics query tools above ``plotAnalytics``, and "delete profile" put four other
+    tools above ``deleteProfile``. Ties keep the underlying ranking.
+
+    A word much of the catalog carries is not counted, and a name counts for more than
+    a parameter or an accepted value; see :func:`_shared_word_sets` for which words
+    those are, and for the verb-first exception that keeps a family of tools over one
+    object sortable by what the caller asked to *do* to it.
+
+    A tie on the weighted score breaks on the UNDISCOUNTED name overlap - how many
+    of the caller's words the tool's name simply contains - before falling through
+    to the underlying rank: the shared-word discount made "delete profile" score
+    equal for deleteProfile and deleteRewrite (both match on the verb "delete",
+    "profile" is discounted), and only the raw name overlap says the caller also
+    spelled deleteProfile itself. Pass `catalog` to reuse the memoized catalog
+    word structures instead of rebuilding them on every query.
+    """
+    if catalog is None:
+        catalog = _catalog_words_for(tools)
+    query_words = comparable_words(query)
+    if not query_words:
+        return list(tools)
+    scorer = _word_scorer(query_words, catalog)
+
+    def _key(pair: tuple[int, Tool]) -> tuple[int, int, int]:
+        index, tool = pair
+        raw_overlap = len(query_words & catalog.names.get(tool.name, set()))
+        return (-scorer(tool.name), -raw_overlap, index)
+
+    indexed = sorted(enumerate(tools), key=_key)
+    return [tool for _, tool in indexed]
+
+
+def _overlap(query_words: set[str], words: set[str] | None, shared: set[str]) -> int:
+    """How many of a tool's own words the caller used."""
+    return len(query_words & (words - shared)) if words else 0
 
 
 class CatalogWordMemos:

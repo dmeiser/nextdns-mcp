@@ -6,10 +6,7 @@ generative-UI decision governs one build, and startup validation rejects an
 unsupported tool-search mode.
 """
 
-import asyncio
-import socket
 from collections.abc import AsyncIterator
-from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, ClassVar, Self, cast
 
@@ -20,6 +17,7 @@ from fastmcp import FastMCP
 from nextdns_mcp import catalog, config, generative, state
 from nextdns_mcp import client as client_module
 from nextdns_mcp import server as server_module
+from nextdns_mcp.call_log import CallLogMiddleware, call_log_path
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.lifespan import ServerResources, server_lifespan, server_resources
 from nextdns_mcp.openapi import create_mcp_server
@@ -80,6 +78,12 @@ class _RecordingRedirectClient:
         self.request_timeouts.append(kwargs.get("timeout"))
         return self.responses.pop(0)
 
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
     async def aclose(self) -> None:
         return None
 
@@ -98,17 +102,17 @@ def test_snapshot_keeps_each_servers_default_profile(monkeypatch) -> None:
     assert resources_a.config.default_profile == "aaa111"
     assert resources_b.config.default_profile == "bbb222"
 
-    token = state.server_config.set(resources_a.config)
+    token = state.ambient_resources.set(resources_a)
     try:
         assert resolve_profile_id()[0] == "aaa111"
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
-    token = state.server_config.set(resources_b.config)
+    token = state.ambient_resources.set(resources_b)
     try:
         assert resolve_profile_id()[0] == "bbb222"
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
 
 def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch, tmp_path) -> None:
@@ -118,6 +122,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "7.5")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "40")
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "2048")
     monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "aaa111")
     monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
     monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
@@ -129,6 +134,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     monkeypatch.setenv("NEXTDNS_API_KEY", "process-key")
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "99")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "1")
+    monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "1024")
     monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "bbb222")
     monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "off")
     monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
@@ -137,6 +143,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     assert snapshot.api_key == "secret-file-key"
     assert snapshot.http_timeout == 7.5
     assert snapshot.download_max_bytes == 40
+    assert snapshot.request_max_bytes == 2048
     assert snapshot.default_profile == "aaa111"
     assert snapshot.generative_ui_enabled is True
     assert snapshot.tool_search_mode == "off"
@@ -146,6 +153,23 @@ def test_snapshot_can_carry_the_builds_generative_decision(monkeypatch) -> None:
     monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "off")
     snapshot = ServerConfig.from_env(generative_ui_enabled=True)
     assert snapshot.generative_ui_enabled is True
+
+
+def test_snapshot_freezes_read_only_and_call_log_path(monkeypatch, tmp_path) -> None:
+    first_log = tmp_path / "first.jsonl"
+    second_log = tmp_path / "second.jsonl"
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(first_log))
+
+    snapshot = ServerConfig.from_env()
+
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "off")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(second_log))
+
+    assert snapshot.read_only is True
+    assert snapshot.call_log_path == str(first_log)
+    assert config.is_read_only() is False
+    assert call_log_path() == str(second_log)
 
 
 def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
@@ -158,14 +182,14 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
 
     read_only_reads = 0
 
-    def counted_read_only() -> bool:
+    def counted_read_only(environ: Any = None) -> bool:
         nonlocal read_only_reads
         read_only_reads += 1
         return False
 
     providers: list[Any] = []
     monkeypatch.setattr(server_module, "is_generative_ui_enabled", counted)
-    monkeypatch.setattr(server_module, "is_read_only", counted_read_only)
+    monkeypatch.setattr(config, "is_read_only", counted_read_only)
     monkeypatch.setattr(
         server_module,
         "register_generative_ui_provider",
@@ -178,6 +202,79 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     assert read_only_reads == 1
     assert providers == [(mcp, True, False)]
     assert catalog.enabled_generative_ui_tool_names(True) == catalog.generative_ui_tool_names()
+
+
+def _call_log_paths(mcp: FastMCP) -> list[str]:
+    return [mw._path for mw in mcp.middleware if isinstance(mw, CallLogMiddleware)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot_read_only", [True, False])
+async def test_build_mcp_server_uses_snapshot_read_only_and_call_log_after_env_mutation(
+    monkeypatch, tmp_path, snapshot_read_only: bool
+) -> None:
+    snapshot_log = tmp_path / "snapshot.jsonl"
+    ambient_log = tmp_path / "ambient.jsonl"
+    monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on" if snapshot_read_only else "off")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(snapshot_log))
+
+    snapshot = ServerConfig.from_env()
+
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "off" if snapshot_read_only else "on")
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(ambient_log))
+
+    mcp = build_mcp_server(config=snapshot)
+    names = {tool.name for tool in await mcp.list_tools()}
+
+    assert ("generate_prefab_ui" in names) is (not snapshot_read_only)
+    assert "search_prefab_components" in names
+    assert _call_log_paths(mcp) == [str(snapshot_log)]
+    assert config.load_profile_access_control().read_only is (not snapshot_read_only)
+
+
+@pytest.mark.parametrize("snapshot_path", ["", "configured"])
+def test_create_mcp_server_uses_snapshot_call_log_path_after_env_mutation(
+    monkeypatch, tmp_path, snapshot_path: str
+) -> None:
+    configured_log = tmp_path / "configured.jsonl"
+    ambient_log = tmp_path / "ambient.jsonl"
+    expected = str(configured_log) if snapshot_path else ""
+    if snapshot_path:
+        monkeypatch.setenv("NEXTDNS_CALL_LOG", str(configured_log))
+    else:
+        monkeypatch.delenv("NEXTDNS_CALL_LOG", raising=False)
+
+    snapshot = ServerConfig.from_env()
+    monkeypatch.setenv("NEXTDNS_CALL_LOG", str(ambient_log))
+
+    mcp = create_mcp_server(config=snapshot)
+
+    assert _call_log_paths(mcp) == ([expected] if expected else [])
+
+
+def test_snapshot_read_only_typo_still_raises_on_snapshot_read(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "not-a-bool")
+    snapshot = ServerConfig.from_env()
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
+
+    assert config.is_read_only() is True
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        _ = snapshot.read_only
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        build_mcp_server(config=snapshot)
+
+
+def test_per_request_acl_reads_remain_dynamic_after_snapshot(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "off")
+    monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
+    snapshot = ServerConfig.from_env()
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
+
+    assert snapshot.read_only is False
+    assert config.load_profile_access_control().can_write("abc123") is False
+    assert config.can_write_profile("abc123") is False
 
 
 def test_generative_ui_enabled_names_include_provider_tools_when_env_on(monkeypatch) -> None:
@@ -236,25 +333,27 @@ def test_served_request_config_beats_the_ambient_lifespan_config(monkeypatch) ->
     served = ServerConfig.from_env()
     ambient = ServerConfig.from_env()
     resources = ServerResources(config=served)
+    sibling = ServerResources(config=ambient)
 
     class RequestCtx:
         lifespan_context: ClassVar[dict[str, Any]] = {state.RESOURCES_LIFESPAN_KEY: resources}
 
-    token = state.server_config.set(ambient)
+    token = state.ambient_resources.set(sibling)
     monkeypatch.setattr(state, "fastmcp_request_ctx", SimpleNamespace(get=lambda: RequestCtx()))
     try:
         assert state.current_server_config() is served
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
 
 def test_current_server_config_falls_back_to_ambient_lifespan() -> None:
     ambient = ServerConfig.from_env()
-    token = state.server_config.set(ambient)
+    resources = ServerResources(config=ambient)
+    token = state.ambient_resources.set(resources)
     try:
         assert state.current_server_config() is ambient
     finally:
-        state.server_config.reset(token)
+        state.ambient_resources.reset(token)
 
 
 def test_current_server_config_is_none_outside_a_server() -> None:
@@ -353,6 +452,78 @@ async def test_doh_owner_uses_snapshot_timeout(monkeypatch) -> None:
         await owner.aclose()
 
 
+async def test_probe_owner_uses_snapshot_after_environment_mutation(monkeypatch) -> None:
+    """Two servers' readiness probes keep their own key, base URL, and timeout (issue #962)."""
+    monkeypatch.setenv("NEXTDNS_API_KEY", "first-key")
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://first.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "7.5")
+    server_a = create_mcp_server()
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "second-key")
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://second.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "12.5")
+    server_b = create_mcp_server()
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "ambient-key")
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "99")
+
+    resources_a = server_resources(server_a)
+    resources_b = server_resources(server_b)
+    standalone = client_module.ProbeClientOwner()
+    try:
+        assert resources_a.api_client.get().headers["X-Api-Key"] == "first-key"
+        assert resources_b.api_client.get().headers["X-Api-Key"] == "second-key"
+
+        probe_a = resources_a.probe_client.get()
+        probe_b = resources_b.probe_client.get()
+        assert probe_a.headers["X-Api-Key"] == "first-key"
+        assert probe_a.base_url == httpx.URL("https://first.example")
+        assert probe_a._client.timeout == httpx.Timeout(7.5)
+        assert probe_b.headers["X-Api-Key"] == "second-key"
+        assert probe_b.base_url == httpx.URL("https://second.example")
+        assert probe_b._client.timeout == httpx.Timeout(12.5)
+
+        ambient_probe = standalone.get()
+        assert ambient_probe.headers["X-Api-Key"] == "ambient-key"
+        assert ambient_probe.base_url == httpx.URL("https://ambient.example")
+        assert ambient_probe._client.timeout == httpx.Timeout(99.0)
+    finally:
+        await resources_a.aclose()
+        await resources_b.aclose()
+        await standalone.aclose()
+
+
+async def test_probe_owner_rereads_key_file_from_snapshot_on_rebuild(monkeypatch, tmp_path) -> None:
+    """A probe rebuild re-reads the frozen key-file path, not the ambient environment (issue #962)."""
+    key_file = tmp_path / "api-key"
+    key_file.write_text("first-file-key\n", encoding="utf-8")
+    monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://snapshot.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "8")
+    resources = ServerResources()
+
+    try:
+        first = resources.probe_client.get()
+        assert first.headers["X-Api-Key"] == "first-file-key"
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "ambient-key")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example/")
+        monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "99")
+        key_file.write_text("rotated-file-key\n", encoding="utf-8")
+
+        await resources.probe_client.aclose()
+        assert first.is_closed
+
+        rebuilt = resources.probe_client.get()
+        assert rebuilt is not first
+        assert rebuilt.headers["X-Api-Key"] == "rotated-file-key"
+        assert rebuilt.base_url == httpx.URL("https://snapshot.example")
+        assert rebuilt._client.timeout == httpx.Timeout(8.0)
+    finally:
+        await resources.aclose()
+
+
 async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "7.5")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "10")
@@ -367,18 +538,15 @@ async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_
         redirect.construct_timeouts.append(kwargs.get("timeout"))
         return redirect
 
-    async def fake_check_target(url: httpx.URL) -> list[Any]:
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-
     monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
-    monkeypatch.setattr(redirects.guard, "_check_download_redirect_target", fake_check_target)
-    monkeypatch.setattr(redirects.guard, "_pinned_dns", lambda host, infos: nullcontext())
-    monkeypatch.setattr(redirects.guard, "_PIN_FETCH_LOCK", asyncio.Lock())
 
     async with server_lifespan(mcp):
-        payload = await redirects._follow_redirects_to_tempfile(
-            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-        )
+        # The autouse redirect fixture publishes a config-less override, which wins
+        # over the ambient lifespan (issue #954): publish this snapshot's own owner.
+        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
+            payload = await redirects._follow_redirects_to_tempfile(
+                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+            )
         assert payload["size"] == 6
         assert redirect.construct_timeouts == [7.5]
         assert redirect.request_timeouts == [7.5]

@@ -28,3 +28,16 @@ def error_field_text(payload: Any) -> str | None:
     if has_error_field(payload) and payload["error"]:
         return str(payload["error"])
     return None
+
+
+def typed_error_text(payload: Any) -> str | None:
+    """The error text of a typed failure payload (``code`` + ``error``, no ``data``), else None.
+
+    ADR 0010: a typed failure carries ``code`` and ``error`` and never a
+    ``data`` key; a 2xx body that merely happens to carry an ``error`` key is
+    data. Dependency-free so the call log's row builder classifies structured
+    content without importing the transport.
+    """
+    if isinstance(payload, dict) and "code" in payload and "data" not in payload:
+        return error_field_text(payload)
+    return None

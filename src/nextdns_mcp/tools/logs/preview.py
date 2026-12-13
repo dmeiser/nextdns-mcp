@@ -41,20 +41,59 @@ def _append_preview(preview: list[str], preview_bytes: int, text: str) -> int:
     return preview_bytes
 
 
-def _previewable(carry: str, text: str) -> tuple[str, str]:
-    """Split a stream piece into whole leading lines and the trailing fragment.
+class PreviewCarry:
+    """Unterminated record tail buffered as fragments with a running UTF-8 byte count.
+
+    Concatenating ``carry + text`` on every chunk copies the whole growing
+    record each time (quadratic work for a long unterminated CSV line). Keeping
+    fragments in a list defers the join to the moment a newline (or EOF)
+    completes the record, and counting UTF-8 bytes rather than characters keeps
+    the carry bounded by the same byte cap as the preview itself.
+    """
+
+    def __init__(self) -> None:
+        self._fragments: list[str] = []
+        self._nbytes = 0
+
+    @property
+    def nbytes(self) -> int:
+        """Total UTF-8 bytes buffered so far."""
+        return self._nbytes
+
+    def add(self, fragment: str) -> None:
+        """Buffer one unterminated tail fragment and its UTF-8 byte length."""
+        if fragment:
+            self._fragments.append(fragment)
+            self._nbytes += len(fragment.encode("utf-8"))
+
+    def join(self) -> str:
+        """Join and reset the buffered fragments once the record terminates."""
+        if not self._fragments:
+            return ""
+        text = "".join(self._fragments)
+        self.clear()
+        return text
+
+    def clear(self) -> None:
+        """Drop the buffered fragments, e.g. once the record exceeds the byte cap."""
+        self._fragments.clear()
+        self._nbytes = 0
+
+
+def _previewable(carry: PreviewCarry, text: str) -> str:
+    """Fold one chunk into ``carry`` and return the whole lines it completes.
 
     A chunk boundary is not a record boundary: only whole lines reach the
     preview, and the unterminated tail rides over to the next chunk, so a CSV
     record is never previewed as two fragments (or dropped and counted).
     """
-    piece = carry + text
-    if piece.endswith("\n"):
-        return piece, ""
-    cut = piece.rfind("\n")
+    cut = text.rfind("\n")
     if cut == -1:
-        return "", piece
-    return piece[: cut + 1], piece[cut + 1 :]
+        carry.add(text)
+        return ""
+    whole = carry.join() + text[: cut + 1]
+    carry.add(text[cut + 1 :])
+    return whole
 
 
 def _skip_dropped_record_tail(piece: str, dropping: bool) -> tuple[str, bool]:
@@ -72,7 +111,7 @@ def _skip_dropped_record_tail(piece: str, dropping: bool) -> tuple[str, bool]:
 
 
 def _flush_tail(
-    preview: list[str], preview_bytes: int, carry: str, open_line: bool, dropping_record: bool
+    preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, dropping_record: bool
 ) -> tuple[int, int]:
     """The stream's final unterminated record: extra rows and the new preview size.
 
@@ -82,6 +121,6 @@ def _flush_tail(
     record as a phantom line. The row itself still counts - it exists in the
     file whether or not the preview shows it.
     """
-    if carry and not dropping_record:
-        preview_bytes = _append_preview(preview, preview_bytes, carry)
+    if carry.nbytes and not dropping_record:
+        preview_bytes = _append_preview(preview, preview_bytes, carry.join())
     return (1 if open_line else 0), preview_bytes

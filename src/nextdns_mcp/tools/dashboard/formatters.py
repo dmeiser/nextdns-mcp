@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 
 from typing import Any
 
-from .data import ip_label, item_queries
+from .data import ip_label, shape_items
 
 
 def _escape_summary_delimiters(name: str) -> str:
@@ -52,7 +52,7 @@ def gafam_summary_items(chart_data: list[dict[str, Any]]) -> list[tuple[str, int
 
 def ip_summary_items(data: list[dict[str, Any]]) -> list[tuple[str, int]]:
     """Format (ip, queries) pairs for IP analytics summary."""
-    return [(ip_label(item), item_queries(item)) for item in data]
+    return shape_items(data, ip_label)
 
 
 def overview_top_summary(resolved_items: list[tuple[str, int]], blocked_items: list[tuple[str, int]]) -> str:

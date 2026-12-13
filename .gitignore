@@ -5,6 +5,7 @@
 
 # Artifacts (E2E test outputs)
 artifacts/
+base-record/
 
 # Python
 __pycache__/
@@ -75,15 +76,10 @@ opencode.json
 # Logs
 *.log
 
-# Docker
-
 # Temporary files
 *.tmp
 *.bak
 *.old
-
-# Agent settings
-.claude/
 
 # Local caches
 .ruff_cache/

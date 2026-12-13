@@ -677,14 +677,18 @@ class RawProbeTransport(_WrappedHttpxClient):
         return await self._client.request(method, url, **kwargs)
 
 
-def create_raw_probe_client() -> RawProbeTransport:
+def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTransport:
     """Create the authenticated, ACL-free transport used by server-level probes.
+
+    Args:
+        config: A server's creation-time configuration snapshot. Standalone
+            callers without one keep reading the process environment here.
 
     Raises:
         ConfigurationError: If the API key is absent or empty, or
             NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
     """
-    return RawProbeTransport(**_authenticated_client_kwargs())
+    return RawProbeTransport(**_authenticated_client_kwargs(config))
 
 
 class ApiClientOwner:
@@ -736,7 +740,8 @@ def current_api_client_owner() -> ApiClientOwner:
     """Return the owner of the API client state for the current context.
 
     Resolution order: an owner published with :func:`api_client_owned`, then
-    the resources of the FastMCP server serving this request.
+    the resources of the FastMCP server serving this request, then the
+    resources of the server lifespan this task runs in.
 
     Raises:
         StateOwnershipError: When no owner is active. Code reached outside a
@@ -774,7 +779,8 @@ class ProbeClientOwner:
     :meth:`aclose`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, config: ServerConfig | None = None) -> None:
+        self.config = config
         self._client: RawProbeTransport | None = None
 
     def get(self) -> RawProbeTransport:
@@ -782,17 +788,20 @@ class ProbeClientOwner:
 
         The /health readiness check uses this instead of the API client owner
         so the class that enforces the profile ACL exposes no bypass at all,
-        while the probe still observes the true upstream state.
+        while the probe still observes the true upstream state. A server-owned
+        owner builds from that server's config snapshot; a standalone owner
+        keeps reading the environment at creation.
         """
         if self._client is None:
-            self._client = create_raw_probe_client()
+            self._client = create_raw_probe_client() if self.config is None else create_raw_probe_client(self.config)
         return self._client
 
     async def aclose(self) -> None:
         """Close this owner's probe transport if one exists and reset it.
 
-        The next :meth:`get` constructs a fresh transport, picking up any
-        updated configuration (such as ``NEXTDNS_HTTP_TIMEOUT``).
+        The next :meth:`get` constructs a fresh transport from this owner's
+        snapshot (including re-reading a key file at the frozen path), or from
+        the process environment for a standalone owner.
         """
         if self._client is not None:
             client = self._client

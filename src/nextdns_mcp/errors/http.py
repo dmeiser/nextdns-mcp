@@ -78,12 +78,16 @@ def _structured_error_payload(parsed: Any, fallback_code: str, status_code: Any)
     """The payload when the failed body is already a structured error document.
 
     Its own fields are kept - they are the diagnosis - with every free-form
-    string bounded, so nothing upstream said is lost. None means the body is
-    not one, and the generic payload path applies instead.
+    string bounded, so nothing upstream said is lost. An upstream ``data``
+    field is renamed to ``upstream_data`` so the payload still satisfies
+    ``is_error_payload`` (a typed failure never carries ``data``). None means
+    the body is not one, and the generic payload path applies instead.
     """
     if not (isinstance(parsed, dict) and parsed.get("error")):
         return None
     payload = dict(parsed)
+    if "data" in payload:
+        payload["upstream_data"] = payload.pop("data")
     payload.setdefault("code", fallback_code)
     payload.setdefault("status_code", status_code)
     bounded, truncated = bound_structured_fields(payload)

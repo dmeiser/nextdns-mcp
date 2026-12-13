@@ -35,6 +35,7 @@ from nextdns_mcp.errors import (
 )
 from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEYS
 from nextdns_mcp.tools.plots import _plot_analytics_series_impl
+from nextdns_mcp.transport import is_error_payload
 
 
 @pytest.fixture
@@ -379,6 +380,20 @@ class TestErrorPayloadShape:
         assert payload["error"] == "fallback message"
         assert "response_body" not in payload
 
+    def test_http_error_payload_structured_error_with_data_key_is_still_an_error(self):
+        # ADR 0010: is_error_payload requires "data" not in payload, so an
+        # upstream "data" field on a structured error is renamed to
+        # "upstream_data" rather than masking the failure as a success.
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock()
+        exc.response.status_code = 400
+        exc.response.json.return_value = {"error": "upstream failed", "data": {"partial": 1}}
+        payload = http_error_payload("msg", exc)
+        _assert_error_contract(payload)
+        assert is_error_payload(payload) is True
+        assert "data" not in payload
+        assert payload["upstream_data"] == {"partial": 1}
+
 
 class TestValidationErrorContract:
     """Validation failures return the structured shape (not an exception).
@@ -650,6 +665,22 @@ class TestUpstreamErrorDocument:
         assert result["code"] == ErrorCode.HTTP_ERROR
         assert result["status_code"] == 200
         assert result["upstream_code"] == "notFound"
+
+    @pytest.mark.asyncio
+    async def test_4xx_error_document_with_data_key_is_flagged_as_error(self, mock_api_client):
+        """A non-2xx error body carrying both ``error`` and ``data`` must return ``is_error=True``."""
+        response = httpx.Response(
+            400,
+            json={"error": "upstream failed", "data": {"partial": 1}},
+            request=httpx.Request("GET", "https://api.nextdns.io/profiles/abc123"),
+        )
+        mock_api_client.request.return_value = response
+        tool = spec_tools.SpecApiTool({route.operation_id: route for route in spec_tools.spec_routes()}["getProfile"])
+        result = await tool.run({"profile_id": "abc123"})
+        assert result.is_error is True
+        assert result.structured_content["error"] == "upstream failed"
+        assert result.structured_content["upstream_data"] == {"partial": 1}
+        assert "data" not in result.structured_content
 
     @pytest.mark.asyncio
     async def test_2xx_data_payload_still_passes_through(self, mock_api_client, spec_call):

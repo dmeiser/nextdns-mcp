@@ -2,8 +2,8 @@
 
 This module handles configuration loading and validation for the NextDNS MCP
 server: the API key, the API base URL, the HTTP timeout, the download size
-cap, the tool-search mode, and the startup validation that ties them
-together.
+cap, the request-body byte ceiling, the tool-search mode, and the startup
+validation that ties them together.
 
 Two concerns used to live here and now have their own modules, re-exported
 below so every existing ``nextdns_mcp.config`` import keeps resolving:
@@ -66,6 +66,7 @@ __all__ = [
     "DEFAULT_API_BASE",
     "DEFAULT_DOWNLOAD_MAX_BYTES",
     "DEFAULT_HTTP_TIMEOUT",
+    "DEFAULT_REQUEST_MAX_BYTES",
     "DEFAULT_TOOL_SEARCH_MODE",
     "DNS_STATUS_CODES",
     "SAFE_PROFILE_ID_PATTERN",
@@ -88,6 +89,7 @@ __all__ = [
     "get_protected_profiles",
     "get_readable_profiles",
     "get_readable_profiles_set",
+    "get_request_max_bytes",
     "get_tool_search_mode",
     "get_writable_profiles",
     "get_writable_profiles_set",
@@ -153,6 +155,8 @@ def _validate_api_base(base_url: str) -> None:
 DEFAULT_HTTP_TIMEOUT: float = 30.0
 
 DEFAULT_DOWNLOAD_MAX_BYTES: int = 1024 * 1024 * 1024
+
+DEFAULT_REQUEST_MAX_BYTES: int = 32 * 1024 * 1024
 
 
 def _effective_environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -265,6 +269,36 @@ def get_download_max_bytes(environ: Mapping[str, str] | None = None) -> int:
     return val
 
 
+def get_request_max_bytes(environ: Mapping[str, str] | None = None) -> int:
+    """Get the request-body byte ceiling from ``environ`` (the process environment by default).
+
+    The cap is read from the ``NEXTDNS_REQUEST_MAX_BYTES`` environment
+    variable; see :data:`DEFAULT_REQUEST_MAX_BYTES` for the default.
+
+    Returns:
+        int: Configured maximum serialized JSON bytes a request body may
+            carry (default 32 MiB).
+
+    Raises:
+        ConfigurationError: If NEXTDNS_REQUEST_MAX_BYTES is not a positive integer.
+    """
+    env = _effective_environ(environ)
+    raw = env.get("NEXTDNS_REQUEST_MAX_BYTES")
+    if raw is None:
+        return DEFAULT_REQUEST_MAX_BYTES
+
+    try:
+        val = int(raw)
+        if val <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ConfigurationError(
+            f"Invalid NEXTDNS_REQUEST_MAX_BYTES: {raw!r}. Expected a positive integer of bytes."
+        ) from None
+
+    return val
+
+
 def get_default_profile(environ: Mapping[str, str] | None = None) -> str | None:
     """Get default profile from ``environ`` (the process environment by default)."""
     env = _effective_environ(environ)
@@ -327,9 +361,12 @@ _SERVER_CONFIG_ENV_KEYS = (
     "NEXTDNS_API_KEY_FILE",
     "NEXTDNS_HTTP_TIMEOUT",
     "NEXTDNS_DOWNLOAD_MAX_BYTES",
+    "NEXTDNS_REQUEST_MAX_BYTES",
     "NEXTDNS_DEFAULT_PROFILE",
     "NEXTDNS_GENERATIVE_UI",
     "NEXTDNS_TOOL_SEARCH",
+    "NEXTDNS_READ_ONLY",
+    "NEXTDNS_CALL_LOG",
 )
 
 
@@ -347,7 +384,11 @@ class ServerConfig:
 
     The caller can supply the one generative-UI decision already made for the
     build; that avoids a second read of the same setting when the server
-    assembles its catalog and provider.
+    assembles its catalog and provider. The build-time ``NEXTDNS_READ_ONLY``
+    and ``NEXTDNS_CALL_LOG`` settings are likewise read from the snapshot, so
+    rebuilding from the same snapshot under a different environment produces
+    the same catalog and call-log destination; per-request access checks still
+    read the live environment (ADR 0004).
 
     One deliberate exception to the freeze is a key sourced from
     ``NEXTDNS_API_KEY_FILE``: the path is frozen, but the file is re-read when
@@ -382,6 +423,10 @@ class ServerConfig:
         return get_download_max_bytes(self._environ)
 
     @property
+    def request_max_bytes(self) -> int:
+        return get_request_max_bytes(self._environ)
+
+    @property
     def default_profile(self) -> str | None:
         return get_default_profile(self._environ)
 
@@ -394,6 +439,19 @@ class ServerConfig:
     @property
     def tool_search_mode(self) -> str:
         return get_tool_search_mode(self._environ)
+
+    @property
+    def read_only(self) -> bool:
+        """The snapshot's build-time read-only decision; per-request ACL checks stay dynamic."""
+        return is_read_only(self._environ)
+
+    @property
+    def call_log_path(self) -> str:
+        """The snapshot's build-time call-log path, or "" when call logging was off."""
+        # Keep this import lazy: call_log's package init reaches tool_search_shape -> utils -> config.
+        from .call_log import call_log_path
+
+        return call_log_path(self._environ)
 
 
 def _log_api_key_error() -> None:
@@ -464,6 +522,7 @@ def validate_configuration() -> None:
 
     get_http_timeout()
     get_download_max_bytes()
+    get_request_max_bytes()
     get_api_base()
     get_tool_search_mode()
     _strict_bool_env("NEXTDNS_READ_ONLY", "")

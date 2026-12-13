@@ -13,20 +13,11 @@ from __future__ import annotations
 
 import json
 import os
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from scripts.ai_e2e_actor import ActorRun, ToolCall
-else:
-    from ai_e2e_actor import ActorRun, ToolCall
-if TYPE_CHECKING:
-    from scripts.ai_e2e_checklist import Step, _server_calls_text
-else:
-    from ai_e2e_checklist import Step, _server_calls_text
-if TYPE_CHECKING:
-    from scripts.ai_e2e_config import _known_tools, allowed_tools
-else:
-    from ai_e2e_config import _known_tools, allowed_tools
+from scripts.ai_e2e_actor import ActorRun, ToolCall
+from scripts.ai_e2e_checklist import Step, _server_calls_text
+from scripts.ai_e2e_config import _known_tools, allowed_tools
 
 
 def _error_message(ev: dict[str, Any]) -> Any:

@@ -140,15 +140,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         results = list(await super()._search(tools, scored) or [])
         _removed = comparable_words(query) - comparable_words(stripped)
         words = comparable_words(stripped) | (_removed & set(catalog.scope))
-        named = named_tools(
-            words,
-            catalog.names,
-            catalog.vocabulary,
-            catalog.name_shared,
-            catalog.vocab_shared,
-            catalog.leading,
-            catalog.generic_verbs,
-        )
+        named = named_tools(words, catalog)
         if not results:
             results = sorted(
                 tools,
@@ -158,16 +150,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         else:
             fell_back = False
         merged = _merge_named_results(results, tools, named)
-        shared = (catalog.name_shared, catalog.vocab_shared)
-        ranked = rank_by_name_overlap(
-            merged,
-            stripped,
-            catalog.names,
-            catalog.vocabulary,
-            shared,
-            leading=catalog.leading,
-            generic=catalog.generic_verbs,
-        )
+        ranked = rank_by_name_overlap(merged, stripped, catalog)
         ranked = prefer_intent(ranked, stripped, self._endpoints)
         ranked = prefer_series(ranked, stripped)
         begin_fallback_answer(fell_back)
