@@ -26,7 +26,7 @@ def test_an_unsupported_mode_does_not_truncate_an_existing_file(tmp_path):
     path = tmp_path / "artifact.jsonl"
     path.write_text("keep me\n", encoding="utf-8")
     with pytest.raises(ValueError, match="supports only"):
-        open_private_file(path, "r+")
+        open_private_file(path, "r+")  # type: ignore[call-overload]
     assert path.read_text(encoding="utf-8") == "keep me\n"
 
 
