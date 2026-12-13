@@ -339,21 +339,8 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           # Try with labels first; fall back without if labels don't exist
-          gh issue create --repo "$REPO" \
-            --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
-            --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
-
-          **Reason:** ${BLOCK_REASON}
-
-          **PR:** https://github.com/${REPO}/pull/${PR_NUMBER}
-
-          **Action required:** Please review the PR manually and either merge it yourself or close it.
-
-          ---
-          *Opened automatically by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml).*" \
-            --label "security,needs-human-review" 2>/dev/null || \
-          gh issue create --repo "$REPO" \
-            --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
+          issue_args=(
+            --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review"
             --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 
           **Reason:** ${BLOCK_REASON}
@@ -364,7 +351,9 @@ jobs:
 
           ---
           *Opened automatically by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml).*"
-
+          )
+          gh issue create --repo "$REPO" "${issue_args[@]}" --label "security,needs-human-review" 2>/dev/null || \
+            gh issue create --repo "$REPO" "${issue_args[@]}"
 
   merge:
     name: Merge PR
