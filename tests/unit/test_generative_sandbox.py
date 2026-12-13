@@ -1505,7 +1505,9 @@ async def test_failed_cache_bootstrap_does_not_seal_the_cache(isolated_sandbox_d
         calls.append(cache_writable)
         if len(calls) == 1:
             raise RuntimeError("CDN unavailable")
-        return _StubProcess()
+        proc = _StubProcess()
+        self._process = proc
+        return proc
 
     monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", flaky_spawn_and_ready)
 
@@ -1658,6 +1660,115 @@ async def test_invalidate_cache_after_seal_handles_no_seal_and_repeat_cancel(iso
     await sandbox_module._invalidate_cache_after_seal(seal_task, cache)
 
     assert not marker.exists()
+    assert os.access(cache, os.W_OK)
+
+
+@pytest.mark.asyncio
+async def test_reap_process_off_loop_survives_repeat_cancel(monkeypatch):
+    """Repeated cancellation while reaping still waits for the worker thread to exit."""
+    proc = _StubProcess()
+    reaping = threading.Event()
+    finish_reap = threading.Event()
+    real_reap = sandbox_module._reap_process
+
+    def slow_reap(process):
+        reaping.set()
+        finish_reap.wait(timeout=5)
+        real_reap(process)
+
+    monkeypatch.setattr(sandbox_module, "_reap_process", slow_reap)
+    task = asyncio.create_task(sandbox_module._reap_process_off_loop(proc))
+    while not await asyncio.to_thread(reaping.wait, 0.05):
+        pass
+    task.cancel()
+    await asyncio.sleep(0.02)
+    task.cancel()
+    await asyncio.sleep(0.02)
+    finish_reap.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.terminated
+
+
+@pytest.mark.asyncio
+async def test_cancelled_bootstrap_teardown_finishes_before_releasing_cache_lock(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path
+):
+    """A second start cannot bootstrap while a cancelled first start's writable worker is still exiting."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    real_reap = sandbox_module._reap_process
+    first_reap_started = threading.Event()
+    finish_first_reap = threading.Event()
+    grants: list[bool] = []
+    alive_writable_workers = 0
+
+    async def fake_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        nonlocal alive_writable_workers
+        if cache_writable and len(grants) == 1:
+            assert alive_writable_workers == 0, "a second writable bootstrap started while the first was alive"
+        grants.append(cache_writable)
+        proc = _StubProcess()
+        self._process = proc
+        if cache_writable:
+            alive_writable_workers += 1
+        return proc
+
+    def slow_reap(proc):
+        nonlocal alive_writable_workers
+        if len(grants) == 1:
+            first_reap_started.set()
+            finish_first_reap.wait(timeout=5)
+        real_reap(proc)
+        if proc.terminated:
+            alive_writable_workers = max(0, alive_writable_workers - 1)
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", fake_spawn_and_ready)
+    monkeypatch.setattr(sandbox_module, "_reap_process", slow_reap)
+
+    first_sandbox = sandbox_module.DenoPyodideSandbox()
+    first = asyncio.create_task(first_sandbox._start())
+    while not await asyncio.to_thread(first_reap_started.wait, 0.05):
+        pass
+
+    second_sandbox = sandbox_module.DenoPyodideSandbox()
+    second = asyncio.create_task(second_sandbox._start())
+    await asyncio.sleep(0.05)
+    assert grants == [True]
+    assert alive_writable_workers == 1
+    first.cancel()
+
+    finish_first_reap.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).exists()
+
+    second_worker = await second
+    second_sandbox.stop()
+    assert grants == [True, True, False]
+    assert second_worker.terminated
+    assert not os.access(cache, os.W_OK)
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_teardown_refuses_to_seal_if_sandbox_was_stopped_concurrently(
+    isolated_sandbox_deno_dir, monkeypatch
+):
+    """If shutdown took the bootstrap slot first, startup does not seal the cache over it."""
+    cache = sandbox_module._sandbox_deno_dir()
+
+    async def stop_during_bootstrap(self, cache_dir, scratch_dir, *, cache_writable=False):
+        proc = _StubProcess()
+        self._process = proc
+        self.stop()
+        return proc
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", stop_during_bootstrap)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await sandbox._start()
+    assert not (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).exists()
     assert os.access(cache, os.W_OK)
 
 

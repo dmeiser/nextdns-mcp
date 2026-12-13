@@ -201,6 +201,23 @@ def _invalidate_sandbox_cache(cache_dir: Path) -> None:
     marker.unlink(missing_ok=True)
 
 
+async def _reap_process_off_loop(process: subprocess.Popen[bytes]) -> None:
+    """Reap a worker off the event loop; once started, wait for exit even if cancelled."""
+    reap_task = asyncio.create_task(asyncio.to_thread(_reap_process, process))
+    try:
+        await asyncio.shield(reap_task)
+    except BaseException:
+        # A cancelled to_thread leaves its OS thread running (or unstarted in a
+        # busy executor); never release the cache lock while the worker lives.
+        while not reap_task.done():
+            try:
+                await asyncio.shield(reap_task)
+            except asyncio.CancelledError:
+                continue
+        await reap_task
+        raise
+
+
 async def _invalidate_cache_after_seal(seal_task: "asyncio.Task[None] | None", cache_dir: Path) -> None:
     """Wait for any in-flight seal thread to settle, then drop cache readiness uninterruptibly."""
 
@@ -748,14 +765,16 @@ class DenoPyodideSandbox:
     async def _populate_and_seal_cache(self, cache_dir: Path, scratch_dir: Path) -> None:
         """Populate the cache in a throwaway worker, reap it, and publish the sealed cache last."""
         bootstrap = await self._spawn_and_ready(cache_dir, scratch_dir, cache_writable=True)
+        with self._state_lock:
+            owned = self._process is bootstrap
+            if owned:
+                self._process = None
+            closed = self._closed
         seal_task: asyncio.Task[None] | None = None
         try:
-            with self._state_lock:
-                owned = self._process is bootstrap
-                if owned:
-                    self._process = None
-            if owned:
-                await asyncio.to_thread(_reap_process, bootstrap)
+            if not owned or closed:
+                raise _WorkerGone("Sandbox is shut down")
+            await _reap_process_off_loop(bootstrap)
             seal_task = asyncio.create_task(asyncio.to_thread(_seal_sandbox_cache, cache_dir))
             await asyncio.shield(seal_task)
         except BaseException:
@@ -778,7 +797,7 @@ class DenoPyodideSandbox:
         try:
             await _await_ready(process)
         except (Exception, asyncio.CancelledError):
-            await asyncio.to_thread(_reap_process, process)
+            await _reap_process_off_loop(process)
             raise
         process.stdout = _BoundedStdout(process.stdout, MAX_WIRE_LINE_BYTES, self.stop)  # type: ignore[assignment]
         if not self._register_worker(process):
