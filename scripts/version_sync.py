@@ -128,10 +128,15 @@ def apply_version(root: Path, version: str) -> None:
     for version_file in VERSION_FILES:
         path = root / version_file.path
         old = path.read_text()
-        if version_file.pattern.search(old) is None:
+        matches = version_file.pattern.findall(old)
+        if len(matches) == 0:
             raise VersionError(f"{version_file.path} carries no version matching {version_file.pattern.pattern!r}")
+        if len(matches) != 1:
+            raise VersionError(
+                f"{version_file.path} carries {len(matches)} versions matching {version_file.pattern.pattern!r}, expected exactly one"
+            )
         replacement = version_file.template.format(version=version)
-        new = version_file.pattern.sub(replacement, old)
+        new = version_file.pattern.sub(replacement, old, count=1)
         if old != new:
             path.write_text(new)
             print(f"✅ Updated {version_file.path}", file=sys.stderr)
