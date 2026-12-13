@@ -323,6 +323,34 @@ class TestCallLogMiddleware:
         mw = CallLogMiddleware(path="")
         assert mw._path == ""
 
+    @pytest.mark.asyncio
+    async def test_an_unknown_tool_is_not_cached_and_late_registration_resolves(self, tmp_path):
+        """A catalog miss must not pin ``write=False`` for the process lifetime."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        path = tmp_path / "calls.jsonl"
+        mw = CallLogMiddleware(path=str(path), endpoints={})
+        fastmcp = SimpleNamespace(get_tool=AsyncMock(return_value=None))
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="lateWrite", arguments={}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp),
+        )
+
+        async def call_next(ctx):
+            return SimpleNamespace(is_error=False, structured_content=None)
+
+        await mw.on_call_tool(context, call_next)
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {}
+        assert fastmcp.get_tool.await_count == 2
+
+        late_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=False))
+        fastmcp.get_tool.return_value = late_tool
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {"lateWrite": True}
+        assert [row["write"] for row in _rows(path)] == [False, False, True]
+
 
 class TestFileIsSensitiveByDefault:
     """The rows carry account data, so the file is private from creation.

@@ -11,6 +11,7 @@ error payload rather than success.
 
 import gzip
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
@@ -22,6 +23,7 @@ from fastmcp import Client
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import spec_series, spec_tools, transport
+from nextdns_mcp.constants import CONTROL_CHARS_PATTERN
 from nextdns_mcp.errors import (
     ErrorCode,
     NextDNSAuthError,
@@ -234,6 +236,47 @@ async def test_the_payload_surface_types_the_ceiling_refusal(stub_nextdns_api):
     payload = await transport.api_request_payload("GET", "/profiles", max_response_bytes=10_000)
     assert payload["code"] == "response_too_large"
     assert payload["max_response_bytes"] == 10_000
+
+
+@pytest.mark.asyncio
+async def test_response_cap_refusal_logs_a_redacted_warning(stub_nextdns_api, caplog):
+    """The streaming cap refusal logs a WARNING with the query string stripped."""
+    _serve(200, "[" * 200_000)
+    url = "/profiles/abc123/settings?token=supersecret&cursor=abc"
+
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.transport"):
+        payload = await transport.api_request_payload("GET", url, max_response_bytes=10_000)
+
+    assert payload["code"] == "response_too_large"
+    warnings = [
+        r.getMessage() for r in caplog.records if r.name == "nextdns_mcp.transport" and r.levelno == logging.WARNING
+    ]
+    assert any("response ceiling" in msg and "GET" in msg for msg in warnings)
+    for msg in warnings:
+        assert "supersecret" not in msg
+        assert "token=" not in msg
+        assert not CONTROL_CHARS_PATTERN.search(msg)
+
+
+@pytest.mark.asyncio
+async def test_response_cap_refusal_on_the_exception_surface_also_logs(stub_nextdns_api, caplog):
+    """Direct ``_api_request`` callers get the same sanitized warning before the raise."""
+    _serve(200, "[" * 200_000)
+    url = "/profiles/abc123/settings?token=supersecret"
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.transport"),
+        pytest.raises(transport.NextDNSResponseTooLargeError),
+    ):
+        await transport._api_request("GET", url, max_response_bytes=10_000)
+
+    warnings = [
+        r.getMessage() for r in caplog.records if r.name == "nextdns_mcp.transport" and r.levelno == logging.WARNING
+    ]
+    assert any("response ceiling" in msg for msg in warnings)
+    for msg in warnings:
+        assert "supersecret" not in msg
+        assert "token=" not in msg
 
 
 @pytest.mark.asyncio

@@ -92,14 +92,7 @@ def _closest_tools(
         return []
     if catalog is None:
         catalog = _catalog_words_for(tools)
-    scorer = _word_scorer(
-        _words(name),
-        catalog.names,
-        catalog.vocabulary,
-        (catalog.name_shared, catalog.vocab_shared),
-        catalog.leading,
-        catalog.generic_verbs,
-    )
+    scorer = _word_scorer(_words(name), catalog)
     ordered = sorted(tools, key=lambda tool: -scorer(tool.name))
     return [tool for tool in ordered[:limit] if scorer(tool.name) > 0]
 

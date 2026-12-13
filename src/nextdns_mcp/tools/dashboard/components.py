@@ -59,6 +59,7 @@ from .data import (
     domain_label,
     ip_label,
     ip_row,
+    item_queries,
     reason_label,
     reason_rows,
     shape_items,
