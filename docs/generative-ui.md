@@ -22,7 +22,6 @@ If the host cannot provide the above (e.g. clients without iframe sandboxing or 
 
 The server additionally enforces:
 - Chart placement validation (charts may not be nested in `Tab` components).
-- Generated-tree validation (`_validate_generated_tree` in `src/nextdns_mcp/generative.py`) before the result leaves the server: it rejects `Embed` components, `toolCall`/`sendMessage`/`updateContext`/`fetch` actions, non-HTTPS `Link`/`openLink` targets, app-level or theme stylesheets and inline CSS, and `$`-prefixed state keys.
 - Read-only gating: when `NEXTDNS_READ_ONLY=true`, the catalog and provider withhold `generate_prefab_ui` — and the tool refuses direct calls — while `search_prefab_components` remains published (`src/nextdns_mcp/catalog.py`, `src/nextdns_mcp/generative.py`).
 - Tool annotations on the UI tools: `generate_prefab_ui` is annotated `read_only_hint=False, destructive_hint=False, open_world_hint=False` — it executes generated code, so it is not published as read-only — while `search_prefab_components` is `read_only_hint=True` (`src/nextdns_mcp/generative.py`).
 - The composite UI tools `overviewDashboard` and `plotAnalytics`, registered as interactive apps in `src/nextdns_mcp/server.py`, publish Prefab UI views without going through `generate_prefab_ui`, and carry `read_only_hint=True, destructive_hint=False, open_world_hint=True`.
