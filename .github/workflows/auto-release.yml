@@ -6,6 +6,13 @@ on:
     types: [completed]
     branches: [main, "post-merge-validate/*"]
 
+concurrency:
+  # Serialize per tested commit: a re-run of the validation ref's E2E, or a
+  # main push landing mid-release, can otherwise make both jobs pass the
+  # getReleaseByTag check and the loser fail red on 422 already_exists.
+  group: auto-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: read
@@ -43,34 +50,39 @@ jobs:
             fi
           fi
 
-          # Auto Release fires when E2E Container completes, but Unit Tests
-          # on the same head may still be running (or queued) at that point,
-          # so its check-run has a null conclusion. Poll until it resolves
-          # instead of reading it once (WORK-197).
+          # Auto Release fires when E2E Container completes, but the Unit
+          # Tests workflow on the same head may still be running (or queued)
+          # at that point. Gate on the dispatched Unit Tests *workflow run*
+          # conclusion (not a single check-run name): that workflow also runs
+          # mypy, ruff and complexity as separate jobs, so polling only the
+          # "unit-tests" job would let a red sibling job through (OCR).
           deadline=$((SECONDS + 1800))  # 30-minute bound
           conclusion=""
           while [ "$SECONDS" -lt "$deadline" ]; do
-            unit=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.name == "unit-tests")] | .[0]')
-            if [ -n "$unit" ] && [ "$unit" != "null" ]; then
-              conclusion=$(echo "$unit" | jq -r .conclusion)
+            run_json=$(gh api "repos/${REPO}/actions/workflows/unit-tests.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
+              --jq '[.workflow_runs[] | select(.head_sha == "'"$HEAD_SHA"'")] | .[0]' 2>/dev/null || echo "")
+            if [ -n "$run_json" ] && [ "$run_json" != "null" ]; then
+              status=$(echo "$run_json" | jq -r '.status // empty')
+              conclusion=$(echo "$run_json" | jq -r '.conclusion // empty')
               if [ -n "$conclusion" ] && [ "$conclusion" != "null" ]; then
                 break
               fi
+              echo "⏳ Unit Tests run status='${status:-none}' conclusion='${conclusion:-none}' for $HEAD_SHA; waiting 30s..."
+            else
+              echo "⏳ No Unit Tests workflow run found yet for $HEAD_SHA; waiting 30s..."
             fi
-            echo "⏳ unit-tests not yet concluded for $HEAD_SHA (conclusion='${conclusion:-none}'); waiting 30s..."
             conclusion=""
             sleep 30
           done
           if [ -z "$conclusion" ] || [ "$conclusion" = "null" ]; then
-            echo "❌ Timed out waiting for a unit-tests check-run conclusion for $HEAD_SHA; refusing to release."
+            echo "❌ Timed out waiting for a Unit Tests workflow-run conclusion for $HEAD_SHA; refusing to release."
             exit 1
           fi
           if [ "$conclusion" != "success" ]; then
-            echo "❌ unit-tests conclusion is '$conclusion' for $HEAD_SHA; refusing to release."
+            echo "❌ Unit Tests conclusion is '$conclusion' for $HEAD_SHA; refusing to release."
             exit 1
           fi
-          echo "✅ unit-tests passed for $HEAD_SHA"
+          echo "✅ Unit Tests passed for $HEAD_SHA"
 
       - name: Find merged PR and validate release labels
         if: github.event.workflow_run.conclusion == 'success'
@@ -188,6 +200,12 @@ jobs:
           set -euo pipefail
           if [[ "$HEAD_BRANCH" == post-merge-validate/* ]]; then
             # The ref may already be gone (a re-run, or the weekly ERR trap);
-            # a missing ref is not a release failure.
-            gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}" 2>/dev/null || true
+            # a missing ref is not a release failure, but a genuine API error
+            # (bad ref path, missing contents:write, ...) must not be hidden.
+            if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}" 2>&1); then
+              case "$out" in
+                *"Reference does not exist"*|*"Not Found"*) : ;; # already gone
+                *) echo "⚠️ Failed to delete ${HEAD_BRANCH}: $out" >&2 ;;
+              esac
+            fi
           fi

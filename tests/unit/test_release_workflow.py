@@ -246,7 +246,10 @@ def test_auto_release_fails_on_failed_validation_and_tolerates_missing_ref() -> 
 
     cleanup = next(s for s in job["steps"] if s.get("name") == "Delete post-merge validation ref")
     assert "always()" in cleanup["if"]
-    assert "|| true" in cleanup["run"]
+    # Tolerate only the not-found case; a genuine delete failure must be logged.
+    assert "Reference does not exist" in cleanup["run"]
+    assert "Not Found" in cleanup["run"]
+    assert "|| true" not in cleanup["run"]
 
 
 def test_auto_release_is_the_single_idempotent_sha_targeted_creator() -> None:

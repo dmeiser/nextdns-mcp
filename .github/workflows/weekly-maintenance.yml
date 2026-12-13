@@ -432,7 +432,14 @@ jobs:
             # a queued run. Also runs on INT/TERM so a cancelled job cannot
             # leave the ref behind.
             if [ "$E2E_DISPATCHED" != "true" ]; then
-              gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" >/dev/null 2>&1 || true
+              # Log (don't hide) a real delete failure so a leaked
+              # post-merge-validate/* ref is visible; tolerate only not-found.
+              if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" 2>&1); then
+                case "$out" in
+                  *"Reference does not exist"*|*"Not Found"*) : ;;
+                  *) echo "⚠️ Failed to delete ${VALIDATE_REF}: $out" >&2 ;;
+                esac
+              fi
             fi
           }
           trap cleanup_ref ERR
