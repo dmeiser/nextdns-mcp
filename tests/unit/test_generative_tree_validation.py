@@ -8,6 +8,7 @@ provider half lives in ``test_generative.py`` and the sandbox worker in
 ``test_generative_sandbox.py``.
 """
 
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -293,9 +294,15 @@ def test_validate_generated_tree_checks_defs_and_row_details():
     bad_def = {"view": {"type": "Text", "content": "ok"}, "defs": {"card": {"type": "Marquee"}}}
     with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
         _validate_generated_tree(_wire_app(bad_def))
+    list_def = {"view": {"type": "Text", "content": "ok"}, "defs": [{"type": "Marquee"}]}
+    with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
+        _validate_generated_tree(SimpleNamespace(to_json=lambda: list_def))
     bad_detail = {"view": {"type": "DataTable", "rows": [{"type": "A", "detail": {"type": "Embed"}}]}}
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
         _validate_generated_tree(_wire_app(bad_detail))
+    non_object = {"view": {"type": "Column", "children": ["not-an-object"]}}
+    with pytest.raises(ValueError, match="every component in a generated UI must be an object"):
+        _validate_generated_tree(_wire_app(non_object))
 
 
 def test_validate_generated_tree_checks_condition_cases():
@@ -311,6 +318,8 @@ def test_validate_generated_tree_checks_condition_cases():
             ],
         }
     }
+    bad_case = {"view": {"type": "Condition", "cases": ["not-an-object", {"when": "{{ ok }}", "children": []}]}}
+    _validate_generated_tree(_wire_app(bad_case))
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
         _validate_generated_tree(_wire_app(wire))
 
