@@ -698,24 +698,27 @@ _POS_COMPONENT = "component"
 _POS_ACTION = "action"
 _POS_ROW = "row"
 _POS_DATA = "data"
-_ROW_BINDING = re.compile(r"^\{\{\s*([A-Za-z0-9_]+)")
+_INTERPOLATION_BLOCK = re.compile(r"\{\{(.*?)\}\}")
+_BINDING_IDENT = re.compile(r"[A-Za-z0-9_]+")
 
 
-def _row_binding_name(value: Any) -> str | None:
-    """The state key a table's ``rows="{{ users }}"`` reads from."""
+def _binding_identifiers(value: Any) -> set[str]:
+    """The state keys a table's ``rows"{{ ... }}"`` expression names.
+
+    The renderer evaluates the whole expression — dotted paths, ``||`` fallbacks,
+    parentheses, and surrounding text — so every identifier it could read is collected.
+    """
     if not isinstance(value, str):
-        return None
-    match = _ROW_BINDING.match(value)
-    return match.group(1) if match else None
+        return set()
+    return {name for block in _INTERPOLATION_BLOCK.findall(value) for name in _BINDING_IDENT.findall(block)}
 
 
 def _extend_binding_scan(stack: list[Any], node: dict[str, Any], names: set[str]) -> None:
     for key, value in node.items():
-        name = _row_binding_name(value) if key == "rows" else None
-        if name is None:
-            stack.append(value)
+        if key == "rows":
+            names.update(_binding_identifiers(value))
         else:
-            names.add(name)
+            stack.append(value)
 
 
 def _row_binding_names(wire: dict[str, Any]) -> set[str]:

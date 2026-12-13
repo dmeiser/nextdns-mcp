@@ -624,11 +624,55 @@ def test_validate_generated_tree_checks_nested_cells_reached_by_dotted_columns()
     _validate_generated_tree(_wire_app(_dotted_column_wire(ordinary_nested_data)))
 
 
+@pytest.mark.parametrize(
+    "binding",
+    [
+        pytest.param("{{ users }}", id="bare_key"),
+        pytest.param("{{ pkg.users }}", id="dotted_path"),
+        pytest.param("{{ missing || users }}", id="fallback_or"),
+        pytest.param("{{ (users) }}", id="parenthesised"),
+        pytest.param("{{ users.items }}", id="dotted_items"),
+        pytest.param(" {{ users }} ", id="whitespace"),
+        pytest.param("rows: {{ users }}", id="surrounding_text"),
+    ],
+)
+def test_validate_generated_tree_resolves_every_rows_binding_form(binding: str):
+    """The renderer evaluates the whole ``rows`` expression, not just a leading bare key.
+
+    A table whose rows come from state is checked whether its binding is dotted,
+    parenthesised, a ``||`` fallback, or wrapped in whitespace or surrounding text.
+    """
+    row = {"domain": "x", "badge": {"type": "Image", "src": "http://evil/x"}}
+    detail_row = {"domain": "x", "_detail": {"type": "Image", "src": "http://evil/d"}}
+    state = {"users": [row], "pkg": {"users": [row]}, "items": [row]}
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(
+            _wire_app({"view": {"type": "DataTable", "columns": [{"key": "badge"}], "rows": binding}, "state": state})
+        )
+    state_with_detail = {"users": [detail_row], "pkg": {"users": [detail_row]}, "items": [detail_row]}
+    with pytest.raises(ValueError, match="Image src must be an https:// URL"):
+        _validate_generated_tree(
+            _wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state_with_detail})
+        )
+
+
+def test_validate_generated_tree_checks_a_fallback_or_binding_action():
+    wire = {
+        "view": {"type": "DataTable", "rows": "{{ missing || users }}"},
+        "state": {"users": [{"badge": {"type": "Button", "onClick": {"action": "toolCall", "tool": "deleteProfile"}}}]},
+    }
+    with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
 def test_validate_generated_tree_leaves_unrelated_state_lists_alone():
     """A list no table reads as rows is ordinary state, even with a ``_detail`` key."""
     wire = {
-        "view": {"type": "Text", "content": "hello"},
-        "state": {"history": [{"_detail": "kept for the audit log"}, {"meta": {"note": "x"}}]},
+        "view": {"type": "DataTable", "rows": "{{ users }}"},
+        "state": {
+            "users": [{"domain": "x"}],
+            "history": [{"_detail": "kept for the audit log"}, {"meta": {"note": "x"}}],
+        },
     }
     _validate_generated_tree(_wire_app(wire))
 
