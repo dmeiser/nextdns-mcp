@@ -23,6 +23,7 @@ from .projection import (
     PROJECT_MAX_DEPTH,
     PROJECT_MAX_ITEMS,
     PROJECT_MAX_KEYS,
+    PROJECT_MAX_NODES,
     PROJECT_MAX_STRING_CHARS,
 )
 from .record import result_error
@@ -34,6 +35,7 @@ __all__ = [
     "PROJECT_MAX_DEPTH",
     "PROJECT_MAX_ITEMS",
     "PROJECT_MAX_KEYS",
+    "PROJECT_MAX_NODES",
     "PROJECT_MAX_STRING_CHARS",
     "CallLogMiddleware",
     "call_log_path",

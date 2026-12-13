@@ -54,6 +54,16 @@ class TestContainers:
         assert source == snapshot
 
 
+class TestSpecValidation:
+    def test_max_items_without_an_omission_key_is_rejected(self):
+        with pytest.raises(ValueError, match="omitted_key is required when max_items is set"):
+            BoundSpec(max_string_chars=10, max_items=1)
+
+    def test_an_omission_key_without_a_list_cap_is_allowed(self):
+        spec = BoundSpec(max_string_chars=10, omitted_key="_omitted_items")
+        assert bound_json([1, 2], spec) == ([1, 2], False)
+
+
 class TestListCap:
     def test_a_list_over_the_cap_keeps_leading_items_and_names_the_dropped_ones(self):
         spec = BoundSpec(max_string_chars=200, max_items=2, omitted_key="_omitted_items")
@@ -174,6 +184,88 @@ class TestKeyBounding:
         assert cut is False
 
 
+class TestFloatNormalization:
+    @pytest.mark.parametrize("value,expected", [(float("inf"), "inf"), (float("-inf"), "-inf"), (float("nan"), "nan")])
+    def test_non_finite_floats_become_strict_json_strings_in_one_walk(self, value, expected):
+        spec = BoundSpec(max_string_chars=200)
+        assert bound_json(value, spec) == (expected, False)
+        assert bound_json({"k": [value]}, spec) == ({"k": [expected]}, False)
+        assert bound_json({value: "v"}, spec) == ({expected: "v"}, False)
+
+    def test_a_finite_float_passes_through_unchanged(self):
+        spec = BoundSpec(max_string_chars=200)
+        assert bound_json(1.5, spec) == (1.5, False)
+
+    def test_a_normalized_float_key_is_capped_and_deduplicated_when_bound_keys_is_set(self):
+        spec = BoundSpec(max_string_chars=2, string_marker="…", bound_keys=True)
+        assert bound_json({float("inf"): 1, "infinite": 2}, spec) == ({"in…": 1, "in… [duplicate 2]": 2}, True)
+
+
+class TestNodeBudget:
+    def test_a_wide_list_stops_at_the_node_budget_and_marks_unvisited_items(self):
+        spec = BoundSpec(max_string_chars=200, max_nodes=4, omitted_key="_omitted_items")
+        bounded, cut = bound_json([10, 20, 30, 40, 50], spec)
+        assert bounded == [10, 20, 30, {"_omitted_items": 2}]
+        assert cut is True
+
+    def test_a_wide_list_without_an_omission_key_still_flags_the_cut(self):
+        spec = BoundSpec(max_string_chars=200, max_nodes=3)
+        bounded, cut = bound_json([10, 20, 30, 40], spec)
+        assert bounded == [10, 20]
+        assert cut is True
+
+    def test_an_exhausted_budget_projects_a_scalar_to_none(self):
+        spec = BoundSpec(max_string_chars=200, max_nodes=0)
+        assert bound_json(42, spec) == (None, True)
+
+    def test_a_root_scalar_spends_the_whole_budget(self):
+        spec = BoundSpec(max_string_chars=200, max_nodes=1)
+        assert bound_json(42, spec) == (42, False)
+
+    def test_an_empty_container_spends_only_the_root_node(self):
+        spec = BoundSpec(max_string_chars=200, max_nodes=1)
+        assert bound_json({}, spec) == ({}, False)
+        assert bound_json([], spec) == ([], False)
+
+    def test_a_nested_dict_spends_nodes_on_keys_and_values_and_stops_early(self):
+        consumed: list[str] = []
+
+        class CountingDict(dict):
+            def items(self):
+                for item in dict.items(self):
+                    consumed.append(item[0])
+                    yield item
+
+        spec = BoundSpec(max_string_chars=200, max_nodes=4)
+        source = CountingDict({"a": 1, "b": 2, "c": 3, "d": 4})
+        bounded, cut = bound_json(source, spec)
+        # Root (1) + key "a" (2) + value 1 (3) + key "b" (4): the value of "b"
+        # projects to None, and the loop stops on the next item instead of
+        # walking the rest of the mapping.
+        assert bounded == {"a": 1, "b": None}
+        assert cut is True
+        assert consumed == ["a", "b", "c"]
+
+    def test_a_nested_container_respects_the_node_budget_across_levels(self):
+        spec = BoundSpec(max_string_chars=200, max_nodes=4)
+        bounded, cut = bound_json({"outer": ["x", "y", "z"]}, spec)
+        assert bounded == {"outer": ["x"]}
+        assert cut is True
+
+    def test_a_depth_cut_charges_each_processed_child_against_the_budget(self):
+        spec = BoundSpec(max_string_chars=200, max_depth=0, max_nodes=3)
+        bounded, cut = bound_json(["a", "b", "c", "d"], spec)
+        assert bounded == [None, None]
+        assert cut is True
+
+    def test_a_width_cap_is_sliced_lazily_against_the_budget(self):
+        spec = BoundSpec(max_string_chars=200, max_items=8, omitted_key="_omitted_items", max_nodes=2)
+        source: list[str] = [f"item-{i}" for i in range(12)]
+        bounded, cut = bound_json(source, spec)
+        assert bounded == ["item-0", {"_omitted_items": 11}]
+        assert cut is True
+
+
 class TestDepthCap:
     def test_a_nesting_past_the_depth_cap_is_projected_to_none(self):
         spec = BoundSpec(max_string_chars=200, max_depth=2)
@@ -214,6 +306,7 @@ class TestCallerSpecs:
             omitted_key=call_log.OMITTED_ITEMS_KEY,
             max_keys=call_log.PROJECT_MAX_KEYS,
             max_depth=call_log.PROJECT_MAX_DEPTH,
+            max_nodes=call_log.PROJECT_MAX_NODES,
         )
 
     def test_the_error_path_spec_bounds_keys_and_the_call_log_one_does_not(self):
