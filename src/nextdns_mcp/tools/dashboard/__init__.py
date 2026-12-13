@@ -7,8 +7,9 @@ The package is split by responsibility, one concern per module:
 - ``components`` - the Prefab UI cards, charts, tables and page views.
 - ``formatters`` - the text a model reads back beside each rendered card.
 - ``constants`` - the published section vocabulary (``DashboardSection``,
-  ``DASHBOARD_SECTIONS``), kept free of the component tree so metadata
-  consumers never import the render path (issue #780).
+  ``DASHBOARD_SECTIONS``) and single-endpoint card map
+  (``DASHBOARD_SECTION_ENDPOINTS``), kept free of the component tree so
+  metadata consumers never import the render path (issue #780).
 - ``tool`` - the per-section implementations, the ``section`` dispatch, and the one
   published wrapper, ``overviewDashboard``.
 
@@ -26,12 +27,12 @@ SPDX-License-Identifier: MIT
 
 from typing import TYPE_CHECKING, Any
 
-from .constants import DASHBOARD_SECTIONS, DashboardSection
+from .constants import DASHBOARD_SECTION_ENDPOINTS, DASHBOARD_SECTIONS, DashboardSection
 
 if TYPE_CHECKING:
     from .tool import overviewDashboard
 
-__all__ = ["DASHBOARD_SECTIONS", "DashboardSection", "overviewDashboard"]
+__all__ = ["DASHBOARD_SECTIONS", "DASHBOARD_SECTION_ENDPOINTS", "DashboardSection", "overviewDashboard"]
 
 
 def __getattr__(name: str) -> Any:
