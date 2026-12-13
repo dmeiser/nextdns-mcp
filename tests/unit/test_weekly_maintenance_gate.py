@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -101,7 +102,7 @@ def _jq_program(variable: str) -> str:
     return remainder[: remainder.index("')")]
 
 
-def _run_gate_jq(variable: str, required: list[str], omitted: dict[str, Any] | None = None) -> str:
+def _run_gate_jq(variable: str, required: Sequence[str], omitted: dict[str, Any] | None = None) -> str:
     """Evaluate one of the poll's jq filters over synthetic check-run data.
 
     Every required name is succeeded except Verify Version Sync, which carries
