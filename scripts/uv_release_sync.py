@@ -16,7 +16,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 if TYPE_CHECKING:
     from scripts import release_json
 else:
-    import release_json
+    import release_json  # type: ignore[import-not-found]
 
 RELEASE_FILENAME = ".uv-release.json"
 UV_IMAGE = re.compile(

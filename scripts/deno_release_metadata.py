@@ -24,7 +24,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 if TYPE_CHECKING:
     from scripts import release_json
 else:
-    import release_json
+    import release_json  # type: ignore[import-not-found]
 
 _EXACT_VERSION = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
