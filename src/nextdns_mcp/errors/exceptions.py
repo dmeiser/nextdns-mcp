@@ -28,7 +28,7 @@ class NextDNSError(RuntimeError):
         status_code: int | None = None,
         response_body: str | None = None,
         response: Any = None,
-    ):
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.response_body = response_body
@@ -55,7 +55,7 @@ class NextDNSResponseTooLargeError(NextDNSError):
     Carries the ceiling that was crossed in ``max_response_bytes``.
     """
 
-    def __init__(self, message: str, max_response_bytes: int):
+    def __init__(self, message: str, max_response_bytes: int) -> None:
         super().__init__(message, status_code=None)
         self.max_response_bytes = max_response_bytes
 
