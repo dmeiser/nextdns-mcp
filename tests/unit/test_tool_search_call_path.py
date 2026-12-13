@@ -17,7 +17,7 @@ from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.server import build_mcp_server
 
 
-def _call_tool_context(name: object, arguments: dict | None = None):
+def _call_tool_context(name, arguments=None):
     """A real middleware context for a ``call_tool`` request as a client sent it."""
     from fastmcp.server.middleware import MiddlewareContext
     from mcp.types import CallToolRequestParams
@@ -299,16 +299,12 @@ class TestReshapedCallsGoDownstreamOnACopy:
         return ts.CallToolShapeMiddleware(transform=Transform(), endpoints={name: ("GET", "/p")})
 
     async def test_the_reshaped_arguments_reach_the_downstream_call(self):
-        from mcp.types import CallToolRequestParams
-
         middleware = self._middleware("getProfile")
         context = _call_tool_context("get profile")
         seen: list[dict] = []
 
-        async def call_next(ctx: object) -> str:
-            message = ctx.message
-            assert isinstance(message, CallToolRequestParams)
-            seen.append(dict(message.arguments or {}))
+        async def call_next(ctx):
+            seen.append(dict(ctx.message.arguments or {}))
             return "ran"
 
         assert await middleware.on_call_tool(context, call_next) == "ran"
@@ -319,7 +315,7 @@ class TestReshapedCallsGoDownstreamOnACopy:
         context = _call_tool_context("get profile")
         sent = dict(context.message.arguments)
 
-        async def call_next(ctx: object) -> str:
+        async def call_next(ctx):
             return "ran"
 
         assert await middleware.on_call_tool(context, call_next) == "ran"
@@ -348,7 +344,7 @@ class TestReshapedCallsGoDownstreamOnACopy:
         )
         seen: list[dict] = []
 
-        async def call_next(ctx: object) -> str:
+        async def call_next(ctx):
             seen.append(dict(ctx.message.arguments or {}))
             return "ran"
 
