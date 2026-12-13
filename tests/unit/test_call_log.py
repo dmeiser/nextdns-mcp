@@ -460,6 +460,20 @@ class TestOffsetReader:
         assert read_call_log_rows(str(path), offset=len(first)) == expected
         assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
 
+    def test_universal_newlines_are_preserved_around_non_utf8_lines(self, tmp_path):
+        """Bare ``\r`` and mixed ``\r\n``/``\n`` boundaries still split rows at byte offsets."""
+        from nextdns_mcp.call_log import read_call_log_rows
+
+        path = tmp_path / "calls.jsonl"
+        first = b'{"tool": "first"}\r'
+        corrupt = b"\xff\r\n"
+        rest = b'{"tool": "second"}\n' + '{"tool": "s\u00e9cond"}\r{"tool": "third"}\r'.encode()
+        path.write_bytes(first + corrupt + rest)
+        expected = [{"tool": "second"}, {"tool": "s\u00e9cond"}, {"tool": "third"}]
+        assert read_call_log_rows(str(path)) == [{"tool": "first"}, *expected]
+        assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
+        assert get_call_log(str(path)) == [{"tool": "first"}, *expected]
+
 
 class TestLoggingCannotBreakACall:
     """A log that cannot be written must not fail the call it records.

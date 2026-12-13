@@ -68,12 +68,14 @@ def read_call_log_rows(path: str, offset: int = 0) -> list[dict[str, Any]]:
     reading only what a run appended after capturing the file's previous end.
     """
     rows: list[dict[str, Any]] = []
-    with os.fdopen(_checked_fd(path, os.O_RDONLY), "rb") as fh:
+    # surrogateescape keeps universal newlines (\r, \r\n, \n) and byte offsets;
+    # a line holding escaped bytes fails strict re-encoding and is skipped.
+    with os.fdopen(_checked_fd(path, os.O_RDONLY), "r", encoding="utf-8", errors="surrogateescape") as fh:
         fh.seek(offset)
-        for raw_line in fh:
+        for line in fh:
             try:
-                line = raw_line.decode("utf-8")
-            except UnicodeDecodeError:
+                line.encode("utf-8")
+            except UnicodeEncodeError:
                 continue
             row = _parse_log_line(line)
             if isinstance(row, dict):
