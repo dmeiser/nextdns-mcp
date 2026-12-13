@@ -143,16 +143,16 @@ jobs:
           ACTIONLINT_VERSION: '1.7.12'
           ACTIONLINT_SHA256_AMD64: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
           ACTIONLINT_SHA256_ARM64: '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'
-          ACTIONLINT_SHA256_386: '72a44b32c2d032700e6d0c23ca2f540b67519ec68db098ddfcfa96059e61f723'
         run: |
           set -euo pipefail
           # Map the runner architecture to its actionlint tarball and pinned
-          # checksum (from the official v1.7.12 checksums manifest).
+          # checksum (from the official v1.7.12 checksums manifest:
+          # 8aca8db9…  actionlint_1.7.12_linux_amd64.tar.gz
+          # 325e971b…  actionlint_1.7.12_linux_arm64.tar.gz).
           case "$(uname -m)" in
             x86_64) arch=amd64; expected_sha="$ACTIONLINT_SHA256_AMD64" ;;
             aarch64 | arm64) arch=arm64; expected_sha="$ACTIONLINT_SHA256_ARM64" ;;
-            i386 | i486 | i586 | i686) arch=386; expected_sha="$ACTIONLINT_SHA256_386" ;;
-            *) echo "unsupported architecture for actionlint: $(uname -m)" >&2; exit 1 ;;
+            *) echo "no actionlint asset pinned for arch $(uname -m); add its tarball checksum here" >&2; exit 1 ;;
           esac
           archive="actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
           tmpdir="$(mktemp -d)"
@@ -274,19 +274,20 @@ jobs:
                       errors.append(f"{path}:{line}: docker-publish job needs must include quality and gate: {rendered_needs!r}")
                   publish_if = publish.get("if")
                   publish_condition = " ".join(publish_if.value.split()) if publish_if is not None else ""
-                  marker = "github.event_name == 'workflow_run'"
-                  start = publish_condition.find(marker)
-                  end = publish_condition.find(")", start + len(marker)) if start != -1 else -1
-                  branch = publish_condition[start:end] if start != -1 and end != -1 else ""
-                  try:
-                      if marker not in branch:
-                          raise ValueError("docker-publish job is missing the workflow_run branch")
-                      gate_conjuncts(branch)
-                      if "needs.gate.outputs.is_release == 'true'" not in gate_conjuncts(branch):
-                          raise ValueError("docker-publish job's workflow_run branch must require needs.gate.outputs.is_release == 'true'")
-                  except ValueError as error:
+                  expected_publish_condition = (
+                      "always() && !contains(github.event.workflow_run.head_commit.message || '', "
+                      "'[skip-docker]') && ( ( github.event_name == 'workflow_run' && "
+                      "github.event.workflow_run.conclusion == 'success' && "
+                      "github.event.workflow_run.event == 'push' && "
+                      "github.event.workflow_run.head_repository.full_name == github.repository && "
+                      "github.event.workflow_run.head_branch == 'main' && "
+                      "needs.gate.outputs.is_release == 'true' ) || "
+                      "( (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && "
+                      "needs.quality.result == 'success' ) )"
+                  )
+                  if publish_condition != expected_publish_condition:
                       line = publish_if.start_mark.line + 1 if publish_if is not None else 1
-                      errors.append(f"{path}:{line}: {error} in {publish_condition or 'missing if'!r}")
+                      errors.append(f"{path}:{line}: docker-publish job if changed; fork gate must stay {expected_publish_condition!r} (got {publish_condition or 'missing if'!r})")
 
           if not docker_publish_seen:
               errors.append(f"{root / 'workflows' / 'docker-publish.{yml,yaml}'}:1: docker-publish workflow is missing; fork-gate invariant cannot be verified")
