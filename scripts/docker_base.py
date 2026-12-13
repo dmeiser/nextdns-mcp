@@ -191,7 +191,10 @@ def fetch_pull_token(scope: str) -> str:
     """Fetch an anonymous Docker Hub pull token scoped to ``scope``."""
     url = f"{DOCKER_HUB_AUTH_URL}?service=registry.docker.io&scope=repository:{scope}:pull"
     try:
-        token = _fetch_json_body(url, {}).get("token")
+        payload = _fetch_json_body(url, {})
+        if not isinstance(payload, dict):
+            raise RegistryPermanentError("authentication reply was not a JSON object")
+        token = payload.get("token")
     except RegistryPermanentError as exc:
         raise RegistryPermanentError(f"Docker Hub authentication for {scope}: {exc}") from exc
     if not token:

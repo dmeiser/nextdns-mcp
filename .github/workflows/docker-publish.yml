@@ -187,11 +187,6 @@ jobs:
             if (report.all_unavailable) {
               return { opened: false, registryUnavailable: true };
             }
-            if (changes.length > 0 && unavailable.length > 0) {
-              core.warning(
-                `Reporting drift only for the pins whose current digest matches what the nightly resolved; unresolved: ${unavailable.join(', ')}.`,
-              );
-            }
 
             // Whether the nightly owns a pin branch already decides what an
             // unresolved pin is worth: with a branch open, the bump it already
