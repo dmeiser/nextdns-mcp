@@ -89,28 +89,32 @@ async def _resolve_public_addresses(host: str, port: int | None = None) -> list[
     return list(infos)
 
 
-def _harvest_dials(
+async def _harvest_dials(
     done: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]],
 ) -> tuple[httpcore.AsyncNetworkStream | None, Exception | None]:
-    """Return the first connected stream in ``done``, or the last connect error."""
+    """Return the first connected stream in ``done``, closing any surplus ones."""
     stream: httpcore.AsyncNetworkStream | None = None
     last_error: Exception | None = None
     for finished in done:
         result = finished.result()
         if isinstance(result, Exception):
             last_error = result
-        else:
+        elif stream is None:
             stream = result
+        else:
+            await result.aclose()
     return stream, last_error
 
 
-async def _cancel_pending(tasks: set[asyncio.Task[Any]]) -> None:
-    """Cancel any still-running dial attempts and wait for their teardown."""
-    running = [task for task in tasks if not task.done()]
-    for task in running:
-        task.cancel()
-    if running:
-        await asyncio.gather(*running, return_exceptions=True)
+async def _cancel_pending(tasks: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]]) -> None:
+    """Cancel running dials and close any stream from an already-finished task."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for result in results:
+        if isinstance(result, httpcore.AsyncNetworkStream):
+            await result.aclose()
 
 
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
@@ -179,10 +183,11 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         pending = {asyncio.create_task(self._dial_address(addresses[0], port, timeout, local_address, socket_options))}
         try:
             for address in addresses[1:]:
-                done, pending = await asyncio.wait(
+                done, _ = await asyncio.wait(
                     pending, timeout=_DIAL_STAGGER_SECONDS, return_when=asyncio.FIRST_COMPLETED
                 )
-                stream, _ = _harvest_dials(done)
+                pending.difference_update(done)
+                stream, _ = await _harvest_dials(done)
                 if stream is not None:
                     return stream
                 pending.add(
@@ -198,12 +203,14 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     ) -> httpcore.AsyncNetworkStream:
         last_error: Exception | None = None
         while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            stream, error = _harvest_dials(done)
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            pending.difference_update(done)
+            stream, error = await _harvest_dials(done)
             last_error = error or last_error
             if stream is not None:
                 return stream
-        assert last_error is not None
+        if last_error is None:
+            raise httpcore.ConnectError("No vetted address could be dialed")
         raise last_error
 
     async def _dial_address(
@@ -246,6 +253,7 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
         # httpx takes no network_backend; rebuild its pool with the pinned
         # backend before any connection is opened, keeping httpx's trust
         # context (including SSL_CERT_FILE / SSL_CERT_DIR) and idle expiry.
+        # private httpx/httpcore attribute `_ssl_context`: re-check on dependency bumps.
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
         ssl_context = self._pool._ssl_context
         self._pool = httpcore.AsyncConnectionPool(

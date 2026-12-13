@@ -117,7 +117,12 @@ class RedirectClientOwner:
         )
 
     def get(self) -> httpx.AsyncClient:
-        """Return an unauthenticated client borrowing this owner's shared pool."""
+        """Return an unauthenticated client borrowing this owner's shared pool.
+
+        Untracked: the returned client is not counted in the pool generation's
+        in-flight total, so ``aclose()`` may close the pool while it is still in
+        use. Callers that must survive an owner close must use :meth:`open_chain`.
+        """
         return self._client_for(self._get_transport())
 
     def _chain_started(self) -> _PoolGeneration:

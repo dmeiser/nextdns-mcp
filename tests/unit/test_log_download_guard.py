@@ -325,6 +325,27 @@ class _RecordingNetworkBackend(httpcore.AsyncNetworkBackend):
         self.slept.append(seconds)
 
 
+class _FakeNetworkStream(httpcore.AsyncNetworkStream):
+    """A minimal network stream that records whether it was closed."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return b""
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+    async def start_tls(
+        self, ssl_context: ssl.SSLContext, server_hostname: str | None = None, timeout: float | None = None
+    ) -> httpcore.AsyncNetworkStream:
+        return self
+
+
 class TestPinnedNetworkBackend:
     """Resolution, vetting, and dialing are one per-connection step (issue #963)."""
 
@@ -476,6 +497,33 @@ class TestPinnedNetworkBackend:
         stream = await guard._PinnedNetworkBackend(_TimeoutDelegate()).connect_tcp("cdn.example", 443, timeout=2.0)
         assert stream is not None
         assert dialed == [PUBLIC_IP, second_ip]
+
+    async def test_simultaneous_successful_dials_close_the_surplus_stream(self):
+        """When both vetted addresses connect in one batch, the losing stream is closed."""
+        first, second = _FakeNetworkStream(), _FakeNetworkStream()
+        t1 = asyncio.create_task(asyncio.sleep(0, result=first))
+        t2 = asyncio.create_task(asyncio.sleep(0, result=second))
+        await asyncio.sleep(0.01)
+        winner = await guard._PinnedNetworkBackend._drain_dials({t1, t2})
+        assert winner in (first, second)
+        loser = second if winner is first else first
+        assert winner.closed is False
+        assert loser.closed is True
+
+    async def test_an_empty_drain_raises_connect_error(self):
+        """Draining no dials is an explicit ConnectError, even under python -O."""
+        with pytest.raises(httpcore.ConnectError, match="No vetted address could be dialed"):
+            await guard._PinnedNetworkBackend._drain_dials(set())
+
+    async def test_cancel_pending_closes_streams_from_tasks_that_already_finished(self):
+        """A dial finishing between harvest and cleanup must not leak its socket."""
+        stream = _FakeNetworkStream()
+        finished = asyncio.create_task(asyncio.sleep(0, result=stream))
+        running = asyncio.create_task(asyncio.sleep(30))
+        await finished
+        await guard._cancel_pending({finished, running})
+        assert stream.closed is True
+        assert running.cancelled()
 
     async def test_an_exhausted_connect_budget_cancels_outstanding_dials(self, monkeypatch):
         """When every vetted address stalls, the budget expires with ConnectTimeout."""
