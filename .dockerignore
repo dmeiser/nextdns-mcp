@@ -16,6 +16,10 @@ npm-debug.log*
 # The workflow-revision checkout docker-publish.yml stages for the version CLI;
 # it is a second copy of the repository and never part of the image.
 workflow-ref/
+# Local worktree checkouts and the base-image digest records written by
+# docker-publish.yml are build inputs/state, never part of the image.
+.worktrees/
+base-record/
 
 __pycache__/
 *.pyc
