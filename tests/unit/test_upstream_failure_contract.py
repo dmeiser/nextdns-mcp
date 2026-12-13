@@ -168,6 +168,28 @@ async def test_successful_upstream_response_is_unchanged(stub_nextdns_api):
 
 
 @pytest.mark.asyncio
+async def test_a_2xx_error_document_over_real_http_becomes_a_typed_error(stub_nextdns_api):
+    _serve(200, '{"errors":[{"code":"duplicate","detail":"Entry already exists."}]}')
+    payload = await transport.api_request_payload("GET", "/profiles")
+    assert payload["code"] == "http_error"
+    assert payload["status_code"] == 200
+    assert payload["upstream_code"] == "duplicate"
+    assert "Entry already exists." in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_multi_megabyte_html_error_over_real_http_is_bounded(stub_nextdns_api):
+    from nextdns_mcp.errors import MAX_RESPONSE_BODY_CHARS, TRUNCATION_MARKER
+
+    _serve(502, "<html>" + ("x" * (2 * 1024 * 1024)) + "</html>")
+    payload = await transport.api_request_payload("GET", "/profiles")
+    assert payload["code"] == "http_error"
+    assert payload["status_code"] == 502
+    assert payload["response_body_truncated"] is True
+    assert len(payload["response_body"]) <= MAX_RESPONSE_BODY_CHARS + len(TRUNCATION_MARKER)
+
+
+@pytest.mark.asyncio
 async def test_non_http_failure_raises_base_exception_without_status(stub_nextdns_api, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("kaboom")

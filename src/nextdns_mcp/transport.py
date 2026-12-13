@@ -570,6 +570,7 @@ def _reject_error_document(method: str, url: str, response: httpx.Response, data
         status_code=response.status_code,
         response_body=response.text,
         response=response,
+        parsed_body=data,
     )
 
 

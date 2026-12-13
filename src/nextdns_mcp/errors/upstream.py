@@ -4,13 +4,26 @@ NextDNS reports failures as a *plural* ``{"errors": [{"code": ..., "detail":
 ...}]}`` document, distinct from this server's own singular ``error`` payload,
 and returns it behind a 4xx for most endpoints but behind a 2xx for some. This
 module reads that document from an already-decoded body: it never touches a
-response object and imports nothing else from the package, so the diagnosis and
-the response-bounding rules cannot reach each other.
+response object and imports no sibling module in the package - only the shared
+:mod:`nextdns_mcp.json_bounds` bounder - so the diagnosis and the
+response-bounding rules cannot reach each other.
 
 SPDX-License-Identifier: MIT
 """
 
-from typing import Any
+from itertools import islice
+from typing import Any, cast
+
+from ..json_bounds import BoundSpec, bound_json
+
+MAX_UPSTREAM_CODES = 20
+MAX_UPSTREAM_CODE_CHARS = 128
+MAX_UPSTREAM_DETAIL_CHARS = 512
+
+_TRUNCATION_MARKER = "... [truncated]"
+
+_CODE_BOUNDS = BoundSpec(max_string_chars=MAX_UPSTREAM_CODE_CHARS, string_marker=_TRUNCATION_MARKER)
+_DETAIL_BOUNDS = BoundSpec(max_string_chars=MAX_UPSTREAM_DETAIL_CHARS, string_marker=_TRUNCATION_MARKER)
 
 
 def _upstream_error_items(body: Any) -> list[dict[str, Any]]:
@@ -19,14 +32,15 @@ def _upstream_error_items(body: Any) -> list[dict[str, Any]]:
     The NextDNS API reports failures as ``{"errors": [{"code": "duplicate",
     "detail": ...}]}`` — a *plural* ``errors`` document, distinct from this
     server's own singular ``error`` payload. Anything that is not such a
-    document yields no items.
+    document yields no items. The walk stops at ``MAX_UPSTREAM_CODES`` entries
+    so a huge upstream error array cannot stall the failure handler.
     """
     if not isinstance(body, dict):
         return []
     items = body.get("errors")
     if not isinstance(items, list):
         return []
-    return [item for item in items if isinstance(item, dict)]
+    return [item for item in islice(items, MAX_UPSTREAM_CODES) if isinstance(item, dict)]
 
 
 def upstream_error_codes(body: Any) -> list[str]:
@@ -34,9 +48,14 @@ def upstream_error_codes(body: Any) -> list[str]:
 
     Callers (tools, and the model reading the tool result) need those upstream
     codes as values they can branch on, instead of matching free-form message
-    text.
+    text. Both the count and each code's length are bounded so an upstream
+    error array cannot flood the caller's context.
     """
-    return [str(item["code"]) for item in _upstream_error_items(body) if isinstance(item.get("code"), str)]
+    return [
+        cast(str, bound_json(item["code"], _CODE_BOUNDS)[0])
+        for item in _upstream_error_items(body)
+        if isinstance(item.get("code"), str)
+    ]
 
 
 # Some NextDNS error codes arrive without `detail`; these glosses keep those failures actionable.
@@ -69,13 +88,17 @@ def _upstream_error_summary(body: Any) -> str:
 
 
 def _error_detail_sentence(item: dict[str, Any]) -> str:
-    """One upstream error entry's diagnosis sentence, '' when it carries no detail."""
+    """One upstream error entry's bounded diagnosis sentence, '' when it carries no detail."""
     detail = str(item.get("detail") or "").strip()
     if not detail:
         return ""
+    detail = cast(str, bound_json(detail, _DETAIL_BOUNDS)[0])
     source = item.get("source")
     parameter = source.get("parameter") if isinstance(source, dict) else None
-    return f"{detail} (parameter: {parameter})" if parameter else detail
+    if not parameter:
+        return detail
+    bounded_parameter = cast(str, bound_json(str(parameter), _DETAIL_BOUNDS)[0])
+    return f"{detail} (parameter: {bounded_parameter})"
 
 
 def upstream_error_details(body: Any) -> list[str]:
