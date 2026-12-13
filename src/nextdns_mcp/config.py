@@ -86,6 +86,7 @@ __all__ = [
     "get_writable_profiles",
     "get_writable_profiles_set",
     "is_generative_ui_enabled",
+    "is_download_escape_formulas_enabled",
     "is_read_only",
     "load_profile_access_control",
     "parse_profile_list",
@@ -329,6 +330,22 @@ def is_generative_ui_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return parsed
 
 
+def is_download_escape_formulas_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Check if the spreadsheet-safe (formula-escaping) log CSV export is enabled.
+
+    Opt-in and off by default: the raw export is the fidelity contract, and the
+    size cap, preview decoding and write coalescing are all measured on the raw
+    chunk bytes. Enable it with NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS set to 'true',
+    '1', 'on', or 'yes'; the download then writes no cell that spreadsheet
+    software would evaluate as a formula (CWE-1236).
+
+    Raises:
+        ConfigurationError: If NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS holds an
+            unrecognized token.
+    """
+    return _strict_bool_env("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "", environ)
+
+
 TOOL_SEARCH_MODES: tuple[str, ...] = ("off", "bm25")
 
 DEFAULT_TOOL_SEARCH_MODE = "bm25"
@@ -366,6 +383,7 @@ _SERVER_CONFIG_ENV_KEYS = (
     "NEXTDNS_API_KEY_FILE",
     "NEXTDNS_HTTP_TIMEOUT",
     "NEXTDNS_DOWNLOAD_MAX_BYTES",
+    "NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS",
     "NEXTDNS_REQUEST_MAX_BYTES",
     "NEXTDNS_REST_MAX_RESPONSE_BYTES",
     "NEXTDNS_DOH_MAX_RESPONSE_BYTES",
@@ -428,6 +446,11 @@ class ServerConfig:
     @property
     def download_max_bytes(self) -> int:
         return get_download_max_bytes(self._environ)
+
+    @property
+    def download_escape_formulas(self) -> bool:
+        """The snapshot's spreadsheet-safe export decision (off unless opted in)."""
+        return is_download_escape_formulas_enabled(self._environ)
 
     @property
     def request_max_bytes(self) -> int:
@@ -544,5 +567,6 @@ def validate_configuration() -> None:
     get_tool_search_mode()
     _strict_bool_env("NEXTDNS_READ_ONLY", "")
     _strict_bool_env("NEXTDNS_GENERATIVE_UI", "off")
+    is_download_escape_formulas_enabled()
 
     _log_access_control_settings()

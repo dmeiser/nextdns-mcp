@@ -10,10 +10,13 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
+import csv
 import io
 import os
+import random
 import tempfile
 import threading
+from io import StringIO
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -32,6 +35,36 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
 )
+
+# SEC-18: cells whose first character is a spreadsheet formula trigger
+# (= + - @ TAB CR) are evaluated on import (CWE-1236). The safe export must
+# neutralise every such cell without dropping the original text, while the
+# default export stays byte-identical to upstream.
+FORMULA_TRIGGER_ROW = (
+    '"timestamp","domain","device","status"\n'
+    '"2026-12-13T01:00:00Z","=cmd|\' /C calc\'!A0","attacker-laptop","default"\n'
+    '"2026-12-13T01:00:01Z","-2+3+cmd|\' /C calc\'!A0","attacker-laptop","default"\n'
+    '"2026-12-13T01:00:02Z","@SUM(1+1)","attacker-laptop","default"\n'
+    '"2026-12-13T01:00:03Z","+1","attacker-laptop","default"\n'
+    '"2026-12-13T01:00:04Z","\t=cmd|\' /C calc\'!A0","attacker-laptop","default"\n'
+    # A CR inside a quoted field is the case that only round-trips if the writer
+    # quotes it: unquoted, it ends the record and the rest starts with ``=``.
+    '"2026-12-13T01:00:05Z","\r=cmd|\' /C calc\'!A0","attacker-laptop","default"\n'
+    '"2026-12-13T01:00:06Z","example.com","attacker-laptop","default"\n'
+)
+FORMULA_TRIGGERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cells(path: str) -> list[str]:
+    """Every cell of a written CSV, parsed the way a spreadsheet import parses it."""
+    with open(path, newline="", encoding="utf-8") as handle:
+        return [cell for row in csv.reader(handle) for cell in row]
+
+
+def _csv_rows(path: str) -> list[list[str]]:
+    """Rows of a written CSV, parsed the way a spreadsheet import parses it."""
+    with open(path, newline="", encoding="utf-8") as handle:
+        return list(csv.reader(handle))
 
 
 class TestStreamingToDisk:
@@ -608,3 +641,274 @@ async def test_settle_task_raises_when_the_calling_task_is_missing(monkeypatch):
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+class TestCsvRecordScanner:
+    """The quote-aware record scan the escape pass runs before it parses anything."""
+
+    @staticmethod
+    def _lengths(text: str) -> list[int]:
+        return list(stream._csv_record_lengths(cast("io.TextIOWrapper", StringIO(text))))
+
+    def test_lf_separates_records(self):
+        assert self._lengths("a,b\nc,d\n") == [3, 3]
+
+    def test_crlf_separates_records(self):
+        assert self._lengths("a,b\r\nc,d\r\n") == [3, 3]
+
+    def test_bare_cr_separates_records(self):
+        assert self._lengths("a,1\rb,2\rc,3\r") == [3, 3, 3]
+
+    def test_breaks_inside_a_quoted_field_are_data(self):
+        assert self._lengths('"x\ny",z\n"x\ry",z\r\n') == [7, 7]
+
+    def test_doubled_quote_stays_inside_the_field(self):
+        assert self._lengths('"a""b"\n') == [6]
+
+    def test_unterminated_field_still_yields_one_record(self):
+        assert self._lengths('"abc') == [4]
+
+    def test_final_record_without_a_break(self):
+        assert self._lengths("a,b\nc,d") == [3, 3]
+
+    def test_empty_input_yields_nothing(self):
+        assert self._lengths("") == []
+
+    def test_breaks_and_quotes_split_across_chunk_boundaries(self, monkeypatch):
+        """A CRLF pair, a CR and a doubled quote each straddle a chunk edge."""
+        monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", 2)
+        assert self._lengths('a,1\r\nb,"c""d"\re\rf\r\n') == [3, 8, 1, 1]
+
+    @staticmethod
+    def _reference_lengths(text: str) -> list[int]:
+        """Record lengths from a second, deliberately simple reading of the same rules."""
+        lengths: list[int] = []
+        current = 0
+        in_quotes = False
+        i = 0
+        n = len(text)
+        while i < n:
+            char = text[i]
+            if in_quotes:
+                if char == '"' and i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    current += 2
+                    continue
+                in_quotes = char != '"'
+                i += 1
+                current += 1
+                continue
+            if char == '"':
+                in_quotes = True
+                i += 1
+                current += 1
+            elif char in "\r\n":
+                lengths.append(current)
+                current = 0
+                i += 2 if char == "\r" and i + 1 < n and text[i + 1] == "\n" else 1
+            else:
+                i += 1
+                current += 1
+        if current:
+            lengths.append(current)
+        return lengths
+
+    def test_random_bodies_match_the_reference_at_every_chunk_size(self, monkeypatch):
+        """Quote parity must survive a break split at any offset, not just the aligned ones."""
+        rng = random.Random(20261214)
+        pieces = ["a", ",", '"', "\r", "\n", "\r\n", "bb", '""', '"x\ry"', '"y\nz"']
+        for _ in range(300):
+            body = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 20)))
+            expected = self._reference_lengths(body)
+            for size in (1, 2, 7, 64):
+                monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", size)
+                assert self._lengths(body) == expected, f"size {size}: {body!r}"
+
+
+class TestSpreadsheetSafeExport:
+    """The opt-in spreadsheet-safe export, and the raw default it must not disturb."""
+
+    async def test_safe_export_neutralises_every_formula_trigger_cell(self, tmp_path):
+        """``escape_formulas=True`` leaves no cell opening with a formula trigger."""
+        path = str(tmp_path / "safe.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]),
+            path,
+            escape_formulas=True,
+        )
+        rows = _csv_rows(payload["file_path"])
+        offenders = [cell for row in rows for cell in row if cell and cell[0] in FORMULA_TRIGGERS]
+        assert offenders == [], f"formula-trigger cells survived the safe export: {offenders}"
+        # Neutralised, not dropped, and the record structure survives: a CR
+        # inside a quoted field has to stay inside that field.
+        assert all(len(row) == 4 for row in rows), rows
+        assert rows[1][1] == "'=cmd|' /C calc'!A0"
+        assert rows[2][1] == "'-2+3+cmd|' /C calc'!A0"
+        assert rows[3][1] == "'@SUM(1+1)"
+        assert rows[4][1] == "'+1"
+        assert rows[5][1] == "'\t=cmd|' /C calc'!A0"
+        assert rows[6][1] == "'\r=cmd|' /C calc'!A0"
+        assert rows[7][1] == "example.com"
+        assert payload["size"] == os.path.getsize(payload["file_path"])
+        # The whole body fit the preview, so growing the cells must not make the
+        # payload claim the preview was cut short.
+        assert payload["preview"]["truncated"] is False
+
+    async def test_raw_export_stays_byte_identical_by_default(self, tmp_path):
+        """The default export is the upstream body, byte for byte."""
+        path = str(tmp_path / "raw.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]), path
+        )
+        assert Path(path).read_bytes() == FORMULA_TRIGGER_ROW.encode()
+        assert payload["size"] == len(FORMULA_TRIGGER_ROW.encode())
+
+    async def test_setting_selects_the_safe_export_for_an_ordinary_download(self, tmp_path, monkeypatch):
+        """The opt-in is reachable from the environment, not only from a caller."""
+        monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "true")
+        path = str(tmp_path / "safe.csv")
+        await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]), path
+        )
+        cells = _csv_cells(path)
+        assert [cell for cell in cells if cell and cell[0] in FORMULA_TRIGGERS] == []
+        assert "'=cmd|' /C calc'!A0" in cells
+
+    async def test_safe_export_keeps_the_bytes_the_stream_never_decoded(self, tmp_path):
+        """An undecodable byte round-trips instead of failing a finished download."""
+        path = str(tmp_path / "safe.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[b'"domain","device"\n"=\xffbroken","laptop"\n']),
+            path,
+            escape_formulas=True,
+        )
+        written = Path(payload["file_path"]).read_bytes()
+        assert b"\xff" in written, "the safe pass dropped a byte it could not decode"
+        assert b"'=" in written
+        assert not os.path.exists(payload["file_path"] + ".escaped")
+
+    async def test_safe_export_refuses_a_line_over_the_escape_ceiling(self, tmp_path):
+        """One record over the ceiling fails the pass and leaves no staged copy."""
+        body = '"' + "a" * (stream._FORMULA_ESCAPE_MAX_LINE_CHARS + 8) + '"\n'
+        path = str(tmp_path / "huge-line.csv")
+        with pytest.raises(stream.DownloadTooLargeError) as exc_info:
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+            )
+        assert "record over" in str(exc_info.value)
+        assert not os.path.exists(path + ".escaped")
+
+    async def test_safe_export_refuses_a_field_over_the_csv_reader_limit(self, tmp_path):
+        """A field the csv reader cannot parse fails the pass, not the whole download silently."""
+        body = '"' + "a" * 200_000 + '"\n'
+        path = str(tmp_path / "huge-field.csv")
+        with pytest.raises(stream.DownloadTooLargeError) as exc_info:
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+            )
+        assert "csv reader" in str(exc_info.value)
+        assert not os.path.exists(path + ".escaped")
+
+    async def test_safe_export_refuses_a_record_over_the_escape_ceiling(self, tmp_path):
+        """Embedded breaks keep every line short; the record they form is still refused."""
+        field = "x" * 50_000 + "\n" + "y" * 50_000  # under the csv reader's field limit
+        body = ",".join(f'"{field}"' for _ in range(11)) + "\n"  # one record over the ceiling
+        path = str(tmp_path / "huge-record.csv")
+        with pytest.raises(stream.DownloadTooLargeError) as exc_info:
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+            )
+        assert "record over" in str(exc_info.value)
+        assert not os.path.exists(path + ".escaped")
+
+    async def test_safe_export_refuses_a_body_whose_escaped_copy_exceeds_the_cap(self, tmp_path, monkeypatch):
+        """The raw body fits; the rewritten file does not, so the pass fails and cleans up."""
+        monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "4")
+        path = str(tmp_path / "budget.csv")
+        with pytest.raises(stream.DownloadTooLargeError) as exc_info:
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[b"=a\n"]), path, escape_formulas=True
+            )
+        assert "Rewritten CSV exceeds" in str(exc_info.value)
+        assert not os.path.exists(path + ".escaped")
+
+    async def test_safe_export_refuses_before_the_csv_reader_sees_the_record(self, tmp_path, monkeypatch):
+        """The guard scans the input; the parser is never handed an oversized record."""
+        called = {"csv_reader": False}
+
+        def forbidden(*args, **kwargs):
+            called["csv_reader"] = True
+            raise AssertionError("csv.reader must not run on an oversized record")
+
+        monkeypatch.setattr(stream.csv, "reader", forbidden)
+        body = '"' + "a" * (stream._FORMULA_ESCAPE_MAX_LINE_CHARS + 8) + '"\n'
+        path = str(tmp_path / "early.csv")
+        with pytest.raises(stream.DownloadTooLargeError):
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+            )
+        assert called["csv_reader"] is False, "the guard ran after the parser consumed the record"
+
+    async def test_safe_export_accepts_a_cr_delimited_body_larger_than_the_chunk(self, tmp_path):
+        """CR ends a record for csv, so the guard has to end a line there too."""
+        rows = ['"2026-12-13T01:00:00Z","=cmd|calc","dev"' for _ in range(60_000)]
+        body = "\r".join(rows) + "\r"  # over 2 MiB, CR-delimited throughout
+        path = str(tmp_path / "cr.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+        )
+        parsed = _csv_rows(payload["file_path"])
+        assert len(parsed) == 60_000
+        assert parsed[0][1] == "'=cmd|calc"
+        assert [cell for row in parsed for cell in row if cell and cell[0] in FORMULA_TRIGGERS] == []
+
+    async def test_cancelling_the_escape_pass_removes_what_it_wrote(self, tmp_path, monkeypatch):
+        """A cancelled download cannot end with a rewritten CSV nobody reclaims."""
+        path = str(tmp_path / "safe.csv")
+        Path(path).write_text(FORMULA_TRIGGER_ROW, encoding="utf-8", newline="")
+        started = threading.Event()
+        release = threading.Event()
+        escape_pass = stream._escape_csv_formulas
+
+        def blocking_escape(target: str) -> int:
+            started.set()
+            release.wait(5)
+            return escape_pass(target)
+
+        monkeypatch.setattr(stream, "_escape_csv_formulas", blocking_escape)
+        escaping = asyncio.create_task(stream._escape_csv_formulas_on_pool(path))
+        assert await asyncio.to_thread(started.wait, 5), "the escape pass never started"
+        escaping.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await escaping
+        assert not os.path.exists(path), "the escape pass recreated the CSV after the download was cancelled"
+        assert not os.path.exists(path + ".escaped")
+
+    async def test_cancelling_while_the_escape_pass_fails_still_removes_the_files(self, tmp_path, monkeypatch):
+        """A pass that fails as it is abandoned is logged, and leaves no staged copy."""
+        path = str(tmp_path / "safe.csv")
+        Path(path).write_text(FORMULA_TRIGGER_ROW, encoding="utf-8", newline="")
+        started = threading.Event()
+        release = threading.Event()
+
+        def failing_escape(target: str) -> int:
+            started.set()
+            release.wait(5)
+            raise stream.DownloadTooLargeError("the pass could not finish")
+
+        monkeypatch.setattr(stream, "_escape_csv_formulas", failing_escape)
+        escaping = asyncio.create_task(stream._escape_csv_formulas_on_pool(path))
+        assert await asyncio.to_thread(started.wait, 5), "the escape pass never started"
+        escaping.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await escaping
+        assert not os.path.exists(path)
+        assert not os.path.exists(path + ".escaped")
+
+    def test_a_failing_staged_removal_is_logged_and_not_raised(self, tmp_path, caplog):
+        """An unlink that cannot run must not replace the download's own outcome."""
+        with caplog.at_level("WARNING", logger="nextdns_mcp.tools.logs.stream"):
+            stream._unlink_if_present(str(tmp_path))  # a directory: unlink raises OSError
+        assert "Failed to remove an abandoned log CSV copy" in caplog.text

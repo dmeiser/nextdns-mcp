@@ -455,3 +455,24 @@ def test_validate_configuration_raises_on_invalid_generative_ui(monkeypatch, act
 
     assert "NEXTDNS_GENERATIVE_UI" in str(exc_info.value)
     assert "'enabled'" in str(exc_info.value)
+
+
+def test_validate_configuration_raises_on_invalid_download_escape_formulas(monkeypatch, active_config):
+    """The spreadsheet-safe export flag fails startup on a token it cannot parse."""
+    monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "enabled")
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        active_config.validate_configuration()
+
+    assert "NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS" in str(exc_info.value)
+    assert "'enabled'" in str(exc_info.value)
+
+
+def test_is_download_escape_formulas_enabled_defaults_off_and_reads_the_tokens(monkeypatch, active_config):
+    """Off unless opted in, and the same boolean tokens as the read-only flag."""
+    monkeypatch.delenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", raising=False)
+    assert active_config.is_download_escape_formulas_enabled() is False
+    for token in ("true", "1", "on", "yes"):
+        monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", token)
+        assert active_config.is_download_escape_formulas_enabled() is True
