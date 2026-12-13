@@ -36,6 +36,12 @@ def stub_worker(name: str = "worker") -> MagicMock:
     worker = MagicMock(name=name)
     worker.start = AsyncMock()
     worker.has_live_worker = MagicMock(return_value=True)
+    worker.closed = False
+
+    def _close() -> None:
+        worker.closed = True
+
+    worker.stop.side_effect = _close
     return worker
 
 

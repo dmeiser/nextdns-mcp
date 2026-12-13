@@ -692,6 +692,12 @@ class DenoPyodideSandbox:
         self._stopped_reap_done = threading.Event()
         self._stopped_reap_done.set()
 
+    @property
+    def closed(self) -> bool:
+        """Whether this sandbox has been stopped and cannot start another worker."""
+        with self._state_lock:
+            return self._closed
+
     async def start(self) -> None:
         """Cold-start the worker, outside the user-code execution timeout."""
         async with self._lock:

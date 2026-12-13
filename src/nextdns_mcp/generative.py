@@ -12,19 +12,16 @@ import logging
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from functools import cache
 from typing import Any
 
 import prefab_ui.generative as prefab_generative
 from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
 from fastmcp.resources.base import Resource
-from fastmcp.resources.types import TextResource
 from fastmcp.server.providers.base import Provider
 from fastmcp.tools import Tool
 from fastmcp.tools.base import ToolAnnotations, ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
-from prefab_ui.renderer import get_generative_renderer_html
 from pydantic import AnyUrl
 
 from .catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
@@ -48,6 +45,7 @@ from .generative_validation import (
     validated_payload,
 )
 from .payload import code_sha256
+from .renderer_resource import bundled_renderer_csp, bundled_renderer_html
 from .transport import access_denied_payload
 from .typed_error_tool import TypedArgumentTool
 
@@ -63,50 +61,26 @@ MAX_CONCURRENT_SANDBOXES = 2
 WORKER_POOL_SIZE = MAX_CONCURRENT_SANDBOXES
 
 
-def _renderer_csp() -> ResourceCSP:
-    """CSP for the bundled renderer: generated Python runs server-side, not here.
-
-    The bundle carries a browser-side Pyodide streaming bridge, but no external
-    origin is needed to display a completed result. An empty CSP keeps that
-    bridge from fetching its loader, so partial tool input cannot execute Python
-    in the browser while the guarded Deno sandbox remains the only executor.
-    """
-    return ResourceCSP(
-        resource_domains=[],
-        connect_domains=[],
-        frame_domains=[],
-        base_uri_domains=[],
-    )
-
-
-@cache
-def _renderer_html() -> str:
-    """Read the packaged renderer document once per process.
-
-    Every provider builds the same bundled resource; without memoization each
-    new ``PrefabGenerativeUI`` re-reads the multi-megabyte HTML file.
-    """
-    return get_generative_renderer_html(mode="bundled")
-
-
-def _build_renderer_resource(csp: Any) -> TextResource:
-    """Build the renderer HTML resource the generative tool points at.
+def _build_renderer_resource(csp: ResourceCSP) -> Resource:
+    """Build the lazily read renderer HTML resource the generative tool points at.
 
     Published at ``RENDERER_RESOURCE_URI``, the URI the composite app tools
     advertise too: upstream's ``prefab_generative.RESOURCE_URI`` resolves to a
     second URI over a byte-identical copy of this document, so a host that
     rendered a composite result and a generated result transferred the same
-    multi-megabytes twice, with no URI its cache could deduplicate.
+    multi-megabytes twice, with no URI its cache could deduplicate. Reading
+    stays lazy and memoized in ``renderer_resource``, so a provider that is
+    never read never touches the multi-megabyte bundle.
     """
     resource_config = AppConfig(csp=csp)
-    return TextResource(
-        # RENDERER_RESOURCE_URI is the bare string this package's provider declares, and
-        # TextResource.uri is typed AnyUrl; pydantic coerces the string, so the
-        # constructor would accept it as-is. Written as AnyUrl to keep that
+    return Resource.from_function(
+        bundled_renderer_html,
+        # RENDERER_RESOURCE_URI is the bare string this package declares, and
+        # FunctionResource.uri is typed AnyUrl; pydantic coerces the string, so
+        # the constructor would accept it as-is. Written as AnyUrl to keep that
         # coercion in the source instead of suppressing the report for it.
         uri=AnyUrl(RENDERER_RESOURCE_URI),
         name="Prefab Generative Renderer",
-        text=_renderer_html(),
         mime_type=UI_MIME_TYPE,
         meta={"ui": app_config_to_meta_dict(resource_config)},
     )
@@ -204,7 +178,7 @@ class PrefabGenerativeUI(Provider):
             self._tools.append(_build_generate_tool(tool_name, app_config, self._run_in_sandbox))
         if include_components_tool:
             self._tools.append(_build_components_tool(components_tool_name))
-        self._resources: list[TextResource] = [_build_renderer_resource(_renderer_csp())]
+        self._resources: list[Resource] = [_build_renderer_resource(bundled_renderer_csp())]
         self._active_workers: set[DenoPyodideSandbox] = set()
         self._ready_workers: deque[DenoPyodideSandbox] = deque()
         self._warm_tasks: set[asyncio.Task[None]] = set()
@@ -285,6 +259,11 @@ class PrefabGenerativeUI(Provider):
         rather than allowed to replace that cancellation; on an uncancelled
         render it still propagates to the caller's typed error contract (#996).
         """
+        if worker.closed:
+            # `DenoPyodideSandbox.run` stopped and closed this worker in its
+            # own finally; a second offload would only re-take an empty slot.
+            self._active_workers.discard(worker)
+            return
         stop_task = asyncio.create_task(asyncio.to_thread(worker.stop))
         cancelled = await _await_uninterruptibly(stop_task)
         self._active_workers.discard(worker)
@@ -341,12 +320,15 @@ class PrefabGenerativeUI(Provider):
             raise asyncio.CancelledError
 
     async def _stop_active_workers(self, workers: set[DenoPyodideSandbox]) -> bool:
-        """Stop each worker uninterruptibly; ``True`` when a cancel reached us."""
+        """Stop each worker uninterruptibly and concurrently; ``True`` when a cancel reached us."""
+        stop_tasks = {
+            worker: asyncio.create_task(asyncio.to_thread(worker.stop)) for worker in workers if not worker.closed
+        }
         cancelled = False
-        for worker in workers:
-            stop_task = asyncio.create_task(asyncio.to_thread(worker.stop))
+        for stop_task in stop_tasks.values():
             if await _await_uninterruptibly(stop_task):
                 cancelled = True
+        for stop_task in stop_tasks.values():
             error = stop_task.exception()
             if error is not None:
                 logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)

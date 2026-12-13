@@ -29,9 +29,9 @@ from nextdns_mcp.generative import (
     WORKER_POOL_SIZE,
     PrefabGenerativeUI,
     _build_renderer_resource,
-    _renderer_csp,
 )
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, MAX_WIRE_LINE_BYTES, SANDBOX_START_TIMEOUT
+from nextdns_mcp.renderer_resource import bundled_renderer_csp
 
 requires_deno = pytest.mark.skipif(
     shutil.which("deno") is None,
@@ -75,7 +75,7 @@ async def test_host_smoke_executes_generated_tree() -> None:
 @pytest.mark.asyncio
 async def test_host_smoke_renderer_resource_advertises_csp() -> None:
     """The renderer resource needs no external origin: Python executes server-side."""
-    resource = _build_renderer_resource(_renderer_csp())
+    resource = _build_renderer_resource(bundled_renderer_csp())
     assert resource.mime_type == "text/html;profile=mcp-app"
     assert resource.meta is not None
     csp = resource.meta["ui"]["csp"]
