@@ -19,11 +19,14 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-RATE_LIMIT_BACKOFF: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0)
+RATE_LIMIT_BACKOFF: tuple[float, ...] = (30.0, 60.0, 120.0, 300.0, 600.0)
 DEFAULT_MAX_RETRIES: int = len(RATE_LIMIT_BACKOFF) + 1
-# This run holds the repo-wide live-API lease while sleeping; an extreme
-# upstream Retry-After would otherwise stall every queued suite.
-MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = 600.0
+# This run holds the repo-wide live-API lease (renewed by heartbeat) while
+# sleeping; an extreme upstream Retry-After would otherwise stall every
+# queued suite. The 30-minute cap still outlasts a hot quota slice, which
+# a 10-minute cap did not (2026-12-13: repeated table waits with no
+# advertised hint exhausted the old ladder at 510s).
+MAX_ADVERTISED_RETRY_AFTER_SECONDS: float = 1800.0
 READ_PACE_SECONDS: float = 0.15
 WRITE_PACE_SECONDS: float = 0.35
 PHASE_COOLDOWN_SECONDS: float = 3.0

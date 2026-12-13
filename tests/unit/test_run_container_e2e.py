@@ -344,10 +344,10 @@ def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: Contain
     """
     from scripts.run_container_e2e import MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
-    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 600.0
+    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 1800.0
     assert runner._rate_limit_delay({"retry_after": 3600}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
-    assert runner._rate_limit_delay({"retry_after": 600}, attempt=1) == 600.0
-    assert runner._rate_limit_delay({"retry_after": 600.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
+    assert runner._rate_limit_delay({"retry_after": 1800}, attempt=1) == 1800.0
+    assert runner._rate_limit_delay({"retry_after": 1800.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
 
 def test_generative_ui_tool_names_come_from_the_server_catalog():
