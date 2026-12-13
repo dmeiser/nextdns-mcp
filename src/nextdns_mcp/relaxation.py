@@ -565,13 +565,32 @@ class StripExtraFieldsMiddleware(Middleware):
         """
         server = context.fastmcp_context.fastmcp if context.fastmcp_context else None
         index = await self._owner_index(server) if server is not None else {}
-        own_params = await self._own_property_names(server, context.message.name) if server is not None else ()
+        target_name = await self._annotation_target(server, context) if server is not None else context.message.name
+        own_params = await self._own_property_names(server, target_name) if server is not None else ()
         _report_ignored_arguments(
             result,
             ignored,
-            _owner_hint(ignored, context.message.name, index, own_params),
-            hint_for=lambda names: _owner_hint(names, context.message.name, index, own_params),
+            _owner_hint(ignored, target_name, index, own_params),
+            hint_for=lambda names: _owner_hint(names, target_name, index, own_params),
         )
+
+    async def _annotation_target(self, server: FastMCP, context: MiddlewareContext) -> str:
+        """The tool whose parameter schema owns the ignored arguments.
+
+        ``call_tool``'s own schema only declares ``name`` and ``arguments``:
+        the arguments dropped beside them belong to the tool it names. Resolving
+        that target (when ``name`` is a string naming a registered tool) keeps
+        the target's own ``*_time`` aliases in re-rendered union hints and
+        attributes outer aliases and owners to the right tool; an unresolvable
+        target falls back to the called tool's name.
+        """
+        arguments = context.message.arguments
+        if context.message.name != "call_tool" or not isinstance(arguments, dict):
+            return context.message.name
+        target = arguments.get("name")
+        if not isinstance(target, str) or await self._tool_parameters(server, target) is None:
+            return context.message.name
+        return target
 
     async def _own_property_names(self, server: FastMCP, tool_name: str) -> tuple[str, ...]:
         """The called tool's own parameter names, read from its cached schema."""

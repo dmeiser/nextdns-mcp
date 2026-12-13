@@ -845,6 +845,111 @@ class TestOwnerIndexUnderDisclosure:
         assert "plotAnalytics" in structured.get("ignored_arguments_hint", ""), structured
 
 
+class TestCallToolAnnotationTarget:
+    """Outer ``call_tool`` drops are annotated against the resolved target tool, not the wrapper."""
+
+    @pytest.fixture(autouse=True)
+    def _server_env(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+
+    @pytest.fixture
+    def plot_server(self, monkeypatch):
+        """A real disclosed server whose plotAnalytics series fetch returns no rows."""
+
+        async def fake_request(*args, **kwargs):
+            return {"data": []}
+
+        monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", fake_request)
+        return build_mcp_server()
+
+    async def test_inner_aliases_survive_the_outer_rerender(self, plot_server):
+        """An extra top-level key on call_tool must not erase plotAnalytics's inner alias hints."""
+        async with Client(plot_server) as client:
+            found = await client.call_tool(
+                "call_tool",
+                {
+                    "name": "plotAnalytics",
+                    "arguments": {
+                        "profile_id": "abc123",
+                        "metric": "status",
+                        "from": "2026-01-01",
+                        "to": "2026-01-02",
+                    },
+                    "extra_outer": 1,
+                },
+                raise_on_error=False,
+            )
+        structured = found.structured_content or {}
+        assert structured.get("ignored_arguments") == ["from", "to", "extra_outer"]
+        hint = structured.get("ignored_arguments_hint", "")
+        assert "from is this tool's `from_time` parameter" in hint
+        assert "to is this tool's `to_time` parameter" in hint
+        assert "check the tool's parameter list" in hint
+        assert json.loads(found.content[0].text)["ignored_arguments_hint"] == hint
+
+    async def test_outer_aliases_beside_name_are_resolved_against_the_target(self, plot_server):
+        """from/to beside name/arguments stay flat (plotAnalytics declares *_time) and name its alias."""
+        async with Client(plot_server) as client:
+            found = await client.call_tool(
+                "call_tool",
+                {
+                    "name": "plotAnalytics",
+                    "arguments": {"profile_id": "abc123", "metric": "status"},
+                    "from": "2026-01-01",
+                    "to": "2026-01-02",
+                },
+                raise_on_error=False,
+            )
+        structured = found.structured_content or {}
+        assert structured.get("ignored_arguments") == ["from", "to"]
+        hint = structured.get("ignored_arguments_hint", "")
+        assert "from is this tool's `from_time` parameter" in hint
+        assert "to is this tool's `to_time` parameter" in hint
+
+    async def test_outer_owned_argument_names_its_owner(self, plot_server):
+        """A top-level argument owned by another tool is attributed relative to the target tool."""
+        async with Client(plot_server) as client:
+            found = await client.call_tool(
+                "call_tool",
+                {
+                    "name": "plotAnalytics",
+                    "arguments": {"profile_id": "abc123", "metric": "status"},
+                    "disguisedTrackers": True,
+                },
+                raise_on_error=False,
+            )
+        structured = found.structured_content or {}
+        assert structured.get("ignored_arguments") == ["disguisedTrackers"]
+        hint = structured.get("ignored_arguments_hint", "")
+        assert "disguisedTrackers are parameters of updatePrivacySettings" in hint
+        assert "from_time" not in hint
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            None,
+            {},
+            {"name": [{"name": "plotAnalytics"}], "arguments": {}},
+            {"name": "no-such-tool", "arguments": {}},
+        ],
+    )
+    async def test_unresolvable_target_falls_back_to_call_tool(self, arguments):
+        """Missing, non-string, or unknown target names keep the wrapper's own attribution."""
+        plot = SimpleNamespace(name="plotAnalytics", parameters={"properties": {"from_time": {}}})
+        server = _FakeServer()
+        server.get_tool = AsyncMock(side_effect=lambda name: plot if name == "plotAnalytics" else None)
+        context = _call_context("call_tool", arguments, fastmcp_context=SimpleNamespace(fastmcp=server))
+        result = ToolResult(structured_content={"data": []})
+
+        await StripExtraFieldsMiddleware(tool_names=["plotAnalytics"])._annotate_ignored(result, context, ["from"])
+
+        hint = result.structured_content["ignored_arguments_hint"]
+        assert "from_time" not in hint
+        assert "check the tool's parameter list" in hint
+
+
 class TestIgnoredArgumentsEdgePaths:
     """The annotation paths stay total: no-op reports, and no hint duplication."""
 
