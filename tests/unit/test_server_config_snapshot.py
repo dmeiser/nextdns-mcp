@@ -353,6 +353,78 @@ async def test_doh_owner_uses_snapshot_timeout(monkeypatch) -> None:
         await owner.aclose()
 
 
+async def test_probe_owner_uses_snapshot_after_environment_mutation(monkeypatch) -> None:
+    """Two servers' readiness probes keep their own key, base URL, and timeout (issue #962)."""
+    monkeypatch.setenv("NEXTDNS_API_KEY", "first-key")
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://first.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "7.5")
+    server_a = create_mcp_server()
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "second-key")
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://second.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "12.5")
+    server_b = create_mcp_server()
+
+    monkeypatch.setenv("NEXTDNS_API_KEY", "ambient-key")
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "99")
+
+    resources_a = server_resources(server_a)
+    resources_b = server_resources(server_b)
+    standalone = client_module.ProbeClientOwner()
+    try:
+        assert resources_a.api_client.get().headers["X-Api-Key"] == "first-key"
+        assert resources_b.api_client.get().headers["X-Api-Key"] == "second-key"
+
+        probe_a = resources_a.probe_client.get()
+        probe_b = resources_b.probe_client.get()
+        assert probe_a.headers["X-Api-Key"] == "first-key"
+        assert probe_a.base_url == httpx.URL("https://first.example")
+        assert probe_a._client.timeout == httpx.Timeout(7.5)
+        assert probe_b.headers["X-Api-Key"] == "second-key"
+        assert probe_b.base_url == httpx.URL("https://second.example")
+        assert probe_b._client.timeout == httpx.Timeout(12.5)
+
+        ambient_probe = standalone.get()
+        assert ambient_probe.headers["X-Api-Key"] == "ambient-key"
+        assert ambient_probe.base_url == httpx.URL("https://ambient.example")
+        assert ambient_probe._client.timeout == httpx.Timeout(99.0)
+    finally:
+        await resources_a.aclose()
+        await resources_b.aclose()
+        await standalone.aclose()
+
+
+async def test_probe_owner_rereads_key_file_from_snapshot_on_rebuild(monkeypatch, tmp_path) -> None:
+    """A probe rebuild re-reads the frozen key-file path, not the ambient environment (issue #962)."""
+    key_file = tmp_path / "api-key"
+    key_file.write_text("first-file-key\n", encoding="utf-8")
+    monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+    monkeypatch.setenv("NEXTDNS_API_BASE", "https://snapshot.example/")
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "8")
+    resources = ServerResources()
+
+    try:
+        first = resources.probe_client.get()
+        assert first.headers["X-Api-Key"] == "first-file-key"
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "ambient-key")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example/")
+        monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "99")
+        key_file.write_text("rotated-file-key\n", encoding="utf-8")
+
+        await resources.probe_client.aclose()
+        assert first.is_closed
+
+        rebuilt = resources.probe_client.get()
+        assert rebuilt is not first
+        assert rebuilt.headers["X-Api-Key"] == "rotated-file-key"
+        assert rebuilt.base_url == httpx.URL("https://snapshot.example")
+        assert rebuilt._client.timeout == httpx.Timeout(8.0)
+    finally:
+        await resources.aclose()
+
+
 async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "7.5")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "10")
