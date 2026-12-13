@@ -22,8 +22,9 @@ from typing import Any, ClassVar, Self
 
 import httpx
 import pytest
-from fastmcp import Client, FastMCP
+from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from starlette.applications import Starlette
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import server as server_module
@@ -54,7 +55,7 @@ def _recording_transport(
     def create(config: ServerConfig | None = None) -> client_module.AccessControlledClient:
         return client_module.AccessControlledClient(
             base_url="https://api.nextdns.io",
-            headers={"X-Api-Key": config.api_key if config is not None else "unset"},
+            headers={"X-Api-Key": (config.api_key or "unset") if config is not None else "unset"},
             transport=httpx.MockTransport(handler),
             follow_redirects=False,
             configured_base="https://api.nextdns.io",
@@ -88,7 +89,7 @@ async def test_combined_asgi_lifespan_serves_each_servers_own_api_key(monkeypatc
     app_a = server_a.http_app(path=MCP_PATH)
     app_b = server_b.http_app(path=MCP_PATH)
 
-    def asgi_client_factory(app: FastMCP) -> Any:
+    def asgi_client_factory(app: Starlette) -> Any:
         def create(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
             return httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
