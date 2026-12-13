@@ -37,6 +37,14 @@ jobs:
   e2e:
     name: E2E Container (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    # Cross-ref serialization without supersession: GitHub holds one running
+    # and one pending run per concurrency group and supersedes the pending
+    # one on each newer arrival, so a repo-wide group would cancel a different
+    # ref's pending required check (WORK-381). An environment deployment queue
+    # serializes runs across refs without cancelling or superseding any of
+    # them, so two refs' suites never spend the same account's rate-limit
+    # budget at once while every ref's required E2E Container check completes.
+    environment: nextdns-live-api
     strategy:
       fail-fast: false
       # Live-write runs against the shared dev account trip the upstream rate

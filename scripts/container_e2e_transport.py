@@ -84,6 +84,31 @@ async def check_endpoint_readiness(endpoint: str, max_attempts: int = 30) -> boo
     return False
 
 
+def _advertised_retry_delay(payload: dict[str, Any]) -> float | None:
+    """Return the capped Retry-After delay, or None when not advertised."""
+    advertised = payload.get("retry_after")
+    if isinstance(advertised, bool) or not isinstance(advertised, (int, float)):
+        return None
+    if advertised <= 0:
+        return None
+    return float(advertised)
+
+
+def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
+    """Return the seconds until a future ``rate_limit_reset`` epoch, or None."""
+    reset = payload.get("rate_limit_reset")
+    if reset is None:
+        return None
+    try:
+        reset_ts = float(reset)
+    except (TypeError, ValueError):
+        return None
+    delay = reset_ts - time.time()
+    if delay <= 0:
+        return None
+    return delay
+
+
 class PaceController:
     """Adaptive inter-call pacing and bounded upstream 429 backoff."""
 
@@ -113,16 +138,18 @@ class PaceController:
     def rate_limit_delay(self, payload: dict[str, Any], attempt: int) -> float:
         """Seconds to wait before retrying a rate-limited call.
 
-        A payload that advertises its own ``retry_after`` (in seconds) is
-        obeyed up to ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run holds
-        the repo-wide live-API concurrency lock while it sleeps, so an
-        extreme value is a stall, not a hint; otherwise the bounded
-        ``rate_limit_backoff`` table is walked, holding its last entry once
-        attempts outrun the table.
+        A payload that advertises its own ``retry_after`` (in seconds) or a
+        future ``rate_limit_reset`` epoch is obeyed up to
+        ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run holds the repo-wide
+        live-API concurrency lock while it sleeps, so an extreme value is a
+        stall, not a hint; otherwise the bounded ``rate_limit_backoff`` table
+        is walked, holding its last entry once attempts outrun the table.
         """
-        advertised = payload.get("retry_after")
-        if isinstance(advertised, (int, float)) and advertised > 0:
-            return min(float(advertised), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
+        advertised_delay = _advertised_retry_delay(payload)
+        reset_delay = _rate_limit_reset_delay(payload)
+        candidates = [d for d in (advertised_delay, reset_delay) if d is not None and d > 0]
+        if candidates:
+            return min(max(candidates), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
         backoff = self.config.rate_limit_backoff
         return backoff[min(attempt - 1, len(backoff) - 1)]
 

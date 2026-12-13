@@ -314,6 +314,27 @@ def test_rate_limit_delay_walks_the_backoff_table_and_holds_its_last_entry(tmp_p
     assert runner._rate_limit_delay({}, attempt=9) == 10.0
 
 
+def test_rate_limit_delay_honours_an_upstream_rate_limit_reset(runner: ContainerE2ERunner):
+    """A future ``X-RateLimit-Reset`` epoch wins when it is later than ``retry_after``.
+
+    NextDNS advertises both dialects at once, and the reset window is the one
+    the account is actually throttled for, so the delay is the longer wait.
+    """
+    import time
+
+    future = time.time() + 45.0
+    delay = runner._rate_limit_delay({"retry_after": 15, "rate_limit_reset": str(future)}, attempt=1)
+    assert 43.0 <= delay <= 45.0
+
+
+def test_rate_limit_delay_ignores_a_past_or_unparseable_rate_limit_reset(runner: ContainerE2ERunner):
+    """A reset that already passed or is not a number falls back to the table."""
+    import time
+
+    assert runner._rate_limit_delay({"rate_limit_reset": str(time.time() - 10)}, attempt=1) == 0.0
+    assert runner._rate_limit_delay({"rate_limit_reset": "not-a-number"}, attempt=1) == 0.0
+
+
 def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: ContainerE2ERunner):
     """An absurd Retry-After is a stall, not a hint: the delay is capped.
 
