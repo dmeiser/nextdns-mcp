@@ -555,7 +555,19 @@ class TestIgnoredArgumentOwnerHint:
         hint = _owner_hint(["to_time"], "plotAnalytics", index, ("metric", "profile_id", "to_time"))
         assert "overviewDashboard" not in hint
         assert "to_time is this tool's own parameter" in hint
+        assert "not parameters of this tool" not in hint
+        assert "the value inside the `arguments` object was used" in hint
+        assert "drop the redundant top-level key" in hint
         assert "check the tool's parameter list" not in hint
+
+    def test_a_duplicate_alongside_an_unknown_argument_keeps_a_truthful_base(self):
+        """A mixed drop never claims a declared parameter is not this tool's."""
+        from nextdns_mcp.relaxation import _owner_hint
+
+        hint = _owner_hint(["to_time", "extra_outer"], "plotAnalytics", {}, ("metric", "to_time"))
+        assert "not parameters of this tool" not in hint
+        assert "to_time is this tool's own parameter" in hint
+        assert "check the tool's parameter list" in hint
 
 
 class TestOwnPropertyNames:
@@ -974,6 +986,8 @@ class TestCallToolAnnotationTarget:
         hint = structured.get("ignored_arguments_hint", "")
         assert "overviewDashboard" not in hint, hint
         assert "to_time is this tool's own parameter" in hint
+        assert "not parameters of this tool" not in hint
+        assert "the value inside the `arguments` object was used" in hint
 
     @pytest.mark.parametrize(
         "arguments",

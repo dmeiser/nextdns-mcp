@@ -125,11 +125,24 @@ def _split_time_aliases(ignored: list[str], own_params: Collection[str]) -> tupl
 def _render_time_alias_note(aliases: dict[str, str]) -> str:
     """Say which dropped argument is this tool's own parameter, under what spelling."""
     return "; ".join(
-        f"{arg} is this tool's own parameter — send it inside the `arguments` object"
+        f"{arg} is this tool's own parameter — the value inside the `arguments` object was used; "
+        "drop the redundant top-level key"
         if arg == alias
         else f"{arg} is this tool's `{alias}` parameter — resend under that name"
         for arg, alias in sorted(aliases.items())
     )
+
+
+def _dropped_base(aliases: dict[str, str]) -> str:
+    """The lead sentence for a hint: a duplicate's outer copy is redundant, not foreign.
+
+    An identity drop means the target declares that exact parameter — and only
+    leaves it on the wrapper when ``arguments`` already holds it — so calling
+    it "not a parameter of this tool" contradicts the note beside it.
+    """
+    if any(arg == alias for arg, alias in aliases.items()):
+        return "these top-level arguments were not applied"
+    return "these arguments are not parameters of this tool and were not applied"
 
 
 def _owner_hint(
@@ -153,7 +166,7 @@ def _owner_hint(
     """
     aliases, rest = _split_time_aliases(ignored, own_params)
     grouped, unowned = _group_owners(rest, tool_name, index)
-    base = "these arguments are not parameters of this tool and were not applied"
+    base = _dropped_base(aliases)
     if aliases:
         base += "; " + _render_time_alias_note(aliases)
     if not grouped:
