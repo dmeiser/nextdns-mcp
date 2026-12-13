@@ -138,6 +138,94 @@ jobs:
       - name: Check generated uv build inputs
         run: uv run python scripts/uv_release_sync.py --check
 
+      - name: Lint GitHub Actions workflows
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" \
+            -o "$tmpdir/$archive"
+          echo "${ACTIONLINT_SHA256}  $tmpdir/$archive" | sha256sum -c -
+          tar -xzf "$tmpdir/$archive" -C "$tmpdir" actionlint
+          # Picks up .github/actionlint.yaml from the repository root.
+          "$tmpdir/actionlint" -shellcheck= .github/workflows/*.yml
+
+      - name: Check workflow security invariants
+        run: |
+          uv run python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          root = Path(".github")
+          pinned_uses = re.compile(r"^(?:\./\S+|[^@\s]+@[0-9a-fA-F]{40})$")
+          required_gate_conditions = (
+              "github.event.workflow_run.event == 'push'",
+              "github.event.workflow_run.head_repository.full_name == github.repository",
+          )
+          errors: list[str] = []
+
+          def as_map(node: yaml.Node | None) -> dict[str, yaml.Node]:
+              if not isinstance(node, yaml.MappingNode):
+                  return {}
+              return {key.value: value for key, value in node.value}
+
+          for path in sorted(root.rglob("*.yml")):
+              node = yaml.compose(path.read_text(encoding="utf-8"))
+              if node is None:
+                  continue
+
+              def walk(current: yaml.Node) -> None:
+                  if isinstance(current, yaml.MappingNode):
+                      for key, value in current.value:
+                          if key.value == "uses" and not pinned_uses.match(value.value):
+                              errors.append(f"{path}:{value.start_mark.line + 1}: unpinned uses: {value.value!r}")
+                          if key.value == "permissions" and value.value == "write-all":
+                              errors.append(
+                                  f"{path}:{value.start_mark.line + 1}: write-all permissions: {value.value!r}"
+                              )
+                          walk(value)
+                  elif isinstance(current, yaml.SequenceNode):
+                      for item in current.value:
+                          walk(item)
+
+              walk(node)
+              if path.parent != root / "workflows":
+                  continue
+
+              top = as_map(node)
+              if "permissions" not in top:
+                  errors.append(f"{path}:1: missing top-level permissions block (got {sorted(top)!r})")
+
+              if path.name == "docker-publish.yml":
+                  perms = as_map(top.get("permissions"))
+                  contents = perms.get("contents")
+                  if contents is None or contents.value != "read":
+                      line = top["permissions"].start_mark.line + 1 if "permissions" in top else 1
+                      actual = contents.value if contents is not None else "missing contents: read"
+                      errors.append(f"{path}:{line}: docker-publish top-level permissions.contents: {actual!r}")
+                  gate = as_map(as_map(top.get("jobs")).get("gate"))
+                  condition = gate.get("if")
+                  normalized = " ".join(condition.value.split()) if condition is not None else ""
+                  for required in required_gate_conditions:
+                      if required not in normalized:
+                          line = condition.start_mark.line + 1 if condition is not None else 1
+                          actual = condition.value if condition is not None else "missing gate if"
+                          errors.append(f"{path}:{line}: docker-publish gate missing {required!r} in {actual!r}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              raise SystemExit(1)
+          print("Workflow security invariants passed.")
+          PY
+
       - name: Run unit tests with coverage
         id: tests
         run: |
