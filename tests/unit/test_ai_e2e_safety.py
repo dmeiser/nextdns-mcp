@@ -17,8 +17,7 @@ from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / "scripts" / "ai_e2e_harness.py"
+from scripts import ai_e2e_run as run_mod
 
 
 @pytest.fixture(autouse=True)
@@ -534,7 +533,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         entered = threading.Event()
         release = threading.Event()
         windows: list[str] = []
-        real_prepare = h._prepare_scratch_dir
+        real_prepare = run_mod._prepare_scratch_dir
 
         def _gated_prepare():
             windows.append("enter")
@@ -546,7 +545,7 @@ class TestAbnormalExitKillsTheProcessGroup:
             finally:
                 windows.append("exit")
 
-        monkeypatch.setattr(h, "_prepare_scratch_dir", _gated_prepare)
+        monkeypatch.setattr(run_mod, "_prepare_scratch_dir", _gated_prepare)
         had_tmpdir = "TMPDIR" in os.environ
         old_tmpdir = os.environ.get("TMPDIR")
 
@@ -602,14 +601,14 @@ class TestAbnormalExitKillsTheProcessGroup:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
         created: dict[str, Path] = {}
-        real_prepare = h._prepare_scratch_dir
+        real_prepare = run_mod._prepare_scratch_dir
 
         def _spying_prepare():
             scratch = real_prepare()
             created["scratch"] = scratch
             return scratch
 
-        monkeypatch.setattr(h, "_prepare_scratch_dir", _spying_prepare)
+        monkeypatch.setattr(run_mod, "_prepare_scratch_dir", _spying_prepare)
         # The harness points TMPDIR at the scratch dir process-wide (every
         # per-step MCP server inherits it); put the ambient value back so the
         # leak cannot reach unrelated tests.
@@ -645,12 +644,12 @@ class TestAbnormalExitKillsTheProcessGroup:
         async def provision(config_, targets):
             return "pid-crash", "provisioned"
 
-        monkeypatch.setattr(h, "_harness_provision_profile", provision)
+        monkeypatch.setattr(run_mod, "_harness_provision_profile", provision)
 
         async def crash(config_, prompt, workdir, retries=1):
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(h, "run_actor", crash)
+        monkeypatch.setattr(run_mod, "run_actor", crash)
 
         async def wipe(m, pid, targets):
             raise RuntimeError("rest read exploded")
@@ -658,7 +657,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         # The teardown's _profile_gone (REST safety-net read) is a raisable
         # site outside the MCP-delete try/except: a read explosion must be
         # swallowed with the crash recorded, then re-raised as the crash.
-        monkeypatch.setattr(h, "_profile_gone", wipe)
+        monkeypatch.setattr(run_mod, "_profile_gone", wipe)
 
         with pytest.raises(KeyboardInterrupt):
             asyncio.run(h.run_harness("sk-test", config))

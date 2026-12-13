@@ -21,9 +21,9 @@ starts a subprocess. The package modules it imports from the server are
 metric against, and - since issue #804 - ``nextdns_mcp.payload``, the shared
 error-field predicates, and ``nextdns_mcp.private_fs``, the fail-closed
 private-file open - dependency-free helpers that would otherwise be copies of
-something the server already owns. It is importable both as a sibling of
-``ai_e2e_harness.py`` (the harness inserts ``scripts/`` onto ``sys.path``) and
-directly by file path from the unit tests.
+something the server already owns. The harness entry point puts the
+repository root on ``sys.path`` so it is importable as
+``scripts.ai_e2e_common`` everywhere else.
 """
 
 from __future__ import annotations

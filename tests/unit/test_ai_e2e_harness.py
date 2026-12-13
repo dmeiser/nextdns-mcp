@@ -2,8 +2,8 @@
 
 These tests exercise the result classification, report aggregation, and REST
 read-back helpers without touching the network or the live MCP server. The
-harness is a plain script (not an installed package), so it is loaded directly
-by file path. Measurement tests live in ``test_ai_e2e_measure.py``, secret
+harness is imported as ``scripts.ai_e2e_harness`` through the ``h`` fixture.
+Measurement tests live in ``test_ai_e2e_measure.py``, secret
 handling and protection probes in ``test_ai_e2e_safety.py``, the step
 machinery in ``test_ai_e2e_steps.py``, and the run lifecycle in
 ``test_ai_e2e_run.py``.
@@ -15,12 +15,10 @@ import json
 import os
 import re
 import sys
-from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_SCRIPT = _REPO_ROOT / "scripts" / "ai_e2e_harness.py"
+from scripts import ai_e2e_run as run_mod
 
 
 @pytest.fixture(autouse=True)
@@ -886,7 +884,7 @@ class TestMcpConfigGeneration:
             seen["codemode"] = config.codemode
             return h.Report(started_at=1.0, finished_at=2.0)
 
-        monkeypatch.setattr(h, "run_harness", fake_run)
+        monkeypatch.setattr(run_mod, "run_harness", fake_run)
         h.main(["--codemode", "on", "--quiet", "--report", str(tmp_path / "r.jsonl")])
         assert seen == {"codemode": True}
         seen.clear()
