@@ -1045,6 +1045,10 @@ class TestShapeRepairAnnouncesItself:
         assert "/profiles/abc123/denylist" in content, content
         assert (getattr(result, "structured_content", None) or {}).get("resolved_from") == "get_denylist"
         assert (getattr(result, "structured_content", None) or {}).get("resolved_name") == "getDenylist"
+        wire_text = json.loads(result.content[0].text)
+        assert wire_text == result.structured_content
+        assert wire_text["resolved_from"] == "get_denylist"
+        assert wire_text["resolved_name"] == "getDenylist"
         assert any(
             r.name == "nextdns_mcp.tool_search" and r.levelno == logging.WARNING and "once normalised" in r.getMessage()
             for r in caplog.records
@@ -1105,6 +1109,25 @@ class TestShapeRepairAnnouncesItself:
             SimpleNamespace(structured_content={"ok": True}), ["x"], "realTool"
         )
         assert shaped.structured_content["resolved_from"] == '["x"]'
+
+    def test_the_wire_content_carries_the_resolution_and_preserves_meta_and_errors(self):
+        from fastmcp.tools import ToolResult
+
+        result = ToolResult(
+            structured_content={"data": []},
+            meta={"request_id": "req-2"},
+            is_error=True,
+        )
+        shaped = search_shape._annotate_resolved_from(result, "get_denylist", "getDenylist")
+
+        wire = shaped.to_mcp_result()
+        assert wire.is_error is True
+        assert wire.meta == {"request_id": "req-2"}
+        assert json.loads(wire.content[0].text) == {
+            "data": [],
+            "resolved_from": "get_denylist",
+            "resolved_name": "getDenylist",
+        }
 
     def test_a_prefab_payload_keeps_its_wire_shape_and_gets_a_content_note(self):
         """The re-target is still announced, but not inside the renderer's document.

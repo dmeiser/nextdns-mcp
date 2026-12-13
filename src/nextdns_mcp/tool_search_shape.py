@@ -27,7 +27,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 
 from .constants import is_write_operation
-from .relaxation import _append_content_note
+from .relaxation import _append_content_note, _sync_result_content
 from .tool_search_rank import (
     _catalog_words_for,
     _catalog_words_memo,
@@ -299,6 +299,7 @@ def _annotate_resolved_from(result: Any, supplied: Any, resolved: str | None) ->
         return result
     structured["resolved_from"] = _supplied_name_label(supplied)
     structured["resolved_name"] = resolved
+    _sync_result_content(result)
     return result
 
 

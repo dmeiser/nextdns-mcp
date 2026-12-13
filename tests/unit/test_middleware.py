@@ -1,6 +1,7 @@
 """Tests for StripExtraFieldsMiddleware."""
 
 import gc
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -773,6 +774,53 @@ class TestIgnoredArgumentsMerge:
         assert len(result.content) == 2
         assert "from" in result.content[-1].text
         assert result.structured_content == {"$prefab": {"version": "0.3"}, "view": {}}
+
+
+class TestIgnoredArgumentsWireContentParity:
+    """Mutating structured_content must also update the JSON text block on the wire.
+
+    FastMCP serializes ``structured_content`` into ``content`` once in
+    ``ToolResult.__init__``; clients that read text content instead of
+    ``structuredContent`` would otherwise miss every relaxation annotation.
+    """
+
+    def test_wire_content_carries_the_annotation_and_preserves_meta_and_errors(self):
+        result = ToolResult(
+            structured_content={"data": [], "hint": "the profile id is 6 to 10 characters"},
+            meta={"request_id": "req-1"},
+            is_error=True,
+        )
+        relaxation._report_ignored_arguments(result, ["privacy"], "privacy are parameters of updatePrivacySettings")
+
+        wire = result.to_mcp_result()
+        assert wire.is_error is True
+        assert wire.meta == {"request_id": "req-1"}
+        assert wire.structured_content == result.structured_content
+        assert json.loads(wire.content[0].text) == result.structured_content
+        assert json.loads(wire.content[0].text)["hint"] == (
+            "the profile id is 6 to 10 characters | privacy are parameters of updatePrivacySettings"
+        )
+
+    def test_wire_content_reflects_the_merged_owner_annotation(self):
+        result = ToolResult(
+            structured_content={
+                "data": [],
+                "ignored_arguments": ["privacy"],
+                "ignored_arguments_hint": "privacy: updatePrivacy",
+            }
+        )
+        relaxation._report_ignored_arguments(
+            result,
+            ["privacy", "name"],
+            "privacy, name: updatePrivacy",
+            hint_for=lambda names: "owners(" + ",".join(names) + ")",
+        )
+
+        content, structured = result.to_mcp_result()
+        assert structured == result.structured_content
+        assert json.loads(content[0].text) == result.structured_content
+        assert json.loads(content[0].text)["ignored_arguments"] == ["privacy", "name"]
+        assert json.loads(content[0].text)["hint"] == "owners(privacy,name)"
 
 
 class TestOwnerIndexUnderDisclosure:

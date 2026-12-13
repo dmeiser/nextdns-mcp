@@ -167,6 +167,18 @@ def _annotate_structured_ignored(
     _merge_ignored_hints(structured, hint)
 
 
+def _sync_result_content(result: ToolResult) -> None:
+    """Re-render the JSON wire content after mutating ``structured_content`` in place.
+
+    FastMCP serializes ``structured_content`` into ``content`` only in
+    ``ToolResult.__init__``; without this the wire text keeps the pre-annotation
+    payload for clients that read text content instead of ``structuredContent``.
+    Rebuilding ``content`` on the existing result leaves ``meta``, ``is_error``,
+    and any raw protocol result intact.
+    """
+    result.content = ToolResult(structured_content=result.structured_content).content
+
+
 def _report_ignored_arguments(
     result: ToolResult,
     ignored: list[str],
@@ -206,6 +218,7 @@ def _report_ignored_arguments(
         _annotate_content_only(result, ignored, hint)
         return
     _annotate_structured_ignored(structured, ignored, hint, hint_for)
+    _sync_result_content(result)
 
 
 def _rerender_owner_annotation(
