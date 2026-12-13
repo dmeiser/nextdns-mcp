@@ -8,7 +8,9 @@ generative-UI checks in ``test_run_container_e2e_generative_ui.py``.
 
 import asyncio
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -585,6 +587,43 @@ class TestE2EWorkflowReadinessWait:
             step = next(s for name, s in steps.items() if name.startswith(prefix))
             assert f"bash scripts/wait_for_container_ready.sh {port} {container}" in step["run"]
             assert "seq 1 30" not in step["run"], f"{prefix} still carries its own readiness loop"
+
+    @staticmethod
+    def _run_wait_script(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str]:
+        """Run the readiness script with ``curl``, ``docker`` and ``sleep`` stubbed on PATH."""
+        script = Path(__file__).resolve().parents[2] / "scripts" / "wait_for_container_ready.sh"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stubs = {
+            "curl": curl_body,
+            "docker": "#!/usr/bin/env bash\nexit 0\n",
+            "sleep": "#!/usr/bin/env bash\nexit 0\n",
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(body, encoding="utf-8")
+            stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+        return subprocess.run(
+            ["bash", str(script), "12345", "test-container"],
+            check=False,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_empty_curl_status_is_not_ready(self, tmp_path: Path):
+        """A curl that fails before emitting %{http_code} must not report ready (WORK-481)."""
+        result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nexit 7\n")
+        assert "Container is ready" not in result.stdout
+        assert result.returncode == 1
+
+    def test_a_real_http_status_still_reports_ready(self, tmp_path: Path):
+        """A non-empty status other than 000 keeps the existing ready path."""
+        result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nprintf '200'\nexit 0\n")
+        assert "Container is ready (HTTP 200" in result.stdout
+        assert result.returncode == 0
 
 
 class TestE2EWorkflowLiveSerialization:
