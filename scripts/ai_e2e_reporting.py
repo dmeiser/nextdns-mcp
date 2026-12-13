@@ -73,19 +73,19 @@ def render_text_report(report: Report) -> str:
 
 
 def _headline_lines(report: Report) -> list[str]:
-    s = report.summary()
+    summary = report.summary()
     lines = [
-        f"VERDICT : {s['verdict']}",
-        f"total   : {s['total']}  (passed {s['passed']}, skipped {s['skipped']}, failed {s['failed']})",
+        f"VERDICT : {summary['verdict']}",
+        f"total   : {summary['total']}  (passed {summary['passed']}, skipped {summary['skipped']}, failed {summary['failed']})",
         f"profile : {report.profile_id}  ({report.profile_name})",
     ]
     if report.setup:
         lines.append(f"setup   : {report.setup}")
     lines.append(
-        f"actor   : {report.actor_kind} — {len(report.actor_tools_used)} tool(s) observed, {s['actor_tool_calls']} event(s)"
+        f"actor   : {report.actor_kind} — {len(report.actor_tools_used)} tool(s) observed, {summary['actor_tool_calls']} event(s)"
     )
     lines.append(f"tools   : {', '.join(report.actor_tools_used) or '(none)'}")
-    lines.append(f"cleanup : {s['cleanup']}")
+    lines.append(f"cleanup : {summary['cleanup']}")
     return lines
 
 
@@ -122,9 +122,9 @@ def _section_counts(report: Report) -> dict[str, dict[str, int]]:
 
 
 def _summary_lines(report: Report) -> list[str]:
-    s = report.summary()
+    summary = report.summary()
     lines = [
-        f"  verdict: {s['verdict']}  ({s['passed']} passed, {s['skipped']} skipped, {s['failed']} failed of {s['total']} steps)"
+        f"  verdict: {summary['verdict']}  ({summary['passed']} passed, {summary['skipped']} skipped, {summary['failed']} failed of {summary['total']} steps)"
     ]
     for section, counts in _section_counts(report).items():
         lines.append(

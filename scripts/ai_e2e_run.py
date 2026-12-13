@@ -153,12 +153,12 @@ def _cleanup_verdict(state: _RunState, pid: str, gone: bool) -> None:
     state.report.profile_id = pid
 
 
-async def _delete_via_mcp(state: _RunState, m: Any, pid: str) -> bool:
+async def _delete_via_mcp(state: _RunState, client: Any, pid: str) -> bool:
     try:
         err = await _harness_delete_profile(state.config, pid)
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
-    gone, _verdict = await _profile_gone(m, pid, state.targets)
+    gone, _verdict = await _profile_gone(client, pid, state.targets)
     if gone:
         _progress("targeted teardown: test profile deleted via deleteProfile")
     else:
@@ -166,45 +166,45 @@ async def _delete_via_mcp(state: _RunState, m: Any, pid: str) -> bool:
     return gone
 
 
-async def _delete_via_rest(state: _RunState, m: Any, pid: str) -> bool:
+async def _delete_via_rest(state: _RunState, client: Any, pid: str) -> bool:
     _progress("safety cleanup: deleting the test profile via REST")
     for attempt in range(4):
-        resp = await m.rest_delete(f"/profiles/{pid}")
+        resp = await client.rest_delete(f"/profiles/{pid}")
         if isinstance(resp, dict) and resp.get("ok"):
             break
         await asyncio.sleep(5 * (attempt + 1))
-    gone, _verdict = await _profile_gone(m, pid, state.targets)
+    gone, _verdict = await _profile_gone(client, pid, state.targets)
     return gone
 
 
-async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
+async def _teardown_owned_profile(state: _RunState, client: Any) -> None:
     pid = _check_teardown_receipt(state)
     if not pid:
         state.report.cleanup = "skipped (test profile not found on the server)"
         return
-    gone, _verdict = await _profile_gone(m, pid, state.targets)
+    gone, _verdict = await _profile_gone(client, pid, state.targets)
     if not gone and needs_harness_teardown(state.selected):
-        gone = await _delete_via_mcp(state, m, pid)
+        gone = await _delete_via_mcp(state, client, pid)
     if not gone:
-        gone = await _delete_via_rest(state, m, pid)
+        gone = await _delete_via_rest(state, client, pid)
     _cleanup_verdict(state, pid, gone)
 
 
-async def _sweep_created_extras(state: _RunState, m: Any) -> None:
+async def _sweep_created_extras(state: _RunState, client: Any) -> None:
     sweep_note = await _sweep_stray_profiles(
-        m, state.created_ids, {state.pid} if state.pid else set(), env=state.config.effective_env()
+        client, state.created_ids, {state.pid} if state.pid else set(), env=state.config.effective_env()
     )
     if sweep_note:
         _progress(f"  NOTE    : {sweep_note}")
         state.report.notes.append(sweep_note)
 
 
-async def _teardown_profiles(state: _RunState, m: Any) -> None:
+async def _teardown_profiles(state: _RunState, client: Any) -> None:
     """Delete the profiles this run proved it created; record the cleanup verdict."""
     crashing = sys.exc_info()[0] is not None
     try:
-        await _teardown_owned_profile(state, m)
-        await _sweep_created_extras(state, m)
+        await _teardown_owned_profile(state, client)
+        await _sweep_created_extras(state, client)
     except BaseException as e:
         # A teardown site that explodes must not replace the crash already
         # unwinding: the original exception propagates and the teardown failure
@@ -247,34 +247,34 @@ def _reprotect_plot_profile(state: _RunState) -> None:
         write_mcp_config(state.config, state.workdir)
 
 
-async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
+async def _resolve_plot_profile(state: _RunState, client: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
-    # The verifiers read ``m.plot_profile`` while the prompts read
+    # The verifiers read ``client.plot_profile`` while the prompts read
     # ``state.plot_profile``; they must be the same value on every path, not
     # only on the path that resolves a fallback. A run with no plot steps, or a
     # cleared NEXTDNS_PLOT_PROFILE, otherwise leaves the measuring client on the
     # value captured at construction while the prompts follow the live state.
-    m.plot_profile = state.plot_profile
+    client.plot_profile = state.plot_profile
     if not _needs_plot_profile(state):
         return
     chosen, plot_note = await _ensure_plot_profile(
-        m,
+        client,
         state.pid,
         env=state.config.effective_env(),
         auto_protected=state.config.auto_protected,
     )
     if chosen:
         state.plot_profile = chosen
-    m.plot_profile = state.plot_profile
+    client.plot_profile = state.plot_profile
     _reprotect_plot_profile(state)
     if plot_note:
         state.report.notes.append(plot_note)
         _progress(f"plot profile: {plot_note}")
 
 
-async def _heal_profile(state: _RunState, m: Any) -> None:
+async def _heal_profile(state: _RunState, client: Any) -> None:
     """Recreate the test profile if the actor deleted it between steps."""
-    healed = await _self_heal_profile(m, state.pid, state.targets)
+    healed = await _self_heal_profile(client, state.pid, state.targets)
     if healed == state.pid:
         return
     state.pid = healed
@@ -387,7 +387,7 @@ def _transient_decision(kind: str, why: str, attempts_by_kind: dict[str, int], t
     return True
 
 
-async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str, server_calls: Any = None) -> Any:
+async def _equivalent_truth(client: Any, expect: dict[str, Any], pid: str, server_calls: Any = None) -> Any:
     """What the child endpoint returns, so a parent read can be checked against it.
 
     A step that also accepts its parent resource (`expect["equivalent"]`) is only
@@ -408,7 +408,7 @@ async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str, server_cal
     endpoint = str(equivalent.get("endpoint") or "")
     if not _should_fetch_equivalent_truth(server_calls, endpoint):
         return None
-    return await _read_child_truth(m, _child_path(expect, pid))
+    return await _read_child_truth(client, _child_path(expect, pid))
 
 
 def _should_fetch_equivalent_truth(server_calls: Any, endpoint: str) -> bool:
@@ -430,8 +430,8 @@ def _child_path(expect: dict[str, Any], pid: str) -> str:
     return child.split(" ", 1)[1] if " " in child else child
 
 
-async def _read_child_truth(m: Any, path: str) -> Any:
-    rest = await m.rest_get(path)
+async def _read_child_truth(client: Any, path: str) -> Any:
+    rest = await client.rest_get(path)
     if not isinstance(rest, dict) or not rest.get("ok"):
         return None
     body = rest.get("body")
@@ -442,7 +442,7 @@ async def _read_child_truth(m: Any, path: str) -> Any:
 
 async def _attempt_step(
     state: _RunState,
-    m: Any,
+    client: Any,
     step: Any,
     prompt: str,
     prompt_pid: str,
@@ -460,13 +460,13 @@ async def _attempt_step(
     # already retries transients, with the bookkeeping.
     run = await run_actor(state.step_cfg, prompt, state.workdir, retries=0)
     server_calls = _record_attempt(state, run, log_offset)
-    status, error, reason, rest_v = await verify_step(m, state.targets, state.pid, step)
+    status, error, reason, rest_v = await verify_step(client, state.targets, state.pid, step)
     call_ok, call_why = _expected_call_ok(
         server_calls,
         step.expect,
         state.pid,
         alt_pid=prompt_pid,
-        equivalent_truth=await _equivalent_truth(m, step.expect, state.pid, server_calls),
+        equivalent_truth=await _equivalent_truth(client, step.expect, state.pid, server_calls),
     )
     if status == "passed" and not call_ok:
         status = "failed"
@@ -549,7 +549,7 @@ def _step_result(
     )
 
 
-async def _adopt_profile_id(state: _RunState, m: Any) -> None:
+async def _adopt_profile_id(state: _RunState, client: Any) -> None:
     """Adopt the test profile's id once this run can prove it created it."""
     # Capture the profile id as soon as the profile exists — even when
     # this step's own verdict failed. Otherwise every later prompt
@@ -561,7 +561,7 @@ async def _adopt_profile_id(state: _RunState, m: Any) -> None:
     # and its id is a created_ids member; when nobody in this run
     # created it, the lookup is ambiguity - it is not adopted, not
     # written to, and never deleted.
-    prof = await m.find_profile(state.targets.profile_name) or await m.find_profile(state.targets.renamed_name)
+    prof = await client.find_profile(state.targets.profile_name) or await client.find_profile(state.targets.renamed_name)
     pid = _proven_created_id(prof, state.created_ids)
     state.pid = pid
     if prof is not None and not pid:
@@ -600,7 +600,7 @@ def _skip_step(state: _RunState, step: Any) -> bool:
 
 async def _attempt_all(
     state: _RunState,
-    m: Any,
+    client: Any,
     i: int,
     step: Any,
     prompt: str,
@@ -614,7 +614,7 @@ async def _attempt_all(
     while True:
         attempt += 1
         _progress(f"[{i}/{state.total}] {step.id}" + _attempt_label(attempt))
-        att = await _attempt_step(state, m, step, prompt, prompt_pid, transients, attempts_by_kind)
+        att = await _attempt_step(state, client, step, prompt, prompt_pid, transients, attempts_by_kind)
         if not att.transient:
             break
         if transients and transients[-1].startswith(_RATE_LIMIT_KIND):
@@ -647,25 +647,25 @@ def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attemp
     state.report.results.append(_step_result(state, step, att, prompt, attempt, transients, fb))
 
 
-async def _adopt_after_step(state: _RunState, m: Any, step: Any) -> None:
+async def _adopt_after_step(state: _RunState, client: Any, step: Any) -> None:
     if not state.pid and step.verify in ("profile_exists", "profile_renamed"):
-        await _adopt_profile_id(state, m)
+        await _adopt_profile_id(state, client)
 
 
-async def _run_one_step(state: _RunState, m: Any, i: int, step: Any) -> None:
+async def _run_one_step(state: _RunState, client: Any, i: int, step: Any) -> None:
     """The per-step body: skip checks, heal, attempts, verdict assembly."""
     if _skip_step(state, step):
         return
     if step.section != "profiles" and state.pid:
-        await _heal_profile(state, m)
+        await _heal_profile(state, client)
     prompt, prompt_pid = _render_step_prompt(state, step)
     attempts_by_kind = {kind: 0 for kind in TRANSIENT_ATTEMPTS}
     transients: list[str] = []
-    att, attempt = await _attempt_all(state, m, i, step, prompt, prompt_pid, transients, attempts_by_kind)
+    att, attempt = await _attempt_all(state, client, i, step, prompt, prompt_pid, transients, attempts_by_kind)
     _note_outage(state, att.run)
     _note_instrument_read(state, att.run)
     _report_step(state, step, att, prompt, attempt, transients)
-    await _adopt_after_step(state, m, step)
+    await _adopt_after_step(state, client, step)
 
 
 def _select_reported(selection: list[tuple[int, Any]]) -> str:
@@ -691,7 +691,7 @@ async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
         env.get("NEXTDNS_API_KEY", api_key),
         api_base=common.get_api_base(env),
         plot_profile=state.plot_profile,
-    ) as m:
+    ) as client:
         try:
             # No startup deletion of same-name profiles: a name this run did not
             # create has no proven link to it, and deleting it would destroy a
@@ -700,11 +700,11 @@ async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
             # earlier run cannot leave a name collision here either; everything
             # this run deletes it first proved it created (created_ids below).
             await _setup_test_profile(state)
-            await _resolve_plot_profile(state, m)
+            await _resolve_plot_profile(state, client)
             for i, step in state.selected:
-                await _run_one_step(state, m, i, step)
+                await _run_one_step(state, client, i, step)
         finally:
-            await _teardown_profiles(state, m)
+            await _teardown_profiles(state, client)
 
 
 def _prepare_scratch_dir() -> Path:
@@ -723,7 +723,7 @@ def _prepare_scratch_dir() -> Path:
     have destroyed files the harness never created, to reclaim space a
     per-run scratch dir already reclaims at exit.
     """
-    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%client%d-%H%M%S')}-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(scratch)
     # tempfile resolves and caches its directory at the first use. Priming

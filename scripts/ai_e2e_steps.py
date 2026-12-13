@@ -290,42 +290,42 @@ def _rewrite_steps(targets: TaskTargets) -> list[Step]:
 def _analytics_steps() -> list[Step]:
     """analytics: aggregate + series per metric."""
     steps: list[Step] = []
-    for m in AGGREGATE_METRICS:
-        vdata: dict[str, Any] = {"metric": m}
-        instr = f"Query aggregate analytics for profile '{{profile_id}}' for metric '{m}' over the last day"
+    for metric in AGGREGATE_METRICS:
+        vdata: dict[str, Any] = {"metric": metric}
+        instr = f"Query aggregate analytics for profile '{{profile_id}}' for metric '{metric}' over the last day"
         args: tuple[str, ...] = ()
-        if m == "destinations":
+        if metric == "destinations":
             instr += ", restricted to type 'countries'"
             args = ("countries",)
         steps.append(
             Step(
-                id=f"analytics.aggregate.{m}",
+                id=f"analytics.aggregate.{metric}",
                 section="analytics",
-                tool=_ANALYTICS_TOOLS[m],
-                description=f"aggregate analytics for metric {m!r}",
+                tool=_ANALYTICS_TOOLS[metric],
+                description=f"aggregate analytics for metric {metric!r}",
                 prompt=_step_prompt(instr + "."),
                 verify="analytics",
                 vdata=vdata,
-                expect=_expect(_endpoint(_ANALYTICS_TOOLS[m]), args=args),
+                expect=_expect(_endpoint(_ANALYTICS_TOOLS[metric]), args=args),
             )
         )
-    for m in SERIES_METRICS:
-        series_tool = _ANALYTICS_TOOLS[m] + "Series"
-        vdata_s: dict[str, Any] = {"metric": m, "series": True}
+    for metric in SERIES_METRICS:
+        series_tool = _ANALYTICS_TOOLS[metric] + "Series"
+        vdata_s: dict[str, Any] = {"metric": metric, "series": True}
         instr = (
-            f"Query the time series for profile '{{profile_id}}' for metric '{m}' "
+            f"Query the time series for profile '{{profile_id}}' for metric '{metric}' "
             "over the last day (from -1d, interval 3600)"
         )
         args_s: tuple[str, ...] = ()
-        if m == "destinations":
+        if metric == "destinations":
             instr += ", restricted to type 'countries'"
             args_s = ("countries",)
         steps.append(
             Step(
-                id=f"analytics.series.{m}",
+                id=f"analytics.series.{metric}",
                 section="analytics",
                 tool=series_tool,
-                description=f"time-series analytics for metric {m!r}",
+                description=f"time-series analytics for metric {metric!r}",
                 prompt=_step_prompt(instr + "."),
                 verify="analytics",
                 vdata=vdata_s,
@@ -355,21 +355,21 @@ def _doh_step() -> list[Step]:
 def _plot_steps() -> list[Step]:
     """plots: every metric."""
     steps: list[Step] = []
-    for m in PLOT_METRICS:
+    for metric in PLOT_METRICS:
         steps.append(
             Step(
-                id=f"plots.{m}",
+                id=f"plots.{metric}",
                 section="plots",
                 tool="plotAnalytics",
-                description=f"plotAnalytics {m} (chart)",
+                description=f"plotAnalytics {metric} (chart)",
                 prompt=_step_prompt(
-                    f"Generate an analytics plot for profile '{{profile_id}}' for metric '{m}' over the last day (interactive chart)."
+                    f"Generate an analytics plot for profile '{{profile_id}}' for metric '{metric}' over the last day (interactive chart)."
                 ),
                 verify="plots",
-                vdata={"metric": m},
+                vdata={"metric": metric},
                 # The chart is the payload: the record has to say it answered
                 # with chart content, not just that the tool ran.
-                expect=_expect_local("plotAnalytics", args=(m,), result=("AreaChart",), profile=PLOT_PROFILE),
+                expect=_expect_local("plotAnalytics", args=(metric,), result=("AreaChart",), profile=PLOT_PROFILE),
             )
         )
     return steps

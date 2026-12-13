@@ -131,19 +131,19 @@ def _read_proves_nothing(by_id: Any, pid: str) -> str:
     return f"{INDETERMINATE}: GET /profiles/{pid} answered HTTP {status!r}, which proves nothing"
 
 
-async def _listed_profile_names(m: MeasureClient) -> set[str] | None:
-    rows = await _all_profile_rows(m)
+async def _listed_profile_names(client: MeasureClient) -> set[str] | None:
+    rows = await _all_profile_rows(client)
     if rows is None:
         return None
     return {str(row.get("name", "")) for row in rows if isinstance(row, dict)}
 
 
-async def _listing_confirms_absent(m: MeasureClient, targets: TaskTargets) -> tuple[bool, str]:
+async def _listing_confirms_absent(client: MeasureClient, targets: TaskTargets) -> tuple[bool, str]:
     """The listing half of the absence proof."""
     # The listing half paginates too: a renamed profile living on page 2 used
     # to read as ABSENT after a by-id 404, confirming a deletion that never
     # happened.
-    names = await _listed_profile_names(m)
+    names = await _listed_profile_names(client)
     if names is None:
         return False, (
             f"{INDETERMINATE}: the profile listing failed or its pagination cycled, so neither name could be checked"
@@ -153,7 +153,7 @@ async def _listing_confirms_absent(m: MeasureClient, targets: TaskTargets) -> tu
     return True, ABSENT
 
 
-async def _profile_gone(m: MeasureClient, pid: str, targets: TaskTargets) -> tuple[bool, str]:
+async def _profile_gone(client: MeasureClient, pid: str, targets: TaskTargets) -> tuple[bool, str]:
     """Is the profile confirmed gone? Returns ``(gone, verdict)``.
 
     Absence needs proof, not a missing answer: only a 404 on the id, plus a
@@ -163,7 +163,7 @@ async def _profile_gone(m: MeasureClient, pid: str, targets: TaskTargets) -> tup
     verdict instead of the ``True`` a failed read used to produce — which made
     a 503 read as a verified deletion.
     """
-    by_id = await m.rest_get(f"/profiles/{pid}")
+    by_id = await client.rest_get(f"/profiles/{pid}")
     if _by_id_still_present(by_id):
         return False, PRESENT
     # An ok answer that carried no id says nothing on its own, the same way a
@@ -171,7 +171,7 @@ async def _profile_gone(m: MeasureClient, pid: str, targets: TaskTargets) -> tup
     # neither — a 5xx, a transport failure — proves nothing at all.
     if not _response_ok(by_id) and not _read_proves_absence(by_id):
         return False, _read_proves_nothing(by_id, pid)
-    return await _listing_confirms_absent(m, targets)
+    return await _listing_confirms_absent(client, targets)
 
 
 def _profile_named(rows: list[Any], name: str) -> dict[str, Any] | None:
@@ -187,9 +187,9 @@ def _listing_cursor(page: Any) -> str | None:
     return _profile_list_cursor(cast("dict[str, Any]", body))
 
 
-async def _profile_page(m: MeasureClient, cursor: str | None) -> tuple[list[Any], str | None] | None:
+async def _profile_page(client: MeasureClient, cursor: str | None) -> tuple[list[Any], str | None] | None:
     """One listing page: ``(rows, next_cursor)``, or None when the page failed."""
-    page = await m.rest_get("/profiles", params={"cursor": cursor} if cursor else None)
+    page = await client.rest_get("/profiles", params={"cursor": cursor} if cursor else None)
     page_rows = common._readable_rows(page)
     if page_rows is None:
         return None
@@ -203,7 +203,7 @@ async def _profile_page(m: MeasureClient, cursor: str | None) -> tuple[list[Any]
         return None
 
 
-async def _all_profile_rows(m: MeasureClient) -> list[Any] | None:
+async def _all_profile_rows(client: MeasureClient) -> list[Any] | None:
     """Every profile row on the account, following the listing cursor to its end.
 
     ``None`` when any page failed, the cursor repeated, the cursor was
@@ -216,7 +216,7 @@ async def _all_profile_rows(m: MeasureClient) -> list[Any] | None:
     pagination = _ProfilePagination()
     try:
         while True:
-            page = await _profile_page(m, pagination.cursor)
+            page = await _profile_page(client, pagination.cursor)
             if page is None:
                 return None
             page_rows, next_cursor = page
@@ -230,7 +230,7 @@ async def _all_profile_rows(m: MeasureClient) -> list[Any] | None:
         return None
 
 
-async def _all_profile_ids(m: MeasureClient) -> dict[str, str] | None:
+async def _all_profile_ids(client: MeasureClient) -> dict[str, str] | None:
     """Map every profile id currently on the account to its name.
 
     ``None`` when the listing failed or its pagination cycled: an empty mapping
@@ -239,7 +239,7 @@ async def _all_profile_ids(m: MeasureClient) -> dict[str, str] | None:
     under-protected and under-deleted the same way. Callers must treat ``None``
     as "account state uncertain".
     """
-    rows = await _all_profile_rows(m)
+    rows = await _all_profile_rows(client)
     if rows is None:
         return None
     out: dict[str, str] = {}
@@ -274,8 +274,8 @@ def _never_delete_ids(env: Mapping[str, str] | None = None) -> set[str]:
 _PLOT_PROBE_CONCURRENCY = 4
 
 
-async def _probe_plot_batch(m: MeasureClient, batch: list[str]) -> list[tuple[str, Any]]:
-    probes = [m.rest_get(f"/profiles/{candidate}/analytics/status") for candidate in batch]
+async def _probe_plot_batch(client: MeasureClient, batch: list[str]) -> list[tuple[str, Any]]:
+    probes = [client.rest_get(f"/profiles/{candidate}/analytics/status") for candidate in batch]
     results = await asyncio.gather(*probes, return_exceptions=True)
     return list(zip(batch, results, strict=True))
 
@@ -289,7 +289,7 @@ def _first_plot_hit(probes: list[tuple[str, Any]]) -> str:
     return ""
 
 
-async def _first_plot_candidate(m: MeasureClient, listing: dict[str, str], never: set[str]) -> str:
+async def _first_plot_candidate(client: MeasureClient, listing: dict[str, str], never: set[str]) -> str:
     """The first candidate id the read-only steps can get query data from.
 
     Probing one candidate at a time multiplied setup latency by the number of
@@ -300,13 +300,13 @@ async def _first_plot_candidate(m: MeasureClient, listing: dict[str, str], never
     candidates = [candidate for candidate in listing if candidate.lower() not in never]
     for start in range(0, len(candidates), _PLOT_PROBE_CONCURRENCY):
         batch = candidates[start : start + _PLOT_PROBE_CONCURRENCY]
-        if candidate := _first_plot_hit(await _probe_plot_batch(m, batch)):
+        if candidate := _first_plot_hit(await _probe_plot_batch(client, batch)):
             return candidate
     return ""
 
 
 async def _ensure_plot_profile(
-    m: MeasureClient,
+    client: MeasureClient,
     pid: str,
     env: Mapping[str, str] | None = None,
     auto_protected: frozenset[str] = frozenset(),
@@ -339,14 +339,14 @@ async def _ensure_plot_profile(
     source = os.environ if env is None else env
     if source.get("NEXTDNS_PLOT_PROFILE", "").strip():
         return "", ""
-    listing = await _all_profile_ids(m)
+    listing = await _all_profile_ids(client)
     if listing is None:
         return "", (
             "NEXTDNS_PLOT_PROFILE is unset and the profile listing failed, so no fallback "
             "could be resolved; plot/log steps fall back to the empty test profile"
         )
     never = {pid.lower()} | (_never_delete_ids(source) - auto_protected)
-    candidate = await _first_plot_candidate(m, listing, never)
+    candidate = await _first_plot_candidate(client, listing, never)
     if not candidate:
         return "", (
             "NEXTDNS_PLOT_PROFILE is unset and no readable profile other than the test profile "
@@ -433,15 +433,15 @@ def _doomed_strays(created: set[str], keep: set[str], env: Mapping[str, str] | N
     return sorted(pid for pid in created if _sweep_candidate(pid, keep_lower, protected))
 
 
-async def _remove_stray(m: MeasureClient, stray: str, current: dict[str, str]) -> None:
+async def _remove_stray(client: MeasureClient, stray: str, current: dict[str, str]) -> None:
     if stray not in current:
         return
     _progress(f"stray sweep: removing profile {stray} ({current[stray]!r}) created during the run")
-    await m.rest_delete(f"/profiles/{stray}")
+    await client.rest_delete(f"/profiles/{stray}")
 
 
 async def _sweep_stray_profiles(
-    m: MeasureClient, created: set[str], keep: set[str], env: Mapping[str, str] | None = None
+    client: MeasureClient, created: set[str], keep: set[str], env: Mapping[str, str] | None = None
 ) -> str:
     """Delete profiles this run created beyond the test profile; returns a note.
 
@@ -456,14 +456,14 @@ async def _sweep_stray_profiles(
     doomed = _doomed_strays(created, keep, env)
     if not doomed:
         return ""
-    current = await _all_profile_ids(m)
+    current = await _all_profile_ids(client)
     if current is None:
         return (
             "stray sweep skipped: the profile listing failed, so account state is uncertain and "
             f"nothing was deleted (run-created profiles still present: {', '.join(doomed)})"
         )
     for stray in doomed:
-        await _remove_stray(m, stray, current)
+        await _remove_stray(client, stray, current)
     return ""
 
 
@@ -484,7 +484,7 @@ def _self_heal_outcome(pid: str, created: Any) -> str:
     return ""
 
 
-async def _self_heal_profile(m: MeasureClient, pid: str, targets: TaskTargets) -> str:
+async def _self_heal_profile(client: MeasureClient, pid: str, targets: TaskTargets) -> str:
     """Recreate the test profile via REST if the actor deleted it mid-run.
 
     A step prompt like "remove this entry from the denylist" can be misread as
@@ -507,13 +507,13 @@ async def _self_heal_profile(m: MeasureClient, pid: str, targets: TaskTargets) -
     """
     if not pid:
         return pid
-    resp = await m.rest_get(f"/profiles/{pid}")
+    resp = await client.rest_get(f"/profiles/{pid}")
     if _response_ok(resp):
         return pid
     if not _read_proves_absence(resp):
         _progress(f"self-heal: read of test profile {pid} was indeterminate ({resp!r}); not recreating on a guess")
         return pid
-    created = await m.rest_post("/profiles", {"name": targets.renamed_name})
+    created = await client.rest_post("/profiles", {"name": targets.renamed_name})
     return _self_heal_outcome(pid, created)
 
 
