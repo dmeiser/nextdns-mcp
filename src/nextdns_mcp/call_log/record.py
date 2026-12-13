@@ -22,7 +22,7 @@ from .projection import ERROR_CHARS, args_text, code_sha256, result_text
 logger = logging.getLogger(__name__)
 
 
-def result_error(res: Any) -> str:
+def result_error(result: Any) -> str:
     """Error text of a tool result: raised, or a typed error payload in the body.
 
     The server's error contract returns ``{"code": ..., "error": ...}`` bodies
@@ -30,10 +30,10 @@ def result_error(res: Any) -> str:
     from failure. A body carrying no ``code`` or carrying ``data`` is data,
     matching ``transport.is_error_payload`` (ADR 0010).
     """
-    text = typed_error_text(getattr(res, "structured_content", None))
+    text = typed_error_text(getattr(result, "structured_content", None))
     if text is not None:
         return text
-    if getattr(res, "is_error", False):
+    if getattr(result, "is_error", False):
         return "tool reported an error"
     return ""
 

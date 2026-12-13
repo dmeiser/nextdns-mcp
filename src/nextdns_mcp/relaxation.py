@@ -309,28 +309,28 @@ def _schema_declared_types(schema: dict[str, Any]) -> set[str]:
     return set()
 
 
-def _is_bool_shaped(s: str) -> bool:
+def _is_bool_shaped(value: str) -> bool:
     """Whether the string spells a boolean: ``true`` or ``false``, any case."""
-    return s.lower() in ("true", "false")
+    return value.lower() in ("true", "false")
 
 
-def _to_bool(s: str) -> bool:
+def _to_bool(value: str) -> bool:
     """The boolean cast: only ``true`` in any capitalization reads as True."""
-    return s.lower() == "true"
+    return value.lower() == "true"
 
 
-def _to_float_or_original(s: str) -> Any:
+def _to_float_or_original(value: str) -> Any:
     """Apply the number cast; a ValueError leaves the original string unchanged.
 
     ``is_float_shaped`` is a shape test, not a parse, so an accepted string can
     still fail ``float()``; it comes back unchanged rather than raising out of
     the coercion layer. The integer row needs no such guard: ``is_integer_shaped``
-    already ran ``int(s)`` and rejected anything it cannot parse.
+    already ran ``int(value)`` and rejected anything it cannot parse.
     """
     try:
-        return float(s)
+        return float(value)
     except ValueError:
-        return s
+        return value
 
 
 # The coercion table: one row per JSON Schema scalar type — the declared type
@@ -340,13 +340,13 @@ def _to_float_or_original(s: str) -> Any:
 # guarded number cast. Built once at import: rebuilding the tuple for every
 # string was a per-element allocation on the list-coercion path.
 _STRING_COERCE_ROWS: tuple[tuple[str, Callable[[str], bool], Callable[[str], Any]], ...] = (
-    ("boolean", lambda s: _is_bool_shaped(s), _to_bool),
-    ("integer", lambda s: is_integer_shaped(s), int),
-    ("number", lambda s: is_float_shaped(s), _to_float_or_original),
+    ("boolean", lambda value: _is_bool_shaped(value), _to_bool),
+    ("integer", lambda value: is_integer_shaped(value), int),
+    ("number", lambda value: is_float_shaped(value), _to_float_or_original),
 )
 
 
-def _coerce_string_by_type(s: str, schema_types: set[str]) -> Any:
+def _coerce_string_by_type(value: str, schema_types: set[str]) -> Any:
     """Coerce a string to the scalar type the schema declares, or leave it.
 
     The first matching row of :data:`_STRING_COERCE_ROWS` wins, so a schema
@@ -355,9 +355,9 @@ def _coerce_string_by_type(s: str, schema_types: set[str]) -> Any:
     IDs) stay strings.
     """
     for declared_type, is_shaped, cast in _STRING_COERCE_ROWS:
-        if declared_type in schema_types and is_shaped(s):
-            return cast(s)
-    return s
+        if declared_type in schema_types and is_shaped(value):
+            return cast(value)
+    return value
 
 
 def _preserves_time_string(value: str, schema_types: set[str]) -> bool:
@@ -440,16 +440,16 @@ class StripExtraFieldsMiddleware(Middleware):
                     types.update(_schema_declared_types(subschema))
         return types
 
-    def _coerce_string_value(self, s: str, schema_types: set[str]) -> Any:
+    def _coerce_string_value(self, value: str, schema_types: set[str]) -> Any:
         """Coerce a string based on the expected JSON Schema types.
 
         Only coerces to bool, int, or float when the schema explicitly expects
         that type. Identifier-like strings (e.g. profile IDs, entry IDs) declared
         as ``string`` are left untouched.
         """
-        if _preserves_time_string(s, schema_types):
-            return s
-        return _coerce_string_by_type(s, schema_types)
+        if _preserves_time_string(value, schema_types):
+            return value
+        return _coerce_string_by_type(value, schema_types)
 
     def _coerce_value(
         self, value: Any, prop_schema: dict[str, Any] | None = None, item_types: set[str] | None = None
