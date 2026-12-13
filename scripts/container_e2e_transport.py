@@ -36,6 +36,7 @@ from scripts.container_e2e_config import (
     log_warn,
 )
 from scripts.container_e2e_validation import (
+    ResponseContent,
     _view_rule_failure,
     is_rate_limited,
     parse_response_content,
@@ -126,7 +127,9 @@ class PaceController:
         backoff = self.config.rate_limit_backoff
         return backoff[min(attempt - 1, len(backoff) - 1)]
 
-    async def retry_if_rate_limited(self, tool_name: str, result: Any, attempt: int, max_retries: int) -> bool:
+    async def retry_if_rate_limited(
+        self, tool_name: str, content: ResponseContent, attempt: int, max_retries: int
+    ) -> bool:
         """True when this result was an upstream 429 that the caller should retry.
 
         Waits the advertised or tabulated delay before returning True. On the
@@ -134,11 +137,10 @@ class PaceController:
         ``_call_failure`` records the honest upstream message instead of a
         retry loop that reports success it never got.
         """
-        _text, _has_image, parsed = parse_response_content(result)
-        if not is_rate_limited(parsed) or attempt >= max_retries:
+        if not is_rate_limited(content.parsed) or attempt >= max_retries:
             return False
         self.bump_pace()
-        delay = self.rate_limit_delay(parsed, attempt)
+        delay = self.rate_limit_delay(content.parsed, attempt)
         log_warn(f"  {tool_name}: upstream 429 on attempt {attempt}/{max_retries}; waiting {delay:.0f}s...")
         await asyncio.sleep(delay)
         return True
@@ -222,17 +224,19 @@ class ToolExecutor:
         args: dict[str, Any],
         max_retries: int,
         retry_delay: float,
-    ) -> tuple[float, str, Any]:
+    ) -> tuple[float, str, Any, ResponseContent]:
         """Call the tool, retrying transient exceptions and upstream 429 results.
 
         Returns:
-            A (duration, last_error, result) triple; ``result`` is None when every
-            attempt failed.
+            A (duration, last_error, result, content) tuple; ``result`` is None
+            when every attempt failed. ``content`` is the single decode of the
+            last returned result, carried into the failure/success path.
         """
         start_time = time.time()
         attempt = 1
         last_error = ""
         result = None
+        content = ResponseContent()
 
         while attempt <= max_retries:
             try:
@@ -246,36 +250,38 @@ class ToolExecutor:
                     attempt += 1
                     continue
                 break
-            if not await self.pacing.retry_if_rate_limited(tool_name, result, attempt, max_retries):
+            content = parse_response_content(result)
+            if not await self.pacing.retry_if_rate_limited(tool_name, content, attempt, max_retries):
                 break
             attempt += 1
 
-        return time.time() - start_time, last_error, result
+        return time.time() - start_time, last_error, result, content
 
-    def _call_failure(self, result: Any, tool_name: str) -> tuple[str, str, Any] | None:
+    def _call_failure(
+        self, result: Any, tool_name: str, content: ResponseContent
+    ) -> tuple[str, ResponseContent] | None:
         """Classify a returned result; None when it is a plain success.
 
-        Returns (last_error, response_text, parsed_json) for an errored result:
-        last_error is empty when the server flagged is_error without naming a
-        reason. A plotAnalytics answer carrying its image only in the text is a
-        success, so it yields None.
+        Returns (last_error, content) for an errored result: last_error is
+        empty when the server flagged is_error without naming a reason. A
+        plotAnalytics answer carrying its image only in the text is a success,
+        so it yields None.
         """
         is_error = getattr(result, "is_error", False)
-        response_text, has_image, parsed_json = parse_response_content(result)
 
-        error_msg = payload_error(parsed_json)
+        error_msg = payload_error(content.parsed)
         if error_msg is not None:
             is_error = True
         last_error = error_msg or ""
 
-        view_failure = _view_rule_failure(tool_name, is_error, result, has_image, response_text)
+        view_failure = _view_rule_failure(tool_name, is_error, result, content)
         if view_failure:
             last_error = view_failure
             is_error = True
 
         if not is_error:
             return None
-        return last_error, response_text, parsed_json
+        return last_error, content
 
     def _fail_call(self, tool_name: str, args_str: str, duration: float, last_error: str) -> tuple[bool, None]:
         """Record a call that never got a result back from the server."""
@@ -285,21 +291,20 @@ class ToolExecutor:
         return False, None
 
     def _fail_payload(
-        self, tool_name: str, args_str: str, duration: float, failure: tuple[str, str, Any]
+        self, tool_name: str, args_str: str, duration: float, failure: tuple[str, ResponseContent]
     ) -> tuple[bool, Any]:
         """Record a result that _call_failure classified as errored."""
-        last_error, response_text, parsed_json = failure
+        last_error, content = failure
         log_error(f"{tool_name}: FAILED ({last_error or 'server returned error'})")
         self.record_result(
-            tool_name, "FAILED", args=args_str, duration=duration, error_msg=last_error or response_text[:200]
+            tool_name, "FAILED", args=args_str, duration=duration, error_msg=last_error or content.text[:200]
         )
         self.stats.failed += 1
-        return False, parsed_json
+        return False, content.parsed
 
-    def _succeeded(self, tool_name: str, args_str: str, duration: float, result: Any) -> tuple[bool, Any]:
+    def _succeeded(self, tool_name: str, args_str: str, duration: float, content: ResponseContent) -> tuple[bool, Any]:
         """Validate a successful call's payload against the spec and record it."""
-        _response_text, _has_image, parsed_json = parse_response_content(result)
-        schema_status, schema_error = self.validate(tool_name, parsed_json)
+        schema_status, schema_error = self.validate(tool_name, content.parsed)
         log_success(f"{tool_name}: OK")
         self.record_result(
             tool_name,
@@ -310,7 +315,7 @@ class ToolExecutor:
             duration=duration,
         )
         self.stats.executed += 1
-        return True, parsed_json
+        return True, content.parsed
 
     async def execute_call(
         self,
@@ -325,13 +330,15 @@ class ToolExecutor:
         log_info(f"Executing: {tool_name} {args_str}")
 
         await self.pacing.pace_call()
-        duration, last_error, result = await self._call_with_retries(session, tool_name, args, max_retries, retry_delay)
+        duration, last_error, result, content = await self._call_with_retries(
+            session, tool_name, args, max_retries, retry_delay
+        )
 
         if last_error or result is None:
             return self._fail_call(tool_name, args_str, duration, last_error)
 
-        failure = self._call_failure(result, tool_name)
+        failure = self._call_failure(result, tool_name, content)
         if failure is not None:
             return self._fail_payload(tool_name, args_str, duration, failure)
 
-        return self._succeeded(tool_name, args_str, duration, result)
+        return self._succeeded(tool_name, args_str, duration, content)

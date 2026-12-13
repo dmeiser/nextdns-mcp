@@ -9,6 +9,7 @@ and the served ``/health`` route. No MCP session state lives here.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,7 @@ __all__ = [
     "UNEXERCISED_WRITE_OPERATIONS",
     "WRITE_CASES",
     "WRITE_TAIL_OPERATIONS",
+    "ResponseContent",
     "assert_operation_coverage",
     "check_health_endpoint",
     "content_missing_view",
@@ -313,8 +315,21 @@ def _is_text_content(block: Any) -> bool:
     return isinstance(block, TextContent) or getattr(block, "type", "") == "text"
 
 
-def parse_response_content(result: Any) -> tuple[str, bool, Any]:
-    """Split a tool result into (response_text, has_image, parsed_json)."""
+@dataclass(frozen=True)
+class ResponseContent:
+    """A tool result read once: its text block, whether an image came with it, and the decoded JSON."""
+
+    text: str = ""
+    has_image: bool = False
+    parsed: Any = None
+
+
+def parse_response_content(result: Any) -> ResponseContent:
+    """Split a tool result into its text, image presence, and decoded payload — once per result.
+
+    The retry probe, the failure classifier, and the success recorder all
+    consume the returned record rather than decoding the text block again.
+    """
     response_text = ""
     has_image = False
 
@@ -325,9 +340,7 @@ def parse_response_content(result: Any) -> tuple[str, bool, Any]:
         if _is_text_content(content_block):
             response_text = _content_block_text(content_block)
 
-    parsed_json = _parse_json_text(response_text)
-
-    return response_text, has_image, parsed_json
+    return ResponseContent(text=response_text, has_image=has_image, parsed=_parse_json_text(response_text))
 
 
 def payload_error(parsed_json: Any) -> str | None:
@@ -337,25 +350,25 @@ def payload_error(parsed_json: Any) -> str | None:
     return None
 
 
-def prefab_candidates(result: Any, response_text: str = "") -> list[Any]:
+def prefab_candidates(result: Any, content: ResponseContent | None = None) -> list[Any]:
     """Gather the structured payloads that may carry a Prefab document."""
     candidates = [
         getattr(result, "structured_content", None),
         getattr(result, "structuredContent", None),
     ]
-    parsed = _parse_json_text(response_text)
+    parsed = content.parsed if content is not None else None
     if isinstance(parsed, (dict, list)):
         candidates.append(parsed)
     return candidates
 
 
-def is_prefab_payload(result: Any, response_text: str = "") -> bool:
+def is_prefab_payload(result: Any, content: ResponseContent | None = None) -> bool:
     """True when the result carries a Prefab UI document.
 
     The document may arrive as ``structured_content`` on the result or as a
     JSON body in the text content, so both are checked.
     """
-    return any(isinstance(c, dict) and "$prefab" in c for c in prefab_candidates(result, response_text))
+    return any(isinstance(c, dict) and "$prefab" in c for c in prefab_candidates(result, content))
 
 
 def has_view_payload(candidates: list[Any]) -> bool:
@@ -368,51 +381,49 @@ def has_view_payload(candidates: list[Any]) -> bool:
     return False
 
 
-def has_chart_content(result: Any, has_image: bool, response_text: str, tool_name: str = "") -> bool:
+def has_chart_content(result: Any, content: ResponseContent, tool_name: str = "") -> bool:
     """True when the response carries an image block, structured Prefab UI, or chart/dashboard summary."""
-    if has_image:
+    if content.has_image:
         return True
     if tool_name == PREFAB_UI_TOOL:
-        return is_prefab_payload(result, response_text)
-    return has_view_payload(prefab_candidates(result, response_text))
+        return is_prefab_payload(result, content)
+    return has_view_payload(prefab_candidates(result, content))
 
 
-def content_missing_view(tool_name: str, is_error: bool, result: Any, has_image: bool, response_text: str) -> bool:
+def content_missing_view(tool_name: str, is_error: bool, result: Any, content: ResponseContent) -> bool:
     """True when an interactive visual tool succeeded without returning Prefab UI view or summary."""
     if tool_name not in validate_schema.CONTENT_TOOLS or is_error:
         return False
-    return not has_chart_content(result, has_image, response_text, tool_name)
+    return not has_chart_content(result, content, tool_name)
 
 
-def _sandbox_reports_missing_deno(response_text: str) -> bool:
+def _sandbox_reports_missing_deno(content: ResponseContent) -> bool:
     """True when the answer carries Prefab's sandbox bootstrap failure.
 
     The message arrives as plain text or inside an error payload, so both forms
     are read. It is the one failure this check exists to catch: an image whose
     Deno runtime is missing, unpinned, off PATH, or built for the wrong libc.
     """
-    return DENO_SANDBOX_ERROR in response_text or DENO_SANDBOX_ERROR in json.dumps(
-        _parse_json_text(response_text) or {}
-    )
+    return DENO_SANDBOX_ERROR in content.text or DENO_SANDBOX_ERROR in json.dumps(content.parsed or {})
 
 
-def _generative_ui_failure(result: Any, response_text: str) -> str:
+def _generative_ui_failure(result: Any, content: ResponseContent) -> str:
     """Why a generate_prefab_ui answer is not an executed Prefab UI document; '' when it is.
 
     A container without a runnable Deno answers with the sandbox RuntimeError
     instead of a ``$prefab`` document, which is the regression this check exists
     for; it is named explicitly so the CI log says so rather than "no payload".
     """
-    if _sandbox_reports_missing_deno(response_text):
+    if _sandbox_reports_missing_deno(content):
         return f"container sandbox reported {DENO_SANDBOX_ERROR!r}: the image has no runnable Deno"
     if getattr(result, "is_error", False):
         return f"{PREFAB_UI_TOOL} returned an error result"
-    if not is_prefab_payload(result, response_text):
+    if not is_prefab_payload(result, content):
         return f"{PREFAB_UI_TOOL} returned no $prefab payload"
     return ""
 
 
-def _view_rule_failure(tool_name: str, is_error: bool, result: Any, has_image: bool, response_text: str) -> str:
+def _view_rule_failure(tool_name: str, is_error: bool, result: Any, content: ResponseContent) -> str:
     """How a visual tool's answer fell short; '' when it carries its expected content.
 
     ``generate_prefab_ui`` is judged by its own rule rather than the generic
@@ -421,10 +432,10 @@ def _view_rule_failure(tool_name: str, is_error: bool, result: Any, has_image: b
     visual tools fail when they succeed without returning their chart content.
     """
     if tool_name == PREFAB_UI_TOOL:
-        return _generative_ui_failure(result, response_text)
+        return _generative_ui_failure(result, content)
     if is_error:
         return ""
-    if content_missing_view(tool_name, False, result, has_image, response_text):
+    if content_missing_view(tool_name, False, result, content):
         return f"{tool_name} did not return interactive Prefab UI content"
     return ""
 

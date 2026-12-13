@@ -91,6 +91,7 @@ from scripts.container_e2e_validation import (
     UNEXERCISED_WRITE_OPERATIONS,
     WRITE_CASES,
     WRITE_TAIL_OPERATIONS,
+    ResponseContent,
     _generative_ui_failure,
     _load_spec_once,
     _missing_generative_ui_tools,
@@ -100,6 +101,7 @@ from scripts.container_e2e_validation import (
     check_health_endpoint,
     expected_tools,
     is_rate_limited,
+    parse_response_content,
     uncovered_write_operations,
 )
 
@@ -218,9 +220,13 @@ class ContainerE2ERunner:
         """Record a skipped tool call."""
         self.executor.record_skip(tool, reason)
 
-    def _call_failure(self, result: Any, tool_name: str) -> tuple[str, str, Any] | None:
+    def _call_failure(
+        self, result: Any, tool_name: str, content: ResponseContent | None = None
+    ) -> tuple[str, Any] | None:
         """Classify a returned result; None when it is a plain success."""
-        return self.executor._call_failure(result, tool_name)
+        if content is None:
+            content = parse_response_content(result)
+        return self.executor._call_failure(result, tool_name, content)
 
     @staticmethod
     def _is_rate_limited(payload: Any) -> bool:
