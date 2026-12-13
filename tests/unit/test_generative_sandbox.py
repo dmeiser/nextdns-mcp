@@ -1825,11 +1825,84 @@ async def test_stop_owned_bootstrap_reap_finishes_before_releasing_cache_lock(
     second_sandbox = sandbox_module.DenoPyodideSandbox()
     second = asyncio.create_task(second_sandbox._start())
 
+    assert await asyncio.to_thread(reap_started.wait, 5)
+    second_stop = threading.Thread(target=first_sandbox.stop)
+    second_stop.start()
+    second_stop.join(timeout=5)
+    assert not first_sandbox._stopped_reap_done.is_set(), "a no-op second stop() signalled the first stop's reap done"
+
     with pytest.raises(RuntimeError, match="Sandbox is shut down"):
         await first
     assert not second.done()
 
     finish_reap.set()
+    second_worker = await second
+    second_sandbox.stop()
+    assert grants == [True, True, False]
+    assert second_worker.terminated
+    assert not os.access(cache, os.W_OK)
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cold_start_after_registration_refused_waits_for_reap(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path
+):
+    """Cancelling a cold start after registration is refused still waits for the worker to exit."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    real_reap = sandbox_module._reap_process
+    real_register = sandbox_module.DenoPyodideSandbox._register_worker
+    reap_started = threading.Event()
+    finish_reap = threading.Event()
+    alive_writable_workers = 0
+    grants: list[bool] = []
+
+    def fake_spawn(env, _cache, _scratch, *, cache_writable=False):
+        nonlocal alive_writable_workers
+        if cache_writable and len(grants) == 1:
+            assert alive_writable_workers == 0, "a second writable bootstrap started during refused-registration reap"
+        grants.append(cache_writable)
+        proc = _StubProcess()
+        if cache_writable:
+            alive_writable_workers += 1
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    def slow_reap(proc):
+        nonlocal alive_writable_workers
+        if len(grants) == 1:
+            reap_started.set()
+            finish_reap.wait(timeout=5)
+        real_reap(proc)
+        if proc.terminated:
+            alive_writable_workers = max(0, alive_writable_workers - 1)
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock())
+    monkeypatch.setattr(
+        sandbox_module.DenoPyodideSandbox,
+        "_register_worker",
+        lambda self, proc: False if len(grants) == 1 else real_register(self, proc),
+    )
+    monkeypatch.setattr(sandbox_module, "_reap_process", slow_reap)
+
+    first_sandbox = sandbox_module.DenoPyodideSandbox()
+    first = asyncio.create_task(first_sandbox._start())
+    while not reap_started.is_set():
+        await asyncio.sleep(0.01)
+    first.cancel()
+
+    second_sandbox = sandbox_module.DenoPyodideSandbox()
+    second = asyncio.create_task(second_sandbox._start())
+    await asyncio.sleep(0.05)
+    assert alive_writable_workers == 1
+    assert not second.done()
+
+    finish_reap.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
     second_worker = await second
     second_sandbox.stop()
     assert grants == [True, True, False]

@@ -664,13 +664,13 @@ class DenoPyodideSandbox:
             scratch_dir, self._scratch_dir = self._scratch_dir, None
             if process is not None:
                 self._stopped_reap_done.clear()
-        try:
-            if process is not None:
+        if process is not None:
+            try:
                 _reap_process(process)
-            if scratch_dir is not None:
-                _remove_sandbox_tree(scratch_dir)
-        finally:
-            self._stopped_reap_done.set()
+            finally:
+                self._stopped_reap_done.set()
+        if scratch_dir is not None:
+            _remove_sandbox_tree(scratch_dir)
 
     async def run(self, code: str, *, data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute Prefab code and return the wire protocol dict.
@@ -818,7 +818,7 @@ class DenoPyodideSandbox:
             raise
         process.stdout = _BoundedStdout(process.stdout, MAX_WIRE_LINE_BYTES, self.stop)  # type: ignore[assignment]
         if not self._register_worker(process):
-            await asyncio.to_thread(_reap_process, process)
+            await _reap_process_off_loop(process)
             raise _WorkerGone("Sandbox is shut down")
         return process
 
