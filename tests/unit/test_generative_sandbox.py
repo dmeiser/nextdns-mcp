@@ -8,11 +8,13 @@ lives in ``test_generative.py`` and generated-tree validation in
 """
 
 import asyncio
+import errno
 import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -494,7 +496,9 @@ async def test_run_cold_starts_a_worker_when_none_is_running(monkeypatch):
     """run() lazily starts a worker, wraps its stdout, and reports framing through it."""
     proc = _StubProcess()
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         future = asyncio.get_running_loop().create_future()
         future.set_result(proc)
         return future
@@ -515,7 +519,9 @@ async def test_start_cold_starts_only_when_no_live_worker_runs(monkeypatch):
     """start() cold-starts once, then no-ops while a live worker exists and restarts a dead one."""
     spawned: list[object] = []
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         spawned.append(env)
         future = asyncio.get_running_loop().create_future()
         future.set_result(_StubProcess())
@@ -545,7 +551,9 @@ async def test_concurrent_renders_own_their_own_worker(monkeypatch):
     """
     procs: list[_StubProcess] = []
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         future = asyncio.get_running_loop().create_future()
         proc = _StubProcess()
         procs.append(proc)
@@ -717,11 +725,11 @@ def test_sandbox_env_is_a_copy(monkeypatch):
     assert dict(os.environ) == before
 
 
-def test_sandbox_startup_env_bounds_v8_heap(monkeypatch):
+def test_sandbox_startup_env_bounds_v8_heap(monkeypatch, tmp_path):
     """The worker heap is bounded well below the upstream 4 GiB ceiling."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "super-secret-key")
     monkeypatch.setenv("DENO_V8_FLAGS", "--max-old-space-size=8192")
-    env = sandbox_module._sandbox_startup_env()
+    env = sandbox_module._sandbox_startup_env(tmp_path)
     assert env["DENO_V8_FLAGS"] == f"--max-old-space-size={sandbox_module.SANDBOX_V8_HEAP_MB}"
     assert sandbox_module.SANDBOX_V8_HEAP_MB < 4096
     assert "NEXTDNS_API_KEY" not in env
@@ -734,7 +742,9 @@ async def test_start_spawns_with_sanitized_env_and_a_bounded_heap(monkeypatch):
     captured_envs: list[dict[str, str]] = []
     proc = _StubProcess()
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         captured_envs.append(env)
         future = asyncio.get_running_loop().create_future()
         future.set_result(proc)
@@ -758,7 +768,9 @@ async def test_start_spawns_with_sanitized_env_and_a_bounded_heap(monkeypatch):
 async def test_start_reaps_the_worker_when_readiness_fails(monkeypatch):
     proc = _StubProcess()
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         future = asyncio.get_running_loop().create_future()
         future.set_result(proc)
         return future
@@ -788,7 +800,7 @@ class _SpyFuture(asyncio.Future):
 @pytest.mark.asyncio
 async def test_start_cancellation_registers_reclaim(monkeypatch):
     pending = _SpyFuture()
-    monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env: pending)
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env, _cache, _scratch, *, cache_writable=False: pending)
     sandbox = sandbox_module.DenoPyodideSandbox()
 
     task = asyncio.ensure_future(sandbox._start())
@@ -811,7 +823,9 @@ async def test_stop_during_cold_start_reaps_the_worker_that_boots_after_it(monke
     booted = asyncio.Event()
     release_boot = asyncio.Event()
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         future = asyncio.get_running_loop().create_future()
         future.set_result(proc)
         return future
@@ -840,7 +854,9 @@ async def test_a_stopped_sandbox_starts_no_new_worker(monkeypatch):
     """After teardown the sandbox is closed: a late render fails instead of spawning."""
     spawned: list[dict[str, str]] = []
 
-    def fake_spawn(env: dict[str, str]) -> asyncio.Future:
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
         spawned.append(env)
         future = asyncio.get_running_loop().create_future()
         future.set_result(_StubProcess())
@@ -923,10 +939,10 @@ def test_reap_process_tolerates_unopened_pipes():
     proc.terminate.assert_not_called()
 
 
-def test_deno_command_raises_when_deno_missing(monkeypatch):
+def test_deno_command_raises_when_deno_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda _name: None)
     with pytest.raises(RuntimeError, match="Deno is required"):
-        sandbox_module._deno_command()
+        sandbox_module._deno_command(tmp_path, tmp_path)
 
 
 async def _wait_for_reap(stopped: list[object], expected: list[object]) -> None:
@@ -1013,22 +1029,25 @@ def _flag_paths(flag: str, cmd: list[str]) -> list[str]:
     raise AssertionError(f"{flag} missing from the Deno launch arguments")
 
 
-def test_deno_command_scopes_host_filesystem_access(isolated_sandbox_deno_dir, monkeypatch):
-    """Regression (dmeiser/nextdns-mcp#593): the Deno launch bounds host filesystem access.
+def test_deno_command_scopes_host_filesystem_access(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """Regression (dmeiser/nextdns-mcp#593, #958): the Deno launch bounds host filesystem access.
 
     Before the fix `_deno_command` passed bare ``--allow-read`` and ``--allow-write``,
     so the subprocess running LLM-generated Prefab/Pyodide code could read or write
     every file the server process can touch — a mounted ``NEXTDNS_API_KEY_FILE``
     secret and the application source tree included. The fix scopes reads to the
-    sandbox assets plus its own cache directory, and writes to that cache directory
-    alone.
+    sandbox assets and shared dependency cache, and writes to the per-execution
+    scratch directory alone — never the shared cache.
     """
     from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
 
     from nextdns_mcp import generative_sandbox
 
     monkeypatch.setattr(generative_sandbox.shutil, "which", lambda _name: "/usr/local/bin/deno")
-    cmd = generative_sandbox._deno_command()
+    scratch_dir = (tmp_path / "scratch").resolve()
+    cache_dir = generative_sandbox._sandbox_deno_dir()
+    cmd = generative_sandbox._deno_command(cache_dir, scratch_dir)
+    bootstrap_cmd = generative_sandbox._deno_command(cache_dir, scratch_dir, cache_writable=True)
 
     assert "--allow-read" not in cmd
     assert "--allow-write" not in cmd
@@ -1045,30 +1064,32 @@ def test_deno_command_scopes_host_filesystem_access(isolated_sandbox_deno_dir, m
         Path(PREFAB_SRC).resolve(),
         Path(DENO_LOCK).resolve(),
         sandbox_dir,
+        scratch_dir,
     }
     source_tree = Path(generative_sandbox.__file__).resolve().parents[1]
     assert not any(p == source_tree or p.is_relative_to(source_tree) for p in read_paths)
 
-    assert write_paths == {sandbox_dir}
+    assert write_paths == {scratch_dir}
+    assert sandbox_dir not in write_paths
+    assert {Path(p).resolve() for p in _flag_paths("--allow-write", bootstrap_cmd)} == {sandbox_dir, scratch_dir}
     assert sandbox_dir != Path(tempfile.gettempdir()).resolve()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def isolated_sandbox_deno_dir(monkeypatch, tmp_path):
     """Pin the sandbox cache directory to ``tmp_path`` and reset the process-scoped cache.
 
     ``_sandbox_deno_dir()`` caches one directory per process, so a test that
     leaves that cache set both leaks a directory into the real temp dir and
-    leaks state into whichever test runs next.
+    leaks a sealed (or half-populated) cache into whichever test runs next.
+    Autouse so stubbed cold starts never seal the real process cache.
     """
     from nextdns_mcp import generative_sandbox
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(generative_sandbox, "_sandbox_deno_dir_path", None)
     yield tmp_path
-    cached = generative_sandbox._sandbox_deno_dir_path
-    if cached is not None:
-        shutil.rmtree(cached, ignore_errors=True)
+    generative_sandbox._drop_sandbox_deno_dir()
 
 
 def test_sandbox_deno_dir_never_adopts_a_preexisting_path(isolated_sandbox_deno_dir):
@@ -1130,24 +1151,36 @@ def test_sandbox_deno_dir_is_canonical_reused_and_recreated(isolated_sandbox_den
     assert second.is_dir()
 
 
-def test_sandbox_deno_dir_is_the_directory_both_launch_sites_name(isolated_sandbox_deno_dir, monkeypatch):
-    """``_deno_command`` and ``_sandbox_startup_env`` name one and the same cache directory."""
+def test_launch_sites_keep_shared_cache_read_only_and_writes_in_scratch(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path
+):
+    """``_deno_command`` and ``_sandbox_startup_env`` share the read cache but isolate writes."""
     from nextdns_mcp import generative_sandbox
 
     monkeypatch.setattr(generative_sandbox.shutil, "which", lambda _name: "/usr/local/bin/deno")
     sandbox_dir = generative_sandbox._sandbox_deno_dir()
+    scratch_dir = tmp_path / "scratch"
 
-    assert _flag_paths("--allow-write", generative_sandbox._deno_command()) == [str(sandbox_dir)]
-    assert str(sandbox_dir) in _flag_paths("--allow-read", generative_sandbox._deno_command())
-    assert generative_sandbox._sandbox_startup_env()["DENO_DIR"] == str(sandbox_dir)
+    assert _flag_paths("--allow-write", generative_sandbox._deno_command(sandbox_dir, scratch_dir)) == [
+        str(scratch_dir)
+    ]
+    assert str(sandbox_dir) in _flag_paths("--allow-read", generative_sandbox._deno_command(sandbox_dir, scratch_dir))
+    env = generative_sandbox._sandbox_startup_env(scratch_dir)
+    assert env["DENO_DIR"] == str(sandbox_dir)
+    assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(scratch_dir)
 
 
 def test_sandbox_deno_dir_does_not_accumulate_across_restarts(isolated_sandbox_deno_dir):
-    """The exit hook removes the process cache instead of leaving a directory per run."""
+    """The exit hook unseals and removes the read-only process cache instead of leaving it behind."""
     from nextdns_mcp import generative_sandbox
 
     sandbox_dir = generative_sandbox._sandbox_deno_dir()
-    assert sandbox_dir.is_dir()
+    (sandbox_dir / "npm").mkdir()
+    (sandbox_dir / "npm" / "pkg.whl").write_bytes(b"wheel")
+    generative_sandbox._seal_sandbox_cache(sandbox_dir)
+    assert stat.S_IMODE(sandbox_dir.stat().st_mode) == 0o555
+    assert (sandbox_dir / generative_sandbox._SANDBOX_CACHE_READY_MARKER).is_file()
+
     generative_sandbox._drop_sandbox_deno_dir()
     assert not sandbox_dir.exists()
 
@@ -1159,14 +1192,308 @@ def test_drop_sandbox_deno_dir_without_a_created_cache_is_a_noop(isolated_sandbo
     generative_sandbox._drop_sandbox_deno_dir()
 
 
-def test_sandbox_startup_env_relocates_deno_cache(isolated_sandbox_deno_dir, monkeypatch):
-    """DENO_DIR points at the sandbox cache dir so the wheel cache lands inside the only writable path."""
+def test_sandbox_startup_env_relocates_deno_cache(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """DENO_DIR points at the shared cache while temp variables point at the per-call scratch."""
     from nextdns_mcp import generative_sandbox
 
     monkeypatch.setenv("NEXTDNS_API_KEY", "super-secret-key")
-    env = generative_sandbox._sandbox_startup_env()
+    env = generative_sandbox._sandbox_startup_env(tmp_path)
     assert env["DENO_DIR"] == str(generative_sandbox._sandbox_deno_dir())
+    assert env["TMPDIR"] == env["TEMP"] == env["TMP"] == str(tmp_path)
     assert "NEXTDNS_API_KEY" not in env
+
+
+def test_sandbox_scratch_dir_is_private_canonical_and_unique(monkeypatch, tmp_path):
+    """Each execution gets an unpredictable 0700 directory of its own (nextdns-mcp#958)."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    first = sandbox_module._create_sandbox_scratch_dir()
+    second = sandbox_module._create_sandbox_scratch_dir()
+    try:
+        assert first != second
+        assert first == first.resolve()
+        assert first.name.startswith("nextdns-mcp-sandbox-scratch-")
+        assert stat.S_IMODE(first.stat().st_mode) == 0o700
+    finally:
+        shutil.rmtree(first, ignore_errors=True)
+        shutil.rmtree(second, ignore_errors=True)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rlimit_launcher_caps_file_size_and_allows_smaller_writes(tmp_path):
+    """The write ceiling rejects oversized files with EFBIG without killing the host."""
+    writer = (
+        "import os, sys; fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT, 0o600); "
+        "data = b'x' * int(sys.argv[2]); "
+        "\nwhile data: data = data[os.write(fd, data):]"
+    )
+    small = tmp_path / "small.bin"
+    big = tmp_path / "big.bin"
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            sandbox_module._RLIMIT_LAUNCHER,
+            "1024",
+            sys.executable,
+            "-c",
+            writer,
+            str(small),
+            "512",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert small.stat().st_size == 512
+
+    oversized = subprocess.run(
+        [sys.executable, "-c", sandbox_module._RLIMIT_LAUNCHER, "1024", sys.executable, "-c", writer, str(big), "2048"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert oversized.returncode != 0
+    assert f"Errno {errno.EFBIG}" in oversized.stderr
+    assert big.stat().st_size <= 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error", "timeout"])
+async def test_sandbox_scratch_is_removed_in_finally_and_never_shared(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path, outcome
+):
+    """Regression (nextdns-mcp#958): per-call scratch never survives or crosses calls."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    scratch_dirs: list[Path] = []
+
+    def fake_spawn(
+        env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
+        scratch_dirs.append(Path(env["TMPDIR"]))
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(_StubProcess())
+        return future
+
+    async def fake_exchange(self, process, request_id, code, data):
+        (scratch_dirs[-1] / "caller.txt").write_text(code)
+        if outcome == "error":
+            raise RuntimeError("generated code failed")
+        if outcome == "timeout":
+            await asyncio.sleep(10)
+        return json.dumps({"id": request_id, "result": {"view": "ok"}}).encode()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock())
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_exchange", fake_exchange)
+
+    first = sandbox_module.DenoPyodideSandbox()
+    if outcome == "error":
+        with pytest.raises(RuntimeError, match="generated code failed"):
+            await first.run("first")
+    elif outcome == "timeout":
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(first.run("first"), timeout=0.05)
+    else:
+        assert await first.run("first") == {"view": "ok"}
+
+    first_scratch = scratch_dirs[0]
+    assert (first_scratch / "caller.txt").exists() is False
+    assert not first_scratch.exists()
+    assert first._scratch_dir is None
+
+    second = sandbox_module.DenoPyodideSandbox()
+    if outcome == "error":
+        with pytest.raises(RuntimeError, match="generated code failed"):
+            await second.run("second")
+    else:
+        await second.run("second")
+    second_scratch = scratch_dirs[1]
+    assert second_scratch != first_scratch
+    assert not second_scratch.exists()
+    assert second._scratch_dir is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_site", ["spawn", "ready"])
+async def test_sandbox_scratch_is_removed_when_cold_start_fails(
+    isolated_sandbox_deno_dir, monkeypatch, tmp_path, failure_site
+):
+    """A worker that fails to spawn or signal readiness leaves no scratch directory behind."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    proc = _StubProcess()
+
+    def fake_spawn(
+        _env: dict[str, str], _cache: Path, _scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
+        future = asyncio.get_running_loop().create_future()
+        if failure_site == "spawn":
+            future.set_exception(RuntimeError("spawn failed"))
+        else:
+            future.set_result(proc)
+        return future
+
+    ready = AsyncMock(side_effect=RuntimeError("boot failed"))
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", ready)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    with pytest.raises(RuntimeError, match="failed"):
+        await sandbox._start()
+
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
+    assert sandbox._scratch_dir is None
+
+
+@pytest.mark.asyncio
+async def test_sandbox_scratch_is_removed_on_startup_cancellation(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """Cancelling a cold start removes the scratch directory created before the spawn."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    pending = _SpyFuture()
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env, _cache, _scratch, *, cache_writable=False: pending)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+
+    task = asyncio.ensure_future(sandbox._start())
+    await asyncio.sleep(0)
+    assert len(list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*"))) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
+    assert sandbox._scratch_dir is None
+
+
+@pytest.mark.skipif(shutil.which("deno") is None, reason="Prefab sandbox requires the Deno binary")
+def test_real_deno_keeps_shared_cache_read_only_and_enforces_write_ceiling(isolated_sandbox_deno_dir, tmp_path):
+    """Against the real Deno binary: scratch is writable, the shared cache is not, and the cap holds."""
+    from prefab_ui.sandbox._pyodide import RUNNER_JS
+
+    scratch = sandbox_module._create_sandbox_scratch_dir()
+    cache = sandbox_module._sandbox_deno_dir()
+    try:
+        probe = scratch / "probe.js"
+        probe.write_text(
+            "const out = {};\n"
+            f"Deno.writeTextFileSync({str(scratch / 'ok.txt')!r}, 'ok');\n"
+            "out.scratch = 'ok';\n"
+            "try { Deno.writeTextFileSync(" + repr(str(cache / "poison.txt")) + ", 'x'); out.cache = 'WROTE'; }\n"
+            "catch (e) { out.cache = e.name; }\n"
+            "try { Deno.writeTextFileSync("
+            + repr(str(scratch / "big.bin"))
+            + ", 'x'.repeat("
+            + str(sandbox_module.MAX_SANDBOX_WRITE_BYTES + 1)
+            + ")); out.big = 'WROTE'; }\n"
+            "catch (e) { out.big = e.message; }\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        cmd = [str(probe) if arg == str(RUNNER_JS) else arg for arg in sandbox_module._deno_command(cache, scratch)]
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=True)
+        report = json.loads(completed.stdout)
+
+        assert report["scratch"] == "ok"
+        assert report["cache"] == "NotCapable"
+        assert "File too large" in report["big"]
+        assert not (cache / "poison.txt").exists()
+        assert (scratch / "big.bin").stat().st_size == sandbox_module.MAX_SANDBOX_WRITE_BYTES
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+@pytest.mark.skipif(shutil.which("deno") is None, reason="Prefab sandbox requires the Deno binary")
+@pytest.mark.asyncio
+async def test_real_sandbox_removes_per_call_scratch_after_execution(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """End to end: two real Pyodide runs use distinct scratch dirs and both are cleaned up."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    scratch_dirs: list[Path] = []
+    real_spawn = sandbox_module._spawn_deno
+
+    def recording_spawn(
+        env: dict[str, str], cache: Path, scratch: Path, *, cache_writable: bool = False
+    ) -> asyncio.Future:
+        scratch_dirs.append(Path(env["TMPDIR"]))
+        return real_spawn(env, cache, scratch, cache_writable=cache_writable)
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", recording_spawn)
+    code = 'from prefab_ui.app import PrefabApp\nfrom prefab_ui.components import Text\nwith PrefabApp() as app:\n    Text("ok")'
+
+    first = await sandbox_module.DenoPyodideSandbox().run(code)
+    second = await sandbox_module.DenoPyodideSandbox().run(code)
+
+    assert first == second
+    assert len(scratch_dirs) == 2
+    assert scratch_dirs[0] != scratch_dirs[1]
+    assert all(not path.exists() for path in scratch_dirs)
+    cache = sandbox_module._sandbox_deno_dir()
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o555
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cold_starts_populate_cache_once_and_seal_it(isolated_sandbox_deno_dir, monkeypatch):
+    """Two simultaneous cold starts serialize cache bootstrap; the second gets a read-only cache."""
+    cache = sandbox_module._sandbox_deno_dir()
+    grants: list[bool] = []
+    first_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        grants.append(cache_writable)
+        if len(grants) == 1:
+            first_entered.set()
+            await release.wait()
+        return _StubProcess()
+
+    async def boot():
+        sandbox = sandbox_module.DenoPyodideSandbox()
+        await sandbox._start_with_cache(sandbox._prepare_scratch_dir())
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", fake_spawn_and_ready)
+    first = asyncio.create_task(boot())
+    await first_entered.wait()
+    second = asyncio.create_task(boot())
+    await asyncio.sleep(0.02)
+    assert grants == [True]
+    release.set()
+    await asyncio.gather(first, second)
+    assert grants == [True, False]
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
+async def test_start_after_stop_creates_no_scratch_dir(isolated_sandbox_deno_dir, tmp_path):
+    """The state-lock guard refuses a start that raced shutdown before scratch creation."""
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    sandbox.stop()
+
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await sandbox._start()
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_cache_bootstrap_does_not_seal_the_cache(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """A failed first boot leaves the cache unsealed so a later call can retry population."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    cache = sandbox_module._sandbox_deno_dir()
+    calls: list[bool] = []
+
+    async def flaky_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        calls.append(cache_writable)
+        if len(calls) == 1:
+            raise RuntimeError("CDN unavailable")
+        return _StubProcess()
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", flaky_spawn_and_ready)
+
+    with pytest.raises(RuntimeError, match="CDN unavailable"):
+        await sandbox_module.DenoPyodideSandbox()._start()
+    assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
+    assert not (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).exists()
+
+    retry = sandbox_module.DenoPyodideSandbox()
+    await retry._start()
+    assert calls == [True, True]
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
 
 
 def test_bounded_stderr_rolls_bytes_across_lines_to_the_latest_tail():

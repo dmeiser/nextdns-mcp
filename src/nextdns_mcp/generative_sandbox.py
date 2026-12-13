@@ -19,6 +19,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from collections import deque
@@ -32,6 +33,7 @@ from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
 logger = logging.getLogger(__name__)
 
 MAX_RESULT_BYTES = 256 * 1024
+MAX_SANDBOX_WRITE_BYTES = 64 * 1024 * 1024
 EXECUTION_TIMEOUT = 10.0
 SANDBOX_START_TIMEOUT = 60.0
 SANDBOX_V8_HEAP_MB = 1024
@@ -88,33 +90,44 @@ def _sandbox_env() -> dict[str, str]:
     }
 
 
-def _sandbox_startup_env() -> dict[str, str]:
-    """Environment for the Deno worker: sanitized, with a bounded V8 heap."""
+def _sandbox_startup_env(scratch_dir: Path) -> dict[str, str]:
+    """Environment for the Deno worker: sanitized, with a bounded V8 heap and per-call temp space."""
     env = _sandbox_env()
     env["DENO_V8_FLAGS"] = f"--max-old-space-size={SANDBOX_V8_HEAP_MB}"
     env["DENO_UNSTABLE_DETECT_CJS"] = "1"
     env["DENO_DIR"] = str(_sandbox_deno_dir())
+    env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(scratch_dir)
     return env
 
 
 _SANDBOX_DENO_DIR_PREFIX = "nextdns-mcp-sandbox-"
+_SANDBOX_SCRATCH_PREFIX = "nextdns-mcp-sandbox-scratch-"
+_SANDBOX_CACHE_READY_MARKER = ".populated"
+_RLIMIT_LAUNCHER = (
+    "import os, resource, sys; "
+    "resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]), int(sys.argv[1]))); "
+    "os.execvp(sys.argv[2], sys.argv[2:])"
+)
 _sandbox_deno_dir_lock = threading.Lock()
 _sandbox_deno_dir_path: Path | None = None
 _sandbox_deno_dir_cleanup_registered = False
+_sandbox_cache_lock_loop: asyncio.AbstractEventLoop | None = None
+_sandbox_cache_lock: asyncio.Lock | None = None
 
 
 def _sandbox_deno_dir() -> Path:
-    """Unpredictable private temp directory that is the sandbox's only writable path.
+    """Unpredictable private temp directory holding the shared read-only dependency cache.
 
     Created by ``tempfile.mkdtemp`` — ``O_CREAT | O_EXCL``, mode 0700 — so a
-    symlink or another user's directory planted at a guessable name can never be
-    adopted into the ``--allow-write`` grant, which would turn the sandbox's own
-    cache directory into a host path (dmeiser/nextdns-mcp#593). The path is
-    canonical and cached for the process lifetime, so Deno's module cache and
-    Pyodide's wheel cache are reused across worker starts and both launch sites
-    (:func:`_deno_command` and :func:`_sandbox_startup_env`) name the same
-    directory; it is removed at interpreter exit so restarts do not accumulate
-    directories, and a directory removed mid-run is recreated on the next start.
+    symlink or another user's directory planted at a guessable name can never
+    be adopted into the sandbox's grants. The path is canonical and cached for the
+    process lifetime, so Deno's module cache and Pyodide's wheel cache are reused
+    across worker starts. Only the first worker populates it (under
+    :func:`_sandbox_cache_populate_lock`); it is then sealed read-only and only
+    ``--allow-read`` names it, while ``--allow-write`` names a per-execution
+    scratch directory (:func:`_create_sandbox_scratch_dir`). It is removed at
+    interpreter exit so restarts do not accumulate directories, and a directory
+    removed mid-run is recreated and repopulated on the next start.
     """
     global _sandbox_deno_dir_path, _sandbox_deno_dir_cleanup_registered
     with _sandbox_deno_dir_lock:
@@ -128,22 +141,68 @@ def _sandbox_deno_dir() -> Path:
         return _sandbox_deno_dir_path
 
 
+def _remove_sandbox_tree(path: Path) -> None:
+    """Remove a sandbox directory, unsealing a read-only dependency cache first."""
+    if path.is_dir() and not os.access(path, os.W_OK):
+        path.chmod(0o755)
+        for entry in path.rglob("*"):
+            if entry.is_dir():
+                entry.chmod(0o755)
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _drop_sandbox_deno_dir() -> None:
     """Remove this process's sandbox cache directory; registered with ``atexit``."""
     path = _sandbox_deno_dir_path
     if path is not None:
-        shutil.rmtree(path, ignore_errors=True)
+        _remove_sandbox_tree(path)
 
 
-def _deno_command() -> list[str]:
+def _sandbox_cache_populate_lock() -> asyncio.Lock:
+    """Serialize the one-time cache bootstrap per event loop so cold starts never race."""
+    global _sandbox_cache_lock_loop, _sandbox_cache_lock
+    loop = asyncio.get_running_loop()
+    if _sandbox_cache_lock is None or _sandbox_cache_lock_loop is not loop:
+        _sandbox_cache_lock_loop = loop
+        _sandbox_cache_lock = asyncio.Lock()
+    return _sandbox_cache_lock
+
+
+def _seal_sandbox_cache(cache_dir: Path) -> None:
+    """Mark the populated dependency cache read-only so no later worker can mutate it."""
+    (cache_dir / _SANDBOX_CACHE_READY_MARKER).write_text("populated\n")
+    for entry in cache_dir.rglob("*"):
+        entry.chmod(0o555 if entry.is_dir() else 0o444)
+    cache_dir.chmod(0o555)
+
+
+def _create_sandbox_scratch_dir() -> Path:
+    """Fresh private temp directory that is one worker's only writable path.
+
+    Created by ``tempfile.mkdtemp`` (``O_CREAT | O_EXCL``, mode 0700) and
+    canonicalized so a planted symlink can never be adopted into the
+    ``--allow-write`` grant (dmeiser/nextdns-mcp#593). Removed when the worker
+    stops or fails to start, so nothing written by one call survives into the next.
+    """
+    return Path(tempfile.mkdtemp(prefix=_SANDBOX_SCRATCH_PREFIX)).resolve()
+
+
+def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False) -> list[str]:
     deno = shutil.which("deno")
     if deno is None:
         raise RuntimeError("Deno is required for the Prefab sandbox. Install it from https://deno.land")
-    sandbox_dir = _sandbox_deno_dir()
     # These flags are the filesystem boundary for generated code: reads are
-    # confined to Prefab assets and the dedicated cache, and only that cache is
-    # writable (dmeiser/nextdns-mcp#593).
+    # confined to Prefab assets and the shared dependency cache, and writes are
+    # confined to the per-execution scratch directory (dmeiser/nextdns-mcp#593).
+    # Only the first worker's bootstrap may write the cache, before the runner
+    # revokes permissions (dmeiser/nextdns-mcp#958). RLIMIT_FSIZE caps every file
+    # the worker writes; setting it via exec avoids preexec_fn in a threaded server.
+    write_paths = f"{cache_dir},{scratch_dir}" if cache_writable else str(scratch_dir)
     return [
+        sys.executable,
+        "-c",
+        _RLIMIT_LAUNCHER,
+        str(MAX_SANDBOX_WRITE_BYTES),
         deno,
         "run",
         "--no-config",
@@ -151,20 +210,22 @@ def _deno_command() -> list[str]:
         "--frozen",
         "--unstable-detect-cjs",
         "--no-prompt",
-        f"--allow-read={RUNNER_JS},{PREFAB_SRC},{DENO_LOCK},{sandbox_dir}",
-        f"--allow-write={sandbox_dir}",
+        f"--allow-read={RUNNER_JS},{PREFAB_SRC},{DENO_LOCK},{cache_dir},{scratch_dir}",
+        f"--allow-write={write_paths}",
         "--allow-net=cdn.jsdelivr.net:443",
         str(RUNNER_JS),
         str(PREFAB_SRC),
     ]
 
 
-def _spawn_deno(env: dict[str, str]) -> "asyncio.Future[subprocess.Popen[bytes]]":
+def _spawn_deno(
+    env: dict[str, str], cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
+) -> "asyncio.Future[subprocess.Popen[bytes]]":
     loop = asyncio.get_event_loop()
     return loop.run_in_executor(
         None,
         lambda: subprocess.Popen(
-            _deno_command(),
+            _deno_command(cache_dir, scratch_dir, cache_writable=cache_writable),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -516,6 +577,7 @@ class DenoPyodideSandbox:
         # shutdown with cold start (issue #746).
         self._state_lock = threading.Lock()
         self._closed = False
+        self._scratch_dir: Path | None = None
 
     async def start(self) -> None:
         """Cold-start the worker, outside the user-code execution timeout."""
@@ -523,18 +585,21 @@ class DenoPyodideSandbox:
             await self._ensure_worker()
 
     def stop(self) -> None:
-        """Discard the worker and close this sandbox against any later start.
+        """Discard the worker, remove its scratch directory, and close this sandbox.
 
-        The slot is taken under ``_state_lock`` so a concurrent cold start
-        cannot publish a worker behind the shutdown, and the reaping happens
-        outside the lock because it blocks for up to 5s. Calling ``stop()``
-        twice is safe: the second call finds no process.
+        The slots are taken under ``_state_lock`` so a concurrent cold start
+        cannot publish a worker behind the shutdown, and the reaping and scratch
+        removal happen outside the lock because reaping blocks for up to 5s.
+        Calling ``stop()`` twice is safe: the second call finds nothing left.
         """
         with self._state_lock:
             self._closed = True
             process, self._process = self._process, None
+            scratch_dir, self._scratch_dir = self._scratch_dir, None
         if process is not None:
             _reap_process(process)
+        if scratch_dir is not None:
+            _remove_sandbox_tree(scratch_dir)
 
     async def run(self, code: str, *, data: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute Prefab code and return the wire protocol dict.
@@ -593,9 +658,49 @@ class DenoPyodideSandbox:
         except OSError:
             raise _WorkerGone("Sandbox process died unexpectedly") from None
 
+    def _prepare_scratch_dir(self) -> Path:
+        """Create and own a fresh writable scratch directory, unless already shut down."""
+        with self._state_lock:
+            if self._closed:
+                raise _WorkerGone("Sandbox is shut down")
+            scratch_dir = _create_sandbox_scratch_dir()
+            self._scratch_dir = scratch_dir
+            return scratch_dir
+
+    def _drop_scratch_dir(self) -> None:
+        """Remove this sandbox's writable scratch directory if it still owns one."""
+        with self._state_lock:
+            scratch_dir, self._scratch_dir = self._scratch_dir, None
+        if scratch_dir is not None:
+            _remove_sandbox_tree(scratch_dir)
+
     async def _start(self) -> subprocess.Popen[bytes]:
         """Spawn the worker with a sanitized environment, a bounded heap, and a bounded stdout."""
-        starting = _spawn_deno(_sandbox_startup_env())
+        scratch_dir = self._prepare_scratch_dir()
+        try:
+            return await self._start_with_cache(scratch_dir)
+        except (Exception, asyncio.CancelledError):
+            self._drop_scratch_dir()
+            raise
+
+    async def _start_with_cache(self, scratch_dir: Path) -> subprocess.Popen[bytes]:
+        """Run against the read-only cache, or populate and seal it once on first boot."""
+        cache_dir = _sandbox_deno_dir()
+        if (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file():
+            return await self._spawn_and_ready(cache_dir, scratch_dir)
+        async with _sandbox_cache_populate_lock():
+            cache_dir = _sandbox_deno_dir()
+            if (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file():
+                return await self._spawn_and_ready(cache_dir, scratch_dir)
+            process = await self._spawn_and_ready(cache_dir, scratch_dir, cache_writable=True)
+            _seal_sandbox_cache(cache_dir)
+            return process
+
+    async def _spawn_and_ready(
+        self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
+    ) -> subprocess.Popen[bytes]:
+        """Launch Deno against the per-call scratch directory and wait for readiness."""
+        starting = _spawn_deno(_sandbox_startup_env(scratch_dir), cache_dir, scratch_dir, cache_writable=cache_writable)
         try:
             process = await asyncio.shield(starting)
         except asyncio.CancelledError:
