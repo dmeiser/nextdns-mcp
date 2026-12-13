@@ -12,6 +12,7 @@ exceptions.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,7 @@ from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.openapi import HTTPRoute
 from mcp.types import ToolAnnotations
 
+from .config import get_request_max_bytes
 from .constants import PROFILE_ID_HINT
 from .errors import ErrorCode, error_payload
 from .spec_arguments import PATH_PLACEHOLDER, malformed_profile_id_payload, split_arguments, unsafe_path_arguments
@@ -175,16 +177,48 @@ class SpecApiTool(Tool):
         unfilled = PATH_PLACEHOLDER.findall(path)
         if unfilled:
             return ToolResult(structured_content=self._missing_payload(unfilled), is_error=True)
+        oversized = self._request_body_refusal(body)
+        if oversized is not None:
+            return oversized
         invalid = schema_validation_payload(self._validator, self.name, normalized_for_validation(self._route, args))
         if invalid is not None:
             return ToolResult(structured_content=invalid, is_error=True)
+        refused = self._budget_or_empty_refusal(query, body)
+        if refused is not None:
+            return refused
+        return await self._call_endpoint(path, query, body)
+
+    def _budget_or_empty_refusal(self, query: dict[str, Any], body: Any) -> ToolResult | None:
+        """A query past the series point budget, or a write with nothing to apply."""
         budget = series_budget_for_generated_call(self._route, query)
         if budget is not None:
             return ToolResult(structured_content=budget, is_error=True)
-        empty = self._empty_write_refusal(self._route.method, body)
-        if empty is not None:
-            return empty
-        return await self._call_endpoint(path, query, body)
+        return self._empty_write_refusal(self._route.method, body)
+
+    def _request_body_refusal(self, body: Any) -> ToolResult | None:
+        """Refuse a body over ``NEXTDNS_REQUEST_MAX_BYTES`` before schema validation walks it.
+
+        A byte ceiling bounds collection item count implicitly: an array too
+        large for the body budget is refused whole rather than walked element
+        by element. Bodiless routes carry no payload to bound.
+        """
+        if body is None:
+            return None
+        request_bytes = len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+        max_request_bytes = get_request_max_bytes()
+        if request_bytes <= max_request_bytes:
+            return None
+        return ToolResult(
+            structured_content=error_payload(
+                ErrorCode.INVALID_ARGUMENT,
+                f"{self.name} request body is {request_bytes:,} bytes, over the "
+                f"{max_request_bytes:,}-byte request ceiling (NEXTDNS_REQUEST_MAX_BYTES); "
+                "send fewer items or raise the ceiling",
+                request_bytes=request_bytes,
+                max_request_bytes=max_request_bytes,
+            ),
+            is_error=True,
+        )
 
     def _empty_write_refusal(self, method: Any, body: Any) -> ToolResult | None:
         """A PATCH/PUT with nothing to apply is an error, not a silent success."""

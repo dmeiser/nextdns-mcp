@@ -283,6 +283,74 @@ class TestDelegationGuardsRunFirst:
         assert calls == [], "the delegation must not run when the resolver refused"
 
 
+class TestRequestBodyByteCeiling:
+    """Oversized request bodies are refused before schema validation walks them."""
+
+    @pytest.fixture
+    def calls(self):
+        return []
+
+    def _tool(self, monkeypatch, calls, operation_id: str):
+        monkeypatch.setattr(spec_tools, "api_request_payload", _fake_api({"data": []}, calls))
+        return spec_tools.SpecApiTool({r.operation_id: r for r in spec_tools.spec_routes()}[operation_id])
+
+    async def test_an_oversized_replace_denylist_body_is_refused_before_validation(self, monkeypatch, calls):
+        monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "1024")
+        validation_calls: list[Any] = []
+        real_validate = spec_tools.schema_validation_payload
+
+        def counting_validate(*args, **kwargs):
+            validation_calls.append((args, kwargs))
+            return real_validate(*args, **kwargs)
+
+        monkeypatch.setattr(spec_tools, "schema_validation_payload", counting_validate)
+        tool = self._tool(monkeypatch, calls, "replaceDenylist")
+        body = [{"id": f"entry-{i}.example"} for i in range(40)]
+
+        result = await tool.run({"profile_id": "abc123", "body": body})
+        payload = result.structured_content
+        expected_bytes = len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+
+        assert result.is_error is True
+        assert payload["code"] == "invalid_argument"
+        assert payload["request_bytes"] == expected_bytes
+        assert payload["max_request_bytes"] == 1024
+        assert f"{expected_bytes:,}" in payload["error"]
+        assert "1,024-byte request ceiling" in payload["error"]
+        assert "NEXTDNS_REQUEST_MAX_BYTES" in payload["error"]
+        assert calls == [], "an oversized body must never reach the transport"
+        assert validation_calls == [], "an oversized body must be refused before the schema walk"
+
+    async def test_a_body_of_exactly_the_cap_is_sent_and_one_byte_over_is_refused(self, monkeypatch, calls):
+        monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "1024")
+        tool = self._tool(monkeypatch, calls, "replaceDenylist")
+        wrapper_bytes = len('[{"id":""}]')
+        exact_body = [{"id": "a" * (1024 - wrapper_bytes)}]
+        over_body = [{"id": "a" * (1025 - wrapper_bytes)}]
+        assert len(json.dumps(exact_body, separators=(",", ":")).encode("utf-8")) == 1024
+        assert len(json.dumps(over_body, separators=(",", ":")).encode("utf-8")) == 1025
+
+        accepted = await tool.run({"profile_id": "abc123", "body": exact_body})
+        assert accepted.is_error is False
+        assert len(calls) == 1
+        assert calls[0]["body"] == exact_body
+
+        refused = await tool.run({"profile_id": "abc123", "body": over_body})
+        assert refused.is_error is True
+        assert refused.structured_content["code"] == "invalid_argument"
+        assert refused.structured_content["request_bytes"] == 1025
+        assert refused.structured_content["max_request_bytes"] == 1024
+        assert len(calls) == 1, "the one-byte-over body must not reach the transport"
+
+    async def test_a_bodiless_get_is_unaffected_by_a_tiny_request_cap(self, monkeypatch, calls):
+        monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", "1")
+        tool = self._tool(monkeypatch, calls, "getDenylist")
+        result = await tool.run({"profile_id": "abc123"})
+        assert result.is_error is False
+        assert len(calls) == 1
+        assert calls[0]["body"] is None
+
+
 class TestSchemaErrorTextIsBounded:
     """An invalid value is named, not quoted back whole (and not kept whole)."""
 

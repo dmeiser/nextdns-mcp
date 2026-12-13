@@ -16,6 +16,11 @@ The generation decision and its exceptions are recorded in
 - **Access control**: The server reads `NEXTDNS_READABLE_PROFILES` and
   `NEXTDNS_WRITABLE_PROFILES`. Reads/writes outside those profiles are rejected.
 - **Read-only mode**: If `NEXTDNS_READ_ONLY=true`, write operations are blocked.
+- **Request size ceiling**: A generated tool call whose serialized JSON request
+  body exceeds `NEXTDNS_REQUEST_MAX_BYTES` (default 33,554,432 bytes / 32 MiB)
+  is refused with an `invalid_argument` error naming the measured size and the
+  cap before schema validation walks the body and before the request reaches
+  the API. Raise the variable if you legitimately replace a larger collection.
 - **Discovery**: By default (`NEXTDNS_TOOL_SEARCH=bm25`), `tools/list` exposes
   only `search_tools` + `call_tool`, and the model finds the operation tools
   by searching; they stay callable either way. Set `NEXTDNS_TOOL_SEARCH=off`
