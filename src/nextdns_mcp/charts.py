@@ -414,10 +414,13 @@ def _empty_range_error(from_time: str | int, to_time: str | int) -> dict[str, An
 def _budget_exceeded_error(start: float, end: float, span: float, interval: int) -> dict[str, Any]:
     """Typed error naming the point budget the resolved range blows and what to change."""
     max_span = PLOT_MAX_POINTS * interval
+    # Two finite endpoints can still subtract to ``inf`` (e.g. -1e308 to +1e308),
+    # so the span gets the same out-of-range honesty as its endpoints (issue #979).
+    span_text = f"{span:.0f}s" if math.isfinite(span) else "more than 1e308s"
     return error_payload(
         ErrorCode.INVALID_ARGUMENT,
         (
-            f"Requested range spans {span:.0f}s "
+            f"Requested range spans {span_text} "
             f"({_format_resolved(start)} to {_format_resolved(end)}), more than the {PLOT_MAX_POINTS}-point "
             f"series budget allows at interval={interval}s (at this interval the span must stay under "
             f"{max_span}s to answer at most {PLOT_MAX_POINTS} points); use a larger interval or a "
@@ -494,6 +497,8 @@ def series_budget_error(
     if isinstance(bounds, dict):
         return bounds
     start, end = bounds
+    # Both endpoints finite still leaves the subtraction able to answer ``inf``,
+    # which is over every budget and is formatted without ``inf`` below.
     span = end - start
     if span < PLOT_MAX_POINTS * interval:
         return None

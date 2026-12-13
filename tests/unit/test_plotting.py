@@ -1205,5 +1205,24 @@ class TestUnresolvableExtremeTimes:
         assert "resolved_from" not in budget and "resolved_to" not in budget
         assert "inf" not in budget["error"]
 
+    def test_finite_endpoints_with_an_infinite_span_are_rejected_without_inf(self):
+        """Two finite endpoints can still subtract to ``inf``.
+
+        ``-1e308`` and ``+1e308`` both survive int-to-float conversion, but
+        ``end - start`` answers ``inf`` in double precision, and the budget
+        diagnostic used to read ``Requested range spans infs`` (issue #979).
+        """
+        from_time = "-" + "1" + "0" * 308 + "s"
+        to_time = "1" + "0" * 308 + "s"
+        assert charts_module.analytics_range_error(from_time, to_time, now=1_700_000_000.0) is None
+
+        budget = charts_module.series_budget_error(from_time, to_time, 3600, now=1_700_000_000.0)
+        assert budget is not None
+        assert budget["code"] == "invalid_argument"
+        assert "Requested range spans more than 1e308s" in budget["error"]
+        assert "inf" not in budget["error"]
+        assert budget["resolved_from"] == "out of range (-1e+308)"
+        assert budget["resolved_to"] == "out of range (1e+308)"
+
     def test_a_numeric_string_past_the_float_range_is_unresolved(self):
         assert charts_module.resolve_time_point("1" + "0" * 400, now=1_700_000_000.0) is None
