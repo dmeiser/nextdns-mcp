@@ -8,9 +8,10 @@ what its responses look like, and under progressive disclosure one directive: se
 for a tool's exact name and schema before calling it. The directive is instruction,
 not enforcement — a well-formed ``call_tool`` call that already names a registered
 tool is executed without a prior search (``CallToolShapeMiddleware``). PR #919 added
-that directive together with raising ``ADVERTISE_CATALOG_MAX_TOOLS`` from 12 to
-1000; the combined change is what measured 100/100 on both live-model sweeps. It
-stays client-agnostic — no client names or harness rules; a line like "do not undo
+that directive and raised ``ADVERTISE_CATALOG_MAX_TOOLS`` from 12 to 1000 among a
+broader set of search-relevance changes, and the two live-model sweeps reached
+100/100 with that set in place. It stays client-agnostic — no client names or
+harness rules; a line like "do not undo
 your own writes" would be a test harness's failure mode speaking through the
 product.
 

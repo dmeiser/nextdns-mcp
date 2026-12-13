@@ -188,5 +188,5 @@ treat that failure as a chain-order question before changing logging behavior.
   search-transform surface is pinned against.
 - `c07e77ad` (#919, re-merged in `da452529` / #931): `ADVERTISE_CATALOG_MAX_TOOLS`
   raised 12 → 1000 so all 81 tool names are advertised in `initialize`, plus the
-  `search_tools`-first directive; the combined change measured 100/100 on both
-  live-model sweeps.
+  `search_tools`-first directive — both shipped among that commit's broader
+  search-relevance changes, with which the two live-model sweeps reached 100/100.
