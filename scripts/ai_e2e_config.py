@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -411,8 +412,7 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
             f"({type(exc).__name__}: {exc}); refusing to run with an unknown pre-existing "
             "profile set — set NEXTDNS_PROTECTED_PROFILES explicitly or fix the API reachability"
         ) from exc
-    for row in rows:
-        _protect_server_profile(cfg, str(row["id"]))
+    _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
 
 
 def _profile_page_data(payload: object) -> tuple[dict[str, Any], list[Any]]:
@@ -489,6 +489,31 @@ def _profile_list_cursor(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _protected_id_parts(raw: str) -> tuple[list[str], set[str]]:
+    """The existing protected ids (empties dropped) and their lower-cased set."""
+    ids = [p for p in raw.split(",") if p.strip()]
+    return ids, {p.strip().lower() for p in ids}
+
+
+def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:
+    """Add every id in ``profile_ids`` to NEXTDNS_PROTECTED_PROFILES in one pass.
+
+    The existing list is parsed once, the new ids are deduplicated against it
+    (and against each other) in a single lower-cased set, and the value is
+    serialized once at the end. The protection probe enumerates a whole
+    account across pages, so a per-id call would re-split, re-normalize and
+    re-join the growing string for every profile on the account - quadratic in
+    the account's profile count.
+    """
+    env = config.server["env"] = dict(config.server["env"])
+    ids, seen = _protected_id_parts(env.get("NEXTDNS_PROTECTED_PROFILES", ""))
+    for profile_id in profile_ids:
+        if profile_id.lower() not in seen:
+            seen.add(profile_id.lower())
+            ids.append(profile_id)
+    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
+
+
 def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
     """Add ``profile_id`` to the child server's NEXTDNS_PROTECTED_PROFILES.
 
@@ -498,11 +523,7 @@ def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
     fallback - go through here, so neither can select a profile the child
     server leaves writable.
     """
-    env = config.server["env"] = dict(config.server["env"])
-    ids = [p for p in env.get("NEXTDNS_PROTECTED_PROFILES", "").split(",") if p.strip()]
-    if profile_id.lower() not in {p.strip().lower() for p in ids}:
-        ids.append(profile_id)
-    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
+    _protect_server_profiles(config, (profile_id,))
 
 
 def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:

@@ -247,6 +247,47 @@ class TestProtectionProbeFollowsPagination:
         protected = cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
         assert "pre1" in protected and "pre2" in protected
 
+    def test_the_protected_list_is_serialized_once_per_listing(self, h, monkeypatch):
+        """The probe accumulates ids and joins once, not once per row.
+
+        A per-row `_protect_server_profile` re-split, re-normalized and
+        re-joined the whole protected string for every profile on the account
+        (quadratic in the profile count). One batched write per listing is the
+        contract this pins.
+        """
+        from scripts import ai_e2e_config as config_mod
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "pre0")
+        self._paging_get(
+            monkeypatch,
+            [
+                {"data": [{"id": "pre1"}, {"id": "PRE2"}], "cursor": "c2"},
+                {"data": [{"id": "pre2"}, {"id": "pre3"}]},
+            ],
+        )
+        calls: list[list[str]] = []
+        monkeypatch.setattr(config_mod, "_protect_server_profiles", lambda cfg, ids: calls.append(list(ids)))
+        monkeypatch.setattr(
+            config_mod,
+            "_protect_server_profile",
+            lambda cfg, pid: pytest.fail("the probe must protect the listing in one batch, not per row"),
+        )
+        h.HarnessConfig.load(None)
+        assert calls == [["pre1", "PRE2", "pre2", "pre3"]]
+
+    def test_batched_protection_deduplicates_and_keeps_order(self, h):
+        """Case-insensitive dedupe against existing entries and within the batch."""
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "AAAAAA , bbbbbb,"}
+        h._protect_server_profiles(cfg, ["bbbbbb", "CCCCCC", "cccccc", "dddddd"])
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",") == [
+            "AAAAAA ",
+            " bbbbbb",
+            "CCCCCC",
+            "dddddd",
+        ]
+
     def test_a_repeated_cursor_aborts_the_run(self, h, monkeypatch):
         """A cursor that never exhausts is a broken API, not an empty list.
 
