@@ -17,6 +17,17 @@ from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.server import build_mcp_server
 
 
+def _call_tool_context(name: object, arguments: dict | None = None):
+    """A real middleware context for a ``call_tool`` request as a client sent it."""
+    from fastmcp.server.middleware import MiddlewareContext
+    from mcp.types import CallToolRequestParams
+
+    return MiddlewareContext(
+        message=CallToolRequestParams(name="call_tool", arguments={"name": name, "arguments": arguments or {}}),
+        fastmcp_context=object(),
+    )
+
+
 class TestRankingOnTheWordsTheCatalogOwns:
     """With `name: result.result` resolving to the top-ranked tool, ranking chooses the tool.
 
@@ -203,14 +214,7 @@ class TestATypedNameSaysWhichNamesThereAre:
 class TestExactPublishedCallsSkipTheCatalog:
     """PERF-9: an exact published name needs no catalog read to be resolved."""
 
-    @staticmethod
-    def _context(name: str):
-        from types import SimpleNamespace
-
-        return SimpleNamespace(
-            message=SimpleNamespace(name="call_tool", arguments={"name": name, "arguments": {}}),
-            fastmcp_context=object(),
-        )
+    _context = staticmethod(_call_tool_context)
 
     @pytest.mark.parametrize(
         "name",
@@ -271,7 +275,86 @@ class TestExactPublishedCallsSkipTheCatalog:
 
         assert await middleware.on_call_tool(context, call_next) == "ran"
         assert transform.calls == 1
-        assert context.message.arguments["name"] == "getProfile"
+        assert context.message.arguments["name"] == "get profile"
+
+
+class TestReshapedCallsGoDownstreamOnACopy:
+    """PRIN-2: shaping a call must not rewrite the request the chain received.
+
+    ``StripExtraFieldsMiddleware`` already passes its prepared arguments on a copy
+    of the context, so the call log, an earlier link, and a retry all see the call
+    as it arrived. The shape middleware resolves an alias and lifts flat
+    arguments, and used to assign ``context.message.arguments`` in place: every
+    link after it saw a call the client never sent.
+    """
+
+    @staticmethod
+    def _middleware(name: str):
+        from fastmcp.tools.base import Tool
+
+        class Transform:
+            async def get_tool_catalog(self, context):
+                return [Tool.from_function(lambda: None, name=name)]
+
+        return ts.CallToolShapeMiddleware(transform=Transform(), endpoints={name: ("GET", "/p")})
+
+    async def test_the_reshaped_arguments_reach_the_downstream_call(self):
+        from mcp.types import CallToolRequestParams
+
+        middleware = self._middleware("getProfile")
+        context = _call_tool_context("get profile")
+        seen: list[dict] = []
+
+        async def call_next(ctx: object) -> str:
+            message = ctx.message
+            assert isinstance(message, CallToolRequestParams)
+            seen.append(dict(message.arguments or {}))
+            return "ran"
+
+        assert await middleware.on_call_tool(context, call_next) == "ran"
+        assert seen == [{"name": "getProfile", "arguments": {}}]
+
+    async def test_the_incoming_call_is_left_exactly_as_the_client_sent_it(self):
+        middleware = self._middleware("getProfile")
+        context = _call_tool_context("get profile")
+        sent = dict(context.message.arguments)
+
+        async def call_next(ctx: object) -> str:
+            return "ran"
+
+        assert await middleware.on_call_tool(context, call_next) == "ran"
+        assert context.message.arguments == sent
+        assert context.message.arguments["name"] == "get profile"
+
+    async def test_a_lifting_repair_also_leaves_the_incoming_call_untouched(self):
+        """The flat-argument repair writes into ``arguments``; it lands on the copy."""
+        from fastmcp.tools.base import Tool
+
+        def get_profile(profile_id: str) -> None:
+            return None
+
+        class Transform:
+            async def get_tool_catalog(self, context):
+                return [Tool.from_function(get_profile, name="getProfile")]
+
+        middleware = ts.CallToolShapeMiddleware(transform=Transform(), endpoints={"getProfile": ("GET", "/p")})
+        from fastmcp.server.middleware import MiddlewareContext
+        from mcp.types import CallToolRequestParams
+
+        sent = {"name": "get profile", "arguments": {}, "profile_id": "abc123"}
+        context = MiddlewareContext(
+            message=CallToolRequestParams(name="call_tool", arguments=dict(sent)),
+            fastmcp_context=object(),
+        )
+        seen: list[dict] = []
+
+        async def call_next(ctx: object) -> str:
+            seen.append(dict(ctx.message.arguments or {}))
+            return "ran"
+
+        assert await middleware.on_call_tool(context, call_next) == "ran"
+        assert seen == [{"name": "getProfile", "arguments": {"profile_id": "abc123"}}]
+        assert context.message.arguments == sent
 
 
 class TestUnknownNameReusesTheCatalogsWordData:
@@ -351,14 +434,9 @@ class TestUnknownNameReusesTheCatalogsWordData:
 
     @staticmethod
     async def _resolve(middleware, name):
-        from types import SimpleNamespace
-
         from fastmcp.exceptions import ToolError
 
-        context = SimpleNamespace(
-            message=SimpleNamespace(name="call_tool", arguments={"name": name, "arguments": {}}),
-            fastmcp_context=object(),
-        )
+        context = _call_tool_context(name)
 
         async def call_next(context):
             return "ran"

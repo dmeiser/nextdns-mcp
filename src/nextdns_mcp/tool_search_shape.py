@@ -445,9 +445,14 @@ class CallToolShapeMiddleware(Middleware):
         tools = await self._catalog(context)
         resolved, target = await self._resolve_tool_name(supplied, tools)
         shaped = self._shape_arguments(arguments, resolved, target)
+        downstream = context
         if shaped != arguments:
-            context.message.arguments = shaped
-        return _annotate_resolved_from(await call_next(context), supplied, resolved)
+            # The reshaped call goes downstream on a COPY of the middleware
+            # context, never by rewriting the message this middleware was
+            # handed: an earlier link in the chain, the call log, or a retry
+            # must still see the call exactly as the client sent it.
+            downstream = context.copy(message=context.message.model_copy(update={"arguments": shaped}))
+        return _annotate_resolved_from(await call_next(downstream), supplied, resolved)
 
     def _shape_arguments(self, arguments: dict[str, Any], resolved: str | None, target: Tool | None) -> dict[str, Any]:
         """Rewrite the wrapper: the resolved name, and any parameters lifted into it."""
