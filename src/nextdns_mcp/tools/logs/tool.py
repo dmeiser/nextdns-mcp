@@ -314,21 +314,24 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     downloaded = False
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
     commits: list[bool] = []
-    try:
-        async with _download_slot(path) as account_bytes:
+    async with _download_slot(path) as account_bytes:
+        # Reclaim inside the slot: the reservation and semaphore free only
+        # once any partial CSV is gone, so a queued download never starts
+        # while a failed stream's file still occupies disk.
+        try:
             payload, downloaded = await _download_logs_controlled(profile_id, path, account_bytes)
             rejection = await _register_or_reject(path, downloaded, registrations, commits)
             if rejection is not None:
                 return rejection
             return payload
-    except retention.DownloadBudgetExceededError as e:
-        logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
-        return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
-    except httpx.HTTPError as e:
-        logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
-        return _http_error_payload(e)
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
-        return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
-    finally:
-        await _finish_download_cleanup(path, registrations, commits)
+        except retention.DownloadBudgetExceededError as e:
+            logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
+            return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
+        except httpx.HTTPError as e:
+            logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
+            return _http_error_payload(e)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
+            return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
+        finally:
+            await _finish_download_cleanup(path, registrations, commits)

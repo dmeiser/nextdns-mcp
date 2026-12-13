@@ -4,6 +4,7 @@ import asyncio
 import os
 import socket
 import tempfile
+import threading
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Self, cast
@@ -426,3 +427,67 @@ def test_partial_budget_reservation_fails_closed_without_mutating_total() -> Non
     assert registry._reserved_total == 60
     registry.release_bytes("/one.csv")
     assert registry._reserved_total == 0
+
+
+def test_byte_accounting_never_waits_on_the_registration_lock() -> None:
+    """The per-chunk ledger runs on the event loop and must not contend on ``_lock``.
+
+    ``_lock`` holders unlink multi-hundred-MB CSVs on worker threads; a chunk
+    reservation that shared it would stall the loop for the unlink. Proven by
+    holding ``_lock`` for the whole call and requiring accounting to finish.
+    """
+    registry = logs_module.DownloadRegistry(max_in_flight_bytes=100)
+    finished = threading.Event()
+
+    def account() -> None:
+        registry.reserve_bytes("/one.csv", 60)
+        registry.release_bytes("/one.csv")
+        finished.set()
+
+    registry._lock.acquire()
+    try:
+        threading.Thread(target=account).start()
+        assert finished.wait(1.0), "byte accounting blocked on the registration lock"
+    finally:
+        registry._lock.release()
+    assert registry._reserved_total == 0
+
+
+async def test_slot_frees_only_after_a_failed_download_leaves_disk(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queued download cannot start while a failed stream's partial CSV is still on disk."""
+    registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=200)
+
+    class _FailingResponse(_Response):
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            yield b"a" * 150
+            raise httpx.ReadError("connection dropped", request=self.request)
+
+    remove_started = threading.Event()
+    hold_removal = threading.Event()
+    real_remove = retention._remove_temp_file
+
+    def gated_remove(path: str) -> bool:
+        remove_started.set()
+        hold_removal.wait(5.0)
+        return real_remove(path)
+
+    monkeypatch.setattr(retention, "_remove_temp_file", gated_remove)
+    try:
+        with install_owners(registry, [_FailingResponse(API_URL), _Response(API_URL, chunks=[b"b" * 150])]):
+            failed = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            assert await asyncio.wait_for(asyncio.to_thread(remove_started.wait, 2.0), 3.0), "reclaim never started"
+            reserved_during_reclaim = registry._reserved_total
+            queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            await asyncio.sleep(0.05)
+            assert not queued.done(), "queued download started while a partial CSV was still on disk"
+            hold_removal.set()
+            assert (await asyncio.wait_for(failed, 2.0))["code"] == ErrorCode.HTTP_ERROR
+            assert (await asyncio.wait_for(queued, 2.0))["size"] == 150
+        assert reserved_during_reclaim == 150
+        assert registry._reserved_total == 0
+    finally:
+        monkeypatch.setattr(retention, "_remove_temp_file", real_remove)
+        hold_removal.set()
+    registry.cleanup()

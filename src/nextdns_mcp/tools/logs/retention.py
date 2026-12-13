@@ -108,6 +108,10 @@ class DownloadRegistry:
         # under one lock so concurrent mutation cannot raise "dictionary
         # changed size during iteration" after a download already succeeded.
         self._lock = threading.Lock()
+        # Byte accounting runs on the event loop once per streamed chunk. Keep
+        # it off ``self._lock``: its holders unlink multi-hundred-MB CSVs while
+        # holding it, which would stall the loop in the streaming hot path.
+        self._bytes_lock = threading.Lock()
 
     def effective_budget(self, per_download_cap: int = 0) -> int:
         """The in-flight byte budget: explicit ``max_in_flight_bytes``, or at least one per-download cap."""
@@ -117,7 +121,12 @@ class DownloadRegistry:
 
     @contextlib.asynccontextmanager
     async def download_slot(self, path: str, per_download_cap: int = 0) -> AsyncIterator[Callable[[int], None]]:
-        """Hold one per-server concurrency slot and account ``path``'s in-flight bytes."""
+        """Hold one per-server concurrency slot and account ``path``'s in-flight bytes.
+
+        Release the slot only after the caller has reclaimed any partial CSV:
+        freeing the reservation first would admit a queued download while the
+        failed stream's file is still on disk, overshooting the budget.
+        """
         budget = self.effective_budget(per_download_cap)
         async with self._semaphore:
             try:
@@ -128,7 +137,7 @@ class DownloadRegistry:
     def reserve_bytes(self, path: str, total_bytes: int, budget: int | None = None) -> None:
         """Reserve ``total_bytes`` cumulative bytes for ``path``, or fail closed over the budget."""
         limit = self.effective_budget() if budget is None else budget
-        with self._lock:
+        with self._bytes_lock:
             previous = self._reserved_bytes.get(path, 0)
             if self._reserved_total - previous + total_bytes > limit:
                 raise DownloadBudgetExceededError(
@@ -139,7 +148,7 @@ class DownloadRegistry:
 
     def release_bytes(self, path: str) -> None:
         """Release an in-flight download's byte reservation."""
-        with self._lock:
+        with self._bytes_lock:
             self._reserved_total -= self._reserved_bytes.pop(path, 0)
 
     def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
