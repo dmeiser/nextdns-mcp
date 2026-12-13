@@ -4,7 +4,7 @@ on:
   workflow_run:
     workflows: ["E2E Container"]
     types: [completed]
-    branches: [main]
+    branches: [main, "post-merge-validate/*"]
 
 permissions:
   contents: write
@@ -13,19 +13,37 @@ permissions:
 jobs:
   release:
     if: |
-      github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.event == 'push' ||
-        github.event.workflow_run.event == 'workflow_dispatch') &&
-      github.event.workflow_run.head_branch == 'main'
+      (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        (github.event.workflow_run.event == 'push' ||
+          github.event.workflow_run.event == 'workflow_dispatch')) ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+        startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))
     runs-on: ubuntu-latest
     steps:
       - name: Verify unit tests passed for this head
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "E2E Container concluded '$CONCLUSION'; skipping release."
+            exit 0
+          fi
+          # A weekly-maintenance validation ref is only releasable once its
+          # commit is reachable from main.
+          if [ "$HEAD_BRANCH" != "main" ]; then
+            status=$(gh api "repos/${REPO}/compare/${HEAD_SHA}...main" --jq '.status')
+            if [ "$status" != "ahead" ] && [ "$status" != "identical" ]; then
+              echo "❌ $HEAD_SHA is not on main (compare status: $status); refusing to release."
+              exit 1
+            fi
+          fi
+
           # Auto Release fires when E2E Container completes, but Unit Tests
           # on the same head may still be running (or queued) at that point,
           # so its check-run has a null conclusion. Poll until it resolves
@@ -56,6 +74,7 @@ jobs:
           echo "✅ unit-tests passed for $HEAD_SHA"
 
       - name: Find merged PR and validate release labels
+        if: github.event.workflow_run.conclusion == 'success'
         id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -158,3 +177,15 @@ jobs:
               console.error(`❌ Failed to create release: ${error.message}`);
               core.setFailed(error.message);
             }
+
+      - name: Delete post-merge validation ref
+        if: always() && startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_BRANCH" == post-merge-validate/* ]]; then
+            gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}"
+          fi
