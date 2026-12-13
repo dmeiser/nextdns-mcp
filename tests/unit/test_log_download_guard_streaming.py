@@ -371,6 +371,23 @@ class TestStreamingToDisk:
         assert payload["row_count"] == 1
         assert payload["size"] == 9
 
+    async def test_a_valid_line_before_an_oversized_unterminated_record_stays_in_the_preview(self, tmp_path):
+        """Whole lines preceding an oversized tail belong to the preview, and the tail stays dropped.
+
+        Chunk 1 ends with an unterminated record just past the byte cap; the
+        overflow check must not mark the already-complete header line as
+        dropped, or chunk 2's continuation of the oversized record resurfaces
+        as a new record.
+        """
+        oversized = "x" * (logs_module.DOWNLOAD_PREVIEW_MAX_BYTES + 10)
+        chunks = ["timestamp,domain\n" + oversized, "tail\nnext,line\n"]
+        path = str(tmp_path / "d.csv")
+        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        assert Path(path).read_text(encoding="utf-8") == "".join(chunks)
+        assert payload["preview"]["text"] == "timestamp,domain\nnext,line\n"
+        assert payload["preview"]["line_count"] == 2
+        assert payload["row_count"] == 3
+
     async def test_the_preview_is_a_window_on_a_file_larger_than_both_caps(self, tmp_path):
         """Truncation is flagged against the file's size, not the preview's."""
         rows = ["x" * 200 + "\n" for _ in range(200)]
