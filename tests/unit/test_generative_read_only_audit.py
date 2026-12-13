@@ -213,10 +213,10 @@ class TestExecutionAuditLogs:
             def terminate(self):
                 pass
 
-            def communicate(self, timeout=None):
+            def wait(self, timeout=None):
                 if not self.killed:
                     raise subprocess.TimeoutExpired(cmd="deno", timeout=5)
-                return b"", b""
+                return 0
 
             def kill(self):
                 self.killed = True
