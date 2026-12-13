@@ -154,7 +154,8 @@ def test_settings_read_reports_the_rest_read(h: Any, ok: bool):
     ],
 )
 def test_settings_update_matches_expected_fields(h: Any, body: dict, ok: bool, expected: str):
-    client = _FakeClient(by_path={"/profiles/pid1/security": {"status": 200, "ok": ok, "body": body}})
+    status_code = 200 if ok else 500
+    client = _FakeClient(by_path={"/profiles/pid1/security": {"status": status_code, "ok": ok, "body": body}})
     step = _step(
         h,
         "settings_update",
@@ -281,8 +282,7 @@ def test_rewrite_add_checks_the_record_name(h: Any, rows: list, expected: str):
     ],
 )
 def test_analytics_queries_the_metric_with_expected_params(h: Any, vdata: dict, path: str, params: dict):
-    series = bool(vdata.get("series"))
-    body_data = [{"queries": [3, 5]}] if series else [{"domain": "example.com", "queries": 3}]
+    body_data = [{"queries": [3, 5]}] if vdata.get("series") else []
     client = _FakeClient(by_path={path: {"status": 200, "ok": True, "body": {"data": body_data}}})
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "analytics", vdata), _run(h)))
     assert status == "passed"
@@ -349,7 +349,7 @@ def test_logs_download_passes_with_retained_logs_on_the_target_profile(h: Any, m
                 "body": {
                     "data": [
                         {
-                            "device": "device-1",
+                            "device": {"id": "device-1", "name": "device-1"},
                             "domain": "example.com",
                             "root": "example.com",
                             "type": "A",
