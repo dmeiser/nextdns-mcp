@@ -50,6 +50,31 @@ def _redirect_timeout(config: ServerConfig | None) -> float:
     return config.http_timeout if config is not None else client.get_http_timeout()
 
 
+class _PoolGeneration:
+    """One shared pool plus the chains that borrowed it, drained on its own.
+
+    Tracking in-flight chains per pool (rather than per owner) means a chain
+    started on a replacement pool after ``aclose()`` never delays retirement
+    of the pool it replaced (issue #963 review).
+    """
+
+    def __init__(self) -> None:
+        self.transport = guard._PinnedTransport()
+        self.in_flight = 0
+        self.drained = asyncio.Event()
+        self.drained.set()
+        self.retirement: asyncio.Task[None] | None = None
+
+    def chain_started(self) -> None:
+        self.in_flight += 1
+        self.drained.clear()
+
+    def chain_finished(self) -> None:
+        self.in_flight -= 1
+        if self.in_flight == 0:
+            self.drained.set()
+
+
 class RedirectClientOwner:
     """Owns one persistent redirect connection pool for one explicit lifetime.
 
@@ -72,60 +97,67 @@ class RedirectClientOwner:
 
     def __init__(self, config: ServerConfig | None = None) -> None:
         self.config = config
-        self._transport: guard._PinnedTransport | None = None
-        self._in_flight = 0
-        self._drained: asyncio.Future[None] | None = None
+        self._generation: _PoolGeneration | None = None
+        self._retiring: set[asyncio.Task[None]] = set()
+
+    @property
+    def _transport(self) -> guard._PinnedTransport | None:
+        return self._generation.transport if self._generation is not None else None
 
     def _get_transport(self) -> guard._PinnedTransport:
-        if self._transport is None:
-            self._transport = guard._PinnedTransport()
-        return self._transport
+        if self._generation is None:
+            self._generation = _PoolGeneration()
+        return self._generation.transport
 
-    def get(self) -> httpx.AsyncClient:
-        """Return an unauthenticated client borrowing this owner's shared pool."""
+    def _client_for(self, transport: guard._PinnedTransport) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            transport=guard._BorrowedTransport(self._get_transport()),
+            transport=guard._BorrowedTransport(transport),
             timeout=_redirect_timeout(self.config),
             follow_redirects=False,
         )
 
-    def _chain_started(self) -> None:
-        self._in_flight += 1
-        if self._drained is None:
-            self._drained = asyncio.get_running_loop().create_future()
+    def get(self) -> httpx.AsyncClient:
+        """Return an unauthenticated client borrowing this owner's shared pool."""
+        return self._client_for(self._get_transport())
 
-    def _chain_finished(self) -> None:
-        self._in_flight -= 1
-        drained = self._drained
-        if self._in_flight == 0 and drained is not None and not drained.done():
-            drained.set_result(None)
-            self._drained = None
+    def _chain_started(self) -> _PoolGeneration:
+        if self._generation is None:
+            self._generation = _PoolGeneration()
+        self._generation.chain_started()
+        return self._generation
 
     @asynccontextmanager
     async def open_chain(self) -> AsyncIterator[httpx.AsyncClient]:
         """Open one redirect chain with its own cookie jar, tracked until its body finishes."""
-        self._chain_started()
+        generation = self._chain_started()
         try:
-            async with self.get() as unauthenticated:
+            async with self._client_for(generation.transport) as unauthenticated:
                 yield unauthenticated
         finally:
-            self._chain_finished()
+            generation.chain_finished()
+
+    async def _retire(self, generation: _PoolGeneration) -> None:
+        await generation.drained.wait()
+        await generation.transport.aclose()
 
     async def aclose(self) -> None:
         """Close this owner's pool after its own in-flight chains have finished.
 
-        Waiting is scoped to this owner rather than a process-global lock: a
-        sibling server's active download never delays this close. The pool
-        reference is detached first so a chain started during the wait builds
-        a fresh pool instead of reusing the closing one.
+        Waiting is scoped to the pool being closed rather than a process-global
+        lock: a sibling server's active download never delays this close. The
+        pool reference is detached first so a chain started during the wait
+        builds a fresh pool instead of reusing the closing one. Retirement runs
+        in a shielded task so cancelling a caller's wait never cancels the pool
+        close, and a later ``aclose()`` still awaits any in-flight retirement.
         """
-        transport = self._transport
-        self._transport = None
-        drained = self._drained
-        if self._in_flight > 0 and drained is not None:
-            await drained
-        if transport is not None:
-            await transport.aclose()
+        generation = self._generation
+        self._generation = None
+        if generation is not None and generation.retirement is None:
+            generation.retirement = asyncio.create_task(self._retire(generation))
+            self._retiring.add(generation.retirement)
+            generation.retirement.add_done_callback(self._retiring.discard)
+        for retirement in tuple(self._retiring):
+            await asyncio.shield(retirement)
 
 
 _redirect_client_owner: contextvars.ContextVar[RedirectClientOwner | None] = contextvars.ContextVar(

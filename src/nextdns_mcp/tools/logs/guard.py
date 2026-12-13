@@ -42,6 +42,8 @@ ALLOWED_DOWNLOAD_SCHEMES = {"https"}
 
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset()
 
+_DIAL_STAGGER_SECONDS = 0.25
+
 
 class DownloadRedirectRefusedError(Exception):
     """Raised when a log-download ``Location`` is not a public https destination.
@@ -87,6 +89,30 @@ async def _resolve_public_addresses(host: str, port: int | None = None) -> list[
     return list(infos)
 
 
+def _harvest_dials(
+    done: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]],
+) -> tuple[httpcore.AsyncNetworkStream | None, Exception | None]:
+    """Return the first connected stream in ``done``, or the last connect error."""
+    stream: httpcore.AsyncNetworkStream | None = None
+    last_error: Exception | None = None
+    for finished in done:
+        result = finished.result()
+        if isinstance(result, Exception):
+            last_error = result
+        else:
+            stream = result
+    return stream, last_error
+
+
+async def _cancel_pending(tasks: set[asyncio.Task[Any]]) -> None:
+    """Cancel any still-running dial attempts and wait for their teardown."""
+    running = [task for task in tasks if not task.done()]
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
+
+
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """Vet and dial only public addresses for each new TCP connection (issue #963).
 
@@ -128,20 +154,77 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None,
         socket_options: Iterable[tuple[Any, ...]] | None,
     ) -> httpcore.AsyncNetworkStream:
-        last_error: Exception | None = None
-        for info in infos:
-            try:
-                return await self._delegate.connect_tcp(
-                    info[4][0],
-                    port,
-                    timeout=timeout,
-                    local_address=local_address,
-                    socket_options=socket_options,
+        """Dial vetted addresses with a short stagger inside one connect budget.
+
+        An immediate refusal (including ``ConnectTimeout``) moves straight to the
+        next address; a stalled first dial starts the next address after
+        ``_DIAL_STAGGER_SECONDS`` so one blackholed address cannot consume the
+        whole timeout before a reachable alternate is tried (issue #963 review).
+        """
+        addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._dial_staggered(addresses, port, timeout, local_address, socket_options)
+        except TimeoutError as exc:
+            raise httpcore.ConnectTimeout(f"Timed out connecting to {addresses!r}") from exc
+
+    async def _dial_staggered(
+        self,
+        addresses: list[str],
+        port: int,
+        timeout: float | None,
+        local_address: str | None,
+        socket_options: Iterable[tuple[Any, ...]] | None,
+    ) -> httpcore.AsyncNetworkStream:
+        pending = {asyncio.create_task(self._dial_address(addresses[0], port, timeout, local_address, socket_options))}
+        try:
+            for address in addresses[1:]:
+                done, pending = await asyncio.wait(
+                    pending, timeout=_DIAL_STAGGER_SECONDS, return_when=asyncio.FIRST_COMPLETED
                 )
-            except (OSError, httpcore.NetworkError) as exc:
-                last_error = exc
+                stream, _ = _harvest_dials(done)
+                if stream is not None:
+                    return stream
+                pending.add(
+                    asyncio.create_task(self._dial_address(address, port, timeout, local_address, socket_options))
+                )
+            return await self._drain_dials(pending)
+        finally:
+            await _cancel_pending(pending)
+
+    @staticmethod
+    async def _drain_dials(
+        pending: set[asyncio.Task[httpcore.AsyncNetworkStream | Exception]],
+    ) -> httpcore.AsyncNetworkStream:
+        last_error: Exception | None = None
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            stream, error = _harvest_dials(done)
+            last_error = error or last_error
+            if stream is not None:
+                return stream
         assert last_error is not None
         raise last_error
+
+    async def _dial_address(
+        self,
+        address: str,
+        port: int,
+        timeout: float | None,
+        local_address: str | None,
+        socket_options: Iterable[tuple[Any, ...]] | None,
+    ) -> httpcore.AsyncNetworkStream | Exception:
+        """Dial one vetted address, returning retryable connect failures as values."""
+        try:
+            return await self._delegate.connect_tcp(
+                address,
+                port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+        except (OSError, httpcore.NetworkError, httpcore.ConnectTimeout) as exc:
+            return exc
 
     async def connect_unix_socket(
         self,
@@ -160,12 +243,16 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
 
     def __init__(self) -> None:
         super().__init__()
-        # httpx takes no network_backend; install the pinned backend on the pool
-        # before any connection is opened.
+        # httpx takes no network_backend; rebuild its pool with the pinned
+        # backend before any connection is opened, keeping httpx's trust
+        # context (including SSL_CERT_FILE / SSL_CERT_DIR) and idle expiry.
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+        ssl_context = self._pool._ssl_context
         self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
             max_connections=limits.max_connections,
             max_keepalive_connections=limits.max_keepalive_connections,
+            keepalive_expiry=limits.keepalive_expiry,
             network_backend=_PinnedNetworkBackend(),
         )
 

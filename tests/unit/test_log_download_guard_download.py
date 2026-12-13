@@ -746,7 +746,9 @@ class TestConcurrentDownloadsDoNotSerialize:
                         httpx.URL(b_url), str(tmp_path / "b.csv")
                     )
                     await sibling.aclose()
-                assert owner._in_flight == 1, "A's stream is still open behind the held body"
+                assert owner._generation is not None and owner._generation.in_flight == 1, (
+                    "A's stream is still open behind the held body"
+                )
                 release_a.set()
                 result_a = await asyncio.wait_for(task_a, timeout=5)
         finally:
