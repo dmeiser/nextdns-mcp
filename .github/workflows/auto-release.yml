@@ -80,16 +80,22 @@ jobs:
             exit 0
           fi
           pr_json=$(gh api "repos/$REPO/pulls/$merged")
-          fork=$(printf '%s' "$pr_json" | jq -r '.head.repo.fork')
-          labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')
-          policy=$(python3 workflow-ref/scripts/release_policy.py evaluate --labels-json "$labels")
+          head_repo=$(printf '%s' "$pr_json" | jq -r '.head.repo.full_name // ""')
           echo "pr_number=$merged" >> "$GITHUB_OUTPUT"
-          # A fork PR is ineligible regardless of labels; the shared policy
-          # selects a bump only for a valid single-bump set.
-          if [ "$fork" = "true" ]; then
+          # A fork PR (or one whose head repo was deleted, leaving .head.repo
+          # null) is ineligible regardless of labels; short-circuit before
+          # invoking the shared policy helper.
+          if [ "$head_repo" != "$REPO" ]; then
+            echo "Head repository '${head_repo:-unavailable}' is not $REPO; skipping release."
             echo "proceed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')
+          if ! policy=$(python3 workflow-ref/scripts/release_policy.py evaluate --labels-json "$labels"); then
+            echo "::error::could not evaluate the release-label policy for PR #$merged; refusing to release." >&2
+            exit 1
+          fi
+          # The shared policy selects a bump only for a valid single-bump set.
           proceed=$(printf '%s' "$policy" | jq -r 'if .valid and .bump != null then "true" else "false" end')
           echo "Release policy for PR #$merged: $(printf '%s' "$policy" | jq -c .)"
           echo "proceed=$proceed" >> "$GITHUB_OUTPUT"

@@ -142,9 +142,19 @@ jobs:
             echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           fi
 
-      # Evaluate the policy from the same revision as this workflow, never
-      # a script supplied by the PR's working tree.
-      - name: Checkout workflow revision (release policy helper)
+      # Prefer main's copy of the policy so a PR cannot weaken the guard by
+      # editing its own scripts/release_policy.py. The workflow-revision copy
+      # is used only until this change lands on main (bootstrap window).
+      - name: Checkout main (release policy baseline)
+        if: github.event_name != 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: main-ref
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Checkout workflow revision (release policy bootstrap fallback)
         if: github.event_name != 'merge_group'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,6 +174,7 @@ jobs:
           LABEL_READ_ATTEMPTS: 12
           LABEL_READ_INTERVAL: 10
         run: |
+          set -euo pipefail
           # Use exact matching against the labels array. A workflow_dispatch
           # has no pull_request payload, so use the labels of the open PR
           # resolved for the dispatched branch.
@@ -226,12 +237,30 @@ jobs:
             LABELS="$compact"
           fi
           echo "Current labels: $LABELS (label reads this step made: $attempts)"
-          
+
           # Evaluate membership, exclusivity and existence in one place so
           # the guard and auto-release cannot drift; this job owns the
-          # failure messages and priority order.
-          POLICY=$(python3 workflow-ref/scripts/release_policy.py evaluate --labels-json "$LABELS")
+          # failure messages and priority order. Every unexpected outcome
+          # (missing helper, non-zero exit, malformed or invalid decision)
+          # fails closed rather than passing on an empty error string.
+          SCRIPT="main-ref/scripts/release_policy.py"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::warning::$SCRIPT is missing from the baseline checkout; using the workflow-revision copy until this change lands on main"
+            SCRIPT="workflow-ref/scripts/release_policy.py"
+          fi
+          if ! POLICY=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS"); then
+            echo "::error::could not evaluate the release-label policy with $SCRIPT; refusing to accept the label set" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$POLICY" | jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array")' > /dev/null; then
+            echo "::error::release_policy.py returned an unreadable decision: '$POLICY'" >&2
+            exit 1
+          fi
           POLICY_ERROR=$(printf '%s' "$POLICY" | jq -r '.errors | first // empty')
+          if [ -z "$POLICY_ERROR" ] && [ "$(printf '%s' "$POLICY" | jq -r '.valid')" != "true" ]; then
+            echo "::error::release_policy.py rejected the label set without an error code: '$POLICY'" >&2
+            exit 1
+          fi
           if [ -n "$POLICY_ERROR" ]; then
             case "$POLICY_ERROR" in
               no_release_with_bump)
@@ -255,7 +284,7 @@ jobs:
             exit 1
           fi
           echo "Release policy decision: $(printf '%s' "$POLICY" | jq -c .)"
-          
+
           echo "✅ Valid release label configuration found."
           # Hand the set this job accepted to the sync job, so one run cannot
           # judge the same PR by two different label sets.
