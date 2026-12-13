@@ -302,10 +302,15 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _reap_killed_process(proc: asyncio.subprocess.Process) -> None:
-    """Reap the killed actor so it cannot linger as a zombie until GC."""
+    """Reap the killed actor so it cannot linger as a zombie until GC.
+
+    Only the bounded wait itself is best-effort: a reap that times out is
+    swallowed, but cancellation or KeyboardInterrupt still propagates so the
+    caller tears the drain tasks down before returning.
+    """
     try:
         await asyncio.wait_for(proc.wait(), timeout=5)
-    except (TimeoutError, asyncio.CancelledError, KeyboardInterrupt):
+    except TimeoutError:
         pass
 
 
@@ -316,7 +321,17 @@ async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list
     with _suppress():
         await asyncio.gather(*drains, return_exceptions=True)
     with _suppress():
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), timeout=5)
+
+
+async def _teardown_after_timeout(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
+    """Kill and reap after a timeout, preserving cancellation semantics."""
+    _kill_process_group(proc)
+    try:
+        await _reap_killed_process(proc)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        await _cancel_drains_and_reap(proc, drains)
+        raise
 
 
 async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -> tuple[list[bytes], list[bytes], bool]:
@@ -352,8 +367,7 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
         await asyncio.wait_for(proc.wait(), timeout=timeout_s)
     except TimeoutError:
         timed_out = True
-        _kill_process_group(proc)
-        await _reap_killed_process(proc)
+        await _teardown_after_timeout(proc, drains)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
         await _cancel_drains_and_reap(proc, drains)
