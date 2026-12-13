@@ -143,6 +143,15 @@ def test_weekly_maintenance_does_not_create_releases() -> None:
             assert "gh release create" not in step.get("run", "")
 
 
+def test_merge_job_gh_calls_name_the_repo_without_a_checkout() -> None:
+    """The merge job has no checkout, so every gh call there must pass --repo."""
+    merge = _workflow("weekly-maintenance.yml")["jobs"]["merge"]
+    merge_step = next(s for s in merge["steps"] if "gh pr merge" in s.get("run", ""))
+    assert merge_step["env"]["REPO"] == "${{ github.repository }}"
+    assert 'gh pr merge "$PR_NUMBER" --repo "$REPO"' in merge_step["run"]
+    assert 'gh pr view "$PR_NUMBER" --repo "$REPO" --json state' in merge_step["run"]
+
+
 def test_weekly_maintenance_dispatches_post_merge_checks_after_token_merge() -> None:
     """A GITHUB_TOKEN merge emits no push event, so the merge job must dispatch both post-merge gates."""
     merge = _workflow("weekly-maintenance.yml")["jobs"]["merge"]

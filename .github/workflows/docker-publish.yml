@@ -7,7 +7,6 @@ on:
       - completed
     branches:
       - main
-      - "post-merge-validate/*"
 
   # No tag-push trigger: auto-release can create a tag before the short-SHA
   # image exists; version tags publish through the workflow_run path above.
@@ -42,10 +41,7 @@ jobs:
     # registry-push credentials are reachable downstream.
     if: |
       github.event_name == 'workflow_run' &&
-      (github.event.workflow_run.event == 'push' ||
-        (github.event.workflow_run.event == 'workflow_dispatch' &&
-          github.event.workflow_run.conclusion == 'success' &&
-          startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))) &&
+      github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -660,16 +656,9 @@ jobs:
         (
           github.event_name == 'workflow_run' &&
           github.event.workflow_run.conclusion == 'success' &&
-          (
-            (
-              github.event.workflow_run.event == 'push' &&
-              github.event.workflow_run.head_repository.full_name == github.repository &&
-              github.event.workflow_run.head_branch == 'main'
-            ) || (
-              github.event.workflow_run.event == 'workflow_dispatch' &&
-              startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')
-            )
-          ) &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          github.event.workflow_run.head_branch == 'main' &&
           needs.gate.outputs.is_release == 'true'
         ) ||
         (

@@ -382,16 +382,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REPO: ${{ github.repository }}
         run: |
           echo "Enabling auto-merge on PR #$PR_NUMBER..."
 
           # Direct merge — no --auto needed because wait-checks already confirmed CI is green,
           # and github-actions[bot] is configured as a branch-protection bypass actor.
-          gh pr merge "$PR_NUMBER" --merge
+          gh pr merge "$PR_NUMBER" --repo "$REPO" --merge
 
           echo "Waiting for merge to complete (max 10 min)..."
           for i in $(seq 1 20); do
-            STATE=$(gh pr view "$PR_NUMBER" --json state --jq '.state' 2>/dev/null || echo "UNKNOWN")
+            STATE=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state --jq '.state' 2>/dev/null || echo "UNKNOWN")
             echo "Attempt $i/20 — state: $STATE"
             if [ "$STATE" = "MERGED" ]; then
               echo "✅ PR #$PR_NUMBER merged"
