@@ -393,6 +393,25 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         asyncio.run(go())
 
+    def test_spool_open_failure_records_the_error_and_reaps_the_group(self, h, tmp_path):
+        """An unwritable workdir must not leak the actor's process group."""
+        marker = tmp_path / "actor-pgid"
+        workdir = tmp_path / "locked"
+        workdir.mkdir()
+        if os.geteuid() == 0:
+            pytest.skip("directory permissions do not block root")
+        workdir.chmod(0o500)
+        try:
+            cfg = h.HarnessConfig(command=["sh", "-c", f"echo $$ > {marker}; echo hello; sleep 30 >/dev/null 2>&1 &"])
+            run = asyncio.run(h.run_actor(cfg, "p", workdir, retries=0))
+        finally:
+            workdir.chmod(0o700)
+        assert "PermissionError" in run.spool_error
+        assert run.output_truncated is True
+        assert run.raw_log_path == ""
+        assert "hello" in run.raw_lines
+        self._assert_group_reaped(int(marker.read_text().strip()))
+
     def test_cancellation_kills_the_group(self, h):
         async def go():
             proc = await self._spawn()

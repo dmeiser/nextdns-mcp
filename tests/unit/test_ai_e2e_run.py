@@ -393,6 +393,96 @@ class TestActorStreamCollection:
         assert "timed out" in run.error
         assert run.tool_calls == []
 
+    async def test_sustained_tool_events_are_bounded_and_flagged(self, h, tmp_path):
+        """Valid tool events with substantial arguments must not grow memory without bound."""
+        script = (
+            "import json;"
+            "[print(json.dumps({'type':'tool_use','part':{'tool':'call_tool',"
+            "'state':{'status':'completed','input':{'code':'x'*2048},'output':'{}'}}}))"
+            " for _ in range(300)];"
+            "print(json.dumps({'type':'text','part':{'text':'done'}}))"
+        )
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok, run.error
+        assert 0 < len(run.tool_calls) < 300
+        assert sum(len(str(c.args)) for c in run.tool_calls) <= 256 * 1024
+        assert run.calls_truncated is True
+        assert run.tool_calls[0].name == "call_tool"
+        assert run.final_text == "done"
+
+    async def test_a_malformed_tool_event_fails_the_attempt_explicitly(self, h, tmp_path):
+        """A parser error inside the drain must not be swallowed as a clean exit."""
+        script = (
+            "import json;"
+            "print(json.dumps({'type':'tool_use','part':{'tool':'nextdns_listProfiles','state':'partial'}}));"
+            "print(json.dumps({'type':'text','part':{'text':'done'}}))"
+        )
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok is False
+        assert "actor event stream failed" in run.error
+        assert "AttributeError" in run.error
+        assert run.final_text == ""
+
+    async def test_transient_marker_beyond_the_stderr_tail_still_retries(self, h, tmp_path):
+        """An early ECONNRESET evicted from the stderr tail must still mark the attempt retryable."""
+        script = "import sys; sys.stderr.write('ECONNRESET' + 'x'*100000); sys.exit(1)"
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.ok is False
+        assert "ECONNRESET" not in run.stderr
+        assert run.transient_stderr is True
+        assert sys.modules["scripts.ai_e2e_actor"]._retry_after_attempt(run) is True
+
+    def test_transient_detection_survives_a_chunk_boundary(self, h):
+        capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture()
+        capture.feed_stderr(b"x" * 65530 + b"ECONNRE")
+        capture.feed_stderr(b"SET")
+        assert capture.transient_seen is True
+
+    def test_spool_write_failure_keeps_parsing_and_flags_truncation(self, h):
+        class _FullDisk:
+            def write(self, chunk: bytes) -> int:
+                raise OSError("disk full")
+
+        capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture(_FullDisk())
+        capture.feed_stdout(b'{"type":"text","part":{"text":"first"}}\n')
+        assert "disk full" in capture.spool_error
+        assert capture.spool is None
+        assert capture.truncated is True
+        capture.feed_stdout(b'{"type":"text","part":{"text":"done"}}\n')
+        assert capture.parser.final_text == "done"
+
+    def test_open_spool_records_an_open_error(self, h, tmp_path):
+        actor_mod = sys.modules["scripts.ai_e2e_actor"]
+        run = h.ActorRun()
+        spool = actor_mod._open_spool(tmp_path / "missing-dir" / "spool.jsonl", run)
+        assert spool is None
+        assert "FileNotFoundError" in run.spool_error
+
+        class _FlushError:
+            def close(self) -> None:
+                raise OSError("flush failed")
+
+        assert actor_mod._close_spool(None) == ""
+        assert "flush failed" in actor_mod._close_spool(_FlushError())
+
+    def test_drain_error_is_recorded_once(self, h):
+        capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture()
+        capture.note_stream_error(ValueError("first"))
+        capture.note_stream_error(ValueError("second"))
+        assert "first" in capture.error
+        assert "second" not in capture.error
+
+    def test_capture_bounds_are_recorded_once_in_report_notes(self, h):
+        report = h.Report()
+        state = type("_State", (), {"report": report})()
+        run = h.ActorRun(calls_truncated=True, spool_error="OSError: disk full")
+        run_mod._note_capture_bounds(state, run)
+        run_mod._note_capture_bounds(state, run)
+        assert len(report.notes) == 2
+
     async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, h, tmp_path, monkeypatch):
         """A noisy actor must not retain its whole stdout/stderr in memory.
 

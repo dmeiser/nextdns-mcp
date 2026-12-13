@@ -279,8 +279,21 @@ def _call_log_offset(state: _RunState) -> int:
     return state.call_log.stat().st_size if state.call_log.exists() else 0
 
 
+_CALLS_TRUNCATED_NOTE = "actor tool-call capture hit its memory bound: only the first parsed calls were observed"
+_SPOOL_DEGRADED_NOTE = "actor raw-stream spool failed: bounded capture continued without the disk spool"
+
+
+def _note_capture_bounds(state: _RunState, run: Any) -> None:
+    """Record when a capture bound made the run's observation partial."""
+    if run.calls_truncated and _CALLS_TRUNCATED_NOTE not in state.report.notes:
+        state.report.notes.append(_CALLS_TRUNCATED_NOTE)
+    if run.spool_error and _SPOOL_DEGRADED_NOTE not in state.report.notes:
+        state.report.notes.append(_SPOOL_DEGRADED_NOTE)
+
+
 def _record_attempt(state: _RunState, run: Any, log_offset: int) -> list[dict[str, Any]]:
     state.total_events += len(run.tool_calls)
+    _note_capture_bounds(state, run)
     for tool in run.tools_used():
         if tool not in state.tools_used:
             state.tools_used.append(tool)

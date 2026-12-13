@@ -66,6 +66,9 @@ class ActorRun:
     error_events: list[str] = field(default_factory=list)
     raw_log_path: str = ""
     output_truncated: bool = False
+    calls_truncated: bool = False
+    transient_stderr: bool = False
+    spool_error: str = ""
     duration_ms: int = 0
 
     def tools_used(self) -> list[str]:
@@ -271,6 +274,8 @@ class _EventParser:
         self.tool_calls: list[ToolCall] = []
         self.final_text = ""
         self.error_events: list[str] = []
+        self.calls_truncated = False
+        self._call_chars = 0
         self._error_chars = 0
 
     def feed(self, line: str) -> None:
@@ -278,10 +283,19 @@ class _EventParser:
         if ev is None:
             return
         new_calls, text = _handler_for(ev.get("type"))(ev)
-        self.tool_calls.extend(new_calls)
+        self._retain_calls(new_calls)
         self.final_text = text or self.final_text
         if ev.get("type") == "error":
             self._record_error(_event_error_message(ev))
+
+    def _retain_calls(self, new_calls: list[ToolCall]) -> None:
+        for call in new_calls:
+            cost = len(call.result_text) + len(str(call.args))
+            if len(self.tool_calls) >= _MAX_TOOL_CALLS or self._call_chars + cost > _MAX_CALL_CHARS:
+                self.calls_truncated = True
+                return
+            self.tool_calls.append(call)
+            self._call_chars += cost
 
     def _record_error(self, message: str) -> None:
         full = len(self.error_events) >= _MAX_ERROR_EVENTS or self._error_chars + len(message) > _MAX_ERROR_CHARS
@@ -321,6 +335,10 @@ _RAW_TAIL_BYTES = 256 * 1024
 _RAW_SPOOL_BYTES = 32 * 1024 * 1024
 _MAX_ERROR_EVENTS = 32
 _MAX_ERROR_CHARS = 8192
+_MAX_TOOL_CALLS = 256
+_MAX_CALL_CHARS = 256 * 1024
+_TRANSIENT_TOKENS = ("econnreset", "transport:", "timed out", "connection reset", "socket hang up")
+_TRANSIENT_CARRY_BYTES = max(len(tok) for tok in _TRANSIENT_TOKENS)
 
 
 class _ByteTail:
@@ -368,6 +386,10 @@ class _StreamCapture:
         self.spool = spool
         self.spool_bytes = 0
         self.truncated = False
+        self.spool_error = ""
+        self.error = ""
+        self.transient_seen = False
+        self._carry = b""
 
     def feed_stdout(self, chunk: bytes) -> None:
         self._spool_chunk(chunk)
@@ -383,12 +405,30 @@ class _StreamCapture:
     def feed_stderr(self, chunk: bytes) -> None:
         if self.err_tail.append(chunk):
             self.truncated = True
+        self._scan_transient(chunk)
+
+    def _scan_transient(self, chunk: bytes) -> None:
+        if self.transient_seen:
+            return
+        text = (self._carry + chunk).decode("utf-8", errors="replace").lower()
+        self._carry = chunk[-_TRANSIENT_CARRY_BYTES:]
+        self.transient_seen = any(tok in text for tok in _TRANSIENT_TOKENS)
+
+    def note_stream_error(self, exc: Exception) -> None:
+        if not self.error:
+            self.error = f"actor event stream failed: {type(exc).__name__}: {exc}"
 
     def _spool_chunk(self, chunk: bytes) -> None:
         if self.spool is None or self.spool_bytes + len(chunk) > _RAW_SPOOL_BYTES:
             self.truncated = self.truncated or self.spool is not None
             return
-        self.spool.write(chunk)
+        try:
+            self.spool.write(chunk)
+        except OSError as exc:
+            self.spool_error = f"{type(exc).__name__}: {exc}"
+            self.spool = None
+            self.truncated = True
+            return
         self.spool_bytes += len(chunk)
 
 
@@ -432,11 +472,15 @@ async def _collect_streams(
     async def _drain_stdout(stream: asyncio.StreamReader | None) -> None:
         if stream is None:
             return
-        while True:
-            chunk = await stream.readline()
-            if not chunk:
-                return
-            capture.feed_stdout(chunk)
+        try:
+            while True:
+                chunk = await stream.readline()
+                if not chunk:
+                    return
+                capture.feed_stdout(chunk)
+        except Exception as exc:  # noqa: BLE001 - the gather swallows task errors; surface them on the run
+            capture.note_stream_error(exc)
+            await _drain_remainder(stream)
 
     async def _drain_stderr(stream: asyncio.StreamReader | None) -> None:
         if stream is None:
@@ -475,13 +519,18 @@ async def _collect_streams(
     return capture, timed_out
 
 
+async def _drain_remainder(stream: asyncio.StreamReader) -> None:
+    """Keep draining a failed stdout stream so the child never blocks on a full pipe."""
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            return
+
+
 def _is_transient(err: str) -> bool:
     """Whether an actor error names a provider/transport drop rather than a verdict."""
     low = (err or "").lower()
     return any(tok in low for tok in _TRANSIENT_TOKENS)
-
-
-_TRANSIENT_TOKENS = ("econnreset", "transport:", "timed out", "connection reset", "socket hang up")
 
 
 def _argv_values(config: HarnessConfig, prompt: str, workdir: Path) -> dict[str, str]:
@@ -583,17 +632,49 @@ async def _record_event_stream(
     # already produced, so the one question that matters most on a timeout -
     # where did the model stop? - was the one the report could not answer.
     spool_path = workdir / f"actor-stream-{time.monotonic_ns()}.jsonl"
-    with spool_path.open("wb") as spool:
+    spool = _open_spool(spool_path, run)
+    try:
         capture, timed_out = await _collect_streams(proc, timeout_s, spool)
-    # Nothing the actor spawned outlives the attempt - on EVERY exit shape,
-    # not only abnormal ones. Reproduced live: an actor that exits 0 can
-    # leave the MCP server it spawned running, and the nonzero-exit-only
-    # cleanup below used to let that whole process group leak; a
-    # cancellation arriving mid-drain was swallowed by _suppress the same
-    # way. killpg on an already-gone group is a no-op (ProcessLookupError),
-    # so unconditional teardown costs nothing on the clean path.
-    _kill_process_group(proc)
+    finally:
+        # Nothing the actor spawned outlives the attempt - on EVERY exit shape,
+        # not only abnormal ones. Reproduced live: an actor that exits 0 can
+        # leave the MCP server it spawned running, and the nonzero-exit-only
+        # cleanup below used to let that whole process group leak; a
+        # cancellation arriving mid-drain was swallowed by _suppress the same
+        # way. killpg on an already-gone group is a no-op (ProcessLookupError),
+        # so unconditional teardown costs nothing on the clean path.
+        _kill_process_group(proc)
+        run.spool_error = run.spool_error or _close_spool(spool)
 
+    _apply_capture(run, capture, spool_path)
+    run.duration_ms = int((time.monotonic() - started) * 1000)
+    if timed_out:
+        run.error = f"actor harness timed out after {timeout_s:.0f}s"
+    return timed_out
+
+
+def _open_spool(path: Path, run: ActorRun) -> BinaryIO | None:
+    """Open the raw spool file, or record why the attempt runs without one."""
+    try:
+        return path.open("wb")
+    except OSError as exc:
+        run.spool_error = f"{type(exc).__name__}: {exc}"
+        return None
+
+
+def _close_spool(spool: BinaryIO | None) -> str:
+    """Close the raw spool and return any flush/close error text."""
+    if spool is None:
+        return ""
+    try:
+        spool.close()
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return ""
+
+
+def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> None:
+    """Copy the bounded capture results onto the attempt's ActorRun."""
     run.raw_log_path = str(spool_path) if capture.spool_bytes else ""
     if not capture.spool_bytes:
         spool_path.unlink(missing_ok=True)
@@ -602,23 +683,29 @@ async def _record_event_stream(
     run.tool_calls = capture.parser.tool_calls
     run.final_text = capture.parser.final_text
     run.error_events = capture.parser.error_events
-    run.output_truncated = capture.truncated
-    run.duration_ms = int((time.monotonic() - started) * 1000)
-    if timed_out:
-        run.error = f"actor harness timed out after {timeout_s:.0f}s"
-    return timed_out
+    _apply_stream_flags(run, capture)
+
+
+def _apply_stream_flags(run: ActorRun, capture: _StreamCapture) -> None:
+    """Propagate capture bounds, transient detection, and drain errors onto the run."""
+    run.output_truncated = capture.truncated or bool(run.spool_error)
+    run.calls_truncated = capture.parser.calls_truncated
+    run.transient_stderr = capture.transient_seen
+    run.spool_error = run.spool_error or capture.spool_error
+    if capture.error:
+        run.error = run.error or capture.error
 
 
 def _settle_exit(run: ActorRun, proc: asyncio.subprocess.Process) -> None:
     run.exit_code = proc.returncode
-    run.ok = proc.returncode == 0
+    run.ok = proc.returncode == 0 and not run.error
     if run.ok or run.error:
         return
     run.error = run.stderr[-1500:] if run.stderr else f"actor harness exited with code {proc.returncode}"
 
 
 def _retry_after_attempt(run: ActorRun) -> bool:
-    return not run.ok and _is_transient(run.error + " " + run.stderr)
+    return not run.ok and (run.transient_stderr or _is_transient(run.error + " " + run.stderr))
 
 
 class _suppress:
