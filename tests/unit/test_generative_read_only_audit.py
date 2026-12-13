@@ -417,7 +417,34 @@ class TestUiActionEvidence:
         assert "actions" not in result_evidence(self._R(document), write=False)
 
 
+class _SliceTrackingList(list):
+    """List subclass that records slice operations so tail-copying walks stand out."""
+
+    def __init__(self, items):
+        super().__init__(items)
+        self.slice_calls = 0
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            self.slice_calls += 1
+        return super().__getitem__(key)
+
+
 class TestReviewFindings:
+    def test_repeated_action_tail_is_found_without_slice_copies(self):
+        items = _SliceTrackingList([{"action": "showToast"}] * 10_000 + [{"action": "setInterval"}])
+        document = {"$prefab": {"version": "0.3"}, "view": {"type": "Div", "onClick": items}}
+        actions = result_evidence(TestUiActionEvidence._R(document), write=False)["actions"]
+        assert set(actions) == {"showToast", "setInterval"}
+        assert items.slice_calls == 0
+
+    def test_empty_action_prefix_is_skipped_without_slice_copies(self):
+        items = _SliceTrackingList([{}] * 10_000 + [{"action": "callTool"}])
+        document = {"$prefab": {"version": "0.3"}, "view": {"type": "Div", "onClick": items}}
+        actions = result_evidence(TestUiActionEvidence._R(document), write=False)["actions"]
+        assert set(actions) == {"callTool"}
+        assert items.slice_calls == 0
+
     def test_non_handler_on_words_are_not_actions(self):
         document = {
             "$prefab": {"version": "0.3"},

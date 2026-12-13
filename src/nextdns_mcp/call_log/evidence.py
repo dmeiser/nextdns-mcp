@@ -8,6 +8,7 @@ and the component types of a Prefab UI document. Reads the full payload
 *before* any bounding, bounded by construction.
 """
 
+from collections.abc import Iterator
 from typing import Any
 
 EVIDENCE_MAX_ITEMS = 50
@@ -85,25 +86,19 @@ def _action_name(descriptor: Any) -> str:
     return name[:ACTION_MAX_CHARS] if isinstance(name, str) else ""
 
 
-def _push_action_callbacks(current: dict[Any, Any], depth: int, stack: list[tuple[Any, int]]) -> None:
+def _push_action_callbacks(current: dict[Any, Any], depth: int, stack: list[Iterator[tuple[Any, int]]]) -> None:
     """Follow only an action descriptor's callback fields, never its data fields."""
-    for key, child in current.items():
-        if _is_action_key(key):
-            stack.append((child, depth + 1))
+    stack.append((child, depth + 1) for key, child in current.items() if _is_action_key(key))
 
 
-def _push_action_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
-    """Fan out one bounded batch; keep the remainder for a later iteration.
+def _push_action_items(items: list[Any], depth: int, stack: list[Iterator[tuple[Any, int]]]) -> None:
+    """Push one lazy (item, depth + 1) iterator over the whole list.
 
-    A slice that discarded the tail could hide a distinct action behind 20
-    repeats of an earlier one, even though the row still had room for it.
+    Lazy so the walk neither copies O(N^2) tail slices nor drops a distinct
+    action behind 20 repeats of an earlier one: items are pulled in DFS order
+    until the distinct-name bound is reached.
     """
-    batch = items[:ACTIONS_MAX_ITEMS]
-    remainder = items[ACTIONS_MAX_ITEMS:]
-    if remainder:
-        stack.append((remainder, depth))
-    for item in reversed(batch):
-        stack.append((item, depth + 1))
+    stack.append((item, depth + 1) for item in items)
 
 
 def _descriptor_names(descriptor: dict[Any, Any]) -> list[str]:
@@ -112,9 +107,8 @@ def _descriptor_names(descriptor: dict[Any, Any]) -> list[str]:
     return [name] if name else []
 
 
-def _visit_action_node(node: tuple[Any, int], names: set[str], stack: list[tuple[Any, int]]) -> None:
+def _visit_action_node(current: Any, depth: int, names: set[str], stack: list[Iterator[tuple[Any, int]]]) -> None:
     """Visit one handler value: lists fan out, descriptors name and follow callbacks."""
-    current, depth = node
     if depth > COMPONENT_MAX_DEPTH:
         return
     if isinstance(current, list):
@@ -134,9 +128,14 @@ def _action_names(value: Any) -> set[str]:
     so repeated handlers cannot hide a later different action.
     """
     names: set[str] = set()
-    stack: list[tuple[Any, int]] = [(value, 0)]
+    stack: list[Iterator[tuple[Any, int]]] = [iter([(value, 0)])]
     while stack and len(names) < ACTIONS_MAX_ITEMS:
-        _visit_action_node(stack.pop(), names, stack)
+        try:
+            current, depth = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        _visit_action_node(current, depth, names, stack)
     return names
 
 
