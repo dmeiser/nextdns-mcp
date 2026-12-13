@@ -50,6 +50,17 @@ class TestCallLogConfig:
         path.write_text('{"tool": "x"}\nnot json\n\n[]\n', encoding="utf-8")
         assert get_call_log() == [{"tool": "x"}]
 
+    def test_get_call_log_skips_non_utf8_lines(self, monkeypatch, tmp_path):
+        """A corrupt byte sequence skips its line instead of raising ``UnicodeDecodeError``.
+
+        ``errors="replace"`` would turn corrupt bytes inside a JSON string into
+        U+FFFD and keep the row; a log reader must drop a non-UTF-8 line whole.
+        """
+        path = tmp_path / "calls.jsonl"
+        monkeypatch.setenv(CALL_LOG_ENV, str(path))
+        path.write_bytes(b'{"tool": "before"}\n\xff\xfe\n{"tool": "br\xffoken"}\n{"tool": "after"}\n')
+        assert get_call_log() == [{"tool": "before"}, {"tool": "after"}]
+
 
 class TestResultError:
     class _R:
@@ -434,6 +445,20 @@ class TestOffsetReader:
         path = tmp_path / "calls.jsonl"
         path.write_text('{"tool": "ok"}\n{"tool": "cut', encoding="utf-8")
         assert read_call_log_rows(str(path)) == [{"tool": "ok"}]
+
+    def test_non_utf8_lines_are_skipped_before_and_after_a_byte_offset(self, tmp_path):
+        """Binary line splitting keeps byte offsets exact and never splits a UTF-8 sequence."""
+        from nextdns_mcp.call_log import read_call_log_rows
+
+        path = tmp_path / "calls.jsonl"
+        first = b'{"tool": "first"}\n'
+        corrupt = b'{"tool": "cut\xff"}\n\x80\n'
+        second = '{"tool": "s\u00e9cond"}\n'.encode()
+        path.write_bytes(first + corrupt + second)
+        expected = [{"tool": "s\u00e9cond"}]
+        assert read_call_log_rows(str(path)) == [{"tool": "first"}, *expected]
+        assert read_call_log_rows(str(path), offset=len(first)) == expected
+        assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
 
 
 class TestLoggingCannotBreakACall:
