@@ -83,9 +83,16 @@ obligations down instead of assuming them.**
   chart nested inside a `Tab`, because tab panels initialize at 0 px width and the chart
   renders blank with nothing for the caller to act on
   (`src/nextdns_mcp/chart_placement.py`).
-- The renderer resource ships with the CSP domains read from the renderer's own
-  declaration and FastMCP's UI MIME type (`src/nextdns_mcp/generative.py`). What the host must
-  add around it is documented, not implied ([docs/generative-ui.md](../generative-ui.md)).
+- The renderer resource ships with an empty local `ResourceCSP` — `resourceDomains`,
+  `connectDomains`, `frameDomains` and `baseUriDomains` are all empty — rather than the
+  domains the upstream renderer declares, because generated Python executes in this
+  server's sandbox and a completed result needs no external origin to display
+  (`_renderer_csp()` at `src/nextdns_mcp/generative.py`). The tree the resource renders is
+  held to a passive allowlist server-side: registered component types minus the active
+  primitives, display-only actions only, no reactive name resolution, no inline or
+  external CSS (`_validate_generated_tree()` at `src/nextdns_mcp/generative.py`). What the
+  host must add around it is documented, not implied
+  ([docs/generative-ui.md](../generative-ui.md)).
 - The subprocess belongs to the provider that started it. It is created lazily, owned by
   the provider's own FastMCP lifespan, stopped off the event loop so a slow teardown
   cannot stall the rest of shutdown, and reset so teardown is idempotent
@@ -154,3 +161,6 @@ obligations down instead of assuming them.**
   landed in the same module afterwards (WORK-239, WORK-246).
 - `8ffbdab` (#564): teardown scoped to this provider's lifespan — a process-global set
   had one embedded server's shutdown killing every sibling's sandbox (issue #542).
+- WORK-404 (nextdns-mcp#956): recorded the empty local `ResourceCSP` the provider ships
+  (this page previously said it copied the upstream declaration) and the passive
+  allowlist that replaced the four-action denylist after a reactive-interpolation bypass.

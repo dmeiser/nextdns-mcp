@@ -17,7 +17,7 @@ import math
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from functools import cache
-from typing import Any
+from typing import Any, NoReturn
 
 import prefab_ui.generative as prefab_generative
 from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
@@ -48,9 +48,13 @@ from .typed_error_tool import TypedArgumentTool
 logger = logging.getLogger(__name__)
 
 # Convenience only: generated code can import inside the sandbox, so this prelude
-# cannot replace server-side validation of the returned tree. Embed is omitted
-# because its unsandboxed srcDoc iframe is active content.
-SANDBOX_PRELUDE = """from prefab_ui.app import PrefabApp
+# cannot replace server-side validation of the returned tree. Embed, Slot and
+# DropZone are omitted: an unsandboxed srcDoc iframe, a component read out of
+# state, and a host file picker are the active primitives the renderer registers
+# but a display-only app never needs. The actions it does export are exactly the
+# display-only allowlist the tree gate accepts.
+SANDBOX_PRELUDE = """from prefab_ui.actions import CloseOverlay, OpenLink, ShowToast
+from prefab_ui.app import PrefabApp
 from prefab_ui.components import (
     ERROR, EVENT, H1, H2, H3, H4, INDEX, ITEM, RESULT, STATE,
     Accordion, AccordionItem, Alert, AlertDescription, AlertTitle, Audio, Badge,
@@ -58,12 +62,12 @@ from prefab_ui.components import (
     CardFooter, CardHeader, CardTitle, Carousel, Checkbox, ChoiceCard, Code, Column,
     Combobox, ComboboxGroup, ComboboxLabel, ComboboxOption, ComboboxSeparator,
     Component, Container, ContainerComponent, Dashboard, DashboardItem, DataTable,
-    DataTableColumn, DatePicker, Dialog, Div, Dot, DropZone, ExpandableRow, Field,
+    DataTableColumn, DatePicker, Dialog, Div, Dot, ExpandableRow, Field,
     FieldContent, FieldDescription, FieldError, FieldTitle, Form, Grid, GridItem,
     Heading, Histogram, HoverCard, Icon, Image, Input, Kbd, Label, Large, Lead,
     Link, Loader, Markdown, Mermaid, Metric, Muted, P, Page, Pages, Popover,
     Progress, Radio, RadioGroup, Ring, Row, Rx, RxStr, Select, SelectGroup,
-    SelectLabel, SelectOption, SelectSeparator, Separator, Slider, Slot, Small,
+    SelectLabel, SelectOption, SelectSeparator, Separator, Slider, Small,
     Span, StatefulMixin, Svg, Switch, Tab, Table, TableBody, TableCaption,
     TableCell, TableFooter, TableHead, TableHeader, TableRow, Tabs, Text,
     Textarea, Tooltip, Video, defer, insert,
@@ -124,9 +128,15 @@ GENERATE_DOC = (
     "and code that uses them fails.\n\n"
     "DATA TABLE: always pass `columns` and `rows` by keyword, "
     "`DataTable(columns=[...], rows=[...])`; positional arguments are not supported.\n\n"
-    "GENERATED UIs ARE DISPLAY-ONLY: Embed components, external stylesheets, inline CSS, "
-    "MCP bridge actions (CallTool, SendMessage, UpdateContext, Fetch), non-https:// links, "
-    "and state keys starting with '$' are rejected server-side.\n\n"
+    "GENERATED UIs ARE DISPLAY-ONLY: the component tree is checked against an allowlist "
+    "server-side, and anything outside it is rejected. Rejected: `Embed`, `Slot` and "
+    "`DropZone` components; every action except `openLink`, `showToast` and `closeOverlay` "
+    "(so no MCP bridge call, file picker, handler call or `setState`); `{{ ... }}` "
+    "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `type` or `let` "
+    "binding; component objects stored in `state`; non-`https://` link and media `src` "
+    "URLs; `style` dicts on any node; external stylesheets, inline CSS and app-level "
+    "`tools`; and state keys starting with '$'. The prelude exports only the display-only "
+    "actions `OpenLink`, `ShowToast` and `CloseOverlay`.\n\n"
     "Charts live in `prefab_ui.components.charts`. Import and build them with their own "
     "`data` and `series` arguments, e.g. `BarChart(data=[...], "
     'series=[ChartSeries(data_key="rev", label="Revenue")], x_axis="month")`.\n\n'
@@ -410,16 +420,180 @@ def _rendered_app(app: PrefabApp) -> PrefabApp:
     return app
 
 
-# PrefabApp.from_json uses model_construct, bypassing pydantic validation (nextdns-mcp#749).
-_BLOCKED_COMPONENT_TYPES = frozenset({"Embed"})
-_BLOCKED_ACTIONS = frozenset({"toolCall", "sendMessage", "updateContext", "fetch"})
+# PrefabApp.from_json uses model_construct, bypassing pydantic validation
+# (nextdns-mcp#749), so this gate is an allowlist over the shapes the shipped
+# renderer may display. ``_ALLOWED_COMPONENT_TYPES`` is every component type the
+# renderer registers (the ``type`` -> props dispatch map in
+# ``prefab_ui/renderer/app.html``) except the active primitives named in
+# ``_ACTIVE_COMPONENT_TYPES``, which it registers but a display-only app never needs.
+_ALLOWED_COMPONENT_TYPES = frozenset(
+    {
+        "Accordion",
+        "AccordionItem",
+        "Alert",
+        "AlertDescription",
+        "AlertTitle",
+        "AreaChart",
+        "Audio",
+        "Badge",
+        "BarChart",
+        "BlockQuote",
+        "Button",
+        "ButtonGroup",
+        "Calendar",
+        "Card",
+        "CardContent",
+        "CardDescription",
+        "CardFooter",
+        "CardHeader",
+        "CardTitle",
+        "Carousel",
+        "Checkbox",
+        "ChoiceCard",
+        "Code",
+        "Column",
+        "Combobox",
+        "ComboboxGroup",
+        "ComboboxLabel",
+        "ComboboxOption",
+        "ComboboxSeparator",
+        "Condition",
+        "Container",
+        "Dashboard",
+        "DashboardItem",
+        "DataTable",
+        "DatePicker",
+        "Dialog",
+        "Div",
+        "Dot",
+        "Field",
+        "FieldContent",
+        "FieldDescription",
+        "FieldError",
+        "FieldTitle",
+        "ForEach",
+        "Form",
+        "Grid",
+        "GridItem",
+        "H1",
+        "H2",
+        "H3",
+        "H4",
+        "Heading",
+        "HoverCard",
+        "Icon",
+        "Image",
+        "Input",
+        "Kbd",
+        "Label",
+        "Large",
+        "Lead",
+        "LineChart",
+        "Link",
+        "Loader",
+        "Markdown",
+        "Mermaid",
+        "Metric",
+        "Muted",
+        "P",
+        "Page",
+        "Pages",
+        "PieChart",
+        "Popover",
+        "Progress",
+        "RadarChart",
+        "RadialChart",
+        "Radio",
+        "RadioGroup",
+        "Ring",
+        "Row",
+        "ScatterChart",
+        "Select",
+        "SelectGroup",
+        "SelectLabel",
+        "SelectOption",
+        "SelectSeparator",
+        "Separator",
+        "Slider",
+        "Small",
+        "Span",
+        "Sparkline",
+        "Svg",
+        "Switch",
+        "Tab",
+        "Table",
+        "TableBody",
+        "TableCaption",
+        "TableCell",
+        "TableFooter",
+        "TableHead",
+        "TableHeader",
+        "TableRow",
+        "Tabs",
+        "Text",
+        "Textarea",
+        "Tooltip",
+        "Video",
+        "WaterfallChart",
+    }
+)
+
+# Embed is an unsandboxed srcDoc iframe, Slot renders ``state.get(name)`` through the
+# recursive component renderer, and DropZone opens a host file picker. They are named
+# apart from the allowlist because they are refused everywhere in the tree, not only in
+# component position: a poisoned tree hides them in ``state`` or a ``let`` binding.
+_ACTIVE_COMPONENT_TYPES = frozenset({"Embed", "Slot", "DropZone"})
+
+# The renderer resolves ``{{ ... }}`` over every property before it dispatches an action,
+# so these are the fields whose value it reads as an action name, a state key, a
+# component type, or a navigation and media target.
+_INTERPOLATION_MARKERS = ("{{", "}}")
+_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href", "src", "type"})
+
+# Display-only actions. Every state mutation (``setState``, ``toggleState``,
+# ``appendState``, ``popState``), every MCP bridge action (``toolCall``, ``sendMessage``,
+# ``updateContext``, ``fetch``), and every host-primitive action (``openFilePicker``,
+# ``invokeAppTool``, ``callHandler``, ``requestDisplayMode``, ``setInterval``) sits
+# outside this set.
+_ALLOWED_ACTIONS = frozenset({"openLink", "showToast", "closeOverlay"})
 _OPEN_LINK_ACTION = "openLink"
+
+# The properties whose value the renderer parses as an action or a chain of actions:
+# ``Component.onMount``, ``Button.onClick``, every control's ``onChange``, ``Form.onSubmit``,
+# ``DataTable.onRowClick``, ``Action.onSuccess``/``onError``, and ``SetInterval``'s
+# ``onTick``/``onComplete`` (the action-bearing fields of the pinned ``prefab_ui``).
+# Position matters because a data row may legitimately carry an ``action`` column.
+_ACTION_PROPERTY_NAMES = frozenset(
+    {
+        "onMount",
+        "onClick",
+        "onChange",
+        "onSubmit",
+        "onRowClick",
+        "onSuccess",
+        "onError",
+        "onTick",
+        "onComplete",
+    }
+)
+
+# Media components fetch their bytes in the host renderer, so their source is held to the
+# same rule as a link target.
+_MEDIA_COMPONENT_TYPES = frozenset({"Image", "Audio", "Video"})
+
+# Where a serialized component keeps its children: ``children``, the ``else`` and per-case
+# lists an If/Elif/Else chain becomes, and ``ExpandableRow``'s detail tree.
+_COMPONENT_CHILD_KEYS = ("children", "else", "detail")
 _LINK_COMPONENT_TYPE = "Link"
 _RESERVED_STATE_PREFIX = "$"
 
 
-def _reject_tree(reason: str) -> None:
+def _reject_tree(reason: str) -> NoReturn:
     raise ValueError(f"Generated UI rejected: {reason}")
+
+
+def _has_interpolation(value: str) -> bool:
+    return any(marker in value for marker in _INTERPOLATION_MARKERS)
 
 
 def _is_reserved_state_key(value: Any) -> bool:
@@ -441,13 +615,15 @@ def _check_reserved_state_map(state: Any) -> None:
         _reject_tree("initial state uses a reserved '$'-prefixed state key")
 
 
-def _check_component_type(node: dict[str, Any]) -> None:
+def _check_active_component_type(node: dict[str, Any]) -> None:
+    """Refuse an active primitive wherever it sits, including as a state value.
+
+    ``Slot`` renders ``state.get(name)`` as a component, so the injection point for an
+    active primitive is the state map, not only the view. Data rows carry non-string
+    ``type`` fields (a DNS record type is a list), which select no component.
+    """
     node_type = node.get("type")
-    if not isinstance(node_type, str):
-        # Data rows and state values may carry non-string "type" fields; only
-        # string component types are checkable here.
-        return
-    if node_type in _BLOCKED_COMPONENT_TYPES:
+    if isinstance(node_type, str) and node_type in _ACTIVE_COMPONENT_TYPES:
         _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
 
 
@@ -456,41 +632,160 @@ def _check_link_target(node: dict[str, Any]) -> None:
         _require_https_url(node.get("href"), "Link href")
 
 
-def _check_action(node: dict[str, Any]) -> None:
-    action = node.get("action")
-    if not isinstance(action, str):
-        return
-    if action in _BLOCKED_ACTIONS:
-        _reject_tree(f"action {action!r} is not allowed in generated UIs")
-    if action == _OPEN_LINK_ACTION:
-        _require_https_url(node.get("url"), "openLink action url")
-    _reject_reserved_key(node.get("key"), f"{action} action state key")
-
-
 def _check_state_key_name(node: dict[str, Any]) -> None:
     node_type = node.get("type")
     if node_type is not None:
         _reject_reserved_key(node.get("name"), f"{node_type} component state key")
 
 
+def _check_interpolation_fields(node: dict[str, Any]) -> None:
+    """Refuse a dispatch name, key or target the renderer would resolve at runtime.
+
+    Displayed text may hold ``{{ }}`` — that is how a reactive value renders — but these
+    fields are read as a name, a key, a type or a URL, so an interpolated value is a name
+    the tree chose at render time instead of the one this gate checked.
+    """
+    for key, value in node.items():
+        if key in _INTERPOLATION_SENSITIVE_KEYS and isinstance(value, str) and _has_interpolation(value):
+            _reject_tree(f"{key} {value!r} uses reactive interpolation")
+
+
+def _check_let_bindings(node: dict[str, Any]) -> None:
+    """A ``let`` binding names a scope key for its children, so the name is checked."""
+    bindings = node.get("let")
+    if not isinstance(bindings, dict):
+        return
+    for binding in bindings:
+        _reject_reserved_key(binding, "let binding")
+        if isinstance(binding, str) and _has_interpolation(binding):
+            _reject_tree(f"let binding {binding!r} uses reactive interpolation")
+
+
+def _check_action_node(node: dict[str, Any]) -> None:
+    """An action reached through an action property has to be a display-only one."""
+    action = node.get("action")
+    if not isinstance(action, str) or action not in _ALLOWED_ACTIONS:
+        _reject_tree(f"action {action!r} is not allowed in generated UIs")
+    if action == _OPEN_LINK_ACTION:
+        _require_https_url(node.get("url"), "openLink action url")
+    _reject_reserved_key(node.get("key"), f"{action} action state key")
+
+
+def _check_action_property_values(node: dict[str, Any]) -> None:
+    """Refuse an action property holding something the action walk cannot check."""
+    for name in _ACTION_PROPERTY_NAMES:
+        value = node.get(name)
+        if value is not None and not isinstance(value, (dict, list, tuple)):
+            _reject_tree(f"{name} is not an action object")
+
+
 def _check_wire_node(node: dict[str, Any]) -> None:
-    _check_component_type(node)
-    _check_action(node)
+    _check_active_component_type(node)
+    _check_action_property_values(node)
     _check_link_target(node)
     _check_state_key_name(node)
     _check_reserved_state_map(node.get("state"))
+    _check_interpolation_fields(node)
+    _check_let_bindings(node)
+
+
+def _extend_wire_stack(stack: list[tuple[Any, bool]], node: dict[str, Any], in_action: bool) -> None:
+    for key, value in node.items():
+        stack.append((value, in_action or key in _ACTION_PROPERTY_NAMES))
+
+
+def _visit_wire_node(stack: list[tuple[Any, bool]], node: Any, in_action: bool) -> None:
+    """Validate one node reached by the walk and push its children."""
+    if isinstance(node, dict):
+        _check_wire_node(node)
+        if in_action:
+            _check_action_node(node)
+        _extend_wire_stack(stack, node, in_action)
+    elif isinstance(node, (list, tuple)):
+        stack.extend((child, in_action) for child in node)
 
 
 def _walk_wire_tree(wire: dict[str, Any]) -> None:
-    """Visit every dict/list in the wire tree iteratively (no recursion)."""
-    stack: list[Any] = [wire]
+    """Visit every dict/list in the wire tree iteratively (no recursion).
+
+    ``in_action`` marks a node reached through one of ``_ACTION_PROPERTY_NAMES``, which is
+    how an action chain is allowlist-checked while a data row carrying an ``action``
+    column is left alone.
+    """
+    stack: list[tuple[Any, bool]] = [(wire, False)]
+    while stack:
+        node, in_action = stack.pop()
+        _visit_wire_node(stack, node, in_action)
+
+
+def _check_media_src(node: dict[str, Any], node_type: str) -> None:
+    if node_type in _MEDIA_COMPONENT_TYPES and node.get("src") is not None:
+        _require_https_url(node.get("src"), f"{node_type} src")
+
+
+def _check_node_style(node: dict[str, Any], node_type: str) -> None:
+    """A per-node ``style`` dict is inline CSS, which the tool description refuses."""
+    if node.get("style") is not None:
+        _reject_tree(f"{node_type} per-node inline style is not allowed in generated UIs")
+
+
+def _check_component_node(node: Any) -> None:
+    """A node the renderer builds as a component has to be an allowed passive type."""
+    if not isinstance(node, dict):
+        _reject_tree("every component in a generated UI must be an object")
+    node_type = node.get("type")
+    if not isinstance(node_type, str):
+        # The renderer validates node.type as a string literal before it selects a
+        # component, so a non-string type selects nothing and is left to it.
+        return
+    if node_type not in _ALLOWED_COMPONENT_TYPES:
+        _reject_tree(f"component type {node_type!r} is not allowed in generated UIs")
+    _check_media_src(node, node_type)
+    _check_node_style(node, node_type)
+
+
+def _extend_component_stack(stack: list[Any], value: Any) -> None:
+    if isinstance(value, dict):
+        stack.append(value)
+    elif isinstance(value, (list, tuple)):
+        stack.extend(value)
+
+
+def _extend_condition_cases(stack: list[Any], node: dict[str, Any]) -> None:
+    """An If/Elif/Else chain serializes to a ``Condition`` node whose bodies sit in ``cases``."""
+    cases = node.get("cases")
+    if not isinstance(cases, list):
+        return
+    for case in cases:
+        if isinstance(case, dict):
+            _extend_component_stack(stack, case.get("children"))
+
+
+def _component_roots(wire: dict[str, Any]) -> list[Any]:
+    """The nodes the renderer starts components from: the view and every ``defs`` template."""
+    roots: list[Any] = []
+    _extend_component_stack(roots, wire.get("view"))
+    defs = wire.get("defs")
+    if isinstance(defs, dict):
+        roots.extend(defs.values())
+    elif isinstance(defs, (list, tuple)):
+        roots.extend(defs)
+    return roots
+
+
+def _walk_component_tree(wire: dict[str, Any]) -> None:
+    """Walk the component positions of the tree iteratively and allowlist each node type.
+
+    Position is what tells a component from data: ``{"type": "A"}`` is a DNS record row
+    under ``rows`` and a component the renderer would build under ``children``.
+    """
+    stack = _component_roots(wire)
     while stack:
         node = stack.pop()
-        if isinstance(node, dict):
-            _check_wire_node(node)
-            stack.extend(node.values())
-        elif isinstance(node, (list, tuple)):
-            stack.extend(node)
+        _check_component_node(node)
+        for key in _COMPONENT_CHILD_KEYS:
+            _extend_component_stack(stack, node.get(key))
+        _extend_condition_cases(stack, node)
 
 
 def _wire_dict(result: Any) -> dict[str, Any]:
@@ -508,23 +803,28 @@ def _reject_app_level_assets(wire: dict[str, Any]) -> None:
         _reject_tree("external stylesheets are not allowed in generated UIs")
     if wire.get("css"):
         _reject_tree("inline CSS is not allowed in generated UIs")
+    if wire.get("tools"):
+        _reject_tree("app-level tools are not allowed in generated UIs")
 
 
 def _validate_generated_tree(result: Any) -> None:
-    """Reject active or unvalidated content in a sandbox-built Prefab tree.
+    """Keep a sandbox-built Prefab tree inside the passive display-only allowlist.
 
     The sandbox hands back ``PrefabApp.from_json`` output, which is built with
-    ``model_construct`` and bypasses pydantic validation, so this gate checks
-    the serialized wire tree — iteratively, before the result leaves the
-    server — for the shapes the renderer would otherwise execute or embed:
-    MCP bridge actions (``toolCall``, ``sendMessage``, ``updateContext``,
-    ``fetch``), ``Embed`` iframes, non-HTTPS ``Link``/``openLink`` targets,
-    injected stylesheets/CSS (including theme CSS, which serializes into
-    ``css``), and reserved ``$``-prefixed state keys.
+    ``model_construct`` and bypasses pydantic validation, so this gate checks the
+    serialized wire tree — iteratively, before the result leaves the server — against
+    what the shipped renderer may show: component types from ``_ALLOWED_COMPONENT_TYPES``
+    in component position, with ``Embed``/``Slot``/``DropZone`` refused everywhere; actions
+    from ``_ALLOWED_ACTIONS`` under an action property; no ``{{ }}`` in a dispatch name,
+    state key, component type, target or ``let`` binding; no ``$``-prefixed state or
+    ``let`` key; no per-node ``style``; HTTPS-only link and media targets; no injected
+    stylesheets or CSS (including theme CSS, which serializes into ``css``); and no
+    app-level ``tools``.
     """
     wire = _wire_dict(result)
     _reject_app_level_assets(wire)
     _walk_wire_tree(wire)
+    _walk_component_tree(wire)
 
 
 def _renderer_csp() -> ResourceCSP:

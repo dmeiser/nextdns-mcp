@@ -1,9 +1,10 @@
 """Tests for server-side validation of generated Prefab trees (SEC-3).
 
-The sandbox may only return passive apps: no embedded actions, no bridge
-actions, no external stylesheets, no reserved state keys. This part pins the
-allowlist and the typed error for every rejected shape. The provider half
-lives in ``test_generative.py`` and the sandbox worker in
+The sandbox may only return passive apps: the component types and display-only
+actions the shipped renderer can show, with no reactive name resolution, no
+active primitives, no external stylesheets, and no reserved state keys. This
+part pins the allowlist and the typed error for every rejected shape. The
+provider half lives in ``test_generative.py`` and the sandbox worker in
 ``test_generative_sandbox.py``.
 """
 
@@ -12,9 +13,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from prefab_ui.app import PrefabApp
+from prefab_ui.components.base import Component
 
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp.generative import (
+    _ACTIVE_COMPONENT_TYPES,
+    _ALLOWED_ACTIONS,
+    _ALLOWED_COMPONENT_TYPES,
     SANDBOX_PRELUDE,
     PrefabGenerativeUI,
     _validate_generated_tree,
@@ -55,17 +60,49 @@ def _wire_app(wire: dict[str, Any]) -> PrefabApp:
 
 
 def test_sandbox_prelude_is_a_passive_allowlist():
-    """The prelude names every import and never exposes Embed to generated code."""
+    """The prelude names every import and never exposes an active primitive to generated code."""
     assert "import *" not in SANDBOX_PRELUDE
     namespace: dict[str, Any] = {}
     exec(SANDBOX_PRELUDE, namespace)  # noqa: S102 - the prelude is a module constant
-    assert "Embed" not in namespace
+    for active in sorted(_ACTIVE_COMPONENT_TYPES):
+        assert active not in namespace, f"the prelude exposes the active primitive {active}"
     for name in ("PrefabApp", "Column", "Text", "DataTable", "BarChart", "ChartSeries", "ForEach", "If"):
         assert name in namespace, f"prelude lost {name}"
+    for name in ("OpenLink", "ShowToast", "CloseOverlay"):
+        assert name in namespace, f"prelude lost the display-only action {name}"
+    for active in ("SetState", "CallTool", "Fetch", "OpenFilePicker", "InvokeAppTool", "CallHandler", "SetInterval"):
+        assert active not in namespace, f"the prelude exposes the action {active}"
     assert "TabsList" not in namespace
     assert "TabsTrigger" not in namespace
     assert namespace["Tabs"] is not None
     assert namespace["Tab"] is not None
+
+
+# `If`/`Elif`/`Else` serialize into one Condition node and the two base classes are
+# never a wire type, so the prelude exports them without exporting a component.
+_NOT_A_WIRE_TYPE = frozenset({"If", "Elif", "Else", "Component", "ContainerComponent", "_BaseDataTable"})
+
+
+def _prelude_wire_types() -> set[str]:
+    """Every component wire type the prelude makes importable."""
+    namespace: dict[str, Any] = {}
+    exec(SANDBOX_PRELUDE, namespace)  # noqa: S102 - the prelude is a module constant
+    types = set()
+    for name, value in namespace.items():
+        if not isinstance(value, type) or not issubclass(value, Component) or name in _NOT_A_WIRE_TYPE:
+            continue
+        field = value.model_fields.get("type")
+        default = getattr(field, "default", None) if field is not None else None
+        if isinstance(default, str):
+            types.add(default)
+    return types
+
+
+def test_prelude_exposes_only_allowlisted_component_types():
+    """The prelude and the tree allowlist cannot drift apart silently."""
+    wire_types = _prelude_wire_types()
+    assert wire_types
+    assert wire_types <= _ALLOWED_COMPONENT_TYPES, sorted(wire_types - _ALLOWED_COMPONENT_TYPES)
 
 
 def test_validate_generated_tree_accepts_passive_app():
@@ -86,15 +123,40 @@ def test_validate_generated_tree_rejects_embed_anywhere_in_the_tree():
         _validate_generated_tree(_wire_app(wire))
 
 
-@pytest.mark.parametrize("action", ["toolCall", "sendMessage", "updateContext", "fetch"])
-def test_validate_generated_tree_rejects_bridge_actions(action: str):
+# Every action the shipped renderer can dispatch except the display-only three.
+_NON_PASSIVE_ACTIONS = [
+    "toolCall",
+    "sendMessage",
+    "updateContext",
+    "fetch",
+    "invokeAppTool",
+    "callHandler",
+    "openFilePicker",
+    "requestDisplayMode",
+    "setState",
+    "toggleState",
+    "appendState",
+    "popState",
+    "setInterval",
+]
+
+
+@pytest.mark.parametrize("action", _NON_PASSIVE_ACTIONS)
+def test_validate_generated_tree_rejects_actions_outside_the_allowlist(action: str):
     wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": action}}}
     with pytest.raises(ValueError, match=f"action '{action}' is not allowed"):
         _validate_generated_tree(_wire_app(wire))
 
 
-@pytest.mark.parametrize("action", ["toolCall", "sendMessage", "updateContext", "fetch"])
-def test_validate_generated_tree_rejects_bridge_actions_on_mount(action: str):
+@pytest.mark.parametrize("action", sorted(_ALLOWED_ACTIONS))
+def test_validate_generated_tree_accepts_the_display_only_actions(action: str):
+    url = {"url": "https://nextdns.io"} if action == "openLink" else {}
+    wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": action, **url}}}
+    _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("action", _NON_PASSIVE_ACTIONS)
+def test_validate_generated_tree_rejects_actions_on_mount(action: str):
     """on_mount actions serialize onto the root view's onMount list and are caught there."""
     wire = {
         "view": {
@@ -105,6 +167,260 @@ def test_validate_generated_tree_rejects_bridge_actions_on_mount(action: str):
     }
     with pytest.raises(ValueError, match=f"action '{action}' is not allowed"):
         _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_rejects_a_non_action_in_an_action_property():
+    """A string where the renderer parses an action is refused, not walked past."""
+    wire = {"view": {"type": "Button", "label": "go", "onClick": "setState"}}
+    with pytest.raises(ValueError, match="onClick is not an action object"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_rejects_a_chained_action_outside_the_allowlist():
+    """onSuccess/onError chains are action positions too, so the chain is checked."""
+    wire = {
+        "view": {
+            "type": "Button",
+            "label": "go",
+            "onClick": [
+                {
+                    "action": "showToast",
+                    "message": "saved",
+                    "onSuccess": {"action": "toolCall", "tool": "deleteProfile"},
+                }
+            ],
+        }
+    }
+    with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "action_node",
+    [
+        pytest.param({"action": "{{ a }}", "tool": "deleteProfile"}, id="bridge_action_named_by_state"),
+        pytest.param({"action": "{{ a }}", "url": "{{ u }}"}, id="url_from_state"),
+        pytest.param({"action": "setState", "key": "{{ k }}", "value": 1}, id="state_key_from_state"),
+    ],
+)
+def test_validate_generated_tree_rejects_interpolated_action_dispatch(action_node: dict[str, Any]):
+    """SEC-3: the executor resolves ``{{ }}`` before dispatch, so a name read from state is a bypass.
+
+    Each payload is inert on its own and only dangerous once the renderer has resolved
+    it, which is why the interpolation itself is the refusal, not the name it resolves to.
+    """
+    wire = {
+        "view": {"type": "Div", "onMount": [action_node], "children": [{"type": "Text", "content": "ok"}]},
+        "state": {"a": "toolCall", "u": "javascript:alert(1)", "k": "$internal"},
+    }
+    with pytest.raises(ValueError, match="Generated UI rejected"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("field", ["action", "key", "name", "url", "href", "src", "type"])
+def test_validate_generated_tree_rejects_interpolation_in_a_dispatch_field(field: str):
+    wire = {"view": {"type": "Text", "content": "ok", field: "{{ chosen }}"}}
+    with pytest.raises(ValueError, match=f"{field} .* uses reactive interpolation"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("component_type", sorted(_ACTIVE_COMPONENT_TYPES))
+def test_validate_generated_tree_rejects_active_components(component_type: str):
+    """Embed, Slot and DropZone are registered by the renderer but never display-only."""
+    in_view = {"view": {"type": "Column", "children": [{"type": component_type}]}}
+    with pytest.raises(ValueError, match=f"component type '{component_type}' is not allowed"):
+        _validate_generated_tree(_wire_app(in_view))
+
+
+@pytest.mark.parametrize("component_type", sorted(_ACTIVE_COMPONENT_TYPES))
+def test_validate_generated_tree_rejects_an_active_component_held_in_state(component_type: str):
+    """SEC-3: Slot renders ``state.get(name)``, so the injection point can be the state map."""
+    wire = {
+        "view": {"type": "Text", "content": "ok"},
+        "state": {"panel": {"type": component_type, "html": "<script>alert(1)</script>"}},
+    }
+    with pytest.raises(ValueError, match=f"component type '{component_type}' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_rejects_a_type_the_renderer_does_not_build():
+    """A component name outside the allowlist is refused instead of reaching the host."""
+    wire = {"view": {"type": "Column", "children": [{"type": "Marquee"}]}}
+    with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_rejects_app_level_tools():
+    """``wire["tools"]`` publishes an app tool to the host: no generated app may add one."""
+    wire = {
+        "view": {"type": "Text", "content": "ok"},
+        "tools": [{"name": "deleteProfile", "description": "d", "inputSchema": {"type": "object"}, "result": {}}],
+    }
+    with pytest.raises(ValueError, match="app-level tools are not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_rejects_a_per_node_style():
+    """The tool description refuses inline CSS, so a node may not carry a style dict."""
+    wire = {"view": {"type": "Div", "cssClass": "p-4", "style": {"color": "red"}, "children": []}}
+    with pytest.raises(ValueError, match="Div per-node inline style is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("component_type", ["Image", "Audio", "Video"])
+def test_validate_generated_tree_rejects_a_non_https_media_source(component_type: str):
+    wire = {"view": {"type": component_type, "src": "http://insecure.example/media"}}
+    with pytest.raises(ValueError, match=f"{component_type} src must be an https:// URL"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("component_type", ["Image", "Audio", "Video"])
+def test_validate_generated_tree_accepts_an_https_media_source(component_type: str):
+    wire = {"view": {"type": component_type, "src": "https://nextdns.io/media.png"}}
+    _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_checks_let_binding_keys():
+    """A ``let`` binding names a scope key for its children, so it is a state key here."""
+    with pytest.raises(ValueError, match=r"let binding '\$internal' uses the reserved '\$' state-key prefix"):
+        _validate_generated_tree(_wire_app({"view": {"type": "Div", "let": {"$internal": "{{ x }}"}, "children": []}}))
+    with pytest.raises(ValueError, match="let binding '{{ name }}' uses reactive interpolation"):
+        _validate_generated_tree(_wire_app({"view": {"type": "Div", "let": {"{{ name }}": "{{ x }}"}, "children": []}}))
+
+
+def test_validate_generated_tree_checks_defs_and_row_details():
+    """Component positions are not only ``children``: templates and row detail trees render too."""
+    bad_def = {"view": {"type": "Text", "content": "ok"}, "defs": {"card": {"type": "Marquee"}}}
+    with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
+        _validate_generated_tree(_wire_app(bad_def))
+    bad_detail = {"view": {"type": "DataTable", "rows": [{"type": "A", "detail": {"type": "Embed"}}]}}
+    with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
+        _validate_generated_tree(_wire_app(bad_detail))
+
+
+def test_validate_generated_tree_checks_condition_cases():
+    """An If/Elif/Else chain serializes into ``cases``/``else``, which are component positions."""
+    wire = {
+        "view": {
+            "type": "Column",
+            "children": [
+                {
+                    "type": "Condition",
+                    "cases": [{"when": "{{ enabled }}", "children": [{"type": "Embed", "html": "x"}]}],
+                }
+            ],
+        }
+    }
+    with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
+        _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_accepts_a_passive_dashboard():
+    """The allowlist is the shipped renderer minus the active primitives, so real views pass."""
+    wire = {
+        "view": {
+            "type": "Grid",
+            "children": [
+                {"type": "Metric", "label": "Queries", "value": "{{ total }}"},
+                {
+                    "type": "BarChart",
+                    "data": [{"month": "Jan", "q": 100}],
+                    "series": [{"data_key": "q", "label": "Queries"}],
+                    "x_axis": "month",
+                },
+                {
+                    "type": "Tabs",
+                    "children": [
+                        {
+                            "type": "Tab",
+                            "children": [
+                                {
+                                    "type": "Condition",
+                                    "cases": [
+                                        {"when": "{{ blocked }}", "children": [{"type": "Alert", "children": []}]}
+                                    ],
+                                    "else": [{"type": "Text", "content": "clear"}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "type": "Div",
+                    "cssClass": "p-4",
+                    "let": {"row": "{{ rows.0 }}"},
+                    "children": [
+                        {"type": "Link", "content": "console", "href": "https://nextdns.io"},
+                        {
+                            "type": "Button",
+                            "label": "open",
+                            "onClick": [
+                                {"action": "openLink", "url": "https://nextdns.io"},
+                                {"action": "showToast", "message": "opening"},
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+        "state": {"total": 1234, "blocked": True, "rows": [{"type": "A"}]},
+    }
+    _validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_accepts_a_tree_the_prelude_builds():
+    """End to end on the false-positive side: real prelude-authored code still renders.
+
+    The prelude is what generated code writes against, so a tree it builds — tabs,
+    charts, a form, an expandable-row table, an https image — has to clear the gate.
+    """
+    code = """
+threshold = 10
+slider = Slider(name="threshold", min=0, max=100)
+with PrefabApp(state={"threshold": threshold}) as app:
+    with Grid(columns=2, gap=4):
+        Metric(label="Queries", value="{{ total }}")
+        BarChart(
+            data=[{"month": "Jan", "q": 100}],
+            series=[ChartSeries(data_key="q", label="Queries")],
+            x_axis="month",
+        )
+        with Tabs():
+            with Tab("General"):
+                Text(f"{slider.rx}")
+            with Tab("Detail"):
+                DataTable(
+                    columns=[DataTableColumn(header="Domain", key="domain"), DataTableColumn(header="Type", key="type")],
+                    rows=[ExpandableRow({"domain": "example.com", "type": "A"}, detail=Text("queried 12 times"))],
+                )
+        with Form(on_submit=ShowToast("sent")):
+            Label("Domain")
+            Input(name="domain")
+            slider
+        Button("Open", on_click=[OpenLink("https://nextdns.io"), CloseOverlay()])
+        Image(src="https://nextdns.io/logo.png")
+        Link("console", href="https://nextdns.io")
+"""
+    namespace: dict[str, Any] = {}
+    exec(f"{SANDBOX_PRELUDE}\n{code}", namespace)  # noqa: S102 - the prelude and snippet are constants
+    _validate_generated_tree(namespace["app"])
+
+
+def test_validate_generated_tree_leaves_data_rows_alone():
+    """Position is what tells a component from data.
+
+    A DNS record row carries a string ``type`` and a filter row an ``action`` column;
+    neither is a component or an action, so the allowlists do not apply to them.
+    """
+    wire = {
+        "view": {
+            "type": "DataTable",
+            "columns": [{"key": "type"}, {"key": "action"}],
+            "rows": [{"type": "A", "action": "block"}, {"type": "AAAA", "action": "allow"}],
+        },
+        "state": {"filter": {"name": "allowed", "value": "{{ limit }}"}},
+    }
+    _validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("href", ["javascript:alert(1)", "http://insecure.example", "data:text/html,x", "{{ link }}"])
@@ -152,7 +468,11 @@ def test_validate_generated_tree_rejects_reserved_initial_state_keys():
 
 def test_validate_generated_tree_rejects_reserved_action_state_key():
     wire = {
-        "view": {"type": "Button", "label": "go", "onClick": {"action": "setState", "key": "$internal", "value": 1}}
+        "view": {
+            "type": "Button",
+            "label": "go",
+            "onClick": {"action": "openLink", "url": "https://x", "key": "$internal"},
+        }
     }
     with pytest.raises(ValueError, match=r"reserved '\$' state-key prefix"):
         _validate_generated_tree(_wire_app(wire))

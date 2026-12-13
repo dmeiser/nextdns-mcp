@@ -1,6 +1,6 @@
 # Generative UI Trusted-Host Contract
 
-NextDNS MCP exposes a Generative UI provider (`generate_prefab_ui`) that executes Prefab Python in a sandbox and renders the resulting tree in the host client. The generated tree crosses host-controlled boundaries the backend cannot verify, so the **host client** must provide the guarantees below. Where a guarantee is unavailable, the host (not this server) must restrict output to passive, allowlisted components and reject dangerous actions and raw HTML; the server does not enforce such a filter today.
+NextDNS MCP exposes a Generative UI provider (`generate_prefab_ui`) that executes Prefab Python in a sandbox and renders the resulting tree in the host client. The generated tree crosses host-controlled boundaries the backend cannot verify, so the **host client** must provide the guarantees below. Where a guarantee is unavailable, the host (not this server) must restrict output to passive, allowlisted components and reject dangerous actions and raw HTML. The server also enforces a display-only allowlist on the trees it returns (see "Backend-side guards"), but that does not sandbox the host page.
 
 ## Trusted-host guarantees required
 
@@ -25,6 +25,8 @@ The server additionally enforces:
 - Tool annotations on the UI tools: `generate_prefab_ui` is annotated `read_only_hint=False, destructive_hint=False, open_world_hint=False` — it executes generated code, so it is not published as read-only — while `search_prefab_components` is `read_only_hint=True` (`src/nextdns_mcp/generative.py`).
 - The composite UI tools `overviewDashboard` and `plotAnalytics`, registered as interactive apps in `src/nextdns_mcp/server.py`, publish Prefab UI views without going through `generate_prefab_ui`, and carry `read_only_hint=True, destructive_hint=False, open_world_hint=True`.
 - Renderer resources serve Prefab's self-contained bundled build, with no CDN script or stylesheet tags, and advertise an empty `ResourceCSP` (`resourceDomains`, `connectDomains`, `frameDomains` and `baseUriDomains` are all empty). Generated Python executes only in the guarded server-side Deno/Pyodide sandbox; the browser renderer displays completed results and cannot load its latent Pyodide bridge from an external origin.
+- Generated trees are checked server-side before they leave the server (`_validate_generated_tree()` in `src/nextdns_mcp/generative.py`): only allowlisted passive component types (no `Embed`, `Slot` or `DropZone`), only the display-only actions `openLink`, `showToast` and `closeOverlay` (no state mutations, MCP bridge calls, file pickers, app-tool or handler invocations), no `{{ ... }}` interpolation in an action, state key, component type, URL or `let` binding, HTTPS-only links and media sources, and no per-node `style`, inline or external CSS, or app-level `tools`.
+- The wire envelope carries the Prefab protocol version (`{"$prefab": {"version": "0.3"}}` for the pinned `prefab-ui` 0.21.1). Hosts should render with the bundled renderer shipped in the same resource and must not assume compatibility with another `$prefab` version.
 
 Hosts remain responsible for the guarantees above; backend guards are defense in depth, not a substitute.
 
