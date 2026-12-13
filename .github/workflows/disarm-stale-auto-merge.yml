@@ -59,19 +59,22 @@ jobs:
             // Loaded from the base workflow commit so pull_request_target never
             // needs a checkout of PR code.
             const { GATE_APPROVAL_MARKER } = await (async () => {
+              const ref = process.env.GITHUB_WORKFLOW_SHA || context.sha;
+              if (!ref) throw new Error('Workflow SHA unavailable; refusing to load auto-merge constants');
               const { data } = await github.rest.repos.getContent({
                 owner,
                 repo,
-                path: '.github/scripts/auto-merge-constants.js',
-                ref: process.env.GITHUB_WORKFLOW_SHA,
+                path: '.github/scripts/auto-merge-constants.json',
+                ref,
               });
-              const constantsModule = { exports: {} };
-              new Function('module', 'exports', Buffer.from(data.content, 'base64').toString('utf8'))(
-                constantsModule,
-                constantsModule.exports,
-              );
-              return constantsModule.exports;
+              if (typeof data.content !== 'string' || !data.content) {
+                throw new Error(`Could not read auto-merge-constants.json at ${ref}`);
+              }
+              return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             })();
+            if (typeof GATE_APPROVAL_MARKER !== 'string' || GATE_APPROVAL_MARKER.trim() === '') {
+              throw new Error('auto-merge-constants.json did not provide GATE_APPROVAL_MARKER');
+            }
 
             const errorText = (error) => error && error.message ? error.message : String(error);
 

@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 105
     if: github.actor == 'dependabot[bot]'
+    env:
+      AUTO_MERGE_CONSTANTS_PATH: .github/scripts/auto-merge-constants.json
 
     permissions:
       contents: write
@@ -48,18 +50,18 @@ jobs:
             // Loaded from the base workflow commit so pull_request_target never
             // needs a checkout of PR code.
             const loadAutoMergeConstants = async () => {
+              const ref = process.env.GITHUB_WORKFLOW_SHA || context.sha;
+              if (!ref) throw new Error('Workflow SHA unavailable; refusing to load auto-merge constants');
               const { data } = await github.rest.repos.getContent({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                path: '.github/scripts/auto-merge-constants.js',
-                ref: process.env.GITHUB_WORKFLOW_SHA
+                path: process.env.AUTO_MERGE_CONSTANTS_PATH,
+                ref
               });
-              const constantsModule = { exports: {} };
-              new Function('module', 'exports', Buffer.from(data.content, 'base64').toString('utf8'))(
-                constantsModule,
-                constantsModule.exports
-              );
-              return constantsModule.exports;
+              if (typeof data.content !== 'string' || !data.content) {
+                throw new Error(`Could not read auto-merge constants at ${ref}`);
+              }
+              return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             };
             const pr_number = context.issue.number;
             // Each poll issues pulls.get, listWorkflowRunsForRepo, and (for
@@ -461,6 +463,9 @@ jobs:
                   // an E2E pass that did not happen.
                   const e2e_note = '- E2E Container: not among the checks that ran (it is not gated here, and for fork or Dependabot PRs its MCP tool suite is not exercised, so no E2E result is claimed)';
                   const { GATE_APPROVAL_MARKER } = await loadAutoMergeConstants();
+                  if (typeof GATE_APPROVAL_MARKER !== 'string' || GATE_APPROVAL_MARKER.trim() === '') {
+                    throw new Error('auto-merge-constants.json did not provide GATE_APPROVAL_MARKER');
+                  }
                   const approval_body = [
                     GATE_APPROVAL_MARKER,
                     '',
@@ -532,7 +537,6 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ fromJSON(steps.check-workflows.outputs.result).reviewed_head_sha }}
           APPROVAL_BODY: ${{ fromJSON(steps.check-workflows.outputs.result).approval_body }}
           REPO: ${{ github.repository }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           CURRENT_HEAD_SHA=""
           PR_NODE_ID=""
@@ -584,17 +588,18 @@ jobs:
           echo "Approving and enabling auto-merge..."
 
           # Read from the base workflow commit so pull_request_target stays checkout-free.
-          CONSTANTS_JSON="$(
-            gh api --method GET "repos/$REPO/contents/.github/scripts/auto-merge-constants.js" \
-              -f ref="$WORKFLOW_SHA" --jq '.content' | base64 -d |
-              node -e '
-                const mod = { exports: {} };
-                new Function("module", "exports", require("node:fs").readFileSync(0, "utf8"))(mod, mod.exports);
-                process.stdout.write(JSON.stringify(mod.exports));
-              '
-          )"
-          ADD_REVIEW_MUTATION="$(printf '%s' "$CONSTANTS_JSON" | node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(0, "utf8")).ADD_PULL_REQUEST_REVIEW_MUTATION)')"
-          ENABLE_AUTO_MERGE_MUTATION="$(printf '%s' "$CONSTANTS_JSON" | node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(0, "utf8")).ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION)')"
+          if ! CONSTANTS_JSON="$(
+            gh api --method GET "repos/$REPO/contents/$AUTO_MERGE_CONSTANTS_PATH" \
+              -f ref="${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" --jq '.content' | base64 -d
+          )"; then
+            mark_no_cleanup "Could not load the auto-merge constants at ${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}"
+            exit 2
+          fi
+          if ! ADD_REVIEW_MUTATION="$(jq -er '.ADD_PULL_REQUEST_REVIEW_MUTATION | select(type == "string" and length > 0)' <<<"$CONSTANTS_JSON")" ||
+             ! ENABLE_AUTO_MERGE_MUTATION="$(jq -er '.ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION | select(type == "string" and length > 0)' <<<"$CONSTANTS_JSON")"; then
+            mark_no_cleanup "Auto-merge constants at ${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA} did not provide the required mutations"
+            exit 2
+          fi
 
           # Approve the PR. The body was written by the gate from the same
           # required_workflows list that decided success, so the comment cannot

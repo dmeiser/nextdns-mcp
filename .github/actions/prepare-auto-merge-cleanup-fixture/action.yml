@@ -52,7 +52,7 @@ runs:
       env:
         VALIDATED_PR_NODE_ID: ${{ steps.validate-before-approval.outputs.pull_request_node_id }}
         VALIDATED_HEAD_SHA: ${{ steps.validate-before-approval.outputs.validated_head_sha }}
-        AUTO_MERGE_CONSTANTS_PATH: ${{ github.action_path }}/../../scripts/auto-merge-constants.js
+        AUTO_MERGE_CONSTANTS_PATH: ${{ github.action_path }}/../../scripts/auto-merge-constants.json
 
     - name: Revalidate immediately before the auto-merge arm
       id: validate-before-arm
@@ -86,4 +86,4 @@ runs:
         VALIDATED_PR_NUMBER: ${{ steps.validate-before-arm.outputs.pull_request_number }}
         VALIDATED_PR_NODE_ID: ${{ steps.validate-before-arm.outputs.pull_request_node_id }}
         VALIDATED_HEAD_SHA: ${{ steps.validate-before-arm.outputs.validated_head_sha }}
-        AUTO_MERGE_CONSTANTS_PATH: ${{ github.action_path }}/../../scripts/auto-merge-constants.js
+        AUTO_MERGE_CONSTANTS_PATH: ${{ github.action_path }}/../../scripts/auto-merge-constants.json
