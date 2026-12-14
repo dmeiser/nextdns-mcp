@@ -199,37 +199,59 @@ jobs:
           # binary/mode hunks, wrong-version edits and unnormalised old lines).
           VERSION_FILES=("${BUMP_FILES[@]:0:${#BUMP_FILES[@]}-1}")
           git checkout HEAD -- "${VERSION_FILES[@]}"
-          python3 main-ref/scripts/version_sync.py bump --root . --label "$BUMP_LABEL" --baseline main-ref
+          python3 -I -S main-ref/scripts/version_sync.py bump --root . --label "$BUMP_LABEL" --baseline main-ref
           git add -- "${VERSION_FILES[@]}"
 
-          STAGED_VERSION=$(python3 main-ref/scripts/version_sync.py get --root .)
+          STAGED_VERSION=$(python3 -I -S main-ref/scripts/version_sync.py get --root .)
           if [ "$STAGED_VERSION" != "$NEXT_VERSION" ]; then
             echo "Staged version ($STAGED_VERSION) disagrees with computed version ($NEXT_VERSION); refusing to push." >&2
             exit 1
           fi
 
-          # uv.lock is the only input kept from the untrusted patch. Parse it as TOML
-          # with trusted stdlib code (not a text scan) and require exactly one local
-          # project entry carrying the computed version, so a duplicated, malformed or
-          # ambiguous lockfile cannot be committed and pushed as a successful bump.
-          python3 - "$NEXT_VERSION" <<'LOCKCHECK'
+          # uv.lock is the only input kept from the untrusted patch, and it is read
+          # from the index (the bytes that will actually be committed). Parse it as
+          # TOML with trusted stdlib code and require exactly one local project entry
+          # carrying the computed version, so a duplicated, malformed or ambiguous
+          # lockfile cannot be committed and pushed as a successful bump.
+          # The checker lives outside the checkout and runs in isolated mode (-I -S):
+          # a stdin or cwd-relative interpreter would put the PR tree on sys.path and
+          # let a PR-supplied tomllib.py / sitecustomize.py execute inside this
+          # contents: write leg, after the allowlist check.
+          git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"
+          cat > "$RUNNER_TEMP/lockcheck.py" <<'LOCKCHECK'
           import sys, tomllib
 
-          want = sys.argv[1]
+          lock_path, want = sys.argv[1], sys.argv[2]
           try:
-              with open("uv.lock", "rb") as handle:
+              with open(lock_path, "rb") as handle:
                   data = tomllib.load(handle)
           except Exception as exc:  # malformed TOML (duplicate keys, bad syntax)
               sys.exit(f"Staged uv.lock is not valid TOML ({exc}); refusing to push.")
-          entries = [p for p in data.get("package", []) if isinstance(p, dict) and p.get("name") == "nextdns-mcp"]
-          if len(entries) != 1:
-              sys.exit(f"Staged uv.lock holds {len(entries)} nextdns-mcp entries; expected exactly one. Refusing to push.")
-          source = entries[0].get("source")
+          if not isinstance(data, dict) or not isinstance(data.get("package"), list):
+              sys.exit("Staged uv.lock has no [[package]] table list; refusing to push.")
+
+
+          def canonical(name):
+              return "-".join(part.lower() for part in str(name).replace("_", "-").split("-"))
+
+
+          local = []
+          for entry in data["package"]:
+              if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(
+                  entry.get("version"), str
+              ):
+                  sys.exit("Staged uv.lock holds a package entry without a string name and version; refusing to push.")
+              if canonical(entry["name"]) == "nextdns-mcp":
+                  local.append(entry)
+          if len(local) != 1:
+              sys.exit(f"Staged uv.lock holds {len(local)} nextdns-mcp entries; expected exactly one. Refusing to push.")
+          source = local[0].get("source")
           if not isinstance(source, dict) or not (set(source) & {"editable", "virtual", "directory"}):
               sys.exit(f"Staged uv.lock nextdns-mcp entry is not the local project ({source}); refusing to push.")
-          if entries[0].get("version") != want:
-              sys.exit(f"Staged uv.lock version ({entries[0].get('version')}) disagrees with computed version ({want}); refusing to push.")
+          if local[0]["version"] != want:
+              sys.exit(f"Staged uv.lock version ({local[0]['version']}) disagrees with computed version ({want}); refusing to push.")
           LOCKCHECK
+          python3 -I -S "$RUNNER_TEMP/lockcheck.py" "$RUNNER_TEMP/staged-uv.lock" "$NEXT_VERSION"
 
       - name: Commit Bump
         env:
