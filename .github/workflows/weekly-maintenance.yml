@@ -237,8 +237,6 @@ jobs:
         run: |
           POLL_TIMEOUT_SECONDS=5400   # 90 minutes of wall-clock polling
           ATTEMPT=0
-          EMPTY_POLLS=0
-          PREV_HEAD_SHA=
           START_SECONDS=$(date +%s)
           DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))
 
@@ -344,26 +342,15 @@ jobs:
               exit 1
             fi
 
-            # Empty check set, three successful fetches in a row: CI never
-            # started for this head (GitHub did not fire the workflows for the
-            # token that opened the PR, or the head has moved). A failed fetch
-            # above leaves CHECKS_JSON="[]"; that is not evidence CI is absent,
-            # so it does NOT advance the grace counter (the job retries instead).
-            # The counter is scoped to a single head: a mid-poll push resets it.
-            if [ "$HEAD_SHA" != "${PREV_HEAD_SHA:-}" ]; then
-              EMPTY_POLLS=0
-              PREV_HEAD_SHA="$HEAD_SHA"
-            fi
+            # An empty check-run set is not evidence that CI will never start:
+            # a GITHUB_TOKEN-opened PR can sit in "awaiting workflow approval"
+            # for hours before its runs register (weekly PR #932's Unit Tests run
+            # was created 07:12 UTC and started at 20:00 UTC; #663's CodeQL run
+            # began 7+ minutes after creation). Keep empty results in the normal
+            # bounded polling path with a diagnostic; the 90-minute deadline
+            # still fails closed if nothing ever validates the head.
             if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ]; then
-              EMPTY_POLLS=$((EMPTY_POLLS + 1))
-              echo "⚠️ No check runs for $HEAD_SHA yet (empty poll $EMPTY_POLLS/3) — CI may still be registering"
-            elif [ "$CHECK_RUNS_FETCHED" -eq 1 ]; then
-              EMPTY_POLLS=0
-            fi
-            if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ] && [ "$EMPTY_POLLS" -ge 3 ]; then
-              echo "❌ No check runs found for PR #$PR_NUMBER at $HEAD_SHA after $EMPTY_POLLS polls — CI never started for this head"
-              echo "checks_passed=false" >> "$GITHUB_OUTPUT"
-              exit 1
+              echo "⚠️ No check runs for $HEAD_SHA yet — CI may still be registering (a GITHUB_TOKEN-opened PR can await workflow approval)"
             fi
 
             if [ "$FAILED" -gt 0 ]; then

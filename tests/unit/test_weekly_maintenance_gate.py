@@ -1,11 +1,14 @@
 """The weekly maintenance gate must audit upgrades, name the checks it waits on, and bind the merge."""
 
 import json
+import os
+import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -234,17 +237,77 @@ def test_wait_checks_fails_visibly_when_a_required_check_is_unsatisfiable() -> N
     assert "NON_SUCCESS" in poll, "a required check that concluded without success must fail fast, not poll 90 min"
     failed_branch = poll.split("check(s) failed:", 1)[1].split("fi", 1)[0]
     assert "exit 1" in failed_branch, "a failed check set must red the job like the other non-pass paths"
-    # An empty yet successful fetch is only fatal after several consecutive polls;
-    # a failed fetch (discarded partial pages) must always retry.
-    assert 'if [ "$CHECK_RUNS_FETCHED" -eq 1 ]' in poll, "fail-fast must require a successful fetch"
-    assert 'if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ] && [ "$EMPTY_POLLS" -ge 3 ]' in poll
-    assert "EMPTY_POLLS=0" in poll, "a non-empty successful poll must reset the empty counter"
-    assert 'if [ "$HEAD_SHA" != "${PREV_HEAD_SHA:-}" ]' in poll, (
-        "the grace counter must be scoped to one head: a mid-poll push restarts it"
+    # A GITHUB_TOKEN-opened PR can sit in "awaiting workflow approval" for
+    # hours (weekly PR #932's run was created 07:12 UTC and started 20:00 UTC),
+    # so an empty check-run set is NOT evidence that CI will never start; empty
+    # polls stay in the normal bounded polling path and the 90-minute deadline
+    # fails closed. The invariants below pin that contract.
+    assert "EMPTY_POLLS" not in poll, "an empty check-run set must not cap the polling window"
+    assert "No check runs for $HEAD_SHA yet" in poll, "empty polls must be diagnosable while polling continues"
+
+
+def test_poll_keeps_waiting_when_check_runs_register_late(tmp_path: Path) -> None:
+    """Regression probe: the same head returns empty check sets, then passes.
+
+    A PR opened with GITHUB_TOKEN can await workflow approval for a long time
+    (weekly PR #932's run was created 07:12 UTC and started 20:00 UTC), so three
+    empty responses must not end the poll. Runs the real poll script against a
+    stub `gh` that answers empty for the first three check-run fetches and green
+    afterwards, on one unchanged head."""
+    if subprocess.run(["bash", "--version"], check=False, capture_output=True).returncode != 0:
+        pytest.skip("bash required")
+    if shutil.which("jq") is None:
+        pytest.skip("jq required")
+
+    poll_script = next(script for script in _step_scripts("wait-checks") if "POLL_TIMEOUT_SECONDS" in script)
+    # Keep the loop's own deadline logic, shrink the budget and no-op the sleeps.
+    poll_script = poll_script.replace("POLL_TIMEOUT_SECONDS=5400", "POLL_TIMEOUT_SECONDS=120")
+
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    counter = tmp_path / "api_calls"
+    head_sha = "a" * 40
+    green = json.dumps(
+        {
+            "total": len(REQUIRED_CHECK_NAMES),
+            "check_runs": [{"name": n, "status": "completed", "conclusion": "success"} for n in REQUIRED_CHECK_NAMES],
+        }
     )
-    assert 'elif [ "$CHECK_RUNS_FETCHED" -eq 1 ]; then' in poll, (
-        "a failed fetch retries the counter rather than resetting it"
+    (stub_dir / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (stub_dir / "gh").write_text(
+        "#!/bin/sh\n"
+        f"state={counter}\n"
+        'case "$*" in\n'
+        "  *check-runs*)\n"
+        '    n=$(cat "$state" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$state"\n'
+        '    if [ "$n" -le 3 ]; then printf \'{"total":0,"check_runs":[]}\'; else printf %s \'<GREEN>\'; fi\n'
+        "    ;;\n"
+        f"  *headRefOid*) printf '{head_sha}' ;;\n"
+        "esac\n",
+        encoding="utf-8",
     )
+    (stub_dir / "gh").write_text(
+        (stub_dir / "gh").read_text(encoding="utf-8").replace("<GREEN>", green.replace("'", "'\"'\"'")),
+        encoding="utf-8",
+    )
+    for tool in ("sleep", "gh"):
+        (stub_dir / tool).chmod(0o755)
+
+    script_path = tmp_path / "poll.sh"
+    script_path.write_text(poll_script, encoding="utf-8")
+    output_file = tmp_path / "github_output"
+    env = {**os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}"}
+    env.update({"PR_NUMBER": "932", "REPO": "dmeiser/nextdns-mcp", "GITHUB_OUTPUT": str(output_file)})
+
+    result = subprocess.run(
+        ["bash", str(script_path)], env=env, capture_output=True, text=True, timeout=180, check=False
+    )
+
+    assert result.returncode == 0, f"late-registered checks must still pass the gate:\n{result.stdout}\n{result.stderr}"
+    assert result.stdout.count("No check runs for") >= 3, "empty polls must be reported while polling continues"
+    outputs = output_file.read_text(encoding="utf-8")
+    assert "checks_passed=true" in outputs
+    assert f"head_sha={head_sha}" in outputs
 
 
 def test_merge_binds_to_the_verified_head() -> None:
