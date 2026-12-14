@@ -144,6 +144,30 @@ class TestFanoutShortCircuit:
             await fan_out
 
     @pytest.mark.asyncio
+    async def test_a_teardown_after_the_latch_is_not_reported_as_the_latched_error(self):
+        """Only a recall this signal ordered is converted into the latched error.
+
+        ``task.cancelled()`` is true for both cancellations: ``observe`` cancels the
+        wave, and so does a caller tearing the fan-out down, because asyncio
+        propagates that cancel into the wave the wrapper is awaiting. Once an error
+        is latched, the second shape still has to propagate, or a request timeout
+        is answered with a result instead of a cancellation (issue #1042).
+        """
+        stop = data_mod._FanoutStop()
+        stop.observe({"code": "http_error", "error": "upstream said 502", "status_code": 502})
+
+        async def pending() -> data_mod.FetchResult:
+            await asyncio.Event().wait()
+            return {}, None
+
+        wave = asyncio.ensure_future(stop.run(pending()))
+        await asyncio.sleep(0)
+        wave.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await wave
+
+    @pytest.mark.asyncio
     async def test_a_second_typed_failure_does_not_replace_the_latched_error(self, monkeypatch):
         """The overview answers with the error that stopped the fan-out, not a later peer's.
 

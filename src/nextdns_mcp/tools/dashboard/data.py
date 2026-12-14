@@ -374,12 +374,17 @@ class _FanoutStop:
     def __init__(self) -> None:
         self.error: dict[str, Any] | None = None
         self._in_flight: set[asyncio.Task[FetchResult]] = set()
+        # Waves this signal cancelled itself. ``task.cancelled()`` cannot tell the two
+        # cancellations apart - a caller tearing the fan-out down cancels the awaited
+        # wave just as faithfully - so the recall is recorded by name instead.
+        self._recalled: set[asyncio.Task[FetchResult]] = set()
 
     def observe(self, err: dict[str, Any] | None) -> None:
         """Latch the first error and recall every wave still waiting on upstream."""
         if self.error is None and err is not None:
             self.error = err
             for task in list(self._in_flight):
+                self._recalled.add(task)
                 task.cancel()
 
     async def run(self, fetch: Awaitable[FetchResult]) -> FetchResult:
@@ -389,7 +394,8 @@ class _FanoutStop:
         recalling it cannot cancel the wrapper that owns the fan-out slot: the
         wrapper answers with the originating error and ``gather`` sees a completed
         child, which keeps the typed-error contract intact. A cancellation this
-        signal did not order - the caller tearing the fan-out down - is not absorbed.
+        signal did not order - the caller tearing the fan-out down - is not absorbed,
+        even after the latch, and keeps propagating.
         """
         task = asyncio.ensure_future(fetch)
         self._in_flight.add(task)
@@ -397,7 +403,7 @@ class _FanoutStop:
         try:
             return await task
         except asyncio.CancelledError:
-            if self.error is None or not task.cancelled():
+            if self.error is None or task not in self._recalled:
                 raise
             return None, self.error
 
