@@ -33,13 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from nextdns_mcp.config import (
-    _normalized_profile_ids,
-    get_api_base,
-    get_api_key,
-    is_generative_ui_enabled,
-    is_read_only,
-)
+from nextdns_mcp.config import get_api_base, get_api_key, is_generative_ui_enabled, is_read_only
+from nextdns_mcp.profile_access import normalized_profile_ids
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import CALL_LOG_NAME
 
@@ -571,7 +566,7 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     rows = _probe_listing(_probe_httpx(), get_api_base(env), api_key)
     baseline = cfg.operator_protected
     if baseline is None:
-        baseline = frozenset(_normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
+        baseline = frozenset(normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
     _record_protected_rows(cfg, rows, baseline)
 
 
@@ -599,7 +594,7 @@ def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]], opera
     fallback reads. An operator-protected id is never an auto-selected read
     target; a run-written id is a write guard only.
     """
-    listed_ids = _normalized_profile_ids(",".join(str(row["id"]) for row in rows))
+    listed_ids = normalized_profile_ids(",".join(str(row["id"]) for row in rows))
     cfg.auto_protected = frozenset(listed_ids - operator_ids)
     _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
 
@@ -608,7 +603,7 @@ def _operator_protected_baseline(cfg: HarnessConfig) -> frozenset[str]:
     """The denylist as the operator stated it: config file plus the ACL environment."""
     from_config = cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", "")
     from_env = os.environ.get("NEXTDNS_PROTECTED_PROFILES", "")
-    return frozenset(_normalized_profile_ids(f"{from_config},{from_env}"))
+    return frozenset(normalized_profile_ids(f"{from_config},{from_env}"))
 
 
 def _profile_page_data(payload: object) -> tuple[dict[str, Any], list[Any]]:
