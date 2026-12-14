@@ -363,25 +363,8 @@ def _registry_for_spec(spec: dict[str, Any]) -> Registry[Any]:
     return registry
 
 
-# Compiled validators are immutable once built. Key by spec object identity
-# (keeping the owning spec so an id cannot be recycled) and by operationId, so
-# a swapped document is never served the previous document's validator.
-_validator_memo: tuple[dict[str, Any], dict[str, jsonschema.Draft202012Validator]] | None = None
-
-
-def _validator_for(spec: dict[str, Any], op_id: str, schema: dict[str, Any]) -> jsonschema.Draft202012Validator:
-    """The compiled validator for one operation of a spec document, built once."""
-    global _validator_memo
-    if _validator_memo is None or _validator_memo[0] is not spec:
-        _validator_memo = (spec, {})
-    by_op = _validator_memo[1]
-    if op_id not in by_op:
-        by_op[op_id] = jsonschema.Draft202012Validator(_with_absolute_refs(schema), registry=_registry_for_spec(spec))
-    return by_op[op_id]
-
-
-def _run_validator(spec: dict[str, Any], op_id: str, schema: dict[str, Any], data: Any) -> list[str]:
-    validator = _validator_for(spec, op_id, schema)
+def _run_validator(spec: dict[str, Any], schema: dict[str, Any], data: Any) -> list[str]:
+    validator = jsonschema.Draft202012Validator(_with_absolute_refs(schema), registry=_registry_for_spec(spec))
     try:
         return sorted(f"{error.json_path}: {error.message}" for error in validator.iter_errors(data))
     except Unresolvable as error:
@@ -392,7 +375,7 @@ def _run_validator(spec: dict[str, Any], op_id: str, schema: dict[str, Any], dat
         return ["$: schema reference recurses back to itself without descending into the instance"]
 
 
-def _validation_errors(spec: dict[str, Any], op_id: str, schema: dict[str, Any], data: Any) -> list[str]:
+def _validation_errors(spec: dict[str, Any], schema: dict[str, Any], data: Any) -> list[str]:
     """Validate ``data`` against ``schema``, resolving ``$ref`` pointers in ``spec``.
 
     Delegates to ``jsonschema.Draft202012Validator`` — the same validator class
@@ -409,7 +392,7 @@ def _validation_errors(spec: dict[str, Any], op_id: str, schema: dict[str, Any],
     cycle = _non_consuming_ref_cycle(spec, schema)
     if cycle is not None:
         return [f"$: schema reference {cycle!r} recurses back to itself without descending into the instance"]
-    return _run_validator(spec, op_id, schema, data)
+    return _run_validator(spec, schema, data)
 
 
 def _resolve_schema_ref(spec: dict[str, Any], ref: str) -> Any:
@@ -552,7 +535,7 @@ def _validation_report(
 ) -> tuple[str, list[str]]:
     all_errors: list[str] = []
     for op_id, schema in schemas:
-        errors = _validation_errors(spec, op_id, schema, response_data)
+        errors = _validation_errors(spec, schema, response_data)
         if not errors:
             return "VALID", []
         all_errors.append(f"{op_id}:")

@@ -9,7 +9,7 @@ O_NONBLOCK). The rest of the runner suite lives in
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -69,42 +69,42 @@ HEALTH_URL = "http://127.0.0.1:8000/health"
 API_KEY = "e2e-invalid-key-not-real"
 
 
-async def test_check_health_endpoint_accepts_ready_200():
+def test_check_health_endpoint_accepts_ready_200():
     """A healthy probe returning exactly {"status": "ok"} passes."""
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(200, '{"status": "ok"}'))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(200, '{"status": "ok"}')
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
     assert passed is True
     assert "200" in detail
 
 
-async def test_check_health_endpoint_rejects_health_body_with_extra_fields():
+def test_check_health_endpoint_rejects_health_body_with_extra_fields():
     """A 200 carrying anything beyond {"status": "ok"} is not the documented shape."""
-    with patch.object(
-        httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(200, '{"status": "ok", "extra": 1}'))
-    ):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(200, '{"status": "ok", "extra": 1}')
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
     assert passed is False
     assert "expected" in detail
 
 
-async def test_check_health_endpoint_requires_200_when_credentials_are_expected_usable():
+def test_check_health_endpoint_requires_200_when_credentials_are_expected_usable():
     """Expecting readiness but getting 503 is a contract failure, not a pass."""
     body = '{"status": "error"}'
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(503, body))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(503, body)
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
     assert passed is False
     assert "expected HTTP 200" in detail
 
 
-async def test_check_health_endpoint_accepts_503_with_the_minimal_body():
+def test_check_health_endpoint_accepts_503_with_the_minimal_body():
     """A 503 carrying exactly {"status": "error"} is the documented failure shape."""
-    with patch.object(
-        httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(503, '{"status": "error"}'))
-    ):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(503, '{"status": "error"}')
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
     assert passed is True
     assert "503" in detail
@@ -117,7 +117,7 @@ async def test_check_health_endpoint_accepts_503_with_the_minimal_body():
         ("unreachable", "NextDNS API did not respond within 5s"),
     ],
 )
-async def test_check_health_endpoint_rejects_503_that_discloses_the_failure_class(failure_class, reason):
+def test_check_health_endpoint_rejects_503_that_discloses_the_failure_class(failure_class, reason):
     """A 503 that names the class or the reason is the #603 disclosure, not a pass.
 
     The container E2E job runs this against a server started with an invalid
@@ -125,124 +125,79 @@ async def test_check_health_endpoint_rejects_503_that_discloses_the_failure_clas
     keeps the failure detail off an unauthenticated route.
     """
     payload = json.dumps({"status": "error", "class": failure_class, "reason": reason})
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(503, payload))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(503, payload)
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
     assert passed is False
     assert failure_class in detail
 
 
-async def test_check_health_endpoint_rejects_503_with_extra_fields():
+def test_check_health_endpoint_rejects_503_with_extra_fields():
     """Any extra key in the 503 body is outside the documented minimal shape."""
-    with patch.object(
-        httpx.AsyncClient,
-        "get",
-        new=AsyncMock(return_value=_health_response(503, '{"status": "error", "detail": "ConnectError"}')),
-    ):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(503, '{"status": "error", "detail": "ConnectError"}')
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
     assert passed is False
     assert "ConnectError" in detail
 
 
-async def test_check_health_endpoint_rejects_503_with_wrong_status_field():
+def test_check_health_endpoint_rejects_503_with_wrong_status_field():
     """A 503 that is not shaped as an error payload is a failure."""
     payload = '{"status": "ok"}'
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(503, payload))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(503, payload)
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
     assert passed is False
     assert 'status "error"' in detail
 
 
-async def test_check_health_endpoint_rejects_200_when_failure_is_expected():
+def test_check_health_endpoint_rejects_200_when_failure_is_expected():
     """A 200 on the invalid-credential server means the probe stopped being real."""
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(200, '{"status": "ok"}'))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(200, '{"status": "ok"}')
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
     assert passed is False
     assert "expected HTTP 503" in detail
 
 
-async def test_check_health_endpoint_fails_when_the_response_leaks_the_key():
+def test_check_health_endpoint_fails_when_the_response_leaks_the_key():
     """A body echoing the API key back is a hard failure, not a pass."""
     payload = json.dumps({"status": "error", "class": "auth", "reason": f"bad key {API_KEY}"})
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(503, payload))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = _health_response(503, payload)
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
 
     assert passed is False
     assert "leaked the API key" in detail
 
 
-async def test_check_health_endpoint_rejects_non_json_body():
+def test_check_health_endpoint_rejects_non_json_body():
     """A non-JSON body means something other than the server answered /health."""
     response = MagicMock()
     response.status_code = 200
     response.text = "<html>nginx</html>"
     response.json.side_effect = ValueError("not json")
 
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=response)):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.return_value = response
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
     assert passed is False
     assert "non-JSON" in detail
 
 
-async def test_check_health_endpoint_reports_transport_failure():
+def test_check_health_endpoint_reports_transport_failure():
     """An unreachable server is reported rather than raised."""
-    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(side_effect=httpx.ConnectError("connection refused"))):
-        passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
+    with patch("scripts.container_e2e_validation.httpx.get") as mock_get:
+        mock_get.side_effect = httpx.ConnectError("connection refused")
+        passed, detail = check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True)
 
     assert passed is False
     assert "ConnectError" in detail
-
-
-async def test_check_health_endpoint_reuses_the_caller_s_client():
-    """A probe handed a client does not open its own pool."""
-    shared = httpx.AsyncClient()
-    mock_get = AsyncMock(return_value=_health_response(200, '{"status": "ok"}'))
-    with patch.object(type(shared), "get", new=mock_get):
-        passed, _detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=True, client=shared)
-
-    assert passed is True
-    mock_get.assert_awaited_once()
-
-
-async def test_preflight_runtime_probes_health_without_blocking_the_loop(runner, monkeypatch):
-    """The async preflight awaits /health; it does not run a sync request on the loop.
-
-    ``_preflight_runtime`` is awaited, so a blocking ``httpx.get`` there stalls
-    the whole run, and a client opened per attempt pays a new connection pool
-    each time. The preflight now opens one client for both probes.
-    """
-    opened: list[object] = []
-    real_client = httpx.AsyncClient
-
-    def _tracking_client(*args, **kwargs):
-        client = real_client(*args, **kwargs)
-        opened.append(client)
-        return client
-
-    async def _fake_get(self, url, **kwargs):
-        return _health_response(200, '{"status": "ok"}')
-
-    monkeypatch.setattr(real_client, "get", _fake_get)
-    monkeypatch.setattr(httpx, "AsyncClient", _tracking_client)
-
-    assert await runner._preflight_runtime() is True
-    assert len(opened) == 1
-
-
-async def test_health_only_mode_awaits_the_health_probe(tmp_path, monkeypatch):
-    """--health-only reaches /health through the async probe as well."""
-    runner = ContainerE2ERunner(_make_config(tmp_path, mode=RunMode.HEALTH_ONLY))
-
-    async def _fake_get(self, url, **kwargs):
-        return _health_response(200, '{"status": "ok"}')
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", _fake_get)
-
-    assert await runner.run() == 0
 
 
 def test_runner_health_url_is_derived_from_the_mcp_endpoint(runner):
@@ -268,22 +223,20 @@ def test_runner_health_url_honors_explicit_override(tmp_path):
     assert runner.health_url == "http://127.0.0.1:8001/health"
 
 
-async def test_runner_check_health_reports_failure(runner):
+def test_runner_check_health_reports_failure(runner):
     """check_health() returns False when the served endpoint violates the contract."""
-    with patch(
-        "scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(False, "boom"))
-    ) as mock_check:
-        assert await runner.check_health() is False
+    with patch("scripts.run_container_e2e.check_health_endpoint", return_value=(False, "boom")) as mock_check:
+        assert runner.check_health() is False
 
-    mock_check.assert_called_once_with(runner.health_url, runner.api_key, runner.expect_health_ok, client=None)
+    mock_check.assert_called_once_with(runner.health_url, runner.api_key, runner.expect_health_ok)
 
 
-async def test_runner_check_health_reports_success(runner):
+def test_runner_check_health_reports_success(runner):
     """check_health() returns True when the served endpoint conforms."""
-    with patch("scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(True, "fine"))) as mock_check:
-        assert await runner.check_health() is True
+    with patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, "fine")) as mock_check:
+        assert runner.check_health() is True
 
-    mock_check.assert_called_once_with(runner.health_url, runner.api_key, runner.expect_health_ok, client=None)
+    mock_check.assert_called_once_with(runner.health_url, runner.api_key, runner.expect_health_ok)
 
 
 async def test_health_only_mode_skips_the_mcp_tool_suite(tmp_path):
@@ -291,7 +244,7 @@ async def test_health_only_mode_skips_the_mcp_tool_suite(tmp_path):
     runner = ContainerE2ERunner(_make_config(tmp_path, mode=RunMode.HEALTH_ONLY))
 
     with (
-        patch("scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(True, "ok"))) as mock_check,
+        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(True, "ok")) as mock_check,
         patch.object(runner, "check_endpoint_readiness") as mock_ready,
     ):
         exit_code = await runner.run()
@@ -309,7 +262,7 @@ async def test_run_waits_for_the_mcp_endpoint_before_probing_health(runner):
         order.append("readiness")
         return True
 
-    async def _health(*_args, **_kwargs) -> tuple[bool, str]:
+    def _health(*_args, **_kwargs) -> tuple[bool, str]:
         order.append("health")
         return False, "stop here"
 
@@ -325,7 +278,7 @@ async def test_run_waits_for_the_mcp_endpoint_before_probing_health(runner):
 async def test_health_failure_aborts_the_mcp_tool_suite(runner):
     """A failing /health check returns non-zero without running the tool suite."""
     with (
-        patch("scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(False, "boom"))),
+        patch("scripts.run_container_e2e.check_health_endpoint", return_value=(False, "boom")),
         patch.object(runner, "check_endpoint_readiness", return_value=True) as mock_ready,
         patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
     ):

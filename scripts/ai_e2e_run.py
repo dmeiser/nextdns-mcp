@@ -325,42 +325,18 @@ def _transient_decision(kind: str, why: str, attempts_by_kind: dict[str, int], t
     return True
 
 
-async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str, server_calls: Any = None) -> Any:
+async def _equivalent_truth(m: Any, expect: dict[str, Any], pid: str) -> Any:
     """What the child endpoint returns, so a parent read can be checked against it.
 
     A step that also accepts its parent resource (`expect["equivalent"]`) is only
     equivalent when the parent's embedded field matches what the child endpoint
     returns. The harness reads the child itself rather than trusting the actor's
     copy: an unreadable child leaves ``None``, which refuses the substitution.
-
-    The child is read only when a call actually landed on the equivalent
-    endpoint — otherwise no candidate can stand in for the primary read and the
-    child fetch would be spent on a verdict that never uses it. ``server_calls``
-    is the record of calls this attempt made; when it names no such call, the
-    fetch is skipped (``None``, which refuses the substitution, the same as an
-    unreadable child).
     """
     equivalent = expect.get("equivalent") or {}
     if not equivalent:
         return None
-    endpoint = str(equivalent.get("endpoint") or "")
-    if not _should_fetch_equivalent_truth(server_calls, endpoint):
-        return None
     return await _read_child_truth(m, _child_path(expect, pid))
-
-
-def _should_fetch_equivalent_truth(server_calls: Any, endpoint: str) -> bool:
-    """Whether the child endpoint is worth reading for this attempt.
-
-    The fetch is skipped when no call landed on the equivalent (parent)
-    endpoint, because no candidate can stand in for the primary read and the
-    child fetch would be spent on a verdict that never uses it. When the
-    caller did not supply the call record, the original (always fetch)
-    behaviour is preserved.
-    """
-    if server_calls is None or not endpoint:
-        return True
-    return any(str(record.get("endpoint", "")) == endpoint for record in server_calls)
 
 
 def _child_path(expect: dict[str, Any], pid: str) -> str:
@@ -404,7 +380,7 @@ async def _attempt_step(
         step.expect,
         state.pid,
         alt_pid=prompt_pid,
-        equivalent_truth=await _equivalent_truth(m, step.expect, state.pid, server_calls),
+        equivalent_truth=await _equivalent_truth(m, step.expect, state.pid),
     )
     if status == "passed" and not call_ok:
         status = "failed"

@@ -391,34 +391,6 @@ def test_response_index_is_built_once_per_spec_object():
     assert get_operation_response_schema(spec, "listProfiles") == {"type": "object"}
 
 
-def test_validator_is_compiled_once_per_spec_and_operation(monkeypatch):
-    """Repeated checks of one operation reuse its compiled validator.
-
-    Compiling a fresh ``Draft202012Validator`` (and rewriting its ``$ref``s)
-    on every check made the E2E suite recompile the same schema for every tool
-    call. A swapped spec object must still get its own compiled validator.
-    """
-    import jsonschema
-
-    compiled: list[object] = []
-    real_validator = jsonschema.Draft202012Validator
-
-    def _tracking_validator(*args, **kwargs) -> jsonschema.Draft202012Validator:
-        compiled.append(args[0] if args else None)
-        return real_validator(*args, **kwargs)
-
-    monkeypatch.setattr("scripts.validate_schema.jsonschema.Draft202012Validator", _tracking_validator)
-
-    spec = _spec_with_get_operation("getThing", {"type": "object"})
-    assert validate_tool_response("getThing", {"a": 1}, spec) == ("VALID", [])
-    assert validate_tool_response("getThing", {"a": 2}, spec) == ("VALID", [])
-    assert len(compiled) == 1
-
-    other_spec = _spec_with_get_operation("getThing", {"type": "object"})
-    assert validate_tool_response("getThing", {"a": 3}, other_spec) == ("VALID", [])
-    assert len(compiled) == 2
-
-
 def test_spec_readers_share_one_operation_traversal():
     """All three spec consumers see the same operations, including odd path items.
 

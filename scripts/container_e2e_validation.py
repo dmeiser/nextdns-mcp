@@ -9,7 +9,6 @@ and the served ``/health`` route. No MCP session state lives here.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +49,6 @@ __all__ = [
     "UNEXERCISED_WRITE_OPERATIONS",
     "WRITE_CASES",
     "WRITE_TAIL_OPERATIONS",
-    "ResponseContent",
     "assert_operation_coverage",
     "check_health_endpoint",
     "content_missing_view",
@@ -159,12 +157,33 @@ def _health_expect_unavailable(response: httpx.Response, body: Any, health_url: 
     return _assert_health_failure(body, health_url)
 
 
-def _health_verdict(response: httpx.Response, api_key: str, expect_ok: bool, health_url: str) -> tuple[bool, str]:
-    """Apply the ``/health`` contract to whatever answer arrived.
+def check_health_endpoint(health_url: str, api_key: str, expect_ok: bool, timeout: float = 15.0) -> tuple[bool, str]:
+    """Validate the served ``/health`` readiness endpoint over real HTTP.
 
-    Shared by the readiness ladder and any standalone probe, so both assert the
-    same contract and report the same violation.
+    ``/health`` is a readiness probe, not a liveness constant, so this asserts the
+    contract a client actually receives. ``expect_ok`` selects which side to
+    assert: ``True`` for a server whose configured credentials work (200 with
+    exactly ``{"status": "ok"}``), ``False`` for one whose credentials do not
+    (503 with exactly ``{"status": "error"}`` — a body that names the failure
+    class or the reason is a contract violation, because this transport is
+    unauthenticated). Either way the response body must not contain the API key.
+
+    Args:
+        health_url: Absolute URL of the ``/health`` route to GET.
+        api_key: The credential the server was configured with; used only to
+            assert it never appears in the response.
+        expect_ok: True to require 200, False to require 503.
+        timeout: Seconds to wait for the HTTP response.
+
+    Returns:
+        A (passed, detail) pair; ``detail`` states what was observed or why the
+        contract was not met.
     """
+    try:
+        response = httpx.get(health_url, timeout=timeout)
+    except httpx.HTTPError as exc:
+        return False, f"GET {health_url} failed: {type(exc).__name__}"
+
     if _leaks_key(response.text, api_key):
         return False, f"GET {health_url} leaked the API key in the response body"
 
@@ -176,52 +195,6 @@ def _health_verdict(response: httpx.Response, api_key: str, expect_ok: bool, hea
     if expect_ok:
         return _health_expect_ok(response, body, health_url)
     return _health_expect_unavailable(response, body, health_url)
-
-
-async def check_health_endpoint(
-    health_url: str,
-    api_key: str,
-    expect_ok: bool,
-    timeout: float = 15.0,
-    client: httpx.AsyncClient | None = None,
-) -> tuple[bool, str]:
-    """Validate the served ``/health`` readiness endpoint over real HTTP.
-
-    ``/health`` is a readiness probe, not a liveness constant, so this asserts the
-    contract a client actually receives. ``expect_ok`` selects which side to
-    assert: ``True`` for a server whose configured credentials work (200 with
-    exactly ``{"status": "ok"}``), ``False`` for one whose credentials do not
-    (503 with exactly ``{"status": "error"}`` — a body that names the failure
-    class or the reason is a contract violation, because this transport is
-    unauthenticated). Either way the response body must not contain the API key.
-
-    Awaited, because every caller runs in the event loop: a synchronous request
-    here would stall the run that is waiting on it. ``client`` lets the caller
-    hand over the connection pool it already opened for the endpoint wait; the
-    request still carries its own ``timeout``.
-
-    Args:
-        health_url: Absolute URL of the ``/health`` route to GET.
-        api_key: The credential the server was configured with; used only to
-            assert it never appears in the response.
-        expect_ok: True to require 200, False to require 503.
-        timeout: Seconds to wait for the HTTP response.
-        client: An existing ``httpx.AsyncClient`` to send the probe on.
-
-    Returns:
-        A (passed, detail) pair; ``detail`` states what was observed or why the
-        contract was not met.
-    """
-    try:
-        if client is None:
-            async with httpx.AsyncClient() as own_client:
-                response = await own_client.get(health_url, timeout=timeout)
-        else:
-            response = await client.get(health_url, timeout=timeout)
-    except httpx.HTTPError as exc:
-        return False, f"GET {health_url} failed: {type(exc).__name__}"
-
-    return _health_verdict(response, api_key, expect_ok, health_url)
 
 
 def expected_tools(spec: dict[str, Any]) -> list[str]:
@@ -340,21 +313,8 @@ def _is_text_content(block: Any) -> bool:
     return isinstance(block, TextContent) or getattr(block, "type", "") == "text"
 
 
-@dataclass(frozen=True)
-class ResponseContent:
-    """A tool result read once: its text block, whether an image came with it, and the decoded JSON."""
-
-    text: str = ""
-    has_image: bool = False
-    parsed: Any = None
-
-
-def parse_response_content(result: Any) -> ResponseContent:
-    """Split a tool result into its text, image presence, and decoded payload — once per result.
-
-    The retry probe, the failure classifier, and the success recorder all
-    consume the returned record rather than decoding the text block again.
-    """
+def parse_response_content(result: Any) -> tuple[str, bool, Any]:
+    """Split a tool result into (response_text, has_image, parsed_json)."""
     response_text = ""
     has_image = False
 
@@ -365,7 +325,9 @@ def parse_response_content(result: Any) -> ResponseContent:
         if _is_text_content(content_block):
             response_text = _content_block_text(content_block)
 
-    return ResponseContent(text=response_text, has_image=has_image, parsed=_parse_json_text(response_text))
+    parsed_json = _parse_json_text(response_text)
+
+    return response_text, has_image, parsed_json
 
 
 def payload_error(parsed_json: Any) -> str | None:
@@ -375,25 +337,25 @@ def payload_error(parsed_json: Any) -> str | None:
     return None
 
 
-def prefab_candidates(result: Any, content: ResponseContent | None = None) -> list[Any]:
+def prefab_candidates(result: Any, response_text: str = "") -> list[Any]:
     """Gather the structured payloads that may carry a Prefab document."""
     candidates = [
         getattr(result, "structured_content", None),
         getattr(result, "structuredContent", None),
     ]
-    parsed = content.parsed if content is not None else None
+    parsed = _parse_json_text(response_text)
     if isinstance(parsed, (dict, list)):
         candidates.append(parsed)
     return candidates
 
 
-def is_prefab_payload(result: Any, content: ResponseContent | None = None) -> bool:
+def is_prefab_payload(result: Any, response_text: str = "") -> bool:
     """True when the result carries a Prefab UI document.
 
     The document may arrive as ``structured_content`` on the result or as a
     JSON body in the text content, so both are checked.
     """
-    return any(isinstance(c, dict) and "$prefab" in c for c in prefab_candidates(result, content))
+    return any(isinstance(c, dict) and "$prefab" in c for c in prefab_candidates(result, response_text))
 
 
 def has_view_payload(candidates: list[Any]) -> bool:
@@ -406,49 +368,51 @@ def has_view_payload(candidates: list[Any]) -> bool:
     return False
 
 
-def has_chart_content(result: Any, content: ResponseContent, tool_name: str = "") -> bool:
+def has_chart_content(result: Any, has_image: bool, response_text: str, tool_name: str = "") -> bool:
     """True when the response carries an image block, structured Prefab UI, or chart/dashboard summary."""
-    if content.has_image:
+    if has_image:
         return True
     if tool_name == PREFAB_UI_TOOL:
-        return is_prefab_payload(result, content)
-    return has_view_payload(prefab_candidates(result, content))
+        return is_prefab_payload(result, response_text)
+    return has_view_payload(prefab_candidates(result, response_text))
 
 
-def content_missing_view(tool_name: str, is_error: bool, result: Any, content: ResponseContent) -> bool:
+def content_missing_view(tool_name: str, is_error: bool, result: Any, has_image: bool, response_text: str) -> bool:
     """True when an interactive visual tool succeeded without returning Prefab UI view or summary."""
     if tool_name not in validate_schema.CONTENT_TOOLS or is_error:
         return False
-    return not has_chart_content(result, content, tool_name)
+    return not has_chart_content(result, has_image, response_text, tool_name)
 
 
-def _sandbox_reports_missing_deno(content: ResponseContent) -> bool:
+def _sandbox_reports_missing_deno(response_text: str) -> bool:
     """True when the answer carries Prefab's sandbox bootstrap failure.
 
     The message arrives as plain text or inside an error payload, so both forms
     are read. It is the one failure this check exists to catch: an image whose
     Deno runtime is missing, unpinned, off PATH, or built for the wrong libc.
     """
-    return DENO_SANDBOX_ERROR in content.text or DENO_SANDBOX_ERROR in json.dumps(content.parsed or {})
+    return DENO_SANDBOX_ERROR in response_text or DENO_SANDBOX_ERROR in json.dumps(
+        _parse_json_text(response_text) or {}
+    )
 
 
-def _generative_ui_failure(result: Any, content: ResponseContent) -> str:
+def _generative_ui_failure(result: Any, response_text: str) -> str:
     """Why a generate_prefab_ui answer is not an executed Prefab UI document; '' when it is.
 
     A container without a runnable Deno answers with the sandbox RuntimeError
     instead of a ``$prefab`` document, which is the regression this check exists
     for; it is named explicitly so the CI log says so rather than "no payload".
     """
-    if _sandbox_reports_missing_deno(content):
+    if _sandbox_reports_missing_deno(response_text):
         return f"container sandbox reported {DENO_SANDBOX_ERROR!r}: the image has no runnable Deno"
     if getattr(result, "is_error", False):
         return f"{PREFAB_UI_TOOL} returned an error result"
-    if not is_prefab_payload(result, content):
+    if not is_prefab_payload(result, response_text):
         return f"{PREFAB_UI_TOOL} returned no $prefab payload"
     return ""
 
 
-def _view_rule_failure(tool_name: str, is_error: bool, result: Any, content: ResponseContent) -> str:
+def _view_rule_failure(tool_name: str, is_error: bool, result: Any, has_image: bool, response_text: str) -> str:
     """How a visual tool's answer fell short; '' when it carries its expected content.
 
     ``generate_prefab_ui`` is judged by its own rule rather than the generic
@@ -457,10 +421,10 @@ def _view_rule_failure(tool_name: str, is_error: bool, result: Any, content: Res
     visual tools fail when they succeed without returning their chart content.
     """
     if tool_name == PREFAB_UI_TOOL:
-        return _generative_ui_failure(result, content)
+        return _generative_ui_failure(result, response_text)
     if is_error:
         return ""
-    if content_missing_view(tool_name, False, result, content):
+    if content_missing_view(tool_name, False, result, has_image, response_text):
         return f"{tool_name} did not return interactive Prefab UI content"
     return ""
 
