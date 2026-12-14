@@ -90,8 +90,17 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
         and "python3 -I -S main-ref/scripts/version_sync.py bump" in runs
     ), f"{name} must regenerate the version files from the trusted baseline script rather than trust patch content"
     assert "MODE_CHANGES=$(git diff --cached --summary)" in runs, f"{name} must reject staged mode changes"
-    assert "STAGED_VERSION=$(python3 -I -S main-ref/scripts/version_sync.py get --root .)" in runs, (
-        f"{name} must bind the staged version to NEXT_VERSION"
+    assert "STAGED_VERSION=" not in runs, (
+        f"{name} must not decide the version from the worktree, which is not what gets committed"
+    )
+    assert 'git show :pyproject.toml > "$RUNNER_TEMP/staged-pyproject.toml"' in runs, (
+        f"{name} must read the project version from the staged pyproject.toml, not the worktree"
+    )
+    assert runs.count('BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}"') == 2, (
+        f"{name} must require regular staged bump files both before regenerating and after staging them"
+    )
+    assert 'list(source.values())[0] != "."' in runs, (
+        f"{name} must bind the lock entry to the repository root, not merely to a local source kind"
     )
     assert 'git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"' in runs, (
         f"{name} must validate the staged uv.lock bytes that will be committed, not the worktree copy"
@@ -160,9 +169,22 @@ class _BumpHarness:
         self.git("add", "-A")
         self.git("-c", "user.email=qa@example.invalid", "-c", "user.name=qa", "commit", "--amend", "-qm", "base")
 
-    def run_apply(self, lock_variant: str = "valid") -> subprocess.CompletedProcess[str]:
+    def symlink_at_head(self, path: str, target: str) -> None:
+        """Replace a tracked bump file with a symlink in the PR head commit."""
+        (self.repo / target).write_text('[project]\nname = "nextdns-mcp"\nversion = "0.0.1"\n', encoding="utf-8")
+        (self.repo / path).unlink()
+        os.symlink(target, self.repo / path)
+        self.git("add", "-A")
+        self.git("-c", "user.email=qa@example.invalid", "-c", "user.name=qa", "commit", "--amend", "-qm", "base")
+
+    def run_apply(
+        self, lock_variant: str = "valid", include_pyproject: bool = True
+    ) -> subprocess.CompletedProcess[str]:
         self.seed()
-        for name in ("pyproject.toml", "src/nextdns_mcp/__init__.py", "Dockerfile", "Dockerfile.alpine"):
+        names = ("pyproject.toml", "src/nextdns_mcp/__init__.py", "Dockerfile", "Dockerfile.alpine")
+        if not include_pyproject:
+            names = names[1:]
+        for name in names:
             path = self.repo / name
             path.write_text(path.read_text(encoding="utf-8").replace('"0.0.1"', '"0.0.2"'), encoding="utf-8")
         lock = (self.repo / "uv.lock").read_text(encoding="utf-8").replace('version = "0.0.1"', 'version = "0.0.2"')
@@ -176,6 +198,8 @@ class _BumpHarness:
             lock = lock.replace('name = "nextdns-mcp"', 'name = "nextdns_.MCP"').replace(
                 'version = "0.0.2"', 'version = "9.9.9"', 1
             )
+        elif lock_variant == "wrong_source":
+            lock = lock.replace('source = { editable = "." }', 'source = { editable = "packages/nextdns-mcp" }')
         (self.repo / "uv.lock").write_text(lock, encoding="utf-8")
         self.git("add", "-A")
         patch = subprocess.run(
@@ -238,6 +262,24 @@ def test_apply_step_accepts_a_bump_and_refuses_a_bad_lockfile(tmp_path: Path) ->
     renamed = harness.run_apply("renamed_variant")
     assert renamed.returncode != 0, renamed.stdout + renamed.stderr
     assert "disagrees with computed version (0.0.2)" in renamed.stderr
+
+    # The entry must name the repository root, not some other path in the tree.
+    wrong_source = harness.run_apply("wrong_source")
+    assert wrong_source.returncode != 0, wrong_source.stdout + wrong_source.stderr
+    assert "not the repository root project" in wrong_source.stderr
+
+
+def test_apply_step_refuses_a_symlinked_bump_file(tmp_path: Path) -> None:
+    """QA's probe: a symlinked pyproject.toml must not let the step pass with nothing staged."""
+    harness = _BumpHarness(tmp_path)
+    harness.symlink_at_head("pyproject.toml", "alt-pyproject.toml")
+
+    result = harness.run_apply(include_pyproject=False)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "regular non-executable files (mode 100644)" in result.stderr
+    assert 'version = "0.0.1"' in (harness.repo / "alt-pyproject.toml").read_text(encoding="utf-8"), (
+        "the trusted regeneration wrote through the symlink"
+    )
 
 
 def test_apply_step_runs_no_module_from_the_pr_tree(tmp_path: Path) -> None:

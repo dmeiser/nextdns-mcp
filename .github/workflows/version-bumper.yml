@@ -193,6 +193,17 @@ jobs:
             exit 1
           fi
 
+          # A bump file that is a symlink or another non-regular object would let the
+          # regeneration write somewhere other than the tracked path, so the step could
+          # report success while staging no version change at all. Require the staged
+          # objects themselves to be regular, non-executable files.
+          BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}" | awk '$1 != "100644" { print $1, $4 }')
+          if [ -n "$BAD_TYPES" ]; then
+            echo "Staged bump files must be regular non-executable files (mode 100644):" >&2
+            echo "$BAD_TYPES" >&2
+            exit 1
+          fi
+
           # Do not trust the four version files' content from the untrusted patch:
           # reset them to the PR head and let the trusted baseline script rewrite
           # only their version lines for NEXT_VERSION (closes injected lines,
@@ -202,32 +213,52 @@ jobs:
           python3 -I -S main-ref/scripts/version_sync.py bump --root . --label "$BUMP_LABEL" --baseline main-ref
           git add -- "${VERSION_FILES[@]}"
 
-          STAGED_VERSION=$(python3 -I -S main-ref/scripts/version_sync.py get --root .)
-          if [ "$STAGED_VERSION" != "$NEXT_VERSION" ]; then
-            echo "Staged version ($STAGED_VERSION) disagrees with computed version ($NEXT_VERSION); refusing to push." >&2
+          # Re-assert the object types after staging the regenerated files, and read
+          # the version from the staged bytes: the worktree is not what gets committed.
+          BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}" | awk '$1 != "100644" { print $1, $4 }')
+          if [ -n "$BAD_TYPES" ]; then
+            echo "Staged bump files must be regular non-executable files (mode 100644):" >&2
+            echo "$BAD_TYPES" >&2
             exit 1
           fi
+          git show :pyproject.toml > "$RUNNER_TEMP/staged-pyproject.toml"
+          git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"
 
-          # uv.lock is the only input kept from the untrusted patch, and it is read
-          # from the index (the bytes that will actually be committed). Parse it as
-          # TOML with trusted stdlib code and require exactly one local project entry
-          # carrying the computed version, so a duplicated, malformed or ambiguous
-          # lockfile cannot be committed and pushed as a successful bump.
+          # uv.lock is the only bump input kept from the untrusted patch. Parse the
+          # staged artifacts as TOML with trusted stdlib code and require exactly one
+          # entry for the repository root project, at the computed version, in both the
+          # staged pyproject.toml and the staged lockfile, so a duplicated, malformed,
+          # relocated or ambiguous lockfile cannot be committed as a successful bump.
           # The checker lives outside the checkout and runs in isolated mode (-I -S):
           # a stdin or cwd-relative interpreter would put the PR tree on sys.path and
           # let a PR-supplied tomllib.py / sitecustomize.py execute inside this
           # contents: write leg, after the allowlist check.
-          git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"
           cat > "$RUNNER_TEMP/lockcheck.py" <<'LOCKCHECK'
           import re, sys, tomllib
 
-          lock_path, want = sys.argv[1], sys.argv[2]
-          try:
-              with open(lock_path, "rb") as handle:
-                  data = tomllib.load(handle)
-          except Exception as exc:  # malformed TOML (duplicate keys, bad syntax)
-              sys.exit(f"Staged uv.lock is not valid TOML ({exc}); refusing to push.")
-          if not isinstance(data, dict) or not isinstance(data.get("package"), list):
+          pyproject_path, lock_path, want = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+          def load(path, label):
+              try:
+                  with open(path, "rb") as handle:
+                      return tomllib.load(handle)
+              except Exception as exc:  # malformed TOML (duplicate keys, bad syntax)
+                  sys.exit(f"Staged {label} is not valid TOML ({exc}); refusing to push.")
+
+
+          project_doc = load(pyproject_path, "pyproject.toml")
+          project = project_doc.get("project") if isinstance(project_doc, dict) else None
+          if not isinstance(project, dict):
+              sys.exit("Staged pyproject.toml has no [project] table; refusing to push.")
+          if project.get("version") != want:
+              sys.exit(
+                  f"Staged pyproject.toml version ({project.get('version')}) "
+                  f"disagrees with computed version ({want}); refusing to push."
+              )
+
+          lock_doc = load(lock_path, "uv.lock")
+          if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("package"), list):
               sys.exit("Staged uv.lock has no [[package]] table list; refusing to push.")
 
 
@@ -237,7 +268,7 @@ jobs:
 
 
           local = []
-          for entry in data["package"]:
+          for entry in lock_doc["package"]:
               if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(
                   entry.get("version"), str
               ):
@@ -247,12 +278,17 @@ jobs:
           if len(local) != 1:
               sys.exit(f"Staged uv.lock holds {len(local)} nextdns-mcp entries; expected exactly one. Refusing to push.")
           source = local[0].get("source")
-          if not isinstance(source, dict) or not (set(source) & {"editable", "virtual", "directory"}):
-              sys.exit(f"Staged uv.lock nextdns-mcp entry is not the local project ({source}); refusing to push.")
+          keys = set(source) if isinstance(source, dict) else set()
+          # The tracked lock identifies this project as source = { editable = "." }:
+          # the value must name the repository root, not some other path in the tree.
+          if len(keys) != 1 or not (keys & {"editable", "virtual", "directory"}) or list(source.values())[0] != ".":
+              sys.exit(
+                  f"Staged uv.lock nextdns-mcp entry is not the repository root project ({source}); refusing to push."
+              )
           if local[0]["version"] != want:
               sys.exit(f"Staged uv.lock version ({local[0]['version']}) disagrees with computed version ({want}); refusing to push.")
           LOCKCHECK
-          python3 -I -S "$RUNNER_TEMP/lockcheck.py" "$RUNNER_TEMP/staged-uv.lock" "$NEXT_VERSION"
+          python3 -I -S "$RUNNER_TEMP/lockcheck.py" "$RUNNER_TEMP/staged-pyproject.toml" "$RUNNER_TEMP/staged-uv.lock" "$NEXT_VERSION"
 
       - name: Commit Bump
         env:
