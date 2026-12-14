@@ -304,7 +304,7 @@ class TestCallLogMiddleware:
 
     @pytest.mark.asyncio
     async def test_server_logs_only_when_the_env_var_is_set(self, monkeypatch, tmp_path):
-        from nextdns_mcp.openapi import create_mcp_server
+        from nextdns_mcp.server_factory import create_mcp_server
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv(CALL_LOG_ENV, raising=False)
