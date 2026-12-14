@@ -110,6 +110,43 @@ class TestLazyApiClient:
         assert built.is_closed, "the owner stored a client its close had already passed"
         assert owner._client is None
 
+    async def test_a_cancelled_caller_leaves_the_build_owned_not_orphaned(self, monkeypatch) -> None:
+        """Cancelling the caller cannot drop a client the worker thread still produces.
+
+        The factory runs in a worker thread that cancellation cannot interrupt, so
+        an inline await would abandon what that thread returns: the client lands in
+        no slot, :meth:`aclose` sees an empty owner, and nothing ever closes it.
+        """
+        built = _FakeBuildClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        caller = asyncio.create_task(owner.get_async())
+        await started.wait()
+        caller.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert owner._client is None, "a cancelled caller stored a client nobody asked for"
+
+        release.set()  # the worker thread finishes whether or not a caller survives
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if owner._client is not None:
+                break
+
+        assert owner._client is built, "the detached build's client was dropped, not owned"
+        await owner.aclose()
+        assert built.is_closed, "no close could reach the client the thread produced"
+
     async def test_off_loop_build_happens_once_under_concurrency(self, monkeypatch) -> None:
         """Concurrent first use builds one client, not one per caller."""
 

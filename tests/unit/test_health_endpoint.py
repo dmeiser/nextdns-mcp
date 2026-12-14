@@ -57,6 +57,9 @@ class FakeProbeTransport:
     async def head(self, url: str, **kwargs) -> httpx.Response:
         return await self._record("HEAD", url, **kwargs)
 
+    async def get_status(self, url: str, **kwargs) -> httpx.Response:
+        return await self._record("GET", url, **kwargs)
+
     async def _record(self, method: str, url: str, **kwargs) -> httpx.Response:
         self.calls.append((method, url, kwargs))
         delay = self._delays.get(len(self.calls) - 1, 0.0)
@@ -192,6 +195,42 @@ async def test_probe_falls_back_to_get_when_head_is_not_routed(monkeypatch, mock
     assert [call[0] for call in transport.calls] == ["HEAD", "GET"]
     head_gap = transport.calls[0][2]["timeout"] - transport.calls[1][2]["timeout"]
     assert 0 <= head_gap < HEALTH_PROBE_TIMEOUT
+
+
+async def test_probe_fallback_get_never_buffers_the_profile_list(monkeypatch, mock_api_key):
+    """An upstream that refuses HEAD is still judged on a status line, not a document.
+
+    The fallback exists so an unrouted method cannot read as an unhealthy API, but a
+    buffered GET would wait for and hold the whole ``/profiles`` body - the exact
+    cost the header-only probe was chosen to avoid. Every uncached probe against
+    such a proxy would pay it.
+    """
+    chunks_read: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(405)
+
+        async def profile_list():
+            for chunk in range(8):
+                chunks_read.append(chunk)
+                yield b"x" * (1 << 20)
+
+        return httpx.Response(200, content=profile_list())
+
+    transport = client_module.RawProbeTransport(
+        base_url="https://api.nextdns.io",
+        transport=httpx.MockTransport(handler),
+        headers={"X-Api-Key": mock_api_key},
+    )
+    monkeypatch.setattr(client_module, "create_raw_probe_client", lambda _config=None: transport)
+
+    status_code, body = await _call_health(create_mcp_server().http_app())
+
+    assert status_code == 200
+    assert body == {"status": "ok"}
+    assert chunks_read == [], "the fallback GET fetched the profile list it only needed a status line from"
+    assert transport.is_closed is False, "the probe transport is owned by the server, not by one probe"
 
 
 async def test_probe_does_not_send_a_get_past_its_deadline(monkeypatch, mock_api_key):

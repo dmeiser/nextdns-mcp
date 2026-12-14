@@ -208,27 +208,32 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
     async def get_async(self) -> ClientT:
         """Return this owner's client, building it off the event loop on first use.
 
-        The factory reads a file-backed ``NEXTDNS_API_KEY_FILE`` synchronously,
-        so the build runs in a worker thread; the owner's build lock is held while
-        it runs so a close landing mid-build waits for it and closes what it
-        produced, rather than seeing an empty slot. While the build runs the
-        owner is marked in flight, which :meth:`get` checks, so a sync caller
-        cannot build a second client into the same slot.
+        The factory reads a file-backed ``NEXTDNS_API_KEY_FILE`` synchronously, so
+        the build runs in a worker thread - and a worker thread cannot be
+        interrupted. The build therefore runs as its own shielded task instead of
+        inline in the caller: cancelling a caller stops that caller and never
+        abandons a build mid-flight, so what the thread produced is stored and can
+        still be closed. The owner's build lock is held by the build task itself,
+        so a close landing mid-build waits for it and closes what it produced
+        rather than seeing an empty slot. While a build runs the owner is marked
+        in flight, which :meth:`get` checks, so a sync caller cannot build a
+        second client into the same slot.
         """
+        return await asyncio.shield(self._build_under_lock())
+
+    async def _build_under_lock(self) -> ClientT:
+        """Build once under the owner's build lock and hand the client to the slot."""
         async with self._build_lock:
             if self._client is None:
                 self._async_build_in_flight = True
                 try:
-                    built = await self._build_off_loop()
+                    self._client = await self._build_off_loop()
                 finally:
                     self._async_build_in_flight = False
-                self._client = built
             return self._client
 
     async def _build_off_loop(self) -> ClientT:
         """Run one factory call in a worker thread, keeping its call shape."""
-        if self.config is None:
-            return await asyncio.to_thread(self._factory, None)
         return await asyncio.to_thread(self._factory, self.config)
 
     def _detach_client(self) -> ClientT | None:

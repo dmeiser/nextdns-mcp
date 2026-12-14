@@ -193,8 +193,8 @@ _HEAD_UNSUPPORTED_STATUSES = (405, 501)
 A self-hosted ``NEXTDNS_API_BASE`` proxy, or an upstream edge change, can refuse
 ``HEAD`` while the same credentials work over ``GET``. Classifying that as
 ``unreachable`` would keep a healthy server reporting itself permanently
-unready, so the probe retries the method it has always supported. The
-response-buffering cost that ``HEAD`` avoids returns only in this branch.
+unready, so the probe retries the method it has always supported. The retry goes
+through the status-only GET, so even this branch reads no body.
 """
 
 
@@ -202,19 +202,21 @@ async def _probe_response(probe_client: RawProbeTransport) -> httpx.Response:
     """Ask NextDNS for readiness, preferring the header-only request.
 
     ``HEAD`` answers without a body. When the target does not route that method
-    (see :data:`_HEAD_UNSUPPORTED_STATUSES`) the probe repeats the request as
-    the ``GET`` it has always sent, so an unrouted method cannot read as an
-    unhealthy API; only that retry pays the body-buffering cost. The two calls
-    share one deadline, so :data:`HEALTH_PROBE_TIMEOUT` bounds the whole probe
-    rather than each attempt: a ``HEAD`` answered slowly at the deadline leaves
-    no budget for the retry, which is not sent.
+    (see :data:`_HEAD_UNSUPPORTED_STATUSES`) the probe repeats the request as a
+    ``GET``, so an unrouted method cannot read as an unhealthy API; that retry is
+    sent through :meth:`RawProbeTransport.get_status`, which closes the response
+    at the status line, so the fallback costs a round trip rather than the whole
+    profile list. The two calls share one deadline, so
+    :data:`HEALTH_PROBE_TIMEOUT` bounds the whole probe rather than each attempt:
+    a ``HEAD`` answered slowly at the deadline leaves no budget for the retry,
+    which is not sent.
     """
     started_at = time.monotonic()
     response = await probe_client.head(HEALTH_PROBE_PATH, timeout=HEALTH_PROBE_TIMEOUT)
     if response.status_code in _HEAD_UNSUPPORTED_STATUSES:
         remaining = HEALTH_PROBE_TIMEOUT - (time.monotonic() - started_at)
         if remaining > 0:
-            return await probe_client.request("GET", HEALTH_PROBE_PATH, timeout=remaining)
+            return await probe_client.get_status(HEALTH_PROBE_PATH, timeout=remaining)
     return response
 
 
