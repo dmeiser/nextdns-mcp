@@ -17,14 +17,13 @@ import logging
 import os
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from typing import Any
 
 import httpx
 
 from ... import client
-from ...errors import ErrorCode, error_payload, http_error_payload
+from ...errors import ConfigurationError, ErrorCode, error_payload, http_error_payload
 from ...transport import access_denied_payload_for
 from . import redirects, retention, stream
 from .guard import DownloadRedirectRefusedError
@@ -284,32 +283,6 @@ async def _finish_download_cleanup(
     return True, False
 
 
-async def _settle_download_cleanup(
-    path: str,
-    registrations: list[asyncio.Future[dict[str, Any] | None]],
-    commits: list[bool],
-) -> tuple[bool, bool]:
-    """Run :func:`_finish_download_cleanup` at most once across both cleanup guards.
-
-    The call site that runs first (inside the slot when the body ran) claims
-    the cell before awaiting, so the reclaim settles exactly once. Returns
-    ``(should_release, cancelled)``.
-    """
-    return await _finish_download_cleanup(path, registrations, commits)
-
-
-@asynccontextmanager
-async def _download_slot() -> AsyncIterator[Callable[[str], Callable[[int], None]] | None]:
-    """Bound concurrent downloads and in-flight bytes under the owning registry, when one exists."""
-    try:
-        registry = retention.current_download_registry()
-    except retention.MissingDownloadRegistryError:
-        yield None
-        return
-    async with registry.download_slot(stream._current_download_cap()) as bind:
-        yield bind
-
-
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     """Stream a log CSV download to a temp file without double-buffering.
 
@@ -320,8 +293,12 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
 
     Under a server lifespan or ``downloads_owned``, at most
     ``MAX_CONCURRENT_DOWNLOADS`` downloads run at once (excess calls queue),
-    and concurrent streams share an aggregate disk budget of at least
-    ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` (and never below one per-download cap).
+    and concurrent streams share one aggregate disk budget of at least
+    ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` (and never below the largest per-download
+    cap this server has admitted). A call with no owning registry is refused
+    before any disk is touched: without an owner nothing would reclaim the CSV,
+    and streaming first would let the unbounded download fill temp storage up to
+    its own cap only to reject it at the end.
     Every exit that is not a successful download removes the temp
     file and its mkdtemp parent, including cancellation of the awaiting task,
     so an abandoned download leaves neither an empty directory nor a partial
@@ -337,29 +314,35 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     """
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
     commits: list[bool] = []
-    path = None
-    registry = None
     try:
         registry = retention.current_download_registry()
-    except retention.MissingDownloadRegistryError:
-        registry = None
-    # Acquire the slot before allocating a temp directory, so a queued request
-    # holds no filesystem entry. Reclaim inside the slot releases bytes only
-    # once any partial CSV is gone; on reclaim failure the bytes stay charged.
-    async with _download_slot() as bind:
-        # Created off the loop, and shielded: see ``_create_download_path``.
-        path = await _create_download_path()
-        account_bytes = bind(path) if bind is not None else None
-        return await _stream_download(profile_id, path, account_bytes, registrations, commits, registry)
+    except retention.MissingDownloadRegistryError as e:
+        logger.warning(f"Download refused, no registry owns this call: {e}")
+        return error_payload(ErrorCode.INTERNAL_ERROR, f"Downloaded logs could not be handed out: {e}")
+    try:
+        # The slot comes before the temp directory, so a queued request holds no
+        # filesystem entry. Reclaim inside the slot releases bytes only once any
+        # partial CSV is gone; on reclaim failure the bytes stay charged.
+        async with registry.download_slot(stream._current_download_cap()) as bind:
+            # Created off the loop, and shielded: see ``_create_download_path``.
+            path = await _create_download_path()
+            return await _stream_download(profile_id, path, bind(path), registrations, commits, registry)
+    except ConfigurationError as e:
+        # The per-download cap is parsed to size the byte budget, which happens
+        # before any stream exists for ``_stream_download`` to guard: a bad
+        # ``NEXTDNS_DOWNLOAD_MAX_BYTES`` still owes the typed payload it returned
+        # when the cap was first read mid-stream.
+        logger.error(f"Invalid download configuration: {e}")
+        return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
 
 
 async def _stream_download(
     profile_id: str,
     path: str,
-    account_bytes: Callable[[int], None] | None,
+    account_bytes: Callable[[int], None],
     registrations: list[asyncio.Future[dict[str, Any] | None]],
     commits: list[bool],
-    registry: Any,
+    registry: retention.DownloadRegistry,
 ) -> dict[str, Any]:
     """Stream, register, and clean up a download inside an acquired slot."""
     try:
@@ -385,11 +368,18 @@ async def _release_after_cleanup(
     path: str,
     registrations: list[asyncio.Future[dict[str, Any] | None]],
     commits: list[bool],
-    registry: Any,
+    registry: retention.DownloadRegistry,
 ) -> None:
-    """Settle reclaim once and release bytes only when reclaim succeeded."""
-    should_release, cancelled = await _settle_download_cleanup(path, registrations, commits)
-    if should_release and registry is not None:
+    """Reclaim once, then release bytes only if the reclaim actually left disk.
+
+    A failed unlink keeps the reservation charged, so a queued stream cannot
+    spend capacity the partial CSV still occupies; the path goes to the
+    registry so the bytes come back when a later retry removes it.
+    """
+    should_release, cancelled = await _finish_download_cleanup(path, registrations, commits)
+    if not should_release:
+        registry.note_failed_reclaim(path)
+    else:
         registry.release_bytes(path)
     if cancelled:
         raise asyncio.CancelledError()

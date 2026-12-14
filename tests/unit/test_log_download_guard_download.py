@@ -228,6 +228,17 @@ def _public_dns(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
+@pytest.fixture
+def owned_registry():
+    """Bind an owning download registry, as ``_server_lifespan`` would.
+
+    A download with no owner is refused before any disk is touched, so a test
+    that wants the download to actually run has to publish one.
+    """
+    with logs_module.downloads_owned() as registry:
+        yield registry
+
+
 class TestDownloadTool:
     """``downloadLogs`` answers with a payload and leaves nothing behind on failure."""
 
@@ -235,12 +246,6 @@ class TestDownloadTool:
     def _api_key(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
-
-    @pytest.fixture()
-    def owned_registry(self):
-        """Bind an owning download registry, as ``_server_lifespan`` would."""
-        with logs_module.downloads_owned() as registry:
-            yield registry
 
     async def test_a_redirect_is_followed_to_a_file(
         self, monkeypatch, unauthenticated, owned_api_client, owned_registry
@@ -306,12 +311,15 @@ class TestDownloadTool:
         assert not os.path.exists(os.path.dirname(payload["file_path"]))
         owned_registry.cleanup()
 
-    async def test_a_successful_download_without_a_lifespan_is_rejected_and_cleaned_up(
+    async def test_a_download_without_a_lifespan_is_refused_before_touching_disk(
         self, monkeypatch, unauthenticated, owned_api_client
     ):
         """No owning lifespan means no reclaim point: the download is refused
-        with an explicit missing-registry error and the CSV is removed, rather
-        than silently registered where nothing would ever reclaim it."""
+        with an explicit missing-registry error rather than silently registered
+        where nothing would ever reclaim it. The refusal comes before the slot,
+        so an unowned call never streams: with no registry there is no semaphore
+        and no byte ledger bounding it, and it would otherwise fill temp storage
+        up to its own cap only to reject the result."""
         created: list[str] = []
         real_mkdtemp = __import__("tempfile").mkdtemp
 
@@ -332,9 +340,9 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.INTERNAL_ERROR
         assert "could not be handed out" in payload["error"]
         assert "no server lifespan" in payload["error"].lower()
-        assert created and not os.path.exists(created[0]), "the rejected download's temp dir must be removed"
+        assert not created, "a refused download must not allocate a temp directory at all"
 
-    async def test_an_acl_denial_is_typed_and_leaves_no_temp_file(self, monkeypatch, owned_api_client):
+    async def test_an_acl_denial_is_typed_and_leaves_no_temp_file(self, owned_registry, monkeypatch, owned_api_client):
         class Denied:
             def stream(self, method, url, **kwargs):
                 raise AccessDeniedError(
@@ -348,7 +356,7 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
         assert "Read access denied for profile: abc123" in payload["error"]
 
-    async def test_an_acl_denial_warns_server_side(self, monkeypatch, caplog, owned_api_client):
+    async def test_an_acl_denial_warns_server_side(self, owned_registry, monkeypatch, caplog, owned_api_client):
         """WORK-250: an ACL denial mid-download leaves a server-side WARNING, not just a payload."""
         caplog.set_level(logging.WARNING, logger="nextdns_mcp.tools.logs")
 
@@ -366,7 +374,7 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
         assert any("Access denied downloading logs" in record.getMessage() for record in caplog.records)
 
-    async def test_a_refused_redirect_warns_server_side(self, monkeypatch, caplog, owned_api_client):
+    async def test_a_refused_redirect_warns_server_side(self, owned_registry, monkeypatch, caplog, owned_api_client):
         """WORK-250: a refused redirect leaves a server-side WARNING, not just a payload."""
         caplog.set_level(logging.WARNING, logger="nextdns_mcp.tools.logs")
 
@@ -382,7 +390,7 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert any("Refusing log download redirect" in record.getMessage() for record in caplog.records)
 
-    async def test_a_refused_redirect_leaves_no_temp_directory(self, monkeypatch, owned_api_client):
+    async def test_a_refused_redirect_leaves_no_temp_directory(self, owned_registry, monkeypatch, owned_api_client):
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
 
         class Redirect:
@@ -396,7 +404,7 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert "non-https" in payload["error"] or "non-public" in payload["error"]
 
-    async def test_a_size_cap_abort_reports_download_too_large(self, monkeypatch, owned_api_client):
+    async def test_a_size_cap_abort_reports_download_too_large(self, owned_registry, monkeypatch, owned_api_client):
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "10")
 
         class Stream:
@@ -410,7 +418,7 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.DOWNLOAD_TOO_LARGE
         assert "NEXTDNS_DOWNLOAD_MAX_BYTES" in payload["error"]
 
-    async def test_a_network_failure_at_the_api_reports_http_error(self, monkeypatch, owned_api_client):
+    async def test_a_network_failure_at_the_api_reports_http_error(self, owned_registry, monkeypatch, owned_api_client):
         """An httpx failure on the NextDNS request keeps the documented http_error shape."""
 
         class Down:
@@ -422,7 +430,9 @@ class TestDownloadTool:
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] is None
 
-    async def test_a_chain_deadline_expiry_reports_http_error_not_internal(self, monkeypatch, owned_api_client):
+    async def test_a_chain_deadline_expiry_reports_http_error_not_internal(
+        self, owned_registry, monkeypatch, owned_api_client
+    ):
         """The redirect-chain deadline surfaces as http_error, not internal_error (WORK-326).
 
         The chain deadline in ``redirects._follow_redirects_to_tempfile`` is an
@@ -451,7 +461,9 @@ class TestDownloadTool:
         assert payload == {"error": "Timed out while downloading logs", "code": ErrorCode.HTTP_ERROR}
         assert created and not os.path.exists(created[0]), "a timed-out download must leave no temp directory"
 
-    async def test_the_temp_file_and_its_directory_are_removed_on_failure(self, monkeypatch, owned_api_client):
+    async def test_the_temp_file_and_its_directory_are_removed_on_failure(
+        self, owned_registry, monkeypatch, owned_api_client
+    ):
         """A failed download leaves neither a partial CSV nor an empty directory."""
         created: list[str] = []
         real_mkdtemp = __import__("tempfile").mkdtemp
@@ -489,7 +501,7 @@ class TestStreamedFailureIsTyped:
     """
 
     async def test_a_streaming_503_reports_the_typed_error_with_its_body(
-        self, monkeypatch, unauthenticated, owned_api_client
+        self, monkeypatch, unauthenticated, owned_api_client, owned_registry
     ):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
@@ -535,7 +547,7 @@ class TestStreamedFailureIsTyped:
             await logs_module._raise_for_streamed_status(response)
         assert reads == [], "a consumed body must not be re-read"
 
-    async def test_the_error_body_read_is_bounded(self, monkeypatch, unauthenticated, owned_api_client):
+    async def test_the_error_body_read_is_bounded(self, owned_registry, monkeypatch, unauthenticated, owned_api_client):
         """A hostile multi-megabyte failure page is read only up to the cap."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
@@ -868,6 +880,114 @@ class TestSuccessfulDownloadLifecycle:
             logs_module.cleanup_successful_downloads()
             assert len(registry) == 0
 
+    async def test_a_cancellation_while_the_commit_is_pending_reclaims_the_csv(
+        self, monkeypatch, unauthenticated, owned_api_client
+    ):
+        """Cancelled while the commit is still running: the abort wins, no trace stays.
+
+        Registration has settled (the CSV is in flight), then the download is
+        cancelled while ``commit`` is queued behind its worker thread. Settling
+        the commit must observe the abort, so the finally cleanup reclaims the
+        CSV and the registry holds nothing at all - never a retained entry
+        pointing at a file the reclaim is about to delete.
+        """
+        entered = threading.Event()
+        release = threading.Event()
+
+        real_commit = retention._commit_download
+
+        def gated_commit(path: str, abort: Any = None) -> bool:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            # The real commit, so the registry's own state is what the asserts
+            # read: it sees the abort the cancellation set and refuses the path.
+            return real_commit(path, abort)
+
+        monkeypatch.setattr(retention, "_commit_download", gated_commit)
+        created: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made = real_mkdtemp(*args, **kwargs)
+            created.append(made)
+            return made
+
+        monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        with (
+            logs_module.downloads_owned() as registry,
+            owned_api_client(
+                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+            ),
+        ):
+            unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
+            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS), "the commit never started"
+            assert created, "the streamed download created no temp directory"
+            assert os.path.exists(os.path.join(created[0], "download.csv")), "the finished CSV is missing"
+            download.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(download, _WRITE_START_SECONDS)
+
+            download_csv = os.path.join(created[0], "download.csv")
+            assert download_csv not in registry._paths, "an aborted commit left a retained entry"
+            assert not os.path.exists(created[0]), "the aborted commit must still reclaim CSV and directory"
+            assert len(registry) == 0, "nothing may stay registered for shutdown reclaim"
+
+    async def test_a_cancellation_after_the_commit_landed_keeps_the_csv_and_owner(
+        self, monkeypatch, unauthenticated, owned_api_client
+    ):
+        """Cancelled while the commit is still running, but the worker already landed it.
+
+        The commit settled before the abort was observed, so the path is a
+        retained download the registry owns. The caller sees its cancellation;
+        the CSV stays for the owner to reclaim at shutdown instead of being
+        deleted out from under the registry that now owns it.
+        """
+        entered = threading.Event()
+        release = threading.Event()
+
+        real_commit = retention._commit_download
+
+        def gated_commit(path: str, abort: Any = None) -> bool:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            # The worker reached the real commit before the cancellation could
+            # abort it: the path moves into the retained set for real.
+            return real_commit(path, None)
+
+        monkeypatch.setattr(retention, "_commit_download", gated_commit)
+        created: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made = real_mkdtemp(*args, **kwargs)
+            created.append(made)
+            return made
+
+        monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        with (
+            logs_module.downloads_owned() as registry,
+            owned_api_client(
+                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+            ),
+        ):
+            unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
+            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS), "the commit never started"
+            assert created, "the streamed download created no temp directory"
+            download_csv = os.path.join(created[0], "download.csv")
+            assert os.path.exists(download_csv), "the finished CSV is missing"
+            download.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(download, _WRITE_START_SECONDS)
+
+            assert os.path.exists(download_csv), "a landed commit's CSV was deleted by the cancelled caller"
+            assert download_csv in registry._paths, "a landed commit was never retained by the registry"
+
     def test_a_failed_deletion_stays_registered_for_a_later_retry(self, tmp_path, caplog):
         """The old cleanup popped each path BEFORE unlinking: one OSError and the
         CSV leaked forever with no record it had ever existed. A failed removal
@@ -989,7 +1109,7 @@ class TestFilesystemCallsLeaveTheLoop:
         assert not any(on_loop for _, on_loop in calls), calls
         assert payload["size"] == len("host,reason\na.com,blocked\n")
 
-    async def test_a_failed_download_is_unlinked_off_the_loop(self, monkeypatch, owned_api_client):
+    async def test_a_failed_download_is_unlinked_off_the_loop(self, owned_registry, monkeypatch, owned_api_client):
         loop_thread = threading.get_ident()
         removed: list[bool] = []
         real_unlink = os.unlink
@@ -1097,7 +1217,7 @@ class TestOffloadedCallsSurviveCancellation:
     two threads at once.
     """
 
-    async def test_a_cancelled_temp_directory_creation_is_reclaimed(self, monkeypatch):
+    async def test_a_cancelled_temp_directory_creation_is_reclaimed(self, owned_registry, monkeypatch):
         """The directory mkdtemp created after the cancel has no owner yet, so the creating call reclaims it."""
         created: list[str] = []
         entered = threading.Event()
@@ -1336,7 +1456,7 @@ class TestCancelledRegistrationKeepsOwnership:
             assert created and not os.path.exists(created[0]), "the cancelled download left its CSV behind"
             assert len(registry) == 0, "a deleted CSV stayed registered for shutdown reclaim"
 
-    async def test_a_second_cancellation_during_reclaim_still_leaves_nothing(self, monkeypatch):
+    async def test_a_second_cancellation_during_reclaim_still_leaves_nothing(self, owned_registry, monkeypatch):
         """A second cancel during the directory reclaim cannot strand an abandoned temp directory."""
         created: list[str] = []
         entered_mkdtemp = threading.Event()
@@ -1733,7 +1853,7 @@ class TestCleanupNeverMasksCancellation:
         with pytest.raises(asyncio.CancelledError):
             await creating
 
-    async def test_a_failed_download_does_not_schedule_an_unneeded_unregister(self, monkeypatch):
+    async def test_a_failed_download_does_not_schedule_an_unneeded_unregister(self, owned_registry, monkeypatch):
         async def too_large(profile_id: str, path: str, account_bytes: Any = None) -> None:
             raise stream.DownloadTooLargeError("too large")
 

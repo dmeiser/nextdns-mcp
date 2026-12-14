@@ -387,9 +387,13 @@ async def test_default_aggregate_budget_honours_a_configured_cap_above_two_gib(
     install_owners: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A lone download whose per-download cap exceeds the default floor can still finish."""
+    wide = logs_module.DownloadRegistry()
+    wide.note_download_cap(3 * 1024**3)
+    assert wide.effective_budget() == 3 * 1024**3
+    narrow = logs_module.DownloadRegistry()
+    narrow.note_download_cap(1024**3)
+    assert narrow.effective_budget() == 2 * 1024**3
     registry = logs_module.DownloadRegistry()
-    assert registry.effective_budget(3 * 1024**3) == 3 * 1024**3
-    assert registry.effective_budget(1024**3) == 2 * 1024**3
     monkeypatch.setattr(retention, "MAX_IN_FLIGHT_DOWNLOAD_BYTES", 100)
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "150")
     assert registry.effective_budget() == 100
@@ -417,6 +421,57 @@ async def test_default_aggregate_budget_honours_a_configured_cap_above_two_gib(
         mid_gate.release.set()
         assert (await asyncio.wait_for(held, 1.0))["size"] == 130
     registry.cleanup()
+
+
+@pytest.mark.parametrize("max_concurrent", [0, -1])
+def test_a_slot_count_below_one_is_rejected_at_construction(max_concurrent: int) -> None:
+    """A slot count of zero would admit nobody forever; say so where it is set."""
+    with pytest.raises(ValueError, match="max_concurrent"):
+        logs_module.DownloadRegistry(max_concurrent=max_concurrent)
+
+
+def test_a_negative_byte_budget_is_rejected_at_construction() -> None:
+    with pytest.raises(ValueError, match="max_in_flight_bytes"):
+        logs_module.DownloadRegistry(max_in_flight_bytes=-1)
+
+
+def test_the_byte_budget_is_the_registrys_not_the_callers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One number per registry: a narrower cap never lowers the floor mid-flight.
+
+    The floor is the constant, raised to the largest per-download cap the
+    registry has admitted; every concurrent stream is charged against it, so
+    the aggregate has one documented limit instead of one per call.
+    """
+    monkeypatch.setattr(retention, "MAX_IN_FLIGHT_DOWNLOAD_BYTES", 100)
+    registry = logs_module.DownloadRegistry()
+    assert registry.effective_budget() == 100
+    registry.note_download_cap(150)
+    assert registry.effective_budget() == 150
+    registry.note_download_cap(50)
+    assert registry.effective_budget() == 150
+    registry.reserve_bytes("/a.csv", 150)
+    with pytest.raises(retention.DownloadBudgetExceededError):
+        registry.reserve_bytes("/b.csv", 1)
+    registry.release_bytes("/a.csv")
+    assert registry._reserved_total == 0
+
+
+async def test_an_invalid_per_download_cap_is_a_typed_error(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bad ``NEXTDNS_DOWNLOAD_MAX_BYTES`` still maps to the typed payload.
+
+    The cap is parsed to size the byte budget before any stream exists, so the
+    parse raises outside ``_stream_download``'s error mapping; the slot path
+    keeps the ``internal_error`` payload the mid-stream parse returned.
+    """
+    registry = logs_module.DownloadRegistry()
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "not-a-number")
+    with install_owners(registry, []):
+        payload = await logs_module._download_logs_to_tempfile("abc123")
+    assert payload["code"] == ErrorCode.INTERNAL_ERROR
+    assert "Unexpected error while downloading logs" in payload["error"]
+    assert registry._reserved_total == 0
 
 
 def test_partial_budget_reservation_fails_closed_without_mutating_total() -> None:
@@ -510,9 +565,29 @@ def test_registry_slots_rebind_to_a_new_event_loop() -> None:
 
 
 async def test_failed_reclaim_keeps_bytes_charged(install_owners: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A failed unlink leaves the partial CSV's bytes accounted for."""
+    """A failed unlink leaves the partial CSV's bytes accounted for.
+
+    The failed path is parked with the registry rather than dropped: a later
+    cleanup retries the unlink once the disk cooperates, and the reservation
+    comes back with it.
+    """
     registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
-    monkeypatch.setattr(retention, "_remove_temp_file", lambda path: False)
+    real_remove = retention._remove_temp_file
+    unlinks_succeed = [False]
+
+    def flaky_remove(path: str) -> bool:
+        return real_remove(path) if unlinks_succeed[0] else False
+
+    monkeypatch.setattr(retention, "_remove_temp_file", flaky_remove)
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made = real_mkdtemp(*args, **kwargs)
+        created.append(made)
+        return made
+
+    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
 
     class _FailingResponse(_Response):
         async def aiter_bytes(self) -> AsyncIterator[bytes]:
@@ -528,6 +603,46 @@ async def test_failed_reclaim_keeps_bytes_charged(install_owners: Any, monkeypat
     with install_owners(registry, [_Response(API_URL, chunks=[b"b" * 30])]):
         rejected = await logs_module._download_logs_to_tempfile("abc123")
         assert rejected["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
+
+    unlinks_succeed[0] = True
+    registry.cleanup()
+    assert registry._reserved_total == 0, "the retried reclaim never gave the reservation back"
+    assert created and not os.path.exists(created[0]), "the retried reclaim left the partial CSV behind"
+
+
+async def test_a_later_slot_retries_a_failed_reclaim_and_frees_the_budget(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capacity stranded by a failed reclaim comes back at the next slot.
+
+    Without the retry, every transient unlink failure would shrink the budget
+    for the process lifetime until nothing could download. The retry runs at
+    slot acquisition - the moment the stranded bytes start costing admission.
+    """
+    registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
+    real_remove = retention._remove_temp_file
+    unlinks_succeed = [False]
+
+    def flaky_remove(path: str) -> bool:
+        return real_remove(path) if unlinks_succeed[0] else False
+
+    monkeypatch.setattr(retention, "_remove_temp_file", flaky_remove)
+
+    class _FailingResponse(_Response):
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            yield b"a" * 80
+            raise httpx.ReadError("connection dropped", request=self.request)
+
+    with install_owners(registry, [_FailingResponse(API_URL)]):
+        failed = await logs_module._download_logs_to_tempfile("abc123")
+        assert failed["code"] == ErrorCode.HTTP_ERROR
+        assert registry._reserved_total == 80
+
+    unlinks_succeed[0] = True
+    with install_owners(registry, [_Response(API_URL, chunks=[b"b" * 30])]):
+        following = await logs_module._download_logs_to_tempfile("abc123")
+        assert following["size"] == 30
+    assert registry._reserved_total == 0
     registry.cleanup()
 
 
