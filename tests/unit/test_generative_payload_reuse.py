@@ -17,6 +17,7 @@ from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
+from nextdns_mcp.constants import json_wire_bytes
 from nextdns_mcp.generative import (
     MAX_DATA_BYTES,
     PrefabGenerativeUI,
@@ -210,14 +211,13 @@ def test_rendered_app_copies_fields_without_mutating_the_input_and_hands_on_anyt
 @pytest.mark.parametrize(("delta", "accepted"), [(0, True), (1, False)])
 async def test_result_cap_boundary_holds_for_a_rendered_app(delta: int, accepted: bool):
     """The shared payload does not move MAX_RESULT_BYTES: at the cap passes, one byte over fails."""
-    probe = PrefabApp.from_json({"view": {"type": "Text", "props": {"text": "x"}}})
-    # Measured in wire bytes (compact separators), which is what the ceiling now counts.
-    overhead = len(json.dumps(probe.to_json(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")) - 1
+    # A float whose pydantic encoding differs from stdlib's (1e-5 -> 0.00001)
+    # travels with the payload so the boundary is exercised on the wire measure.
+    probe = PrefabApp.from_json({"view": {"type": "Text", "props": {"n": 1e-5, "text": "x"}}})
+    overhead = json_wire_bytes(probe.to_json()) - 1
     text = "x" * (MAX_RESULT_BYTES - overhead + delta)
-    app = PrefabApp.from_json({"view": {"type": "Text", "props": {"text": text}}})
-    assert len(json.dumps(app.to_json(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")) == (
-        MAX_RESULT_BYTES + delta
-    )
+    app = PrefabApp.from_json({"view": {"type": "Text", "props": {"n": 1e-5, "text": text}}})
+    assert json_wire_bytes(app.to_json()) == MAX_RESULT_BYTES + delta
 
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]

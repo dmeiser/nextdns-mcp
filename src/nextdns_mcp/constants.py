@@ -26,9 +26,10 @@ enforced their own copy of the limit, measured with their own separators, and
 could only drift.
 """
 
-import json
 import re
 from typing import Any
+
+from pydantic import TypeAdapter
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -91,11 +92,18 @@ CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f]")
 # payload differently.
 MAX_RESULT_BYTES = 256 * 1024
 
-# The separators the MCP wire uses for a JSON payload. The stdio transport
-# writes the tool result with pydantic's ``model_dump_json``, which puts no
-# space after ``:`` or ``,``; ``json.dumps`` defaults do, so measuring with the
-# defaults charges bytes the client never receives.
+# The separators the compact stdlib form uses. ``json.dumps`` defaults put a
+# space after ``:`` and ``,``; the wire never carries those, so any code that
+# still measures with stdlib must use these. ``json_wire_bytes`` itself does
+# not: it serializes with pydantic, which is what the stdio transport actually
+# writes, and pydantic's float encoding differs from stdlib's (e.g. ``1e-5``
+# -> ``0.00001``), so stdlib cannot be trusted even with compact separators.
 WIRE_SEPARATORS: tuple[str, str] = (",", ":")
+
+# Serializes a JSON-shaped value the way pydantic writes the tool result's
+# ``structuredContent`` on the wire. ``Any`` matches the ``Any`` type of that
+# field, so floats, ints, strings and containers all take pydantic's encoding.
+_WIRE_ADAPTER: TypeAdapter[Any] = TypeAdapter(Any)
 
 
 def json_wire_bytes(value: Any) -> int:
@@ -103,11 +111,13 @@ def json_wire_bytes(value: Any) -> int:
 
     Every result-size ceiling measures with this one call, so the ceiling a
     response is refused against and the bytes the client receives are the same
-    measure. Non-ASCII stays raw UTF-8 (``ensure_ascii=False``): escaping it to
-    ``\\uXXXX`` charges up to six bytes per character and would refuse a
-    response the wire carries.
+    measure. Pydantic's ``model_dump_json`` is the serializer the stdio
+    transport uses for the tool result, so this uses pydantic's encoding rather
+    than ``json.dumps``: the two agree on separators and on raw UTF-8, but
+    pydantic writes some finite floats differently (``1e-5`` -> ``0.00001``),
+    and stdlib would undercount those and admit a payload above the ceiling.
     """
-    return len(json.dumps(value, ensure_ascii=False, separators=WIRE_SEPARATORS).encode("utf-8"))
+    return len(_WIRE_ADAPTER.dump_json(value))
 
 
 def _escape_one_control_char(match: re.Match[str]) -> str:

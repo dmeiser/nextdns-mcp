@@ -35,8 +35,7 @@ from pydantic import AnyUrl, PrivateAttr
 from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .config import is_read_only
-from .constants import RENDERER_RESOURCE_URI
-from .constants import MAX_RESULT_BYTES, json_wire_bytes
+from .constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI, json_wire_bytes
 from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
     EXECUTION_TIMEOUT,

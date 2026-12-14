@@ -55,16 +55,31 @@ def test_the_sandbox_wire_cap_still_derives_from_the_ceiling():
 
 def test_wire_measure_matches_the_serializer_the_wire_uses():
     """``json_wire_bytes`` charges exactly what pydantic writes for the same payload."""
-    payload = {"view": {"type": "Text", "props": {"text": "café — 例え"}}}
-    assert constants.json_wire_bytes(payload) == len(TypeAdapter(dict[str, Any]).dump_json(payload))
-    # Compact and raw UTF-8: the default separators add padding the wire never carries.
-    assert constants.json_wire_bytes(payload) < len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    assert b"\\u" not in TypeAdapter(dict[str, Any]).dump_json(payload)
+    # A finite float whose pydantic encoding differs from stdlib's (1e-5 -> 0.00001).
+    payload = {"view": {"type": "Text", "props": {"n": 1e-5, "text": "café — 例え"}}}
+    wire = TypeAdapter(Any).dump_json(payload)
+    assert constants.json_wire_bytes(payload) == len(wire)
+    # Pydantic writes the float as 0.00001 (7 bytes) where stdlib writes 1e-05 (5 bytes),
+    # so the wire measure is strictly larger than the compact stdlib measure here.
+    stdlib = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert constants.json_wire_bytes(payload) > len(stdlib)
+    assert b"\\u" not in wire
+
+
+def test_a_float_whose_encoding_differs_is_measured_in_wire_bytes():
+    """A boundary regression: the float is charged pydantic's 7 bytes, not stdlib's 5."""
+    assert constants.json_wire_bytes({"v": 1e-5}) == len(b'{"v":0.00001}')
+    # The same payload under stdlib would be two bytes short of the truth.
+    assert len(json.dumps({"v": 1e-5}, separators=(",", ":")).encode("utf-8")) == len(b'{"v":1e-05}')
+    assert (
+        constants.json_wire_bytes({"v": 1e-5}) - len(json.dumps({"v": 1e-5}, separators=(",", ":")).encode("utf-8"))
+        == 2
+    )
 
 
 def test_both_render_ceilings_measure_the_same_bytes():
     """A render and a chart count the same document identically, non-ASCII included."""
-    app = PrefabApp.from_json({"view": {"type": "Text", "props": {"text": "café — 例え" * 40}}})
+    app = PrefabApp.from_json({"view": {"type": "Text", "props": {"n": 1e-5, "text": "café — 例え" * 40}}})
     assert _result_size_bytes(app) == chart_ui_module.rendered_app_bytes(app)
 
 
