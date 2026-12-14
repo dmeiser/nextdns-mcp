@@ -216,7 +216,7 @@ jobs:
           # A legitimate edit must keep the `workflow_run` branch requiring
           # `needs.gate.outputs.is_release == 'true'`.
           expected_publish_condition = (
-              "always() && !contains(github.event.workflow_run.head_commit.message || '', "
+              "always() && needs.variants.result == 'success' && !contains(github.event.workflow_run.head_commit.message || '', "
               "'[skip-docker]') && ((github.event_name == 'workflow_run' && "
               "github.event.workflow_run.conclusion == 'success' && "
               "github.event.workflow_run.event == 'push' && "
