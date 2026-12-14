@@ -717,12 +717,31 @@ def _restore_temp_environment(
         tempfile.tempdir = old_tempfile_tempdir
 
 
+def _step_config(config: HarnessConfig) -> HarnessConfig:
+    """The per-step config the actor is launched from.
+
+    Built from the run's config but not the same object: a step may render its
+    own overrides, and the run's answers must not be mutated per step. The
+    probe's pinned account and auto_protected delta DO travel (see
+    ``HarnessConfig.adopt_run_answer``): without them a child launched from
+    this copy re-resolves the credential — rereading a key file that may have
+    rotated since the probe answered — and writes to an account never listed.
+    """
+    step_cfg = HarnessConfig()
+    step_cfg.command = list(config.command)
+    step_cfg.model = config.model
+    step_cfg.server = config.server
+    step_cfg.timeout_s = config.step_timeout_s
+    step_cfg.adopt_run_answer(config)
+    return step_cfg
+
+
 async def run_harness_scoped(api_key: str, config: Any) -> Any:
     """The run flow: checklist selection, scratch setup, step loop, teardown, report.
 
     The run's own answers land on ``config``, not on a copy: the profile-protection
     probe's denylist and ``auto_protected`` delta, the auto-selected plot profile,
-    and the credential/base the probe pinned (``run_run_account_api_key`` /
+    and the credential/base the probe pinned (``run_probe_api_key`` /
     ``_api_base``). ``_profile_protection_probe`` re-anchors the config to the
     environment it was given at the top of every entry, so a caller that reuses
     the config for a second run inherits none of them — see
@@ -770,11 +789,7 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
         write_mcp_config(config, workdir)
         call_log = workdir / CALL_LOG_NAME
 
-        step_cfg = HarnessConfig()
-        step_cfg.command = list(config.command)
-        step_cfg.model = config.model
-        step_cfg.server = config.server
-        step_cfg.timeout_s = config.step_timeout_s
+        step_cfg = _step_config(config)
 
         state = _RunState(config, targets, report, workdir, call_log, step_cfg, selected, total)
 

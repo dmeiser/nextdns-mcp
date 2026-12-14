@@ -714,7 +714,7 @@ class TestEffectiveChildEnvironment:
         assert calls == []
         cfg = h.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
-        assert cfg.run_run_account_api_key == "sk-run-account"
+        assert cfg.run_probe_api_key == "sk-run-account"
         # The file rotates AFTER the probe answered.
         key_file.write_text("sk-other-account", encoding="utf-8")
         assert get_api_key(effective := cfg.effective_env()) == "sk-run-account"
@@ -769,6 +769,94 @@ class TestEffectiveChildEnvironment:
         cfg_mod._profile_protection_probe(cfg2)
         assert cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] == "operatorchosen"
         assert len(calls) == 4
+
+    def test_the_actor_step_config_carries_the_pinned_run_account(self, h, monkeypatch, tmp_path):
+        """The actor is launched from a derived step config, not the run's config.
+
+        run_harness_scoped builds step_cfg by copying command/model/server/
+        timeout only, so the derivation it launches from never saw the probe's
+        pin. Its child env then re-resolved the credential through get_api_key —
+        rereading a rotated key file — while the unit rotation test asserted the
+        original config, which is not the config the actor runs on.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-run-account", encoding="utf-8")
+        from nextdns_mcp.config import get_api_key
+
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        _paging_pages(monkeypatch, [{"data": [{"id": "runprofile"}]}])
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        key_file.write_text("sk-rotated-account", encoding="utf-8")
+        # Built through the real step-config derivation, not a copy of it.
+        step_cfg = run_mod._step_config(cfg)
+        from scripts import ai_e2e_actor
+
+        assert step_cfg.run_probe_api_key == "sk-run-account"
+        child_env = ai_e2e_actor._child_env(tmp_path, step_cfg)
+        assert get_api_key(child_env) == "sk-run-account"
+        assert child_env.get("NEXTDNS_API_KEY") == "sk-run-account"
+
+    def test_a_declared_credential_survives_a_reused_config(self, h, monkeypatch):
+        """The origin snapshot must keep the operator's credential declaration.
+
+        Nothing materializes a resolved key into server["env"], so taking
+        NEXTDNS_API_KEY out of the origin threw the declaration itself away: on
+        run two the rollover rebuilt server.env without it, and run three probed
+        the ambient account (or nothing) instead of the declared one.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient-account")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        calls = _paging_pages(
+            monkeypatch,
+            [
+                {"data": [{"id": "p1"}]},
+                {"data": [{"id": "p1"}]},
+                {"data": [{"id": "p1"}]},
+            ],
+        )
+        cfg = h.HarnessConfig()
+        cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-declared"
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.effective_env()["NEXTDNS_API_KEY"] == "sk-declared"
+        assert cfg.server["env"]["NEXTDNS_API_KEY"] == "sk-declared"
+        # A later run writes a generated key, so the rollover rebuilds server.env.
+        h._protect_server_profile(cfg, "p1")
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"].get("NEXTDNS_API_KEY") == "sk-declared"
+        assert cfg.effective_env()["NEXTDNS_API_KEY"] == "sk-declared"
+        assert cfg.run_probe_api_key == "sk-declared"
+        # The {env:NAME} spelling is an operator declaration too.
+        cfg2 = h.HarnessConfig()
+        cfg2.server["env"]["NEXTDNS_API_KEY"] = "{env:NEXTDNS_API_KEY}"
+        cfg_mod._profile_protection_probe(cfg2)
+        assert cfg2.effective_env()["NEXTDNS_API_KEY"] == "sk-ambient-account"
+        assert cfg2.server["env"]["NEXTDNS_API_KEY"] == "{env:NEXTDNS_API_KEY}"
+        assert len(calls) == 3
+
+    def test_a_reused_config_records_the_second_runs_probe_delta(self, h, monkeypatch):
+        """Run two's baseline must not read run one's written denylist.
+
+        The probe resolved its environment before the rollback, so on a directly
+        constructed config (no operator baseline captured at load) the baseline
+        fallback read run one's probe-written NEXTDNS_PROTECTED_PROFILES as
+        operator intent. auto_protected then shrank to only newly listed ids,
+        and plot discovery excluded the account's own data-bearing profiles.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        account = [{"id": "dataprofile"}, {"id": "keepme"}]
+        calls = _paging_pages(monkeypatch, [{"data": account}, {"data": account}])
+        cfg = h.HarnessConfig()
+        assert cfg.operator_protected is None
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"dataprofile", "keepme"})
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"dataprofile", "keepme"})
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "dataprofile,keepme"
+        assert len(calls) == 2
 
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.

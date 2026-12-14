@@ -437,16 +437,11 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # there while the probe and MeasureClient talk to the config's base — the
     # same wrong-account split, one variable over.
     effective = config.effective_env()
-    # The run's answer, not a fresh resolution. A probe pins the credential and
-    # base it protected (run_run_account_*); re-resolving here — get_api_key
-    # rereads NEXTDNS_API_KEY_FILE — would let the actor write through
-    # NEXTDNS_WRITABLE_PROFILES=ALL to an account whose profiles the probe never
-    # listed. Before any probe (a direct run_actor caller) fall back to this
-    # config's own resolution, and an empty pinned key is still an answer: it
-    # suppresses the key-file fallback below rather than reopening it.
-    # effective_env already overlays the run's pinned credential and base
-    # (see _pin_run_account), so the child reads the probe's answer, not a
-    # fresh key-file resolution.
+    # The run's answer, not a fresh resolution. effective_env overlays the
+    # credential and base the probe pinned (run_probe_api_*, see _pin_run_account),
+    # so the child reads the account that was listed instead of rereading a
+    # possibly rotated key file. Before any probe (a direct run_actor caller)
+    # the config's own resolution stands.
     # Presence, not truthiness. get_api_base falls back to the documented
     # default only when the variable is ABSENT; an explicitly empty value fails
     # its https check and the server refuses to start. Collapsing absent and
