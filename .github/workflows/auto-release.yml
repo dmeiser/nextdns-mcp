@@ -57,9 +57,10 @@ jobs:
       # workflow_run uses the default-branch workflow against the triggering
       # commit; workflow_sha keeps a queued run's helpers at its matching
       # revision. This checkout precedes the label step because that step calls
-      # the shared release-label policy, and it must stay the only checkout into
-      # a subdirectory of the workspace root: a later checkout targeting the root
-      # would delete this directory, since the root is not a git repository.
+      # the shared release-label policy. Every checkout in this job must own a
+      # distinct subdirectory and none may target the workspace root: a root
+      # checkout would delete these directories, since the root is not a git
+      # repository.
       - name: Checkout workflow revision (release helpers)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

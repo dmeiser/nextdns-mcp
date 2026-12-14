@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
       pull-requests: read
     outputs:
       no_release: ${{ steps.dispatched.outputs.no_release }}
@@ -153,6 +152,7 @@ jobs:
           LABEL_READ_ATTEMPTS: 12
           LABEL_READ_INTERVAL: 10
         run: |
+          set -euo pipefail
           # Use exact matching against the labels array. A workflow_dispatch
           # has no pull_request payload, so use the labels of the open PR
           # resolved for the dispatched branch.
@@ -215,29 +215,37 @@ jobs:
             LABELS="$compact"
           fi
           echo "Current labels: $LABELS (label reads this step made: $attempts)"
-          
-          # Check for mutual exclusivity and existence
-          HAS_BUMP_PATCH=$(echo "$LABELS" | grep -q '"bump-patch"' && echo true || echo false)
-          HAS_BUMP_MINOR=$(echo "$LABELS" | grep -q '"bump-minor"' && echo true || echo false)
-          HAS_BUMP_MAJOR=$(echo "$LABELS" | grep -q '"bump-major"' && echo true || echo false)
-          HAS_NO_RELEASE=$(echo "$LABELS" | grep -q '"no-release"' && echo true || echo false)
-          
+
+          # Label membership is decided by parsing the JSON array, not by
+          # grepping its serialized text: scripts/release_policy.py rejects a
+          # set that is not an array of strings, and this required check must
+          # not accept a set the shared evaluator would refuse. Same parse, so
+          # the two cannot disagree about which labels a PR carries.
+          if ! printf '%s' "$LABELS" | jq -e 'type == "array" and all(.[]; type == "string")' > /dev/null; then
+            echo "::error::could not read this PR's label set: '$LABELS'"
+            exit 1
+          fi
+          HAS_BUMP_PATCH=$(printf '%s' "$LABELS" | jq -r 'index("bump-patch") != null')
+          HAS_BUMP_MINOR=$(printf '%s' "$LABELS" | jq -r 'index("bump-minor") != null')
+          HAS_BUMP_MAJOR=$(printf '%s' "$LABELS" | jq -r 'index("bump-major") != null')
+          HAS_NO_RELEASE=$(printf '%s' "$LABELS" | jq -r 'index("no-release") != null')
+
           BUMP_COUNT=0
-          [ "$HAS_BUMP_PATCH" = "true" ] && BUMP_COUNT=$((BUMP_COUNT+1))
-          [ "$HAS_BUMP_MINOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT+1))
-          [ "$HAS_BUMP_MAJOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT+1))
-          
-          if [ "$HAS_NO_RELEASE" = "true" ] && [ $BUMP_COUNT -gt 0 ]; then
+          [ "$HAS_BUMP_PATCH" = "true" ] && BUMP_COUNT=$((BUMP_COUNT + 1))
+          [ "$HAS_BUMP_MINOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT + 1))
+          [ "$HAS_BUMP_MAJOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT + 1))
+
+          if [ "$HAS_NO_RELEASE" = "true" ] && [ "$BUMP_COUNT" -gt 0 ]; then
             echo "❌ Error: 'no-release' and 'bump-*' labels are mutually exclusive. Please remove one."
             exit 1
           fi
-          
-          if [ $BUMP_COUNT -gt 1 ]; then
+
+          if [ "$BUMP_COUNT" -gt 1 ]; then
             echo "❌ Error: Multiple 'bump-*' labels found. Please use only one."
             exit 1
           fi
-          
-          if [ "$HAS_NO_RELEASE" = "false" ] && [ $BUMP_COUNT -eq 0 ]; then
+
+          if [ "$HAS_NO_RELEASE" = "false" ] && [ "$BUMP_COUNT" -eq 0 ]; then
             echo "❌ Error: No release label found!"
             echo "Please add one of the following labels to this PR:"
             echo "- bump-patch"
@@ -246,7 +254,7 @@ jobs:
             echo "- no-release"
             exit 1
           fi
-          
+
           echo "✅ Valid release label configuration found."
           # Hand the set this job accepted to the sync job, so one run cannot
           # judge the same PR by two different label sets.
