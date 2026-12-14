@@ -91,6 +91,9 @@ class TestResultError:
     def test_success_has_no_error(self):
         assert result_error(self._R(structured={"data": []})) == ""
 
+    def test_keyword_caller_passes_the_public_parameter_name(self):
+        assert result_error(res=self._R(is_error=True)) == "tool reported an error"
+
 
 class TestEndpointRecord:
     """A generated tool has no ``operation`` argument, so the endpoint is the record.

@@ -22,14 +22,18 @@ from .projection import ERROR_CHARS, args_text, code_sha256, result_text
 logger = logging.getLogger(__name__)
 
 
-def result_error(result: Any) -> str:
+def result_error(res: Any) -> str:
     """Error text of a tool result: raised, or a typed error payload in the body.
+
+    ``res`` is the public parameter name: this function is re-exported by
+    ``nextdns_mcp.call_log``, so external keyword callers pass ``res=``.
 
     The server's error contract returns ``{"code": ..., "error": ...}`` bodies
     rather than raising, so ``is_error`` alone is not enough to tell success
     from failure. A body carrying no ``code`` or carrying ``data`` is data,
     matching ``transport.is_error_payload`` (ADR 0010).
     """
+    result = res
     text = typed_error_text(getattr(result, "structured_content", None))
     if text is not None:
         return text
