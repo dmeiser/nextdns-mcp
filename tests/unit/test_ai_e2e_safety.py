@@ -506,7 +506,7 @@ class TestProtectionProbeFollowsPagination:
             "_protect_server_profile",
             lambda cfg, pid: pytest.fail("the probe must protect the listing in one batch, not per row"),
         )
-        h.HarnessConfig.load(None)
+        _load_and_probe(h)
         assert calls == [["pre1", "PRE2", "pre2", "pre3"]]
 
     def test_batched_protection_deduplicates_and_keeps_order(self, h):
@@ -520,6 +520,7 @@ class TestProtectionProbeFollowsPagination:
             "CCCCCC",
             "dddddd",
         ]
+
     def test_auto_protected_excludes_the_operator_s_own_denylist(self, h, monkeypatch):
         """An id the operator protected stays out of the probe's delta.
 

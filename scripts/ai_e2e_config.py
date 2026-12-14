@@ -474,7 +474,7 @@ def _probe_page(
     client: Any, api_base: str, api_key: str, cursor: str | None
 ) -> tuple[list[dict[str, Any]], str | None]:
     params = {"cursor": cursor} if cursor else {}
-    resp = client.get(f"{common.api_base()}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
+    resp = client.get(f"{api_base}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
     resp.raise_for_status()
     return _validated_profile_page(resp.json())
 
