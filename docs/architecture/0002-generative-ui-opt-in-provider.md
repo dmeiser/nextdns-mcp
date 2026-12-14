@@ -110,7 +110,9 @@ obligations down instead of assuming them.**
   than returning over a live subprocess, and a worker being reaped stays tracked
   until it ends, so teardown never returns over a child still starting or stopping; a pooled worker that
   died while idle is detected before the render and re-started on the cold-start
-  budget, not the execution one. Idle pooled workers wait outside the render
+  budget, not the execution one; a worker that dies after that check is answered
+  with the typed dead-worker error at dispatch rather than re-booted inside the
+  execution timeout. Idle pooled workers wait outside the render
   semaphore, so peak live workers per provider is
   `WORKER_POOL_SIZE + MAX_CONCURRENT_SANDBOXES` (`src/nextdns_mcp/generative.py`).
 

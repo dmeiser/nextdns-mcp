@@ -1232,9 +1232,10 @@ class PrefabGenerativeUI(Provider):
                 # liveness under the same lock _execute takes, so a boot is
                 # always charged to SANDBOX_START_TIMEOUT, never to
                 # EXECUTION_TIMEOUT; a pool worker that died idle is logged and
-                # re-started here. (A death between this call and _execute's own
-                # poll is the unavoidable residual window; _start re-boots it on
-                # the cold-start budget either way.) (#996)
+                # re-started here. A death in the window between this call and
+                # _execute's own poll is answered with the typed dead-worker
+                # error at dispatch: _execute never re-boots, because a cold
+                # start does not fit inside EXECUTION_TIMEOUT (#996).
                 if prestarted and not worker.has_live_worker():
                     logger.warning("Pooled Generative UI sandbox worker died while idle; it was re-started")
                 await _start_within_budget(worker)

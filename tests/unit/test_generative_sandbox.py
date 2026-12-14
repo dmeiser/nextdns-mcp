@@ -1114,6 +1114,41 @@ def test_has_live_worker_reports_the_published_worker():
     assert not sandbox.has_live_worker()
 
 
+@pytest.mark.asyncio
+async def test_run_refuses_a_worker_that_died_before_the_execution_poll(monkeypatch):
+    """A published worker that dies is refused, not re-booted under the execution budget (#996).
+
+    The provider charges a replacement boot to ``SANDBOX_START_TIMEOUT`` before
+    the render starts, but a worker can die between that check and the poll
+    ``_execute`` makes inside ``EXECUTION_TIMEOUT``. That poll must answer the
+    typed dead-worker error rather than cold-starting a worker the render
+    budget cannot afford.
+    """
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    proc = _StubProcess()
+    polls = 0
+
+    def dying_poll() -> int | None:
+        nonlocal polls
+        polls += 1
+        # The provider's idle check sees it live; the execution-side poll is
+        # the first to see the death.
+        return None if polls == 1 else 1
+
+    proc.poll = dying_poll
+    _attach_worker(sandbox, proc)
+    assert sandbox.has_live_worker()
+
+    start = AsyncMock()
+    monkeypatch.setattr(sandbox, "_start", start)
+
+    with pytest.raises(RuntimeError, match="Sandbox worker is no longer running"):
+        await sandbox.run("pass")
+
+    start.assert_not_awaited()
+    assert polls >= 2
+
+
 def test_start_on_a_live_worker_spawns_nothing(monkeypatch):
     """A live pooled worker's start() is a no-op that never spawns Deno (issue #996).
 
