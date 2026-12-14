@@ -4,7 +4,7 @@ on:
   workflow_run:
     workflows: ["E2E Container", "Unit Tests"]
     types: [completed]
-    branches: [main]
+    branches: [main, "post-merge-validate/*"]
   workflow_dispatch:
     inputs:
       sha:
@@ -21,8 +21,18 @@ jobs:
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'failure' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main')
+       ((github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main') ||
+        (github.event.workflow_run.event == 'workflow_dispatch' &&
+          startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))))
+
+    concurrency:
+      # One revert proposal per commit: Unit Tests and E2E Container are both
+      # dispatched on the same validation ref and may fail together. Without
+      # this, two runs could race to push auto-revert/<sha8> and the loser goes
+      # red on a non-fast-forward push for a revert that was already proposed.
+      group: revert-watchdog-${{ github.event.inputs.sha || github.event.workflow_run.head_sha || github.sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
