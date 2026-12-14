@@ -391,5 +391,5 @@ async def _release_after_cleanup(
     should_release, cancelled = await _settle_download_cleanup(path, registrations, commits)
     if should_release and registry is not None:
         registry.release_bytes(path)
-    if cancelled:  # pragma: no cover
+    if cancelled:
         raise asyncio.CancelledError()

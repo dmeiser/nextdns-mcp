@@ -1566,6 +1566,47 @@ class TestSettlingThroughCancellation:
         assert unlinked, "the file was not removed"
         assert not csv.exists(), "the absorbed cancellation prevented the file removal"
 
+    async def test_a_cancellation_during_release_releases_no_bytes_until_reclaim_ends(self, tmp_path, monkeypatch):
+        """The slot's bytes free only once the cancelled reclaim actually left disk.
+
+        ``_release_after_cleanup`` sits between the reclaim and the byte ledger:
+        a cancellation absorbed mid-removal must not release the reservation
+        while the partial CSV is still there, and must still surface as
+        ``CancelledError`` so the awaiting task sees its own cancellation.
+        """
+        parent = tmp_path / "logs"
+        parent.mkdir()
+        csv = parent / "download.csv"
+        csv.write_text("partial")
+        path = str(csv)
+        entered = threading.Event()
+        release = threading.Event()
+        real_removal = retention._remove_temp_file
+
+        def slow_removal(target: str) -> bool:
+            entered.set()
+            release.wait(_RELEASE_SECONDS)
+            return real_removal(target)
+
+        released: list[str] = []
+        gone_at_release: list[bool] = []
+
+        class _Ledger:
+            def release_bytes(self, target: str) -> None:
+                released.append(target)
+                gone_at_release.append(not os.path.exists(target))
+
+        monkeypatch.setattr(retention, "_remove_temp_file", slow_removal)
+        settling = asyncio.create_task(tool._release_after_cleanup(path, [], [], _Ledger()))
+        assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
+        settling.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await settling
+        assert not csv.exists(), "the cancelled reclaim left the partial CSV behind"
+        assert released == [path], "the reservation was never released after a successful reclaim"
+        assert gone_at_release == [True], "bytes were released while the partial CSV was still on disk"
+
     async def test_a_failing_registry_undo_still_reclaims_the_csv(self, tmp_path, monkeypatch):
         csv = tmp_path / "download.csv"
         csv.write_text("partial")
