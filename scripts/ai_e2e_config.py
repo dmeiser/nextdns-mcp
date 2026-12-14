@@ -192,8 +192,21 @@ def effective_child_env(server: dict[str, Any], config: HarnessConfig | None = N
     # that literal (a secret, a prompt template) — the child inherits those
     # verbatim, so the probe would read a value the child never got.
     env = {**ambient, **_expand_env_refs(declared)}
-    env["NEXTDNS_API_KEY"] = _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
+    env["NEXTDNS_API_KEY"] = _run_credential(env, declared, config)
     return _pin_run_account(env, config)
+
+
+def _run_credential(env: dict[str, str], declared: dict[str, str], config: HarnessConfig | None) -> str:
+    """The credential for this map: the run's pinned answer if it has one, else a fresh resolution.
+
+    A pinned answer is read, never re-resolved: ``get_api_key`` rereads
+    ``NEXTDNS_API_KEY_FILE`` on every call, so resolving first and overwriting
+    afterwards reads a secret the run already ruled out and logs "API key file
+    not found" once per consumer when the file has rotated away.
+    """
+    if config is not None and config.run_probe_api_key is not None:
+        return config.run_probe_api_key
+    return _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
 
 
 def child_server_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
@@ -213,21 +226,35 @@ def child_server_env(server: dict[str, Any], config: HarnessConfig | None = None
     key stays empty and the key file is removed, so the child cannot
     authenticate from the file on an account nothing protected.
     """
-    env = effective_child_env(server)
+    env = effective_child_env(server, config)
     if _credential_suppressed(server):
         env["NEXTDNS_API_KEY"] = ""
         env.pop("NEXTDNS_API_KEY_FILE", None)
-    return _pin_run_account(env, config)
+    return env
+
+
+def get_api_base_or_empty(env: dict[str, str]) -> str:
+    """The API base for a run that will not use one; "" when it is unusable.
+
+    The no-credential probe path still has to record an answer for the base, but
+    a malformed base cannot abort there the way it aborts a key-bearing probe:
+    there is no listing to fail closed over, and "" simply means "no answer to
+    pin", which leaves consumers on their own resolution — of nothing.
+    """
+    try:
+        return get_api_base(env)
+    except ConfigurationError:
+        return ""
 
 
 def _pin_run_account(env: dict[str, str], config: HarnessConfig | None = None) -> dict[str, str]:
     """Overlay the credential and base the current run's probe answered for.
 
-    A run pins its answer on the config (HarnessConfig.run_probe_api_key);
-    callers that have no config in hand — a server dict built directly, a run
-    that never probed — keep their resolved map. An empty pinned key IS an
-    answer: the config declared no credential, and the child must not resolve
-    one for itself.
+    The credential overlay is applied by :func:`effective_child_env` before it
+    would resolve one; this is the base overlay and the backstop for a map built
+    without going through it. An
+    empty pinned key IS an answer: the probe found no credential for this run,
+    and no consumer may resolve one for itself afterwards.
     """
     if config is None:
         return env
@@ -691,11 +718,16 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     env = effective_child_env(cfg.server)
     api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
-        # No credential for this config's child server: nothing to probe, and
-        # nothing the child can write either — the key is suppressed, so the
-        # server refuses every call. This is NOT recorded as an answer: a later
-        # run over the same config may have a credential (a key file populated
-        # between runs), and it must probe.
+        # "No credential" is itself the answer for this run, and it has to be
+        # pinned: without it every later consumer resolves the credential again,
+        # and a key file mounted (or restored by a rotation) AFTER this probe
+        # would authenticate the measuring client, the actor's server and the
+        # lifecycle server as an account this probe never listed — with
+        # NEXTDNS_WRITABLE_PROFILES=ALL in force. A later run still re-probes:
+        # _begin_run clears the pin at every run entry, so a key file populated
+        # between runs is found then, and protected then.
+        cfg.run_probe_api_key = ""
+        cfg.run_probe_api_base = get_api_base_or_empty(env)
         return
     try:
         api_base = get_api_base(env)

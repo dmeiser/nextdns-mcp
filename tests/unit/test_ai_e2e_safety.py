@@ -858,6 +858,77 @@ class TestEffectiveChildEnvironment:
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "dataprofile,keepme"
         assert len(calls) == 2
 
+    def test_a_key_file_mounted_after_the_probe_cannot_authenticate(self, h, monkeypatch, tmp_path):
+        """The no-credential answer is an answer, and it is pinned for the run.
+
+        The probe returns when it resolves no credential. Without recording that
+        answer, every later consumer resolves again through get_api_key, so a key
+        file mounted after the probe (secret timing, a rotation that briefly
+        empties the file) authenticates the measuring client, the actor's server
+        and the lifecycle server as an account the probe never listed — with
+        NEXTDNS_WRITABLE_PROFILES=ALL in force. A later run still re-probes,
+        because _begin_run clears the pin at every entry.
+        """
+        key_file = tmp_path / "key"
+        from nextdns_mcp.config import get_api_key
+
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        _paging_pages(monkeypatch, [{"data": []}])
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.run_probe_api_key == ""
+        # The secret appears AFTER the probe answered.
+        key_file.write_text("sk-late-account", encoding="utf-8")
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        assert cfg.effective_env()["NEXTDNS_API_KEY"] == ""
+        launch = cfg_mod.child_server_env(cfg.server, cfg)
+        assert launch.get("NEXTDNS_API_KEY", "") == ""
+        assert "NEXTDNS_API_KEY_FILE" not in launch
+        assert get_api_key(launch) in (None, "")
+        from scripts import ai_e2e_actor
+
+        assert ai_e2e_actor._child_env(tmp_path, cfg).get("NEXTDNS_API_KEY") is None
+        # And the next run over the same config re-probes the now-credentialed account.
+        listings = [{"data": [{"id": "lateprofile"}]}]
+        _paging_pages(monkeypatch, listings)
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.run_probe_api_key == "sk-late-account"
+        assert "lateprofile" in cfg.auto_protected
+
+    def test_a_pinned_run_does_not_reread_the_key_file(self, h, monkeypatch, tmp_path, caplog):
+        """A pinned answer is read, not re-resolved and discarded.
+
+        The credential comes from NEXTDNS_API_KEY_FILE, the probe resolves it and
+        pins it. When the file is rotated away afterwards, an unpinned consumer
+        calls get_api_key again on every effective_env()/child_server_env() call:
+        the read fails, the logger emits "API key file not found" per consumer,
+        and the discarded result is overwritten by the pin anyway.
+        """
+        import logging
+
+        from nextdns_mcp.config import get_api_key
+
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-run-account", encoding="utf-8")
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        _paging_pages(monkeypatch, [{"data": [{"id": "runprofile"}]}])
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.run_probe_api_key == "sk-run-account"
+        key_file.unlink()
+        with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.config"):
+            first = cfg.effective_env()
+            second = cfg_mod.child_server_env(cfg.server, cfg)
+        noisy = [r for r in caplog.records if "key file" in r.getMessage().lower()]
+        assert not noisy, f"a pinned run must not reread the file: {noisy}"
+        assert first["NEXTDNS_API_KEY"] == "sk-run-account"
+        assert second["NEXTDNS_API_KEY"] == "sk-run-account"
+        assert get_api_key(second) == "sk-run-account"
+
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
 
