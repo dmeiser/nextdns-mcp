@@ -148,19 +148,22 @@ class DownloadRegistry:
             return self._semaphore
 
     @contextlib.asynccontextmanager
-    async def download_slot(self, path: str, per_download_cap: int = 0) -> AsyncIterator[Callable[[int], None]]:
-        """Hold one per-server concurrency slot and account ``path``'s in-flight bytes.
+    async def download_slot(self, per_download_cap: int = 0) -> AsyncIterator[Callable[[str], Callable[[int], None]]]:
+        """Hold one per-server concurrency slot; bytes are reserved per path.
 
-        Release the slot only after the caller has reclaimed any partial CSV:
-        freeing the reservation first would admit a queued download while the
-        failed stream's file is still on disk, overshooting the budget.
+        The slot is acquired before any temp directory exists, so a queued
+        request holds no filesystem entry. Byte reservation (and its release)
+        is driven by the caller, which releases only after a failed download's
+        partial CSV has been reclaimed — keeping partial bytes charged when
+        reclaim fails.
         """
         budget = self.effective_budget(per_download_cap)
         async with self._slot_semaphore():
-            try:
-                yield lambda total_bytes: self.reserve_bytes(path, total_bytes, budget)
-            finally:
-                self.release_bytes(path)
+
+            def bind(path: str) -> Callable[[int], None]:
+                return lambda total_bytes: self.reserve_bytes(path, total_bytes, budget)
+
+            yield bind
 
     def reserve_bytes(self, path: str, total_bytes: int, budget: int | None = None) -> None:
         """Reserve ``total_bytes`` cumulative bytes for ``path``, or fail closed over the budget."""

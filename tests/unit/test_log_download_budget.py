@@ -264,7 +264,6 @@ async def test_aggregate_in_flight_byte_budget_bounds_concurrent_streams(
         rejected = await logs_module._download_logs_to_tempfile("abc123")
         assert rejected["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
         assert "100-byte aggregate in-flight disk budget" in rejected["error"]
-        assert created[1] and not os.path.exists(created[1])
         assert registry._reserved_total == 50
 
         # 50 + 50 == 100: fits alongside the in-flight download.
@@ -350,12 +349,12 @@ async def test_cancelling_a_queued_download_leaves_no_directory_and_frees_no_cap
         active = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(active_gate.entered.wait(), 1.0)
         queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
-        while len(created) < 2:
-            await asyncio.sleep(0)
+        await asyncio.sleep(0.1)
+        assert len(created) == 1, "queued request must not allocate a temp directory"
         queued.cancel()
         with pytest.raises(asyncio.CancelledError):
             await queued
-        assert created[1] and not os.path.exists(created[1])
+        assert len(created) == 1, "cancellation must not leak a temp directory"
 
         active_gate.release.set()
         active_payload = await asyncio.wait_for(active, 1.0)
@@ -460,12 +459,11 @@ async def test_cancelling_slot_acquisition_removes_the_created_directory(
         active = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(active_gate.entered.wait(), 1.0)
         queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
-        while len(created) < 2 or not registry._slot_semaphore()._waiters:
-            await asyncio.sleep(0)
+        await asyncio.sleep(0.2)
         queued.cancel()
         with pytest.raises(asyncio.CancelledError):
             await queued
-        assert created[1] and not os.path.exists(created[1])
+        assert len(created) == 1, "queued request must not allocate a temp directory"
         active_gate.release.set()
         assert (await asyncio.wait_for(active, 2.0))["row_count"] == 2
     registry.cleanup()
@@ -482,10 +480,10 @@ def test_registry_slots_rebind_to_a_new_event_loop() -> None:
 
     async def contended(held: str, queued_path: str) -> None:
         async def queued() -> None:
-            async with registry.download_slot(queued_path):
+            async with registry.download_slot():
                 pass
 
-        async with registry.download_slot(held):
+        async with registry.download_slot():
             waiter = asyncio.create_task(queued())
             await asyncio.sleep(0.01)
             waiter.cancel()
@@ -496,10 +494,10 @@ def test_registry_slots_rebind_to_a_new_event_loop() -> None:
 
     async def second_loop_parks() -> bool:
         async def queued() -> None:
-            async with registry.download_slot("/queued2.csv"):
+            async with registry.download_slot():
                 pass
 
-        async with registry.download_slot("/held2.csv"):
+        async with registry.download_slot():
             waiter = asyncio.create_task(queued())
             await asyncio.sleep(0.01)
             parked = bool(registry._slot_semaphore()._waiters) and not waiter.done()
@@ -509,6 +507,28 @@ def test_registry_slots_rebind_to_a_new_event_loop() -> None:
             return parked
 
     assert asyncio.run(second_loop_parks()), "contended acquire on a new loop did not queue"
+
+
+async def test_failed_reclaim_keeps_bytes_charged(install_owners: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed unlink leaves the partial CSV's bytes accounted for."""
+    registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
+    monkeypatch.setattr(retention, "_remove_temp_file", lambda path: False)
+
+    class _FailingResponse(_Response):
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            yield b"a" * 80
+            raise httpx.ReadError("connection dropped", request=self.request)
+
+    with install_owners(registry, [_FailingResponse(API_URL)]):
+        failed = await logs_module._download_logs_to_tempfile("abc123")
+        assert failed["code"] == ErrorCode.HTTP_ERROR
+        assert registry._reserved_total == 80, "failed reclaim must keep bytes charged"
+
+    # A later stream cannot spend that capacity while the partial file remains.
+    with install_owners(registry, [_Response(API_URL, chunks=[b"b" * 30])]):
+        rejected = await logs_module._download_logs_to_tempfile("abc123")
+        assert rejected["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
+    registry.cleanup()
 
 
 def test_byte_accounting_never_waits_on_the_registration_lock() -> None:

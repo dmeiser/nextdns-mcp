@@ -1561,8 +1561,9 @@ class TestSettlingThroughCancellation:
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
         cleaning.cancel()
         release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await cleaning
+        unlinked, cancelled_absorbed = await cleaning
+        assert cancelled_absorbed, "the absorbed cancellation was not reported"
+        assert unlinked, "the file was not removed"
         assert not csv.exists(), "the absorbed cancellation prevented the file removal"
 
     async def test_a_failing_registry_undo_still_reclaims_the_csv(self, tmp_path, monkeypatch):

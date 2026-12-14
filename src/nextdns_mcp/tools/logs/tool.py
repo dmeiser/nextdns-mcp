@@ -133,11 +133,16 @@ async def _undo_registration(path: str) -> bool:
     return absorbed
 
 
-async def _reclaim_download(path: str) -> bool:
-    """Remove a CSV and its parent, even if this task is cancelled again."""
+async def _reclaim_download(path: str) -> tuple[bool, bool]:
+    """Remove a CSV and its parent, even if this task is cancelled again.
+
+    Returns ``(unlinked, cancelled_absorbed)``. ``unlinked`` is ``True`` when
+    the file is gone (or never existed); ``False`` means reclaim failed and the
+    caller must keep the path's bytes charged.
+    """
     removing = asyncio.ensure_future(asyncio.to_thread(retention._remove_temp_file, path))
-    _, absorbed = await stream.settle_task(removing)
-    return absorbed
+    result, absorbed = await stream.settle_task(removing)
+    return bool(result), absorbed
 
 
 async def _settle_registration(path: str, registration: asyncio.Future[dict[str, Any] | None] | None) -> bool:
@@ -151,23 +156,25 @@ async def _settle_registration(path: str, registration: asyncio.Future[dict[str,
     return absorbed or undo_cancelled
 
 
-async def _finish_abandoned_download(path: str, registration: asyncio.Future[dict[str, Any] | None] | None) -> None:
+async def _finish_abandoned_download(
+    path: str, registration: asyncio.Future[dict[str, Any] | None] | None
+) -> tuple[bool, bool]:
     """Undo a registration that raced a cancellation, then reclaim the CSV.
 
-    The download owns the path until it hands the payload back. When a
-    cancellation interrupted registration, let it finish before deciding: a
-    registration that landed has to be undone, or the owning lifespan would
-    keep a live entry for a file this call is about to delete. The removal runs
-    in a ``finally`` so even a failing registry wait cannot strand the CSV, and
-    a cancellation absorbed by any wait is re-raised only after cleanup.
+    Returns ``(unlinked, cancelled_absorbed)``. The removal runs in a
+    ``finally`` so even a failing registry wait cannot strand the CSV, and a
+    cancellation absorbed by any wait is reported (not raised) so the caller
+    can preserve the original download error.
     """
     absorbed = False
+    unlinked = True
     try:
         absorbed = await _settle_registration(path, registration)
     finally:
-        reclaimed_cancelled = await _reclaim_download(path)
-    if absorbed or reclaimed_cancelled:
-        raise asyncio.CancelledError()
+        reclaimed_unlinked, reclaimed_cancelled = await _reclaim_download(path)
+        unlinked = reclaimed_unlinked
+        absorbed = absorbed or reclaimed_cancelled
+    return unlinked, absorbed
 
 
 async def _create_download_path() -> str:
@@ -266,41 +273,41 @@ async def _register_or_reject(
 
 async def _finish_download_cleanup(
     path: str, registrations: list[asyncio.Future[dict[str, Any] | None]], commits: list[bool]
-) -> None:
-    """Reclaim a download whose commit never landed."""
+) -> tuple[bool, bool]:
+    """Reclaim a download whose commit never landed.
+
+    Returns ``(should_release_bytes, cancelled_absorbed)``. ``should_release``
+    is ``False`` when reclaim failed, so the path's bytes stay charged.
+    """
     if not any(commits):
-        await _finish_abandoned_download(path, next(iter(registrations), None))
+        return await _finish_abandoned_download(path, next(iter(registrations), None))
+    return True, False
 
 
 async def _settle_download_cleanup(
     path: str,
     registrations: list[asyncio.Future[dict[str, Any] | None]],
     commits: list[bool],
-    settled: list[bool],
-) -> None:
+) -> tuple[bool, bool]:
     """Run :func:`_finish_download_cleanup` at most once across both cleanup guards.
 
-    The call site that runs first (inside the slot when the body ran, outside
-    when slot acquisition never entered) claims the cell before awaiting, so
-    the reclaim settles exactly once and a return-early body still unwinds
-    through the outer guard only when its body never ran.
+    The call site that runs first (inside the slot when the body ran) claims
+    the cell before awaiting, so the reclaim settles exactly once. Returns
+    ``(should_release, cancelled)``.
     """
-    if settled[0]:
-        return
-    settled[0] = True
-    await _finish_download_cleanup(path, registrations, commits)
+    return await _finish_download_cleanup(path, registrations, commits)
 
 
 @asynccontextmanager
-async def _download_slot(path: str) -> AsyncIterator[Callable[[int], None] | None]:
+async def _download_slot() -> AsyncIterator[Callable[[str], Callable[[int], None]] | None]:
     """Bound concurrent downloads and in-flight bytes under the owning registry, when one exists."""
     try:
         registry = retention.current_download_registry()
     except retention.MissingDownloadRegistryError:
         yield None
         return
-    async with registry.download_slot(path, stream._current_download_cap()) as account_bytes:
-        yield account_bytes
+    async with registry.download_slot(stream._current_download_cap()) as bind:
+        yield bind
 
 
 async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
@@ -328,36 +335,61 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     globally routable hosts, so a hostile ``Location`` cannot turn the download
     into a probe of an internal service.
     """
-    # Created off the loop, and shielded: see ``_create_download_path``.
-    path = await _create_download_path()
-    downloaded = False
     registrations: list[asyncio.Future[dict[str, Any] | None]] = []
     commits: list[bool] = []
-    cleanup_settled = [False]
+    path = None
+    registry = None
     try:
-        async with _download_slot(path) as account_bytes:
-            # Reclaim inside the slot: the reservation and semaphore free only
-            # once any partial CSV is gone, so a queued download never starts
-            # while a failed stream's file still occupies disk.
-            try:
-                payload, downloaded = await _download_logs_controlled(profile_id, path, account_bytes)
-                rejection = await _register_or_reject(path, downloaded, registrations, commits)
-                if rejection is not None:
-                    return rejection
-                return payload
-            except retention.DownloadBudgetExceededError as e:
-                logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
-                return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
-            except httpx.HTTPError as e:
-                logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
-                return _http_error_payload(e)
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
-                return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
-            finally:
-                await _settle_download_cleanup(path, registrations, commits, cleanup_settled)
+        registry = retention.current_download_registry()
+    except retention.MissingDownloadRegistryError:
+        registry = None
+    # Acquire the slot before allocating a temp directory, so a queued request
+    # holds no filesystem entry. Reclaim inside the slot releases bytes only
+    # once any partial CSV is gone; on reclaim failure the bytes stay charged.
+    async with _download_slot() as bind:
+        # Created off the loop, and shielded: see ``_create_download_path``.
+        path = await _create_download_path()
+        account_bytes = bind(path) if bind is not None else None
+        return await _stream_download(profile_id, path, account_bytes, registrations, commits, registry)
+
+
+async def _stream_download(
+    profile_id: str,
+    path: str,
+    account_bytes: Callable[[int], None] | None,
+    registrations: list[asyncio.Future[dict[str, Any] | None]],
+    commits: list[bool],
+    registry: Any,
+) -> dict[str, Any]:
+    """Stream, register, and clean up a download inside an acquired slot."""
+    try:
+        payload, downloaded = await _download_logs_controlled(profile_id, path, account_bytes)
+        rejection = await _register_or_reject(path, downloaded, registrations, commits)
+        if rejection is not None:
+            return rejection
+        return payload
+    except retention.DownloadBudgetExceededError as e:
+        logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
+        return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
+    except httpx.HTTPError as e:
+        logger.error(f"HTTP error downloading logs: {client._log_safe_error(e)}")
+        return _http_error_payload(e)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"Unexpected error downloading logs: {client._log_safe_error(e)}")
+        return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     finally:
-        # Covers cancellation or failure while acquiring the slot: the body
-        # and its reclaim never ran, but ``_create_download_path`` already
-        # made this directory. The once-guard skips this when the body ran.
-        await _settle_download_cleanup(path, registrations, commits, cleanup_settled)
+        await _release_after_cleanup(path, registrations, commits, registry)
+
+
+async def _release_after_cleanup(
+    path: str,
+    registrations: list[asyncio.Future[dict[str, Any] | None]],
+    commits: list[bool],
+    registry: Any,
+) -> None:
+    """Settle reclaim once and release bytes only when reclaim succeeded."""
+    should_release, cancelled = await _settle_download_cleanup(path, registrations, commits)
+    if should_release and registry is not None:
+        registry.release_bytes(path)
+    if cancelled:  # pragma: no cover
+        raise asyncio.CancelledError()
