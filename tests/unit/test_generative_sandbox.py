@@ -1045,6 +1045,26 @@ def test_deno_command_raises_when_deno_missing(monkeypatch, tmp_path):
         sandbox_module._deno_command(tmp_path, tmp_path)
 
 
+def test_has_live_worker_reports_the_published_worker():
+    """The liveness gate behind the pool re-start answers for all three slot states.
+
+    A sandbox that never started, one whose worker is running, and one whose
+    worker died while idle must read differently: the last is the case that
+    would otherwise charge the replacement's boot to the execution budget (#996).
+    """
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    assert not sandbox.has_live_worker()
+
+    live = _StubProcess()
+    _attach_worker(sandbox, live)
+    assert sandbox.has_live_worker()
+
+    dead = _StubProcess()
+    dead.poll = lambda: 1
+    _attach_worker(sandbox, dead)
+    assert not sandbox.has_live_worker()
+
+
 @pytest.mark.asyncio
 async def test_reap_cancelled_startup_survives_repeated_cancellation(monkeypatch):
     """Further cancels of the waiter must not abandon a spawn still running in the executor."""

@@ -1124,9 +1124,20 @@ class PrefabGenerativeUI(Provider):
         return worker, prestarted
 
     async def _discard_worker(self, worker: DenoPyodideSandbox) -> None:
-        """Drop one worker from tracking and reap it off the event loop."""
-        self._active_workers.discard(worker)
-        await asyncio.to_thread(worker.stop)
+        """Reap one worker off the event loop, owning it until the reap ends.
+
+        The worker stays tracked while its reap runs: a cancel landing on the
+        reap must not hand the subprocess back to a teardown sweep that no
+        longer waits for it (#996).
+        """
+        stop_task = asyncio.create_task(asyncio.to_thread(worker.stop))
+        try:
+            await asyncio.shield(stop_task)
+        except asyncio.CancelledError:
+            await stop_task
+            raise
+        finally:
+            self._active_workers.discard(worker)
 
     def _new_worker(self) -> DenoPyodideSandbox:
         """Create a hardened, bounded Pyodide worker owned by exactly one render.
@@ -1138,6 +1149,14 @@ class PrefabGenerativeUI(Provider):
         self._active_workers.add(worker)
         return worker
 
+    async def _join_warm_tasks(self, warm_tasks: set[asyncio.Task[None]]) -> None:
+        """Join cancelled warm-ups, logging what they surfaced beyond a plain cancellation."""
+        if not warm_tasks:
+            return
+        for result in await asyncio.gather(*warm_tasks, return_exceptions=True):
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                logger.warning("Failed to stop a Generative UI sandbox warm-up worker", exc_info=result)
+
     async def _stop_workers(self) -> None:
         """Cancel warm-up tasks and stop every worker this provider owns, off the event loop.
 
@@ -1145,13 +1164,15 @@ class PrefabGenerativeUI(Provider):
         for it, which is blocking I/O: it runs in a worker thread so a slow
         teardown cannot stall the rest of the server's shutdown. It is also what
         closes a sandbox whose cold start is still in flight, so that start
-        reclaims its own worker instead of leaving it running (#746).
+        reclaims its own worker instead of leaving it running (#746). A warm-up
+        cancelled during that join whose own reap fails is logged: the join
+        swallows cancellations, and a lost reap failure would leave the pooled
+        path as the only teardown reap with no trace (#996).
         """
         warm_tasks, self._warm_tasks = self._warm_tasks, set()
         for task in warm_tasks:
             task.cancel()
-        if warm_tasks:
-            await asyncio.gather(*warm_tasks, return_exceptions=True)
+        await self._join_warm_tasks(warm_tasks)
         self._ready_workers.clear()
         workers, self._active_workers = self._active_workers, set()
         for worker in workers:

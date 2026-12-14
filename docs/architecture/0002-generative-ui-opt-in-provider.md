@@ -104,7 +104,8 @@ obligations down instead of assuming them.**
   pool is empty), and cancels warm-up tasks and stops idle and in-flight workers off
   the event loop so a slow teardown cannot stall the rest of shutdown. A cancelled
   warm-up keeps ownership of its subprocess through the spawn's completion and its
-  reap, so teardown never returns over a child still starting; a pooled worker that
+  reap, and a worker being reaped stays tracked until that reap ends, so teardown
+  never returns over a child still starting or still stopping; a pooled worker that
   died while idle is detected before the render and re-started on the cold-start
   budget, not the execution one. Idle pooled workers wait outside the render
   semaphore, so peak live workers per provider is
