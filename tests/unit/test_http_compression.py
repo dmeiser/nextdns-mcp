@@ -114,3 +114,23 @@ def test_http_app_shapes_build_one_gzip(label, make_app):
         raise AssertionError(f"{label}: http_app raised {type(exc).__name__}: {exc}") from exc
     gzip_instances = [m for m in app.user_middleware if getattr(m, "cls", None) is GZipMiddleware]
     assert len(gzip_instances) == 1, label
+
+
+def test_http_app_rejects_misbound_arguments():
+    """Misbound calls fail loudly, exactly as FastMCP's own signature would.
+
+    The override binds the caller's arguments through
+    ``inspect.signature(FastMCP.http_app)``, so an argument given both
+    positionally and by keyword, or a positional past the last parameter,
+    raises ``TypeError`` instead of being silently discarded.
+    """
+    server = build_mcp_server()
+    with pytest.raises(TypeError) as excinfo:
+        server.http_app("/mcp", [Middleware(GZipMiddleware)], middleware=[Middleware(GZipMiddleware)])
+    assert "middleware" in str(excinfo.value)
+    with pytest.raises(TypeError) as excinfo:
+        server.http_app("/mcp", path="/other")
+    assert "path" in str(excinfo.value)
+    with pytest.raises(TypeError) as excinfo:
+        server.http_app(*(["x"] * 15))
+    assert "positional" in str(excinfo.value)
