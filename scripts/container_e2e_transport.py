@@ -50,6 +50,7 @@ __all__ = [
     "ToolExecutor",
     "check_endpoint_readiness",
     "open_session",
+    "readiness_client",
 ]
 
 
@@ -65,16 +66,29 @@ async def open_session(endpoint: str) -> AsyncIterator[ClientSession]:
         yield session
 
 
-async def check_endpoint_readiness(endpoint: str, max_attempts: int = 30) -> bool:
-    """Wait for MCP HTTP endpoint to become responsive."""
-    log_info("Checking MCP endpoint readiness...")
+_READINESS_TIMEOUT_SECONDS = 2.0
+
+
+@asynccontextmanager
+async def readiness_client() -> AsyncIterator[httpx.AsyncClient]:
+    """One HTTP client for the endpoint wait and the ``/health`` probe that follows it.
+
+    The wait polls once a second for up to 30 attempts, and each attempt used to
+    open its own connection pool only to make one request on it. The pool is
+    shared instead; each request still carries its own timeout.
+    """
+    async with httpx.AsyncClient(timeout=_READINESS_TIMEOUT_SECONDS) as client:
+        yield client
+
+
+async def _poll_endpoint(client: httpx.AsyncClient, endpoint: str, max_attempts: int) -> bool:
+    """Poll the MCP endpoint once a second until it answers or the attempts run out."""
     for attempt in range(1, max_attempts + 1):
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                resp = await client.get(endpoint)
-                if resp.status_code in (200, 400, 405):
-                    log_success(f"MCP endpoint ready (HTTP {resp.status_code} on attempt {attempt})")
-                    return True
+            resp = await client.get(endpoint)
+            if resp.status_code in (200, 400, 405):
+                log_success(f"MCP endpoint ready (HTTP {resp.status_code} on attempt {attempt})")
+                return True
         except Exception:  # noqa: BLE001, S110
             pass
 
@@ -83,6 +97,21 @@ async def check_endpoint_readiness(endpoint: str, max_attempts: int = 30) -> boo
 
     log_error(f"MCP endpoint at {endpoint} did not become ready after {max_attempts}s")
     return False
+
+
+async def check_endpoint_readiness(
+    endpoint: str, max_attempts: int = 30, client: httpx.AsyncClient | None = None
+) -> bool:
+    """Wait for MCP HTTP endpoint to become responsive.
+
+    ``client`` lets a caller that already opened one (the preflight, which probes
+    ``/health`` next) reuse it rather than pay for a second pool.
+    """
+    log_info("Checking MCP endpoint readiness...")
+    if client is not None:
+        return await _poll_endpoint(client, endpoint, max_attempts)
+    async with readiness_client() as own_client:
+        return await _poll_endpoint(own_client, endpoint, max_attempts)
 
 
 class PaceController:

@@ -159,33 +159,12 @@ def _health_expect_unavailable(response: httpx.Response, body: Any, health_url: 
     return _assert_health_failure(body, health_url)
 
 
-def check_health_endpoint(health_url: str, api_key: str, expect_ok: bool, timeout: float = 15.0) -> tuple[bool, str]:
-    """Validate the served ``/health`` readiness endpoint over real HTTP.
+def _health_verdict(response: httpx.Response, api_key: str, expect_ok: bool, health_url: str) -> tuple[bool, str]:
+    """Apply the ``/health`` contract to whatever answer arrived.
 
-    ``/health`` is a readiness probe, not a liveness constant, so this asserts the
-    contract a client actually receives. ``expect_ok`` selects which side to
-    assert: ``True`` for a server whose configured credentials work (200 with
-    exactly ``{"status": "ok"}``), ``False`` for one whose credentials do not
-    (503 with exactly ``{"status": "error"}`` — a body that names the failure
-    class or the reason is a contract violation, because this transport is
-    unauthenticated). Either way the response body must not contain the API key.
-
-    Args:
-        health_url: Absolute URL of the ``/health`` route to GET.
-        api_key: The credential the server was configured with; used only to
-            assert it never appears in the response.
-        expect_ok: True to require 200, False to require 503.
-        timeout: Seconds to wait for the HTTP response.
-
-    Returns:
-        A (passed, detail) pair; ``detail`` states what was observed or why the
-        contract was not met.
+    Shared by the readiness ladder and any standalone probe, so both assert the
+    same contract and report the same violation.
     """
-    try:
-        response = httpx.get(health_url, timeout=timeout)
-    except httpx.HTTPError as exc:
-        return False, f"GET {health_url} failed: {type(exc).__name__}"
-
     if _leaks_key(response.text, api_key):
         return False, f"GET {health_url} leaked the API key in the response body"
 
@@ -197,6 +176,52 @@ def check_health_endpoint(health_url: str, api_key: str, expect_ok: bool, timeou
     if expect_ok:
         return _health_expect_ok(response, body, health_url)
     return _health_expect_unavailable(response, body, health_url)
+
+
+async def check_health_endpoint(
+    health_url: str,
+    api_key: str,
+    expect_ok: bool,
+    timeout: float = 15.0,
+    client: httpx.AsyncClient | None = None,
+) -> tuple[bool, str]:
+    """Validate the served ``/health`` readiness endpoint over real HTTP.
+
+    ``/health`` is a readiness probe, not a liveness constant, so this asserts the
+    contract a client actually receives. ``expect_ok`` selects which side to
+    assert: ``True`` for a server whose configured credentials work (200 with
+    exactly ``{"status": "ok"}``), ``False`` for one whose credentials do not
+    (503 with exactly ``{"status": "error"}`` — a body that names the failure
+    class or the reason is a contract violation, because this transport is
+    unauthenticated). Either way the response body must not contain the API key.
+
+    Awaited, because every caller runs in the event loop: a synchronous request
+    here would stall the run that is waiting on it. ``client`` lets the caller
+    hand over the connection pool it already opened for the endpoint wait; the
+    request still carries its own ``timeout``.
+
+    Args:
+        health_url: Absolute URL of the ``/health`` route to GET.
+        api_key: The credential the server was configured with; used only to
+            assert it never appears in the response.
+        expect_ok: True to require 200, False to require 503.
+        timeout: Seconds to wait for the HTTP response.
+        client: An existing ``httpx.AsyncClient`` to send the probe on.
+
+    Returns:
+        A (passed, detail) pair; ``detail`` states what was observed or why the
+        contract was not met.
+    """
+    try:
+        if client is None:
+            async with httpx.AsyncClient() as own_client:
+                response = await own_client.get(health_url, timeout=timeout)
+        else:
+            response = await client.get(health_url, timeout=timeout)
+    except httpx.HTTPError as exc:
+        return False, f"GET {health_url} failed: {type(exc).__name__}"
+
+    return _health_verdict(response, api_key, expect_ok, health_url)
 
 
 def expected_tools(spec: dict[str, Any]) -> list[str]:

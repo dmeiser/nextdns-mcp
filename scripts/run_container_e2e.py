@@ -30,6 +30,7 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+import httpx
 from mcp import ClientSession
 
 from scripts import ai_e2e_common
@@ -75,6 +76,7 @@ from scripts.container_e2e_transport import (
     ToolExecutor,
     check_endpoint_readiness,
     open_session,
+    readiness_client,
 )
 from scripts.container_e2e_validation import (
     DENO_SANDBOX_ERROR,
@@ -256,13 +258,15 @@ class ContainerE2ERunner:
         """Execute a single tool call with retries and schema validation."""
         return await self.executor.execute_call(session, tool_name, args, max_retries, retry_delay)
 
-    async def check_endpoint_readiness(self, max_attempts: int = 30) -> bool:
+    async def check_endpoint_readiness(self, max_attempts: int = 30, client: httpx.AsyncClient | None = None) -> bool:
         """Wait for MCP HTTP endpoint to become responsive."""
-        return await check_endpoint_readiness(self.endpoint, max_attempts)
+        return await check_endpoint_readiness(self.endpoint, max_attempts, client)
 
-    def check_health(self) -> bool:
+    async def check_health(self, client: httpx.AsyncClient | None = None) -> bool:
         """Validate the served /health readiness endpoint; True when it conforms."""
-        passed, detail = check_health_endpoint(self.health_url, self.api_key, self.expect_health_ok)
+        passed, detail = await check_health_endpoint(
+            self.health_url, self.api_key, self.expect_health_ok, client=client
+        )
         if passed:
             log_success(detail)
         else:
@@ -308,7 +312,7 @@ class ContainerE2ERunner:
 
     async def _run_health_only(self) -> int:
         """Validate /health alone; returns the process exit code."""
-        if not self.check_health():
+        if not await self.check_health():
             return 1
         log_success("/health readiness probe validated over HTTP")
         return 0
@@ -336,10 +340,16 @@ class ContainerE2ERunner:
             yield session
 
     async def _preflight_runtime(self) -> bool:
-        """Wait for the endpoint, then validate /health; False when either fails."""
-        if not await self.check_endpoint_readiness():
-            return False
-        return self.check_health()
+        """Wait for the endpoint, then validate /health on one HTTP client; False when either fails.
+
+        Both probes are awaited: a synchronous request here would block the run
+        that is waiting for the container to boot, and one client carries the
+        whole wait instead of a fresh pool per attempt.
+        """
+        async with readiness_client() as client:
+            if not await self.check_endpoint_readiness(client=client):
+                return False
+            return await self.check_health(client=client)
 
     async def _run_suite(self, session: ClientSession) -> tuple[int, str]:
         """Run the suite on an open session; returns (exit code, profile to clean up)."""
