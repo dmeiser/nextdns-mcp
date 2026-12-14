@@ -189,15 +189,17 @@ class DownloadRegistry:
         reclaim fails.
         """
         self.note_download_cap(per_download_cap)
-        with self._bytes_lock:
-            stranded = bool(self._failed_reclaims)
-        if stranded:
-            # A reclaim that failed its unlink kept its bytes charged, so slot
-            # acquisition is where that capacity can come back. The unlinks run
-            # on a worker thread: they are the same multi-hundred-MB removals
-            # every other reclaim point defers to the pool for.
-            await asyncio.to_thread(self.retry_failed_reclaims)
         async with self._slot_semaphore():
+            with self._bytes_lock:
+                stranded = bool(self._failed_reclaims)
+            if stranded:
+                # A reclaim that failed its unlink kept its bytes charged, so
+                # admitting a stream is where that capacity has to come back -
+                # checked after the acquire, because the slot holder this call
+                # queued behind can park one while this call waits. The unlinks
+                # run on a worker thread: they are the same multi-hundred-MB
+                # removals every other reclaim point defers to the pool for.
+                await asyncio.to_thread(self.retry_failed_reclaims)
 
             def bind(path: str) -> Callable[[int], None]:
                 return lambda total_bytes: self.reserve_bytes(path, total_bytes)

@@ -1686,7 +1686,9 @@ class TestSettlingThroughCancellation:
         assert unlinked, "the file was not removed"
         assert not csv.exists(), "the absorbed cancellation prevented the file removal"
 
-    async def test_a_cancellation_during_release_releases_no_bytes_until_reclaim_ends(self, tmp_path, monkeypatch):
+    async def test_a_cancellation_during_release_releases_no_bytes_until_reclaim_ends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
         """The slot's bytes free only once the cancelled reclaim actually left disk.
 
         ``_release_after_cleanup`` sits between the reclaim and the byte ledger:
@@ -1711,10 +1713,21 @@ class TestSettlingThroughCancellation:
         released: list[str] = []
         gone_at_release: list[bool] = []
 
-        class _Ledger:
+        class _Ledger(retention.DownloadRegistry):
+            """A real registry that records what the cleanup did to the ledger.
+
+            ``_release_after_cleanup`` is typed against ``DownloadRegistry``, so
+            the double is one: the recording overrides stand in for the two
+            ledger methods the helper may call, and the inherited state lets the
+            asserts read the reservation itself rather than a parallel list.
+            """
+
             def release_bytes(self, target: str) -> None:
                 released.append(target)
                 gone_at_release.append(not os.path.exists(target))
+
+            def note_failed_reclaim(self, target: str) -> None:
+                raise AssertionError(f"a completed reclaim parked its bytes: {target}")
 
         monkeypatch.setattr(retention, "_remove_temp_file", slow_removal)
         settling = asyncio.create_task(tool._release_after_cleanup(path, [], [], _Ledger()))

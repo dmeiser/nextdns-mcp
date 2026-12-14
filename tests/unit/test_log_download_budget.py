@@ -646,6 +646,55 @@ async def test_a_later_slot_retries_a_failed_reclaim_and_frees_the_budget(
     registry.cleanup()
 
 
+async def test_a_queued_stream_recovers_bytes_parked_while_it_waited(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retry has to run after the slot is won, not only before it is asked for.
+
+    A waiter that queued while no reclaim was stranded would otherwise be
+    admitted against capacity the previous slot holder parked seconds earlier -
+    a terminal ``download_budget_exceeded`` for a download that only queued
+    behind a transient unlink failure.
+    """
+    registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
+    real_remove = retention._remove_temp_file
+    removals = 0
+
+    def first_unlink_fails(path: str) -> bool:
+        nonlocal removals
+        removals += 1
+        return real_remove(path) if removals > 1 else False
+
+    monkeypatch.setattr(retention, "_remove_temp_file", first_unlink_fails)
+
+    class _FailingResponse(_Response):
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            yield b"a" * 80
+            if self._mid_gate is not None:
+                await self._mid_gate.wait()
+            raise httpx.ReadError("connection dropped", request=self.request)
+
+    hold_slot = _Gate()
+    with install_owners(
+        registry,
+        [_FailingResponse(API_URL, mid_gate=hold_slot), _Response(API_URL, chunks=[b"b" * 30])],
+    ):
+        holder = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        await asyncio.wait_for(hold_slot.entered.wait(), 1.0)
+        assert registry._reserved_total == 80
+        # Queued now, while nothing is stranded: the retry has to be re-checked
+        # at admission, after the holder parks its failed reclaim.
+        waiter = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        await asyncio.sleep(0.05)
+        assert not waiter.done(), "the waiter skipped the slot queue"
+        hold_slot.release.set()
+        assert (await asyncio.wait_for(holder, 2.0))["code"] == ErrorCode.HTTP_ERROR
+        assert (await asyncio.wait_for(waiter, 2.0))["size"] == 30
+    assert registry._reserved_total == 0
+    assert removals >= 2, "the parked unlink was never retried"
+    registry.cleanup()
+
+
 def test_byte_accounting_never_waits_on_the_registration_lock() -> None:
     """The per-chunk ledger runs on the event loop and must not contend on ``_lock``.
 
