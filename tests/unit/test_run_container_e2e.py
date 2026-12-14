@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -402,6 +403,96 @@ async def test_retry_stops_when_the_suite_wait_budget_is_exhausted(tmp_path: Pat
     assert sleep_calls == [30.0]
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"retry_after": float("inf")},
+        {"retry_after": float("nan")},
+        {"rate_limit_reset": "inf"},
+        {"rate_limit_reset": float("nan")},
+    ],
+)
+def test_non_finite_advertised_limits_fall_back_to_the_backoff_table(runner: ContainerE2ERunner, payload: dict):
+    """A bogus header is rejected, not clamped into a maximum-length stall.
+
+    The producer (``src/nextdns_mcp/errors/rate_limit.py``) already rejects
+    non-finite values with ``math.isfinite``; the reader has to mirror that or
+    an ``inf`` becomes a 600-second hold on the repo-wide queue. The fixture's
+    table is ``(0.0,)``, so any non-zero answer here means the payload won.
+    """
+    assert runner._rate_limit_delay(payload, attempt=1) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monkeypatch):
+    """A suite that spent the 429 budget must not leave deleteProfile with no wait."""
+    from scripts import container_e2e_phases as phases
+
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(30.0,),
+                rate_limit_wait_budget_seconds=30.0,
+                read_delay=0.0,
+            ),
+        )
+    )
+    r.pacing._rate_limit_wait_spent = 30.0  # the suite already spent the whole budget
+
+    session = AsyncMock()
+    session.call_tool.side_effect = [_tool_result(RATE_LIMITED_PAYLOAD), _tool_result({"id": "p1"})]
+
+    @asynccontextmanager
+    async def _fake_open_session(_endpoint: str):
+        yield session
+
+    monkeypatch.setattr(phases, "open_session", _fake_open_session)
+    await phases.cleanup_profile(r, "p1")
+
+    assert session.call_tool.call_count == 2
+    assert 30.0 in sleep_calls
+
+
+@pytest.mark.asyncio
+async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: Path, monkeypatch):
+    """Teardown outlasts a throttle window by one attempt more than a suite call."""
+    from scripts import container_e2e_phases as phases
+    from scripts.run_container_e2e import DEFAULT_MAX_RETRIES
+
+    async def _no_sleep(_secs: float) -> None:
+        return
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(0.0,),
+                rate_limit_wait_budget_seconds=1e9,
+                read_delay=0.0,
+            ),
+        )
+    )
+    session = AsyncMock()
+    session.call_tool.return_value = _tool_result(RATE_LIMITED_PAYLOAD)
+
+    @asynccontextmanager
+    async def _fake_open_session(_endpoint: str):
+        yield session
+
+    monkeypatch.setattr(phases, "open_session", _fake_open_session)
+    await phases.cleanup_profile(r, "p1")
+
+    assert session.call_tool.call_count == DEFAULT_MAX_RETRIES + 1
+
+
 def test_generative_ui_tool_names_come_from_the_server_catalog():
     """The script's generative-UI names are the server's, not a second copy."""
     from nextdns_mcp import server as mcp_server
@@ -751,14 +842,13 @@ class TestE2EWorkflowLiveSerialization:
 
     def test_the_live_suite_runs_under_the_repo_wide_queue_without_a_lease(self):
         steps = self._job()["steps"]
-        names = [s.get("name", "") for s in steps]
-        suite_idx = next(i for i, n in enumerate(names) if n.startswith("Run E2E validation"))
         assert not any("live_api_lock" in str(s.get("run", "")) for s in steps)
-        # The suite step times out well before the job cap, so a timeout
-        # lands as a clean failure instead of eating every queued run's
-        # pending slot.
-        assert steps[suite_idx]["timeout-minutes"] == 60
+        # The job is bounded so one hung suite cannot hold the queue's running
+        # slot for GitHub's default, but no step gets its own timeout: a step
+        # timeout SIGTERMs the suite past the finally that deletes the test
+        # profile, and the runner installs no signal handler.
         assert self._job()["timeout-minutes"] == 120
+        assert not any("timeout-minutes" in s for s in steps)
         assert self._job().get("permissions", {}).get("contents") != "write"
 
     def test_only_e2e_workflow_holds_the_live_api_concurrency_group(self):

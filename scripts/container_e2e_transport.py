@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -85,9 +86,17 @@ async def check_endpoint_readiness(endpoint: str, max_attempts: int = 30) -> boo
 
 
 def _advertised_retry_delay(payload: dict[str, Any]) -> float | None:
-    """Return the capped Retry-After delay, or None when not advertised."""
+    """Return the capped Retry-After delay, or None when not advertised.
+
+    Non-finite and boolean values are rejected (not clamped): the producer
+    ``src/nextdns_mcp/errors/rate_limit.py`` already rejects them with
+    ``math.isfinite``, so a bogus header falls back to the backoff table
+    instead of becoming a maximum-length stall.
+    """
     advertised = payload.get("retry_after")
     if isinstance(advertised, bool) or not isinstance(advertised, (int, float)):
+        return None
+    if not math.isfinite(advertised):
         return None
     if advertised <= 0:
         return None
@@ -95,13 +104,21 @@ def _advertised_retry_delay(payload: dict[str, Any]) -> float | None:
 
 
 def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
-    """Return the seconds until a future ``rate_limit_reset`` epoch, or None."""
+    """Return the seconds until a future ``rate_limit_reset`` epoch, or None.
+
+    Rejects non-finite epochs for the same reason as
+    ``_advertised_retry_delay``: an ``inf`` epoch would hold the repo-wide
+    queue for the whole advertised cap. A boolean epoch collapses to a
+    negative delay and is therefore rejected by the final guard.
+    """
     reset = payload.get("rate_limit_reset")
     if reset is None:
         return None
     try:
         reset_ts = float(reset)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(reset_ts):
         return None
     delay = reset_ts - time.time()
     if delay <= 0:
@@ -135,6 +152,19 @@ class PaceController:
         if self.config.phase_cooldown > 0:
             log_info(f"Cooling down {self.config.phase_cooldown:.1f}s before write operations...")
             await asyncio.sleep(self.config.phase_cooldown)
+
+    def reset_rate_limit_wait_budget(self) -> None:
+        """Restore the full 429 wait budget for a call that must outlast the throttle.
+
+        The suite-wide ceiling exists so one throttled run cannot hold the
+        repo-wide concurrency group indefinitely, but teardown deletion is
+        exactly the call that has to survive a throttle window: a leaked test
+        profile is debris in the operator's account. A suite that spent the
+        budget reached that ceiling in the same throttled scenario that makes
+        the delete hard, so the spent counter must not leave the delete with
+        no wait at all.
+        """
+        self._rate_limit_wait_spent = 0.0
 
     def rate_limit_delay(self, payload: dict[str, Any], attempt: int) -> float:
         """Seconds to wait before retrying a rate-limited call.
