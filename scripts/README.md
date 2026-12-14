@@ -40,8 +40,10 @@ phase (`PHASE_COOLDOWN_SECONDS`), and increases pacing after a `429` up to `ADAP
 It retries a `429` up to `DEFAULT_MAX_RETRIES`, using the bounded `RATE_LIMIT_BACKOFF` table or the
 upstream `Retry-After` value capped by `MAX_ADVERTISED_RETRY_AFTER_SECONDS`, and every 429 wait in
 the suite draws on one shared `RATE_LIMIT_WAIT_BUDGET_SECONDS` ceiling. Teardown is the exception:
-`cleanup_profile` refills that ceiling and deletes with one attempt more than a suite call, so a
-throttled suite cannot leave the test profile undeleted.
+`cleanup_profile` refills that ceiling and deletes with one attempt more than a suite call, so
+suite throttling cannot leave the delete with no wait at all. The allowance is still finite: a
+throttle that outlasts it lets the delete be logged and the profile left behind (recovering one
+is `WORK-421`).
 
 These are client-side safeguards only; the server never retries (see
 [docs/safety.md](../docs/safety.md), "Rate limiting").
