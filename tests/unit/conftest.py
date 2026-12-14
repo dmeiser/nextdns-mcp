@@ -6,7 +6,7 @@ import pytest
 
 from scripts import ai_e2e_harness
 from tests.unit._log_download_guard_support import (  # noqa: F401  # shared log-download guard fixtures
-    owned_api_client,
+    owned_fake_api_client,
     unauthenticated,
 )
 

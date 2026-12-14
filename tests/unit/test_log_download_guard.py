@@ -536,6 +536,21 @@ class TestUnauthenticatedFollowUp:
         assert [url for _, url in follower.calls] == [signed, "https://storage.example/second.csv"]
         assert api.calls == []
 
+    def test_a_scripted_redirect_hop_carries_no_content_type(self):
+        """A hop that only points somewhere else serves nothing, so it names no media type.
+
+        The per-module fakes this consolidates scripted a redirect response with
+        ``location`` and nothing else, and production reads headers only off the
+        final non-redirect hop. The shared copy keeps that shape on purpose: a
+        hop advertising ``text/csv`` would let a later test assert against a
+        header the real chain never sends.
+        """
+        hop = _FakeResponse("https://api.nextdns.io/file.csv", location="https://storage.example/file.csv")
+        assert hop.headers.get("content-type") is None
+        assert hop.headers["location"] == "https://storage.example/file.csv"
+        final = _FakeResponse("https://storage.example/file.csv", chunks=["a\n"])
+        assert final.headers.get("content-type") == "text/csv"
+
     async def test_a_refused_hop_is_never_requested(self, tmp_path, monkeypatch):
         """The check runs before the dial, so nothing is ever sent to the target."""
 

@@ -10,6 +10,15 @@ publisher. Keeping one copy here means a behaviour change in a fake
 lands in all five suites at once instead of drifting between three
 hand-copied blocks.
 
+The shared fixtures are named so they cannot be confused with a lookalike. The
+owner-publishing fixture here is ``owned_fake_api_client`` because
+``owned_api_client`` already means something else in this suite — a module-local
+autouse fixture that publishes a real client owner, in
+``test_access_controlled_client.py`` and ``test_error_contract.py``. One name,
+one meaning: a conftest-wide copy of that other name would sit under those
+definitions unseen, ready to break them the day someone deletes a duplicate
+"because it is shared now".
+
 SPDX-License-Identifier: MIT
 """
 
@@ -55,8 +64,14 @@ class FakeResponse:
         self.status_code = status_code
         headers: dict[str, str] = {}
         if location:
+            # A redirect hop carries its location and nothing else, exactly as the
+            # per-module fakes this consolidates had it: a hop that only points at
+            # the next URL serves no body, so it declares no media type, and
+            # ``_follow_redirects_to_tempfile`` reads headers only off the final
+            # non-redirect hop. Keeping the branches exclusive is what stops a
+            # scripted hop from claiming a ``text/csv`` the real chain never sends.
             headers["location"] = location
-        if content_type:
+        elif content_type:
             headers["content-type"] = content_type
         if set_cookie:
             # A target's ``Set-Cookie`` is what the shared cookie jar has to
@@ -197,7 +212,7 @@ def unauthenticated(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-def owned_api_client(monkeypatch: pytest.MonkeyPatch):
+def owned_fake_api_client(monkeypatch: pytest.MonkeyPatch):
     """Build a context manager publishing an API-client owner around a fake.
 
     The download path resolves the client through the current owner (issue
