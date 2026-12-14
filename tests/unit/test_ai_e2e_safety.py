@@ -611,6 +611,79 @@ class TestEffectiveChildEnvironment:
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "firstprofile,newprofile"
         assert "newprofile" in cfg.auto_protected
 
+    def test_the_lifecycle_child_resolves_the_same_key_as_the_probe(self, h, monkeypatch, tmp_path):
+        """A declared-only launch map drops the ambient environment entirely.
+
+        MCP's stdio_client launches the child with get_default_environment()
+        updated by the transport env, so the ambient NEXTDNS_* variables never
+        reach the lifecycle server unless the launch map carries them. With
+        only an ambient NEXTDNS_API_KEY_FILE set, the declared-only map gave
+        the child no credential at all, while the probe guarded the file's
+        account through effective_child_env. And a config declaring only the
+        key file beside an ambient key made the child authenticate from the
+        file — the wrong account, the split this ticket is about.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-ambient-key-file", encoding="utf-8")
+        from nextdns_mcp.config import get_api_key
+
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        cfg = h.HarnessConfig()
+        launch_env = cfg_mod.child_server_env(cfg.server)
+        assert get_api_key(launch_env) == "sk-from-ambient-key-file"
+        assert get_api_key(cfg.effective_env()) == "sk-from-ambient-key-file"
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient-account")
+        cfg2 = h.HarnessConfig()
+        cfg2.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
+        assert get_api_key(cfg2.effective_env()) == "sk-ambient-account"
+        assert get_api_key(cfg_mod.child_server_env(cfg2.server)) == "sk-ambient-account"
+
+    def test_the_measuring_transport_child_resolves_the_probe_s_account(self, h, monkeypatch, tmp_path):
+        """End to end through the real transport spawn, not just the composed map."""
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-ambient-key-file", encoding="utf-8")
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        script = tmp_path / "keydump.py"
+        script.write_text(
+            "import json, os\n"
+            "print(json.dumps({'key': os.environ.get('NEXTDNS_API_KEY'), "
+            "'file': os.environ.get('NEXTDNS_API_KEY_FILE')}))\n",
+            encoding="utf-8",
+        )
+        cfg = h.HarnessConfig()
+        cfg.server["command"] = "python3"
+        cfg.server["args"] = [str(script)]
+        transport = measure_mod._mcp_transport(cfg.server)
+        env = transport.env
+        assert env["NEXTDNS_API_KEY"] == "sk-from-ambient-key-file"
+
+    def test_an_explicitly_empty_base_reaches_the_actor_child(self, h, monkeypatch, tmp_path):
+        """Absent is not the same as explicitly empty.
+
+        get_api_base defaults only when NEXTDNS_API_BASE is absent; an empty
+        value fails its https check. Collapsing absent and explicitly-empty
+        into one falsy bucket let the actor child silently fall back to the
+        default base while the probe aborts the same value fail-closed.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "")
+        cfg = h.HarnessConfig()
+        marker = tmp_path / "base"
+        cfg.command = [
+            "sh",
+            "-c",
+            f'printf "%s" "${{NEXTDNS_API_BASE-unset}}" > {marker}; exit 0',
+        ]
+        h.write_mcp_config(cfg, tmp_path)
+        from scripts import ai_e2e_actor
+
+        child = ai_e2e_actor._child_env(tmp_path, cfg)
+        assert "NEXTDNS_API_BASE" in child
+        assert child["NEXTDNS_API_BASE"] == ""
+
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
 

@@ -156,28 +156,6 @@ def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
     return env
 
 
-def child_server_env(server: dict[str, Any]) -> dict[str, str]:
-    """The environment a harness-launched stdio MCP server starts with.
-
-    A stdio child has no config loader in front of it: opencode expands
-    ``{env:NAME}`` for the actor's server (and the actor process carries the
-    resolved key itself, SEC-4), so a reference handed to ``StdioTransport`` would
-    reach the server verbatim and every request would go out with the literal
-    ``{env:NEXTDNS_API_KEY}`` as its credential. Expanding here also recovers a key
-    a config declared literally, which the redacted view reduces to a reference.
-
-    The :func:`_credential_suppressed` rule applies to this map too, so the
-    harness's own lifecycle server (``createProfile`` / ``deleteProfile`` for a
-    targeted run) authenticates as the one account the protection probe guarded,
-    and never falls back to a key file the run declared away.
-    """
-    env = _expand_env_refs({str(k): str(v) for k, v in (server.get("env") or {}).items()})
-    if _credential_suppressed(server):
-        env["NEXTDNS_API_KEY"] = ""
-        env.pop("NEXTDNS_API_KEY_FILE", None)
-    return env
-
-
 def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     """The environment the in-process stdio server actually gets.
 
@@ -207,6 +185,30 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     # verbatim, so the probe would read a value the child never got.
     env = {**ambient, **_expand_env_refs(declared)}
     env["NEXTDNS_API_KEY"] = _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
+    return env
+
+
+def child_server_env(server: dict[str, Any]) -> dict[str, str]:
+    """The environment a harness-launched stdio MCP server starts with.
+
+    Built from :func:`effective_child_env`, never from the declared
+    ``server.env`` alone. MCP's ``stdio_client`` launches the child with
+    ``get_default_environment()`` (HOME/PATH/…) updated by the transport env,
+    so a declared-only map drops the ambient environment entirely: the
+    lifecycle server (``createProfile`` / ``deleteProfile`` on a targeted run)
+    would resolve no credential — or a key-file one — while the probe and the
+    measuring client guarded the ambient account. A stdio child has no config
+    loader, so the ``{env:NAME}`` references are expanded here as well (only
+    opencode expands them itself, for the actor's server, SEC-4).
+
+    The :func:`_credential_suppressed` rule rides on top: a declared-but-empty
+    key stays empty and the key file is removed, so the child cannot
+    authenticate from the file on an account nothing protected.
+    """
+    env = effective_child_env(server)
+    if _credential_suppressed(server):
+        env["NEXTDNS_API_KEY"] = ""
+        env.pop("NEXTDNS_API_KEY_FILE", None)
     return env
 
 
@@ -284,14 +286,6 @@ class HarnessConfig:
     # means no baseline was captured (a directly constructed config), in which
     # case the probe reads the effective child environment.
     operator_protected: frozenset[str] | None = None
-    # Whether the CURRENT run invocation has already been answered by the
-    # fail-closed protection probe. The probe lives in run_harness_scoped (every
-    # path that can start an ALL-writable server), so a wrapper that enters
-    # scoped once must not pay for a second whole-account listing. It is cleared
-    # at the top of every entrypoint rather than left set on the config: the
-    # answer belongs to one run, and a second in-process run over a reused config
-    # must re-probe and protect whatever appeared since the first answer.
-    probed: bool = False
 
     def _range_part(self, total: int) -> str:
         """The start_step/end_step shorthand as a range, or "" when unused."""
@@ -666,7 +660,6 @@ def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]], opera
     listed_ids = normalized_profile_ids(",".join(str(row["id"]) for row in rows))
     cfg.auto_protected = frozenset(listed_ids - operator_ids)
     _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
-    cfg.probed = True
 
 
 def _operator_protected_baseline(cfg: HarnessConfig) -> frozenset[str]:

@@ -437,14 +437,15 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # there while the probe and MeasureClient talk to the config's base — the
     # same wrong-account split, one variable over.
     effective = config.effective_env()
-    base = effective.get("NEXTDNS_API_BASE", "")
-    if base:
-        env["NEXTDNS_API_BASE"] = base
+    # Presence, not truthiness. get_api_base falls back to the documented
+    # default only when the variable is ABSENT; an explicitly empty value fails
+    # its https check and the server refuses to start. Collapsing absent and
+    # explicitly-empty into one falsy bucket would let the child fall back to
+    # the default base while the probe aborts on the same value — two answers
+    # for one run. Omit only what was never set anywhere.
+    if "NEXTDNS_API_BASE" in effective:
+        env["NEXTDNS_API_BASE"] = effective["NEXTDNS_API_BASE"]
     else:
-        # get_api_base falls back to the documented default only when the
-        # variable is ABSENT: an empty value fails its https check and the child
-        # server refuses to start. With no base anywhere, leave the variable
-        # unset and let the server resolve its own default.
         env.pop("NEXTDNS_API_BASE", None)
     key = effective.get("NEXTDNS_API_KEY", "")
     if key:
