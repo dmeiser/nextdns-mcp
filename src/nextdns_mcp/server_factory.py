@@ -12,6 +12,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fastmcp import FastMCP
+from fastmcp.server.http import StarletteWithLifespan
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 
 from .call_log import CallLogMiddleware
 from .compat import register_compat_routes
@@ -78,6 +81,32 @@ def create_mcp_server(
     return mcp
 
 
+class NextDNSMCP(FastMCP):
+    """FastMCP subclass whose HTTP app negotiates gzip compression.
+
+    FastMCP 4.x ships no compression middleware, so a streamable-HTTP read of
+    the bundled renderer transferred its ~7 MB document uncompressed. The
+    override appends Starlette's ``GZipMiddleware`` to whatever middleware the
+    caller supplies, so both ``http_app()`` and ``run(transport="http")`` (which
+    builds its app through ``http_app``) negotiate gzip when the client sends
+    ``Accept-Encoding: gzip``. SSE streams are excluded by Starlette's default
+    content-type list, so streaming is unaffected.
+    """
+
+    def http_app(
+        self,
+        *args: Any,
+        middleware: list[Middleware] | None = None,
+        **kwargs: Any,
+    ) -> StarletteWithLifespan:
+        """Build the HTTP app, appending gzip compression to caller middleware."""
+        combined = list(middleware or [])
+        if not any(getattr(item, "cls", None) is GZipMiddleware for item in combined):
+            combined.append(Middleware(GZipMiddleware, minimum_size=1024))
+        kwargs.pop("middleware", None)
+        return super().http_app(*args, middleware=combined, **kwargs)  # type: ignore[misc]
+
+
 def _build_fastmcp_instance(
     tool_names: Sequence[str],
     endpoints: Mapping[str, tuple[str, str]] | None,
@@ -103,7 +132,7 @@ def _build_fastmcp_instance(
             "Tool search enabled (%s): tools/list exposes search_tools + call_tool instead of the full catalog",
             tool_search_mode,
         )
-    mcp = FastMCP(
+    mcp = NextDNSMCP(
         name="NextDNS MCP Server",
         instructions=server_instructions(tool_search_mode, tool_names),
         lifespan=server_lifespan,
