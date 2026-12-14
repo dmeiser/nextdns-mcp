@@ -1003,8 +1003,8 @@ class TestEffectiveChildEnvironment:
         from scripts import ai_e2e_actor
 
         assert ai_e2e_actor._child_env(tmp_path, cfg)["NEXTDNS_API_BASE"] == "https://account-one.example"
-        values = ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)
-        assert "https://account-one.example" in values[h.PLACEHOLDER_SERVER_ENV]
+        server_env = json.loads(ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)[h.PLACEHOLDER_SERVER_ENV])
+        assert server_env["NEXTDNS_API_BASE"] == "https://account-one.example"
 
     def test_a_changed_credential_survives_config_reuse(self, h, monkeypatch):
         """A reused config reverts its own answers, never the caller's input.
