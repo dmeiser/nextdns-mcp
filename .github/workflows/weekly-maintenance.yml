@@ -233,7 +233,7 @@ jobs:
           while [ "$(date +%s)" -lt "$DEADLINE_SECONDS" ]; do
             ATTEMPT=$((ATTEMPT + 1))
 
-            HEAD_SHA=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
+            HEAD_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid' 2>/dev/null || echo "")
             if [ -z "$HEAD_SHA" ]; then
               echo "Could not resolve HEAD SHA — retrying..."
               sleep 60
@@ -339,7 +339,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           # Try with labels first; fall back without if labels don't exist
-          gh issue create \
+          gh issue create --repo "$REPO" \
             --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
             --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 
@@ -352,7 +352,7 @@ jobs:
           ---
           *Opened automatically by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml).*" \
             --label "security,needs-human-review" 2>/dev/null || \
-          gh issue create \
+          gh issue create --repo "$REPO" \
             --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
             --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 

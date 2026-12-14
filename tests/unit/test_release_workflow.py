@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -141,6 +142,40 @@ def test_weekly_maintenance_does_not_create_releases() -> None:
     for job in weekly["jobs"].values():
         for step in job["steps"]:
             assert "gh release create" not in step.get("run", "")
+
+
+def test_every_checkout_less_gh_call_names_the_repo() -> None:
+    """A job with no actions/checkout has no repo context: gh needs --repo (or GH_REPO).
+
+    One job-at-a-time fix let the next one down the graph stay broken, so the
+    invariant is asserted across the whole workflow: every logical `gh` command
+    in a job without a checkout must carry --repo. `gh api` calls name the
+    repo in their endpoint path and are exempt.
+    """
+    weekly = _workflow("weekly-maintenance.yml")
+    offenders: list[str] = []
+
+    def logical_lines(script: str) -> list[str]:
+        out: list[str] = []
+        buf = ""
+        for line in script.splitlines():
+            buf = f"{buf} {line.strip()}" if buf else line.strip()
+            if not buf.endswith("\\"):
+                out.append(buf)
+                buf = ""
+        if buf:
+            out.append(buf)
+        return out
+
+    for job_name, job in weekly["jobs"].items():
+        steps = job.get("steps") or []
+        if any("actions/checkout" in str(step.get("uses", "")) for step in steps):
+            continue
+        for step in steps:
+            for command in logical_lines(str(step.get("run", ""))):
+                if re.search(r"\bgh (pr|issue|release|workflow|run)\b", command) and "--repo" not in command:
+                    offenders.append(f"{job_name} / {step.get('name')}: {command[:90]}")
+    assert not offenders, "checkout-less gh calls missing --repo: " + "; ".join(offenders)
 
 
 def test_merge_job_gh_calls_name_the_repo_without_a_checkout() -> None:
