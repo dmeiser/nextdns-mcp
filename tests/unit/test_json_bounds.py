@@ -279,11 +279,38 @@ class TestNodeBudget:
         assert cut is True
 
     def test_a_width_cap_is_sliced_lazily_against_the_budget(self):
+        """The capped prefix is pulled item by item, never copied whole.
+
+        Output and omission count are identical whether the cap slices eagerly or
+        lazily, so only the source list itself can witness the difference: this
+        list records every element the walk pulls and every slice it takes.
+        """
+
+        class WitnessList(list):
+            def __init__(self, items: list[str]) -> None:
+                super().__init__(items)
+                self.pulled: list[str] = []
+                self.sliced: list[slice] = []
+
+            def __iter__(self):
+                for item in list.__iter__(self):
+                    self.pulled.append(item)
+                    yield item
+
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    self.sliced.append(index)
+                return list.__getitem__(self, index)
+
         spec = BoundSpec(max_string_chars=200, max_items=8, omitted_key="_omitted_items", max_nodes=2)
-        source: list[str] = [f"item-{i}" for i in range(12)]
+        source = WitnessList([f"item-{i}" for i in range(12)])
         bounded, cut = bound_json(source, spec)
         assert bounded == ["item-0", {"_omitted_items": 11}]
         assert cut is True
+        # Root (1 node) + item-0 (1 node) spends the budget; the walk stops at the
+        # next item rather than copying the eight-child prefix the cap allows.
+        assert source.sliced == []
+        assert source.pulled == ["item-0", "item-1"]
 
 
 class TestDepthCap:
