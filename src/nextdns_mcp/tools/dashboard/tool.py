@@ -344,19 +344,26 @@ async def _render_overview_page(
     not coerced to that domain format (#547).
     """
     include_extra = section == "all"
-    payloads = await fetch_overview_payloads(pid, from_time, to_time, limit, include_extra=include_extra)
-    if payloads.error:
-        return payloads.error
+    (
+        status_payload,
+        series_payload,
+        resolved_data,
+        blocked_data,
+        extra_payloads,
+        fetch_err,
+    ) = await fetch_overview_payloads(pid, from_time, to_time, limit, include_extra=include_extra)
+    if fetch_err:
+        return fetch_err
 
     eff_domain_view = _resolve_domain_view(domain_view, view_type)
-    kpis = calculate_status_kpis(payload_data(payloads.status))
-    series_chart = prepare_queries_series(payloads.series)
-    resolved_items = shape_items(payloads.resolved_domains, domain_label)
-    blocked_items = shape_items(payloads.blocked_domains, domain_label)
+    kpis = calculate_status_kpis(payload_data(status_payload))
+    series_chart = prepare_queries_series(series_payload)
+    resolved_items = shape_items(resolved_data, domain_label)
+    blocked_items = shape_items(blocked_data, domain_label)
     view = assemble_overview_layout(kpis, series_chart, resolved_items, blocked_items, domain_view=eff_domain_view)
-    if include_extra and payloads.extra is not None:
+    if include_extra and extra_payloads is not None:
         append_extra_cards(
-            view, prepare_extra_sections(payloads.extra), domain_view=eff_domain_view, view_type=view_type
+            view, prepare_extra_sections(extra_payloads), domain_view=eff_domain_view, view_type=view_type
         )
 
     top_summary = overview_top_summary(resolved_items, blocked_items)
