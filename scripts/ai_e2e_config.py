@@ -308,8 +308,8 @@ class HarnessConfig:
     # reads only this delta: it must be able to find a data-bearing profile to
     # read, and must not pick one the operator protected on purpose.
     auto_protected: frozenset[str] = frozenset()
-    # server["env"] the CURRENT run was given, captured before that run writes
-    # into it. A run's own answers — the profile-protection denylist, the
+    # server["env"] as this config was GIVEN, captured verbatim on its first run
+    # and restored at the start of every later one. A run's own answers — the profile-protection denylist, the
     # auto-selected plot profile, the tool-search switch — land on
     # ``server["env"]``, which is shared by reference with every child builder
     # (effective_child_env, child_server_env, the actor's opencode.json). Left
