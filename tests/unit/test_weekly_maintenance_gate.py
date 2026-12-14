@@ -239,6 +239,8 @@ def test_wait_checks_fails_visibly_when_a_required_check_is_unsatisfiable() -> N
     assert 'if [ "$CHECK_RUNS_FETCHED" -eq 1 ]' in poll, "fail-fast must require a successful fetch"
     assert 'if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ] && [ "$EMPTY_POLLS" -ge 3 ]' in poll
     assert "EMPTY_POLLS=0" in poll, "a non-empty successful poll must reset the empty counter"
+    assert 'if [ "$HEAD_SHA" != "${PREV_HEAD_SHA:-}" ]' in poll, "the grace counter must be scoped to one head: a mid-poll push restarts it"
+    assert 'elif [ "$CHECK_RUNS_FETCHED" -eq 1 ]; then' in poll, "a failed fetch retries the counter rather than resetting it"
 
 
 def test_merge_binds_to_the_verified_head() -> None:
