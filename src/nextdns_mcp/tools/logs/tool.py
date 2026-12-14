@@ -334,6 +334,11 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # when the cap was first read mid-stream.
         logger.error(f"Invalid download configuration: {e}")
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
+    except retention.DownloadBudgetExceededError as e:
+        # Admission itself refused (the unreclaimed-path limit): no directory was
+        # created, and the same typed code the mid-stream budget check returns.
+        logger.warning(f"Download refused at admission: {e}")
+        return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
 
 
 async def _stream_download(

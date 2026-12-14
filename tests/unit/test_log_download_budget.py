@@ -695,6 +695,56 @@ async def test_a_queued_stream_recovers_bytes_parked_while_it_waited(
     registry.cleanup()
 
 
+async def test_unremovable_temp_paths_stop_admitting_new_directories(
+    install_owners: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero-byte parked paths are still directories: the count needs a ceiling.
+
+    A download that fails before its first chunk is reserved parks a path with
+    nothing charged, so the byte budget never notices it. With the temp area
+    unremovable, every attempt would add a directory and lengthen the backlog
+    each retry walks. Admission refuses typed once the limit is reached, before
+    allocating another one, and clears as soon as deletion works again.
+    """
+    registry = logs_module.DownloadRegistry(max_concurrent=1)
+    real_remove = retention._remove_temp_file
+    monkeypatch.setattr(retention, "_remove_temp_file", lambda path: False)
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made = real_mkdtemp(*args, **kwargs)
+        created.append(made)
+        return made
+
+    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+
+    class _EmptyFailure(_Response):
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            raise httpx.ReadError("connection dropped before the first byte", request=self.request)
+            yield b""
+
+    limit = retention.MAX_UNRECLAIMED_DOWNLOADS
+    attempts = limit + 2
+    with install_owners(registry, [_EmptyFailure(API_URL) for _ in range(attempts)]):
+        codes = [(await logs_module._download_logs_to_tempfile("abc123"))["code"] for _ in range(attempts)]
+
+    assert codes[:limit] == [ErrorCode.HTTP_ERROR] * limit
+    assert set(codes[limit:]) == {ErrorCode.DOWNLOAD_BUDGET_EXCEEDED}
+    assert len(created) == limit, "a new temp directory was allocated past the unreclaimed-path limit"
+    assert len(registry._failed_reclaims) == limit
+
+    # Recovery: once deletion works the backlog drains and the tool serves again.
+    monkeypatch.setattr(retention, "_remove_temp_file", real_remove)
+    with install_owners(registry, [_Response(API_URL, chunks=[b"host,reason\na.com,blocked\n"])]):
+        recovered = await logs_module._download_logs_to_tempfile("abc123")
+    assert recovered["row_count"] == 2
+    assert registry._failed_reclaims == {}, "the stranded paths were never retried away"
+    assert len(created) == limit + 1, "recovery allocated more than its own directory"
+    assert all(not os.path.exists(path) for path in created[:limit]), "a stranded directory survived recovery"
+    registry.cleanup()
+
+
 def test_byte_accounting_never_waits_on_the_registration_lock() -> None:
     """The per-chunk ledger runs on the event loop and must not contend on ``_lock``.
 

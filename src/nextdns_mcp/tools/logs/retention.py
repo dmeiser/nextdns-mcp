@@ -47,6 +47,13 @@ logger = logging.getLogger(__name__)
 # can then be budget-rejected below its own per-download cap.
 MAX_CONCURRENT_DOWNLOADS = 4
 MAX_IN_FLIGHT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+# A reclaim whose unlink failed parks its path (and its ``nextdns_logs_*``
+# directory) until a retry removes it. Charging those bytes bounds the disk,
+# but not the count: a download that fails before its first chunk is reserved
+# parks a path with nothing charged, so an unremovable temp area could grow a
+# directory per attempt forever. Admission stops once this many paths are
+# stranded, which caps outstanding temp paths at one per slot plus this many.
+MAX_UNRECLAIMED_DOWNLOADS = MAX_CONCURRENT_DOWNLOADS
 
 
 def _remove_temp_file(path: str) -> bool:
@@ -200,6 +207,17 @@ class DownloadRegistry:
                 # run on a worker thread: they are the same multi-hundred-MB
                 # removals every other reclaim point defers to the pool for.
                 await asyncio.to_thread(self.retry_failed_reclaims)
+            with self._bytes_lock:
+                unreclaimed = len(self._failed_reclaims)
+            if unreclaimed >= MAX_UNRECLAIMED_DOWNLOADS:
+                # The retries are not clearing anything, so the temp area is
+                # unhealthy: allocating another directory would trade a bounded
+                # leak for an unbounded one, and grow the backlog every retry
+                # has to walk. Fail typed, before any directory exists.
+                raise DownloadBudgetExceededError(
+                    f"{unreclaimed} log download temp paths could not be removed; refusing another "
+                    f"download until the {MAX_UNRECLAIMED_DOWNLOADS}-path unreclaimed limit clears"
+                )
 
             def bind(path: str) -> Callable[[int], None]:
                 return lambda total_bytes: self.reserve_bytes(path, total_bytes)
