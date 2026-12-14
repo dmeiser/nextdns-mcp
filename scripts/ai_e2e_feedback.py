@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from typing import Any
 
 from scripts.ai_e2e_actor import ActorRun, ToolCall
@@ -247,17 +248,17 @@ _DISCOVERY_TOOLS = ("search_tools", "call_tool")
 _STATUS_TAG = {"passed": "PASS", "failed": "FAIL", "skipped": "SKIP"}
 
 
-def _mcp_calls(run: ActorRun) -> list[ToolCall]:
-    return [call for call in run.tool_calls if call.name in allowed_tools()]
+def _mcp_calls(run: ActorRun, env: Mapping[str, str] | None = None) -> list[ToolCall]:
+    return [call for call in run.tool_calls if call.name in allowed_tools(env)]
 
 
 def _discovery_calls(run: ActorRun) -> list[ToolCall]:
     return [call for call in run.tool_calls if call.name in _DISCOVERY_TOOLS]
 
 
-def _visible_calls(run: ActorRun) -> list[ToolCall]:
+def _visible_calls(run: ActorRun, env: Mapping[str, str] | None = None) -> list[ToolCall]:
     """The calls the ACTOR lines show: real operations first, discovery second."""
-    return _mcp_calls(run) or _discovery_calls(run)
+    return _mcp_calls(run, env) or _discovery_calls(run)
 
 
 def _actor_call_line(call: ToolCall) -> str:
@@ -284,9 +285,9 @@ def _invisible_call_lines(run: ActorRun) -> list[str]:
     return [f"  ACTOR   : no MCP operation observed ({len(run.tool_calls)} built-in/discovery call(s))"]
 
 
-def _actor_lines(run: ActorRun) -> tuple[list[str], set[int]]:
+def _actor_lines(run: ActorRun, env: Mapping[str, str] | None = None) -> tuple[list[str], set[int]]:
     """The ACTOR lines and the ids of the calls they already display."""
-    visible = _visible_calls(run)
+    visible = _visible_calls(run, env)
     shown = {id(call) for call in visible[:_ACTOR_SAMPLE]}
     if not visible:
         return _invisible_call_lines(run), shown
@@ -299,8 +300,8 @@ def _actor_lines(run: ActorRun) -> tuple[list[str], set[int]]:
     return lines, shown
 
 
-def _is_hidden_attempt(call: ToolCall, shown: set[int]) -> bool:
-    return id(call) not in shown and (call.is_error or call.name not in _known_tools())
+def _is_hidden_attempt(call: ToolCall, shown: set[int], env: Mapping[str, str] | None = None) -> bool:
+    return id(call) not in shown and (call.is_error or call.name not in _known_tools(env))
 
 
 def _attempt_line(call: ToolCall) -> str:
@@ -309,11 +310,11 @@ def _attempt_line(call: ToolCall) -> str:
     )
 
 
-def _attempt_lines(run: ActorRun, shown: set[int]) -> list[str]:
+def _attempt_lines(run: ActorRun, shown: set[int], env: Mapping[str, str] | None = None) -> list[str]:
     # Failed calls and attempts at tools outside the advertised catalog
     # (hallucinated names, first-class MCP calls outside execute, wrong
     # session ids): invisible to the verdict, but they explain retries.
-    attempts = [call for call in run.tool_calls if _is_hidden_attempt(call, shown)]
+    attempts = [call for call in run.tool_calls if _is_hidden_attempt(call, shown, env)]
     lines = [_attempt_line(call) for call in attempts[:4]]
     if len(attempts) > 4:
         lines.append(f"  ATTEMPT : ... {len(attempts) - 4} more attempt(s)")
@@ -344,13 +345,14 @@ def _feedback_block(
     rest_v: dict[str, Any],
     server_calls: list[dict[str, Any]] | None = None,
     verbose: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Render the command -> actor -> verify -> result chain for one step."""
     out = [f"  COMMAND : {step.description}"]
-    lines, shown = _actor_lines(run)
+    lines, shown = _actor_lines(run, env)
     out.extend(lines)
     if verbose:
-        out.extend(_attempt_lines(run, shown))
+        out.extend(_attempt_lines(run, shown, env))
     if server_calls is not None:
         out.append(f"  SERVER  : {_server_calls_text(server_calls)}")
     out.append(_verify_line(rest_v))

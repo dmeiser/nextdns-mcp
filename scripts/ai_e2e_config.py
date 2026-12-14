@@ -28,23 +28,36 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from nextdns_mcp.config import get_api_base, is_generative_ui_enabled, is_read_only
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import CALL_LOG_NAME
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@lru_cache(maxsize=1)
-def allowed_tools() -> frozenset[str]:
+def allowed_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
+    """The tool catalog derived from ``env``, or from the ambient env at call time.
+
+    Never cached: a single-process harness may run against several configs
+    whose ``server.env`` toggles ``NEXTDNS_GENERATIVE_UI`` or
+    ``NEXTDNS_READ_ONLY``, and an unkeyed cache froze whichever answer came
+    first.
+    """
     from nextdns_mcp.server import published_tool_names
 
-    return frozenset(published_tool_names())
+    if env is None:
+        return frozenset(published_tool_names())
+    return frozenset(
+        published_tool_names(
+            generative_ui_enabled=is_generative_ui_enabled(env),
+            read_only=is_read_only(env),
+        )
+    )
 
 
 _BUILTIN_TOOLS = frozenset(
@@ -52,9 +65,9 @@ _BUILTIN_TOOLS = frozenset(
 )
 
 
-def _known_tools() -> frozenset[str]:
+def _known_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
     """Catalog plus the harness-side tool names."""
-    return allowed_tools() | _BUILTIN_TOOLS
+    return allowed_tools(env) | _BUILTIN_TOOLS
 
 
 DEFAULT_SERVER = {
@@ -120,6 +133,18 @@ def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
     return env
 
 
+def effective_child_env(server: Mapping[str, Any]) -> dict[str, str]:
+    """The environment the child MCP server actually runs with.
+
+    A stdio MCP server inherits the launching process's environment and
+    overlays ``server.env`` (with ``{env:NAME}`` references expanded against
+    it). Resolving this one mapping keeps the protection probe, the measuring
+    client, and the tool-catalog derivation on the same account, API base,
+    and feature flags as the child server rather than the ambient process.
+    """
+    return {**os.environ, **_expand_env_refs(server.get("env") or {})}
+
+
 def step_range(start: str | None, end: str | None, total: int) -> str:
     """The start/end shorthand as an inclusive range, or "" when neither bound is set.
 
@@ -177,7 +202,12 @@ class HarnessConfig:
 
     @classmethod
     def load(cls, path: str | None) -> HarnessConfig:
-        """Build a HarnessConfig from a JSON file (if given) layered over env."""
+        """Build a HarnessConfig from a JSON file (if given) layered over env.
+
+        Pure assembly: no network calls happen here. The fail-closed
+        profile-protection probe (:func:`_profile_protection_probe`) runs on
+        the run entrypoint (``run_harness``), against :meth:`effective_env`.
+        """
         cfg = cls()
         if path:
             _apply_config_file(cfg, json.loads(Path(path).read_text(encoding="utf-8")))
@@ -187,16 +217,13 @@ class HarnessConfig:
         # The data-bearing profile used for plots/log-download steps is only
         # ever read by the actor; protect it against hallucinated writes
         # (e.g. deleteProfile with the wrong id) even under ALL.
-        if plot_pid := os.environ.get("NEXTDNS_PLOT_PROFILE"):
+        if plot_pid := effective_child_env(cfg.server).get("NEXTDNS_PLOT_PROFILE"):
             _protect_server_profile(cfg, plot_pid.strip())
-        # Protect every profile that already exists on the account, so a model
-        # picking a wrong id during a write cannot hit a real profile. The probe
-        # FAILS CLOSED: any request or JSON failure aborts the run rather than
-        # continuing with an unknown pre-existing profile set (which, under
-        # NEXTDNS_WRITABLE_PROFILES=ALL, would leave every real profile
-        # model-writable).
-        _profile_protection_probe(cfg)
         return cfg
+
+    def effective_env(self) -> dict[str, str]:
+        """The child server's effective environment (ambient overlaid with ``server.env``)."""
+        return effective_child_env(self.server)
 
     def render_argv(self, values: dict[str, str]) -> list[str]:
         """Expand the command template's placeholders into a concrete argv."""
@@ -342,73 +369,6 @@ class HarnessAbortError(RuntimeError):
 _MAX_PROFILE_PAGES = 10_000
 
 
-class _PaginationError(RuntimeError):
-    """A listing walk could not complete: its cursor cycled or never ended.
-
-    The shared pagination bookkeeping (``_ProfilePagination``) reports both
-    failure shapes with this base class so each caller can keep its own
-    outcome — the startup probe's fatal abort versus the measuring half's
-    indeterminate result — without re-deciding what counts as a cycle.
-    """
-
-
-class _PaginationLoopedError(_PaginationError):
-    """The listing handed back a cursor it had already handed back."""
-
-    def __init__(self, cursor: str) -> None:
-        super().__init__(cursor)
-        self.cursor = cursor
-
-
-class _PaginationExhaustedError(_PaginationError):
-    """The listing did not end within the page cap."""
-
-
-class _ProfilePagination:
-    """The shared cursor-cycle bookkeeping of a profile-listing walk.
-
-    Both walks of the profile listing — the startup probe's in
-    ``_profile_rows_from_listing`` and the measuring half's in
-    ``_all_profile_rows`` — accumulate rows page by page, refuse a cursor
-    that repeats (a server-side cycle, not the end of the list), and stop a
-    listing that never ends after ``_MAX_PROFILE_PAGES`` pages. That
-    bookkeeping lives here, once; the callers keep only how a failure is
-    reported (a fatal ``HarnessAbortError`` at startup, ``None`` mid-run).
-
-    Feed each page's ``(rows, next_cursor)`` to :meth:`advance`. It extends
-    :attr:`rows` and answers the cursor to fetch next, or ``None`` when the
-    listing ended. A repeated cursor raises :class:`_PaginationLoopedError`;
-    exhausting the page cap raises :class:`_PaginationExhaustedError`.
-    """
-
-    def __init__(self) -> None:
-        self.rows: list[Any] = []
-        self.cursor: str | None = None
-        self._seen_cursors: set[str] = set()
-        self._pages_left = _MAX_PROFILE_PAGES
-
-    def advance(self, page_rows: list[Any], next_cursor: str | None) -> str | None:
-        """Record one fetched page; return its next cursor, or None at the end.
-
-        The page cap is spent when the last permitted page still asks for a
-        follow-up, matching a ``range(_MAX_PROFILE_PAGES)`` loop: a listing
-        that ends exactly on the cap page completes, one that asks for page
-        cap+1 raises :class:`_PaginationExhaustedError` without it being
-        fetched.
-        """
-        self.rows.extend(page_rows)
-        self._pages_left -= 1
-        if next_cursor is None:
-            return None
-        if next_cursor in self._seen_cursors:
-            raise _PaginationLoopedError(next_cursor)
-        self._seen_cursors.add(next_cursor)
-        self.cursor = next_cursor
-        if self._pages_left <= 0:
-            raise _PaginationExhaustedError
-        return next_cursor
-
-
 def _probe_httpx() -> Any:
     try:
         import httpx as httpx_module
@@ -420,14 +380,16 @@ def _probe_httpx() -> Any:
     return httpx_module
 
 
-def _probe_page(client: Any, api_key: str, cursor: str | None) -> tuple[list[dict[str, Any]], str | None]:
+def _probe_page(
+    client: Any, api_base: str, api_key: str, cursor: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
     params = {"cursor": cursor} if cursor else {}
-    resp = client.get(f"{common.api_base()}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
+    resp = client.get(f"{api_base}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
     resp.raise_for_status()
     return _validated_profile_page(resp.json())
 
 
-def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]]:
+def _profile_rows_from_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, Any]]:
     """Every row of the account's profile listing, following its cursor.
 
     FAIL CLOSED: a cursor that repeats or a listing that never ends raises
@@ -438,7 +400,7 @@ def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]
     pagination = _ProfilePagination()
     try:
         while True:
-            page_rows, next_cursor = _probe_page(client, api_key, pagination.cursor)
+            page_rows, next_cursor = _probe_page(client, api_base, api_key, pagination.cursor)
             if pagination.advance(page_rows, next_cursor) is None:
                 return pagination.rows
     except _PaginationLoopedError as exc:
@@ -470,12 +432,14 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     run with a non-zero exit. A run that never starts cannot write to a
     profile it was never told to protect.
     """
-    api_key = os.environ.get("NEXTDNS_API_KEY")
+    env = effective_child_env(cfg.server)
+    api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
         return
+    api_base = get_api_base(env)
     client = _probe_httpx()
     try:
-        rows = _profile_rows_from_listing(client, api_key)
+        rows = _profile_rows_from_listing(client, api_base, api_key)
     except HarnessAbortError:
         raise
     except Exception as exc:
@@ -561,31 +525,6 @@ def _profile_list_cursor(payload: dict[str, Any]) -> str | None:
     return None
 
 
-def _protected_id_parts(raw: str) -> tuple[list[str], set[str]]:
-    """The existing protected ids (empties dropped) and their lower-cased set."""
-    ids = [p for p in raw.split(",") if p.strip()]
-    return ids, {p.strip().lower() for p in ids}
-
-
-def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:
-    """Add every id in ``profile_ids`` to NEXTDNS_PROTECTED_PROFILES in one pass.
-
-    The existing list is parsed once, the new ids are deduplicated against it
-    (and against each other) in a single lower-cased set, and the value is
-    serialized once at the end. The protection probe enumerates a whole
-    account across pages, so a per-id call would re-split, re-normalize and
-    re-join the growing string for every profile on the account - quadratic in
-    the account's profile count.
-    """
-    env = config.server["env"] = dict(config.server["env"])
-    ids, seen = _protected_id_parts(env.get("NEXTDNS_PROTECTED_PROFILES", ""))
-    for profile_id in profile_ids:
-        if profile_id.lower() not in seen:
-            seen.add(profile_id.lower())
-            ids.append(profile_id)
-    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
-
-
 def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
     """Add ``profile_id`` to the child server's NEXTDNS_PROTECTED_PROFILES.
 
@@ -595,7 +534,11 @@ def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
     fallback - go through here, so neither can select a profile the child
     server leaves writable.
     """
-    _protect_server_profiles(config, (profile_id,))
+    env = config.server["env"] = dict(config.server["env"])
+    ids = [p for p in env.get("NEXTDNS_PROTECTED_PROFILES", "").split(",") if p.strip()]
+    if profile_id.lower() not in {p.strip().lower() for p in ids}:
+        ids.append(profile_id)
+    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
 
 
 def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:

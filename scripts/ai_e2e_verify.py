@@ -349,6 +349,11 @@ async def _verify_analytics_step(
     )
 
 
+def _plot_profile_id(m: Any, pid: str) -> str:
+    """The plot/log target id: the run's resolved profile, then the env, then the test profile."""
+    return getattr(m, "plot_profile", "") or os.environ.get("NEXTDNS_PLOT_PROFILE") or pid
+
+
 async def _verify_plot_step(
     m: Any, _targets: Any, pid: str, _step: Any, _vd: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
@@ -357,7 +362,7 @@ async def _verify_plot_step(
     Both names run the same body, so neither the step nor its vdata is read;
     the profile whose analytics decide it is the plot profile, not the target.
     """
-    plot_pid = os.environ.get("NEXTDNS_PLOT_PROFILE") or pid
+    plot_pid = _plot_profile_id(m, pid)
     rest = await _get(m, f"/profiles/{plot_pid}/analytics/status")
     has_data = common._analytics_has_data(rest)
     if not has_data:
@@ -389,7 +394,7 @@ async def _logs_get_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, An
 
 
 async def _logs_download_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
-    log_pid = os.environ.get("NEXTDNS_PLOT_PROFILE") or pid
+    log_pid = _plot_profile_id(m, pid)
     rest = await _get(m, f"/profiles/{log_pid}/logs", params={"limit": 10})
     # Log entries are mostly strings (domain, status, timestamps), so an
     # analytics-style numeric-data check would wrongly report "no logs".

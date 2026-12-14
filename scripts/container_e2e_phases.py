@@ -92,7 +92,7 @@ async def preflight(runner: ContainerE2ERunner, session: ClientSession) -> bool:
     served = {tool.name for tool in tools_result.tools}
     runner.tool_schemas = {tool.name: _input_schema(tool) for tool in tools_result.tools}
 
-    drift = _catalog_drift(served)
+    drift = _catalog_drift(served, runner.expected_tools)
     if drift:
         for message in drift:
             log_error(message)

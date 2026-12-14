@@ -42,6 +42,15 @@ def _stub_probe_httpx(monkeypatch):
     monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
 
 
+def _load_and_probe(h) -> None:
+    """Assemble the config, then run the fail-closed probe explicitly.
+
+    ``HarnessConfig.load`` is pure (no network I/O); the probe runs on the
+    run entrypoint (``run_harness``), so a probe test calls it directly.
+    """
+    h._profile_protection_probe(h.HarnessConfig.load(None))
+
+
 class TestSecretHandling:
     def test_api_base_reads_env_at_call_time(self, h, monkeypatch):
         """Resolved when used, not at import: main() loads dotenv after importing."""
@@ -132,6 +141,126 @@ class TestSecretHandling:
         asyncio.run(go())
 
 
+class TestEffectiveChildEnvironment:
+    """The child server's env drives the probe, the catalog, and the measuring client."""
+
+    def test_config_load_performs_no_network_calls(self, h, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        calls: list[str] = []
+        monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
+        cfg = h.HarnessConfig.load(None)
+        assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        assert calls == []
+
+    def test_probe_uses_the_child_environment_over_the_ambient_process(self, h, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        calls: list[tuple[str, str]] = []
+
+        class _Resp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"data": [{"id": "childprofile"}]}
+
+        def _get(url, **kw):
+            calls.append((url, kw["headers"]["X-Api-Key"]))
+            return _Resp()
+
+        monkeypatch.setattr("httpx.get", _get)
+        cfg = h.HarnessConfig.load(None)
+        cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-child"
+        cfg.server["env"]["NEXTDNS_API_BASE"] = "https://child.example"
+        h._profile_protection_probe(cfg)
+        assert calls == [("https://child.example/profiles", "sk-child")]
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "childprofile"
+
+    def test_a_child_http_base_is_refused_before_any_request(self, h, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        calls: list[str] = []
+        monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
+        cfg = h.HarnessConfig.load(None)
+        cfg.server["env"]["NEXTDNS_API_BASE"] = "http://plain.example.test"
+        with pytest.raises(ValueError, match="https://"):
+            h._profile_protection_probe(cfg)
+        assert calls == []
+
+    def test_run_harness_probes_before_the_run_starts(self, h, monkeypatch, tmp_path):
+        import httpx
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://api.example.test")
+
+        def _timeout(url, **kw):
+            raise httpx.ConnectTimeout("timed out")
+
+        monkeypatch.setattr("httpx.get", _timeout)
+        prepared: list[str] = []
+        monkeypatch.setattr(h, "_prepare_scratch_dir", lambda: prepared.append("scratch"))
+        cfg = h.HarnessConfig.load(None)
+        with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
+            asyncio.run(h.run_harness("sk-test", cfg))
+        assert prepared == [], "the run must abort on the probe before preparing scratch"
+
+    def test_run_passes_the_child_environment_to_the_probe_and_measure_client(self, h, monkeypatch):
+        class _StopRun(Exception):
+            pass
+
+        seen: dict = {}
+
+        class _StubClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                seen["api_key"] = api_key
+                seen["api_base"] = api_base
+
+            async def __aenter__(self):
+                raise _StopRun
+
+            async def __aexit__(self, *exc):
+                return False
+
+        def _probe(config):
+            seen["probe_env"] = config.effective_env()
+
+        monkeypatch.setattr(h, "_profile_protection_probe", _probe)
+        monkeypatch.setattr(h, "MeasureClient", _StubClient)
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child", "NEXTDNS_API_BASE": "https://child.example"}
+
+        had_tmpdir = "TMPDIR" in os.environ
+        old_tmpdir = os.environ.get("TMPDIR")
+        try:
+            with pytest.raises(_StopRun):
+                asyncio.run(h.run_harness("sk-ambient", cfg))
+        finally:
+            if had_tmpdir:
+                os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
+            else:
+                os.environ.pop("TMPDIR", None)
+
+        assert seen["probe_env"]["NEXTDNS_API_KEY"] == "sk-child"
+        assert seen["probe_env"]["NEXTDNS_API_BASE"] == "https://child.example"
+        assert seen["api_key"] == "sk-child"
+        assert seen["api_base"] == "https://child.example"
+
+    def test_allowed_tools_is_not_cached_across_environment_changes(self, h, monkeypatch):
+        monkeypatch.delenv("NEXTDNS_GENERATIVE_UI", raising=False)
+        monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
+        assert "generate_prefab_ui" not in h.allowed_tools()
+        monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
+        assert "generate_prefab_ui" in h.allowed_tools()
+        # The child server's own env decides the derived catalog when passed.
+        assert "generate_prefab_ui" not in h.allowed_tools({})
+        assert "generate_prefab_ui" in h.allowed_tools({"NEXTDNS_GENERATIVE_UI": "on"})
+        read_only = h.allowed_tools({"NEXTDNS_GENERATIVE_UI": "on", "NEXTDNS_READ_ONLY": "1"})
+        assert "generate_prefab_ui" not in read_only
+        assert "search_prefab_components" in read_only
+
+
 class TestHttpsBaseRequired:
     """An http base must be refused before the API key is sent anywhere (SEC)."""
 
@@ -163,6 +292,7 @@ class TestHttpsBaseRequired:
 
         monkeypatch.setattr("httpx.get", _get)
         cfg = h.HarnessConfig.load(None)
+        h._profile_protection_probe(cfg)
         assert calls == ["https://api.example.test/profiles"]
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "pre22"
 
@@ -181,7 +311,7 @@ class TestProfileProtectionProbeFailsClosed:
 
         monkeypatch.setattr("httpx.get", _boom)
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
 
     def test_probe_http_500_aborts_instead_of_continuing(self, h, monkeypatch):
         import httpx
@@ -200,7 +330,7 @@ class TestProfileProtectionProbeFailsClosed:
 
         monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
 
     def test_probe_unparseable_body_aborts(self, h, monkeypatch):
         import json
@@ -216,7 +346,7 @@ class TestProfileProtectionProbeFailsClosed:
 
         monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
 
     def test_probe_without_a_key_is_a_no_op(self, h, monkeypatch):
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
@@ -260,6 +390,7 @@ class TestProtectionProbeFollowsPagination:
             ],
         )
         cfg = h.HarnessConfig.load(None)
+        h._profile_protection_probe(cfg)
         assert calls[0].get("cursor") is None
         assert calls[1].get("cursor") == "c2"
         protected = cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
@@ -323,7 +454,7 @@ class TestProtectionProbeFollowsPagination:
             ],
         )
         with pytest.raises(h.HarnessAbortError, match="looped"):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
         assert len(calls) == 2
         # Fail closed: protection is applied only after the walk completes, so
         # the pages seen before the loop protected nothing.
@@ -359,7 +490,7 @@ class TestProtectionProbeFollowsPagination:
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         self._paging_get(monkeypatch, [page])
         with pytest.raises(h.HarnessAbortError):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
 
     def test_a_neverending_listing_aborts_instead_of_looping(self, h, monkeypatch):
         """Fresh unique cursors forever are a runaway loop, not a huge account."""
@@ -380,7 +511,7 @@ class TestProtectionProbeFollowsPagination:
 
         monkeypatch.setattr("httpx.get", _get)
         with pytest.raises(h.HarnessAbortError, match="exhaust"):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
         assert len(calls) == h._MAX_PROFILE_PAGES
 
     def test_a_later_page_failure_still_aborts(self, h, monkeypatch):
@@ -408,7 +539,7 @@ class TestProtectionProbeFollowsPagination:
 
         monkeypatch.setattr("httpx.get", _get)
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            h.HarnessConfig.load(None)
+            _load_and_probe(h)
 
 
 class TestSharedPaginationTracker:
@@ -683,6 +814,9 @@ class TestAbnormalExitKillsTheProcessGroup:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
+        # The probe now runs before the scratch window; stub it so the
+        # plaintext-base abort still fires inside the window under test.
+        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
         sentinel = str(tmp_path / "explicit-tempdir")
         prior = tempfile.tempdir
         had_tmpdir = "TMPDIR" in os.environ
@@ -715,6 +849,8 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
+        # Abort inside the scratch window, not in the pre-scratch probe.
+        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
         entered = threading.Event()
         release = threading.Event()
         windows: list[str] = []
@@ -785,6 +921,8 @@ class TestAbnormalExitKillsTheProcessGroup:
         first use - after the scratch dir exists."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
+        # Abort inside the scratch window, not in the pre-scratch probe.
+        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
         created: dict[str, Path] = {}
         real_prepare = run_mod._prepare_scratch_dir
 

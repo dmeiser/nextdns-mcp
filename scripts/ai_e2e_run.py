@@ -35,7 +35,12 @@ from scripts.ai_e2e_checklist import (
     select_steps,
 )
 from scripts.ai_e2e_common import CheckResult, Report
-from scripts.ai_e2e_config import HarnessConfig, _protect_server_profile, write_mcp_config
+from scripts.ai_e2e_config import (
+    HarnessConfig,
+    _profile_protection_probe,
+    _protect_server_profile,
+    write_mcp_config,
+)
 from scripts.ai_e2e_feedback import (
     PROVIDER_OUTAGE_STEPS,
     TRANSIENT_ATTEMPTS,
@@ -90,6 +95,7 @@ class _RunState:
         self.selected = selected
         self.total = total
         self.pid = ""
+        self.plot_profile = config.effective_env().get("NEXTDNS_PLOT_PROFILE", "").strip()
         self.started = time.monotonic()
         self.budget = config.timeout_s
         self.total_events = 0
@@ -185,7 +191,9 @@ async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
 
 
 async def _sweep_created_extras(state: _RunState, m: Any) -> None:
-    sweep_note = await _sweep_stray_profiles(m, state.created_ids, {state.pid} if state.pid else set())
+    sweep_note = await _sweep_stray_profiles(
+        m, state.created_ids, {state.pid} if state.pid else set(), env=state.config.effective_env()
+    )
     if sweep_note:
         _progress(f"  NOTE    : {sweep_note}")
         state.report.notes.append(sweep_note)
@@ -230,8 +238,11 @@ def _reprotect_plot_profile(state: _RunState) -> None:
     # config is built, but a fallback resolved after that point was
     # left writable — the one data-bearing profile the actor must never
     # mutate. Re-protect and re-write the config before any step launches.
-    if chosen := os.environ.get("NEXTDNS_PLOT_PROFILE", "").strip():
-        _protect_server_profile(state.config, chosen)
+    # Recording it on the run's own server env (never os.environ) keeps
+    # later in-process runs from inheriting this run's plot profile.
+    if state.plot_profile:
+        _protect_server_profile(state.config, state.plot_profile)
+        state.config.server["env"]["NEXTDNS_PLOT_PROFILE"] = state.plot_profile
         write_mcp_config(state.config, state.workdir)
 
 
@@ -239,11 +250,14 @@ async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
     if not _needs_plot_profile(state):
         return
-    if not (plot_note := await _ensure_plot_profile(m, state.pid)):
-        return
-    state.report.notes.append(plot_note)
-    _progress(f"plot profile: {plot_note}")
+    chosen, plot_note = await _ensure_plot_profile(m, state.pid, env=state.config.effective_env())
+    if chosen:
+        state.plot_profile = chosen
+    m.plot_profile = state.plot_profile
     _reprotect_plot_profile(state)
+    if plot_note:
+        state.report.notes.append(plot_note)
+        _progress(f"plot profile: {plot_note}")
 
 
 async def _heal_profile(state: _RunState, m: Any) -> None:
@@ -268,10 +282,8 @@ async def _heal_profile(state: _RunState, m: Any) -> None:
 def _render_step_prompt(state: _RunState, step: Any) -> tuple[str, str]:
     """The step's prompt with the profile id it should act on rendered in."""
     prompt_pid = state.pid
-    if (step.section in {"plots", "dashboard"} or step.id == "logs.download") and os.environ.get(
-        "NEXTDNS_PLOT_PROFILE"
-    ):
-        prompt_pid = os.environ["NEXTDNS_PLOT_PROFILE"]
+    if (step.section in {"plots", "dashboard"} or step.id == "logs.download") and state.plot_profile:
+        prompt_pid = state.plot_profile
     return step.prompt.replace("{profile_id}", prompt_pid), prompt_pid
 
 
@@ -578,6 +590,7 @@ def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attemp
         att.rest_v,
         server_calls=att.server_calls,
         verbose=state.config.verbose,
+        env=state.config.effective_env(),
     )
     for ln in fb:
         _progress(ln)
@@ -615,7 +628,12 @@ def _select_reported(selection: list[tuple[int, Any]]) -> str:
 
 
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
-    async with MeasureClient(api_key) as m:
+    env = state.config.effective_env()
+    async with MeasureClient(
+        env.get("NEXTDNS_API_KEY") or api_key,
+        api_base=common.get_api_base(env),
+        plot_profile=state.plot_profile,
+    ) as m:
         try:
             # No startup deletion of same-name profiles: a name this run did not
             # create has no proven link to it, and deleting it would destroy a
@@ -746,6 +764,14 @@ _RUN_HARNESS_LOCK = asyncio.Lock()
 
 
 async def run_harness(api_key: str, config: HarnessConfig) -> Report:
-    """Run the harness; in-process runs serialize on the scratch-dir globals."""
+    """Run the harness; in-process runs serialize on the scratch-dir globals.
+
+    The fail-closed profile-protection probe runs here, against the config's
+    effective child environment, before any scratch dir or run artifact
+    exists: ``HarnessConfig.load`` assembles config without network I/O, so
+    every run entrypoint (the CLI and this function) probes before a
+    key-bearing run may start.
+    """
+    _profile_protection_probe(config)
     async with _RUN_HARNESS_LOCK:
         return await run_harness_scoped(api_key, config)

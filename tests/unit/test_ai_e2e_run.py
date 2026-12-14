@@ -190,6 +190,109 @@ class TestStepRangeCli:
         )
         assert seen == {"steps": "20-21,profiles.delete", "start": "logs.get", "end": "99"}
 
+    def test_tool_search_flag_reaches_the_server_env_without_leaking_into_process_env(self, h, monkeypatch, tmp_path):
+        """--tool-search used to write os.environ without restoring it."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
+        seen: dict[str, object] = {}
+
+        async def fake_run(api_key, config):
+            seen["tool_search"] = config.server["env"].get("NEXTDNS_TOOL_SEARCH")
+            return h.Report(started_at=1.0, finished_at=2.0)
+
+        monkeypatch.setattr(h, "run_harness", fake_run)
+        assert h.main(["--tool-search", "off", "--report", str(tmp_path / "r.jsonl"), "--quiet"]) == 0
+        assert seen["tool_search"] == "off"
+        assert "NEXTDNS_TOOL_SEARCH" not in os.environ
+
+    def test_tool_search_flag_does_not_leak_on_an_early_exit(self, h, monkeypatch, capsys):
+        monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
+        assert h.main(["--tool-search", "off", "--print-steps"]) == 0
+        assert "Step catalog (" in capsys.readouterr().out
+        assert "NEXTDNS_TOOL_SEARCH" not in os.environ
+
+
+class TestInProcessEnvironmentIsolation:
+    """A resolved plot profile belongs to one run, not to the next in-process run."""
+
+    def test_auto_selected_plot_profile_does_not_leak_into_later_runs(self, h, monkeypatch, tmp_path):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        monkeypatch.setattr(h, "_profile_protection_probe", lambda cfg: None)
+
+        prompts: list[str] = []
+        active: dict[str, bool] = {"first": True}
+
+        class _FakeMeasureClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                self.api_key = api_key
+                self.api_base = api_base
+                self.plot_profile = plot_profile
+                self.deleted: set[str] = set()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def rest_get(self, path, params=None):
+                if path == "/profiles":
+                    rows = [{"id": "testpid", "name": "Test"}]
+                    if active["first"]:
+                        rows.append({"id": "home12", "name": "Home"})
+                    return {"status": 200, "ok": True, "body": {"data": rows}}
+                if path == "/profiles/testpid" and "testpid" not in self.deleted:
+                    return {"status": 200, "ok": True, "body": {"data": {"id": "testpid"}}}
+                if path == "/profiles/home12/analytics/status":
+                    return {"status": 200, "ok": True, "body": {"data": [{"queries": 5}]}}
+                return {"status": 404, "ok": False, "body": {}}
+
+            async def rest_delete(self, path):
+                self.deleted.add(path.rsplit("/", 1)[-1])
+                return {"status": 200, "ok": True, "body": {}}
+
+        async def _provision(config, targets):
+            return "testpid", "provisioned"
+
+        async def _delete(config, pid):
+            return ""
+
+        async def _actor(config, prompt, workdir, retries=0):
+            prompts.append(prompt)
+            return h.ActorRun(command=["fake"])
+
+        monkeypatch.setattr(h, "MeasureClient", _FakeMeasureClient)
+        monkeypatch.setattr(h, "_harness_provision_profile", _provision)
+        monkeypatch.setattr(h, "_harness_delete_profile", _delete)
+        monkeypatch.setattr(h, "run_actor", _actor)
+
+        had_tmpdir = "TMPDIR" in os.environ
+        old_tmpdir = os.environ.get("TMPDIR")
+        try:
+            first_cfg = h.HarnessConfig(steps="plots.status")
+            asyncio.run(h.run_harness("sk-test", first_cfg))
+            assert "home12" in prompts[-1]
+            assert first_cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] == "home12"
+            assert "home12" in first_cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
+            assert "NEXTDNS_PLOT_PROFILE" not in os.environ
+
+            # A second run on the same process, against an account whose only
+            # profile is the fresh test profile: it must not inherit "home12".
+            active["first"] = False
+            second_cfg = h.HarnessConfig(steps="plots.status")
+            asyncio.run(h.run_harness("sk-test", second_cfg))
+            assert "testpid" in prompts[-1]
+            assert "home12" not in prompts[-1]
+            assert "NEXTDNS_PLOT_PROFILE" not in second_cfg.server["env"]
+            assert "NEXTDNS_PLOT_PROFILE" not in os.environ
+        finally:
+            if had_tmpdir:
+                os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
+            else:
+                os.environ.pop("TMPDIR", None)
+
 
 class TestCliConfigOverrides:
     """CLI flags override a --config JSON only when the flag was actually given."""

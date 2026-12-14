@@ -174,6 +174,11 @@ def _apply_cli_overrides(config: Any, args: Any) -> None:
         value = getattr(args, arg_name)
         if _overrides_config(value, kind):
             setattr(config, config_attr, _as_argv(value) if kind == "argv" else value)
+    if args.tool_search:
+        # The flag reaches the child server through its own env, never by
+        # mutating this process's environment: an in-process run that used
+        # --tool-search left the value behind for every later run.
+        config.server["env"]["NEXTDNS_TOOL_SEARCH"] = args.tool_search
 
 
 def _config_from_args(args: Any) -> tuple[Any, int | None]:
@@ -230,12 +235,10 @@ def _verdict_exit_code(report: Any) -> int:
 
 
 def _early_exit(args: Any) -> int | None:
-    """The stages that answer before any live run: summarize, and tool-search setup."""
+    """The stages that answer before any live run: report summarization."""
     if args.summarize:
         print(summarize_reports(list(args.summarize)))
         return 0
-    if args.tool_search:
-        os.environ["NEXTDNS_TOOL_SEARCH"] = args.tool_search
     return None
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Mapping
 from typing import Any, Self, cast
 
 from scripts import ai_e2e_common as common
@@ -45,15 +46,17 @@ class MeasureClient:
     harness never re-uses the actor's tool responses to judge the outcome.
     """
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, api_base: str | None = None, plot_profile: str = "") -> None:
         self.api_key = api_key
+        self.api_base = api_base or common.api_base()
+        self.plot_profile = plot_profile
         self.http: Any = None
 
     async def __aenter__(self) -> Self:
         import httpx
 
         self.http = httpx.AsyncClient(
-            base_url=common.api_base(),
+            base_url=self.api_base,
             headers={"X-Api-Key": self.api_key},
             timeout=30.0,
         )
@@ -245,20 +248,23 @@ async def _all_profile_ids(m: MeasureClient) -> dict[str, str] | None:
     return out
 
 
-def _never_delete_ids() -> set[str]:
+def _never_delete_ids(env: Mapping[str, str] | None = None) -> set[str]:
     """Profile ids the stray sweep must never remove (protected + plot).
 
-    Normalized exactly the way the server's ACL layer normalizes its
-    ``NEXTDNS_PROTECTED_PROFILES`` (``profile_access.normalized_profile_ids``:
-    strip, lowercase, drop blanks) so an env var written with upper-case
-    characters still matches the lower-case ids the profile listing and the
-    sweep compare against - two normalizations would drift.
+    Reads ``env`` (the run's effective child environment by default, or the
+    ambient environment when omitted). Normalized exactly the way the server's
+    ACL layer normalizes its ``NEXTDNS_PROTECTED_PROFILES``
+    (``profile_access.normalized_profile_ids``: strip, lowercase, drop blanks) so
+    an env var written with upper-case characters still matches the lower-case
+    ids the profile listing and the sweep compare against - two normalizations
+    would drift.
     """
     from nextdns_mcp.profile_access import normalized_profile_ids
 
+    source = os.environ if env is None else env
     ids: set[str] = set()
     for var in ("NEXTDNS_PROTECTED_PROFILES", "NEXTDNS_PLOT_PROFILE"):
-        ids |= normalized_profile_ids(os.environ.get(var, ""))
+        ids |= normalized_profile_ids(source.get(var, ""))
     return ids
 
 
@@ -273,39 +279,48 @@ async def _first_plot_candidate(m: MeasureClient, listing: dict[str, str], never
     return ""
 
 
-async def _ensure_plot_profile(m: MeasureClient, pid: str) -> str:
-    """Resolve the profile the read-only plot/log steps target; returns a note.
+async def _ensure_plot_profile(m: MeasureClient, pid: str, env: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """Resolve the profile the read-only plot/log steps target.
+
+    Returns ``(plot_profile, note)``. ``plot_profile`` is "" when one is
+    already configured in ``env`` or when no candidate could be resolved;
+    ``note`` explains a resolution or why none was possible. Process
+    ``os.environ`` is never mutated.
 
     With NEXTDNS_PLOT_PROFILE unset those steps target the freshly created test
     profile, which by definition has no query history: every plot step skips as
     data-starved and the run silently measures nothing. So resolve the first
-    readable profile that has data — the listing and probes go through the
-    server, whose ACLs apply — and record it in the env every reader consults
-    (prompt routing, REST evidence, `_never_delete_ids`). The test profile and
-    the protected ids are never candidates: one is the write target of the run
-    and the others are explicitly off-limits. Returns "" when there is nothing
-    to resolve (already configured) or when resolution changed nothing, and a
-    note in every other case so the report says what the plot steps read.
+    readable profile that has data — the listing and probes are direct REST
+    calls through ``MeasureClient``, not MCP calls through the child server,
+    so server ACLs do not filter them; the explicit ``never`` exclusion set
+    keeps the test profile and protected ids out of candidates — and return
+    it so the caller can record it on run state/config (prompt routing, REST
+    evidence, `_never_delete_ids`).
     """
-    if os.environ.get("NEXTDNS_PLOT_PROFILE", "").strip():
-        return ""
+    source = os.environ if env is None else env
+    if source.get("NEXTDNS_PLOT_PROFILE", "").strip():
+        return "", ""
     listing = await _all_profile_ids(m)
     if listing is None:
-        return (
+        return "", (
             "NEXTDNS_PLOT_PROFILE is unset and the profile listing failed, so no fallback "
             "could be resolved; plot/log steps fall back to the empty test profile"
         )
-    never = {pid.lower()} | _never_delete_ids()
+    never = {pid.lower()} | _never_delete_ids(source)
     candidate = await _first_plot_candidate(m, listing, never)
     if not candidate:
-        return (
+        return "", (
             "NEXTDNS_PLOT_PROFILE is unset and no readable profile other than the test profile "
             "has query data; plot steps will skip as data-starved"
         )
-    os.environ["NEXTDNS_PLOT_PROFILE"] = candidate
+    return candidate, _plot_profile_note(candidate, listing[candidate])
+
+
+def _plot_profile_note(candidate: str, name: str) -> str:
+    """The report note for an auto-selected plot profile."""
     return (
         f"NEXTDNS_PLOT_PROFILE was unset; plot/log steps use profile {candidate} "
-        f"({listing[candidate] or 'unnamed'}), the first readable profile with query data"
+        f"({name or 'unnamed'}), the first readable profile with query data"
     )
 
 
@@ -372,9 +387,9 @@ def _sweep_candidate(pid: str, keep_lower: set[str], protected: set[str]) -> boo
     return bool(pid) and pid.lower() not in keep_lower and pid.lower() not in protected
 
 
-def _doomed_strays(created: set[str], keep: set[str]) -> list[str]:
+def _doomed_strays(created: set[str], keep: set[str], env: Mapping[str, str] | None = None) -> list[str]:
     """This run's receipted ids that are neither kept nor never-deletable."""
-    protected = _never_delete_ids()
+    protected = _never_delete_ids(env)
     keep_lower = {k.lower() for k in keep}
     return sorted(pid for pid in created if _sweep_candidate(pid, keep_lower, protected))
 
@@ -386,7 +401,9 @@ async def _remove_stray(m: MeasureClient, stray: str, current: dict[str, str]) -
     await m.rest_delete(f"/profiles/{stray}")
 
 
-async def _sweep_stray_profiles(m: MeasureClient, created: set[str], keep: set[str]) -> str:
+async def _sweep_stray_profiles(
+    m: MeasureClient, created: set[str], keep: set[str], env: Mapping[str, str] | None = None
+) -> str:
     """Delete profiles this run created beyond the test profile; returns a note.
 
     A model asked to create a profile sometimes creates several (a failed
@@ -397,7 +414,7 @@ async def _sweep_stray_profiles(m: MeasureClient, created: set[str], keep: set[s
     the account first: if the listing itself fails, account state is uncertain
     and nothing is deleted, with the reason surfaced in the report.
     """
-    doomed = _doomed_strays(created, keep)
+    doomed = _doomed_strays(created, keep, env)
     if not doomed:
         return ""
     current = await _all_profile_ids(m)
