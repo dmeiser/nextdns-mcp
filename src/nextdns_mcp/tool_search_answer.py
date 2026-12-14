@@ -12,7 +12,8 @@ SPDX-License-Identifier: MIT
 
 import contextvars
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastmcp.tools.base import Tool
@@ -26,11 +27,6 @@ SEARCH_FALLBACK_MAX_BYTES = 131_072
 # Per-task context prevents concurrent searches from selecting each other's answer budget.
 fallback_answer: contextvars.ContextVar[bool] = contextvars.ContextVar("nextdns_fallback_answer", default=False)
 
-# Resetting prevents an abandoned search from leaking its budget into the next answer in the same task.
-_fallback_answer_token: contextvars.ContextVar[contextvars.Token[bool] | None] = contextvars.ContextVar(
-    "nextdns_fallback_answer_token", default=None
-)
-
 exact_named_answer: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "nextdns_exact_named_answer", default=frozenset()
 )
@@ -39,22 +35,40 @@ _exact_named_token: contextvars.ContextVar[contextvars.Token[frozenset[str]] | N
 )
 
 
+# Publishing happens only inside a scope, so a search that never renders
+# (a direct ``_search`` call) cannot leave its budget published for the
+# next answer in the task.
+_answer_scope_open: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "nextdns_fallback_answer_scope", default=False
+)
+
+
 def begin_fallback_answer(fell_back: bool) -> None:
-    """Publish the mode of the search now being answered.
+    """Publish the mode of the search now being answered, inside a scope only.
 
-    Any mode an earlier search in this task left unpublished is restored
-    first, so the flag always describes the newest search.
+    Outside ``fallback_answer_scope()`` the task's mode is left exactly as it
+    was: a standalone ``_search()`` neither publishes the fallback budget nor
+    stamps the flag ``False`` for a mode the caller published.
     """
-    end_fallback_answer()
-    _fallback_answer_token.set(fallback_answer.set(fell_back))
+    if _answer_scope_open.get():
+        fallback_answer.set(fell_back)
 
 
-def end_fallback_answer() -> None:
-    """Restore the mode the context held before the search being answered."""
-    token = _fallback_answer_token.get()
-    if token is not None:
-        fallback_answer.reset(token)
-        _fallback_answer_token.set(None)
+@asynccontextmanager
+async def fallback_answer_scope() -> AsyncIterator[None]:
+    """Restore the prior fallback mode when the search-and-render entry point exits.
+
+    Scoping the whole call (rather than resetting inside the serializer)
+    restores the flag even when rendering raises or a caller-supplied
+    serializer never reaches ``_serialize_results``.
+    """
+    outer = fallback_answer.get()
+    scope_token = _answer_scope_open.set(True)
+    try:
+        yield
+    finally:
+        _answer_scope_open.reset(scope_token)
+        fallback_answer.set(outer)
 
 
 def begin_exact_named_answer(names: frozenset[str]) -> None:

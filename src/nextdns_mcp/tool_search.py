@@ -8,12 +8,14 @@ the disclosure decision, synthetic tool contract, and middleware invariants.
 SPDX-License-Identifier: MIT
 """
 
+import functools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.tools.base import Tool
+from fastmcp.tools.function_tool import FunctionTool
 
 from .config import ConfigurationError
 from .tool_search_answer import (
@@ -24,9 +26,9 @@ from .tool_search_answer import (
     budget_results,
     compact_entry,
     end_exact_named_answer,
-    end_fallback_answer,
     exact_named_answer,
     fallback_answer,
+    fallback_answer_scope,
 )
 from .tool_search_rank import (
     CatalogWordMemos,
@@ -72,12 +74,14 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
 
     Keeps the disclosure flow intact (tools/list still hides the real tools;
     the model must still search then call_tool) but makes discovery robust to
-    unhelpful queries. FastMCP keeps ``_search``, ``_make_search_tool``,
-    ``_make_call_tool`` and ``_render_results`` private, and
-    ``BaseSearchTransform.__init__`` sets ``_max_results`` privately too; this
-    subclass borrows exactly that surface, on the only subclass there is, and
-    keeps the ``fastmcp>=4.1.8`` floor with it - the annotations below name the
-    borrowed attributes so a FastMCP bump finds them instead of failing at
+    unhelpful queries. FastMCP keeps ``_search``, ``_make_search_tool`` and
+    ``_make_call_tool`` private, and ``BaseSearchTransform.__init__`` sets
+    ``_max_results`` privately too; this subclass borrows exactly that surface
+    (rendering through the base's ``search_result_serializer`` hook, plus the
+    synthetic search tool's ``FunctionTool.fn``), on the only subclass there
+    is, and keeps the ``fastmcp>=4.1.8`` floor with it - the annotations below
+    name the borrowed attributes and ``_build_search_tool`` checks the ``fn``
+    hook at build time, so a FastMCP bump finds them instead of failing at
     request time.
 
     The catalog-derived word structures, the compacted per-tool payloads, and
@@ -104,6 +108,13 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             search_tool_name=search_tool_name,
             call_tool_name=call_tool_name,
             search_result_serializer=search_result_serializer,
+        )
+        # FastMCP's own constructor registers the serializer with ``or``, which
+        # discards a supplied callable that evaluates false (a callable object
+        # with __bool__/__len__). Register it on the instance instead so the
+        # caller's shape always reaches the base ``_render_results``.
+        self._search_result_serializer = (
+            self._serialize_results if search_result_serializer is None else search_result_serializer
         )
         self._endpoints: dict[str, tuple[str, str]] = dict(endpoints)
         self._word_memos = CatalogWordMemos()
@@ -132,6 +143,13 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         slicing to max_results first cut tools that belonged in the answer
         before the name scorer ever saw them, worst on the fallback path where
         the ranking is the only signal left.
+
+        Publishes whether this query fell back (``begin_fallback_answer``) for
+        the following render to pick the matching byte budget, but only inside
+        ``fallback_answer_scope()`` - the synthetic search tool installs that
+        scope, and an in-process caller rendering its own answer has to wrap
+        the search-and-render pair in it. Outside a scope the task's mode is
+        left untouched, so a search that never renders leaks nothing.
         """
         query = query[:512] if isinstance(query, str) else query
         catalog = self._catalog_words(tools)
@@ -183,15 +201,44 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         state how the server is meant to be used. FastMCP's own wording is a
         one-liner that never says the catalog is hidden or that guessing fails.
         """
-        return self._make_synthetic_tool("search", super()._make_search_tool, _SEARCH_TOOL_DESCRIPTION)
+        return self._make_synthetic_tool("search", self._build_search_tool, _SEARCH_TOOL_DESCRIPTION)
+
+    def _build_search_tool(self) -> Tool:
+        """The base search tool with ``fallback_answer`` scoped around search-and-render.
+
+        ``FunctionTool.fn`` is a new borrowed upstream hook (ADR 0008): the
+        scope is installed by replacing the callable ``Tool.run`` invokes, so
+        a FastMCP bump that makes the base builder return another subtype,
+        renames ``fn``, or freezes it raises ``ConfigurationError`` here
+        instead of silently leaking ``fallback_answer`` at request time.
+        ``functools.wraps`` keeps the base body as ``__wrapped__`` so FastMCP
+        still resolves the ``ctx`` parameter from its original signature.
+        """
+        search_tool = super()._make_search_tool()
+        if not isinstance(search_tool, FunctionTool) or not callable(getattr(search_tool, "fn", None)):
+            raise ConfigurationError(
+                "FastMCP's search_tools builder no longer returns a FunctionTool with a writable `fn`; "
+                "the fallback-answer scope cannot be installed."
+            )
+        search_body = search_tool.fn
+
+        @functools.wraps(search_body)
+        async def scoped_search_body(*args: Any, **kwargs: Any) -> Any:
+            async with fallback_answer_scope():
+                return await search_body(*args, **kwargs)
+
+        try:
+            search_tool.fn = scoped_search_body
+        except (AttributeError, TypeError, ValueError) as exc:  # frozen model / read-only property
+            raise ConfigurationError(
+                "FastMCP's search_tools builder no longer returns a FunctionTool with a writable `fn`; "
+                "the fallback-answer scope cannot be installed."
+            ) from exc
+        return search_tool
 
     def _make_call_tool(self) -> Tool:
         """FastMCP's call_tool proxy, with this server's contract on it (cached)."""
         return self._make_synthetic_tool("call", super()._make_call_tool, _CALL_TOOL_DESCRIPTION)
-
-    async def _render_results(self, tools: Sequence[Tool]) -> Any:
-        """The search answer, rendered from the cached compaction (see _serialize_results)."""
-        return self._serialize_results(tools)
 
     def _serialize_results(self, tools: Sequence[Tool]) -> list[dict[str, Any]]:
         """FastMCP's search shape, from the cache, under the mode's byte budget.
@@ -221,7 +268,6 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         try:
             return budget_results([self._cached_compaction(tool) for tool in tools], budget, exact_names)
         finally:
-            end_fallback_answer()
             end_exact_named_answer()
 
     def _cached_compaction(self, tool: Tool) -> tuple[dict[str, Any], int]:
