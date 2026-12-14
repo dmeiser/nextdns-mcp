@@ -772,6 +772,30 @@ class TestFeedbackBlockAttempts:
         assert any("search_tools" in ln for ln in out)
         assert not any("no MCP operation observed" in ln for ln in out)
 
+    def test_more_indicator_counts_visible_discovery_calls(self, h):
+        """Five discovery calls with no MCP operation report the one omitted call.
+
+        The omitted count is measured against the *visible* (discovery)
+        calls, not the MCP operations; counting operations alone made the
+        remainder 0 - 4, so the `... more` line never appeared.
+        """
+        step = h.Step("x", "profiles", "getProfile", "d", "p", "profile_exists")
+        run = h.ActorRun(command=["x"])
+        run.tool_calls = [h.ToolCall(name="search_tools", args={"query": str(i)}) for i in range(5)]
+        out = h._feedback_block(step, run, "passed", "", "", {})
+        called = [ln for ln in out if "called search_tools" in ln]
+        assert len(called) == 4
+        assert any("... 1 more call" in ln for ln in out)
+
+    def test_more_indicator_counts_visible_mcp_calls(self, h):
+        step = h.Step("x", "profiles", "getProfile", "d", "p", "profile_exists")
+        run = h.ActorRun(command=["x"])
+        run.tool_calls = [h.ToolCall(name="getProfile", args={"profileid": str(i)}) for i in range(6)]
+        out = h._feedback_block(step, run, "passed", "", "", {})
+        called = [ln for ln in out if "called getProfile" in ln]
+        assert len(called) == 4
+        assert any("... 2 more call" in ln for ln in out)
+
 
 class TestMcpConfigGeneration:
     def test_write_mcp_config_renders_local_stdio_server(self, h, tmp_path, monkeypatch):
