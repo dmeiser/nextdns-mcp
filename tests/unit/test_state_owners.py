@@ -23,7 +23,7 @@ from nextdns_mcp import state as state_module
 from nextdns_mcp.client import current_api_client_owner
 from nextdns_mcp.errors import StateOwnershipError
 from nextdns_mcp.lifespan import ServerResources, server_resources
-from nextdns_mcp.openapi import create_mcp_server
+from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.doh import current_doh_client_owner

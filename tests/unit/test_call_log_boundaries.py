@@ -215,7 +215,7 @@ def test_package_root_re_exports_and_holds_no_logic():
 def test_public_name_is_defined_in_its_own_module_and_reachable_from_the_package(module: str, name: str) -> None:
     """The import path callers use did not move, and the name has one home.
 
-    `openapi.py` imports `CallLogMiddleware` from the package root and takes
+    `server_factory.py` imports `CallLogMiddleware` from the package root and takes
     the log path from the server's `ServerConfig` snapshot (which reads
     `call_log_path` against the frozen environment): an import that reaches
     past the package into `call_log.store` would bypass the package surface.
@@ -272,7 +272,7 @@ def _reader_import_forms() -> tuple[list[str], list[str]]:
     return root_imports, submodule_imports
 
 
-def test_openapi_and_the_harness_keep_the_package_root_import():
+def test_server_factory_and_the_harness_keep_the_package_root_import():
     """The two consumers whose import lines this split may not touch.
 
     The harness reads rows with the server's own reader on purpose; a second
@@ -281,8 +281,8 @@ def test_openapi_and_the_harness_keep_the_package_root_import():
     import itself from every harness module, and still fails when no module makes
     it - otherwise a refactor that drops the reader would pass vacuously.
     """
-    openapi = (REPO_ROOT / "src" / "nextdns_mcp" / "openapi.py").read_text(encoding="utf-8")
-    assert "from .call_log import CallLogMiddleware" in openapi
+    server_factory = (REPO_ROOT / "src" / "nextdns_mcp" / "server_factory.py").read_text(encoding="utf-8")
+    assert "from .call_log import CallLogMiddleware" in server_factory
     root_imports, submodule_imports = _reader_import_forms()
     assert not submodule_imports, "the harness reached past the package for the row reader: " + "; ".join(
         submodule_imports

@@ -138,6 +138,180 @@ jobs:
       - name: Check generated uv build inputs
         run: uv run python scripts/uv_release_sync.py --check
 
+      - name: Lint GitHub Actions workflows
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256_AMD64: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+          ACTIONLINT_SHA256_ARM64: '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'
+        run: |
+          set -euo pipefail
+          # Map the runner architecture to its actionlint tarball and pinned
+          # checksum (from the official v1.7.12 checksums manifest:
+          # 8aca8db9…  actionlint_1.7.12_linux_amd64.tar.gz
+          # 325e971b…  actionlint_1.7.12_linux_arm64.tar.gz).
+          case "$(uname -m)" in
+            x86_64) arch=amd64; expected_sha="$ACTIONLINT_SHA256_AMD64" ;;
+            aarch64 | arm64) arch=arm64; expected_sha="$ACTIONLINT_SHA256_ARM64" ;;
+            *) echo "no actionlint asset pinned for arch $(uname -m); add its tarball checksum here" >&2; exit 1 ;;
+          esac
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" \
+            -o "$tmpdir/$archive"
+          echo "${expected_sha}  $tmpdir/$archive" | sha256sum -c -
+          tar -xzf "$tmpdir/$archive" -C "$tmpdir" actionlint
+          # Picks up .github/actionlint.yaml from the repository root. actionlint
+          # only reads local-action metadata when the directory exists on disk at
+          # lint time (rhysd/actionlint#25/#40); verified against the actual CI
+          # runs on this PR (49080208443, 49119920246), where the
+          # version-bumper.yml ./main-ref/... reference passes with exit 0.
+          # Lint both .yml and .yaml so neither extension bypasses the gate.
+          shopt -s nullglob
+          workflow_files=(.github/workflows/*.yml .github/workflows/*.yaml)
+          if [ "${#workflow_files[@]}" -eq 0 ]; then
+            echo "no workflow files found" >&2
+            exit 1
+          fi
+          "$tmpdir/actionlint" -shellcheck= "${workflow_files[@]}"
+
+      - name: Check workflow security invariants
+        run: |
+          uv run python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          root = Path(".github")
+          pinned_uses = re.compile(r"^(?:\./\S+|[^@\s]+@[0-9a-fA-F]{40})$")
+          errors: list[str] = []
+
+          def as_map(node: yaml.Node | None) -> dict[str, yaml.Node]:
+              if not isinstance(node, yaml.MappingNode):
+                  return {}
+              return {key.value: value for key, value in node.value}
+
+          def normalize_condition(expression: str) -> str:
+              # Whole-expression comparison: only whitespace shape is forgiven
+              # (runs, and space just inside grouping parentheses) so genuine
+              # edits fail closed while reformatting the same expression passes.
+              collapsed = " ".join(expression.split())
+              collapsed = re.sub(r"\(\s+", "(", collapsed)
+              return re.sub(r"\s+\)", ")", collapsed)
+
+          # The fork gate as a whole, whitespace-normalized. A legitimate edit
+          # must keep `github.event_name == 'workflow_run'`,
+          # `github.event.workflow_run.event == 'push'`, and
+          # `github.event.workflow_run.head_repository.full_name == github.repository`
+          # as mandatory conjuncts of this expression.
+          expected_gate_condition = (
+              "github.event_name == 'workflow_run' && "
+              "github.event.workflow_run.event == 'push' && "
+              "github.event.workflow_run.head_repository.full_name == github.repository"
+          )
+          # The registry-credentialed job as a whole, whitespace-normalized.
+          # A legitimate edit must keep the `workflow_run` branch requiring
+          # `needs.gate.outputs.is_release == 'true'`.
+          expected_publish_condition = (
+              "always() && needs.variants.result == 'success' && !contains(github.event.workflow_run.head_commit.message || '', "
+              "'[skip-docker]') && ((github.event_name == 'workflow_run' && "
+              "github.event.workflow_run.conclusion == 'success' && "
+              "github.event.workflow_run.event == 'push' && "
+              "github.event.workflow_run.head_repository.full_name == github.repository && "
+              "github.event.workflow_run.head_branch == 'main' && "
+              "needs.gate.outputs.is_release == 'true') || "
+              "((github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && "
+              "needs.quality.result == 'success'))"
+          )
+
+          docker_publish_seen = False
+          for path in sorted((*root.rglob("*.yml"), *root.rglob("*.yaml"))):
+              node = yaml.compose(path.read_text(encoding="utf-8"))
+              if node is None:
+                  continue
+
+              def walk(current: yaml.Node) -> None:
+                  if isinstance(current, yaml.MappingNode):
+                      for key, value in current.value:
+                          if key.value == "uses" and not pinned_uses.match(value.value):
+                              errors.append(f"{path}:{value.start_mark.line + 1}: unpinned uses: {value.value!r}")
+                          if key.value == "permissions" and value.value == "write-all":
+                              errors.append(
+                                  f"{path}:{value.start_mark.line + 1}: write-all permissions: {value.value!r}"
+                              )
+                          walk(value)
+                  elif isinstance(current, yaml.SequenceNode):
+                      for item in current.value:
+                          walk(item)
+
+              walk(node)
+              if path.parent != root / "workflows":
+                  continue
+
+              top = as_map(node)
+              if "permissions" not in top:
+                  errors.append(f"{path}:1: missing top-level permissions block (got {sorted(top)!r})")
+
+              if path.stem == "docker-publish" and path.suffix in {".yml", ".yaml"}:
+                  perms = as_map(top.get("permissions"))
+                  contents = perms.get("contents")
+                  if contents is None or contents.value != "read":
+                      line = top["permissions"].start_mark.line + 1 if "permissions" in top else 1
+                      actual = contents.value if contents is not None else "missing contents: read"
+                      errors.append(f"{path}:{line}: docker-publish top-level permissions.contents: {actual!r}")
+                  docker_publish_seen = True
+                  gate = as_map(as_map(top.get("jobs")).get("gate"))
+                  condition = gate.get("if")
+                  normalized = normalize_condition(condition.value) if condition is not None else ""
+                  if normalized != expected_gate_condition:
+                      line = condition.start_mark.line + 1 if condition is not None else 1
+                      actual = condition.value if condition is not None else "missing gate if"
+                      errors.append(
+                          f"{path}:{line}: docker-publish gate if changed; it must stay the "
+                          f"mandatory conjunction github.event_name == 'workflow_run' && "
+                          f"github.event.workflow_run.event == 'push' && "
+                          f"github.event.workflow_run.head_repository.full_name == github.repository "
+                          f"(got {actual or 'missing if'!r})"
+                      )
+
+                  # The gate job only decides is_release; the job holding registry
+                  # credentials must keep requiring that output to stay reachable.
+                  publish = as_map(as_map(top.get("jobs")).get("docker-publish"))
+                  publish_needs = publish.get("needs")
+                  if isinstance(publish_needs, yaml.SequenceNode):
+                      needs_values = {n.value for n in publish_needs.value if isinstance(n, yaml.ScalarNode)}
+                      rendered_needs = ", ".join(sorted(needs_values)) or "empty needs"
+                  elif isinstance(publish_needs, yaml.ScalarNode):
+                      needs_values = {publish_needs.value}
+                      rendered_needs = publish_needs.value
+                  else:
+                      needs_values = set()
+                      rendered_needs = "missing needs" if publish_needs is None else repr(publish_needs.value)
+                  if not {"quality", "gate"} <= needs_values:
+                      line = publish_needs.start_mark.line + 1 if publish_needs is not None else 1
+                      errors.append(f"{path}:{line}: docker-publish job needs must include quality and gate: {rendered_needs!r}")
+                  publish_if = publish.get("if")
+                  publish_condition = normalize_condition(publish_if.value) if publish_if is not None else ""
+                  if publish_condition != expected_publish_condition:
+                      line = publish_if.start_mark.line + 1 if publish_if is not None else 1
+                      errors.append(
+                          f"{path}:{line}: docker-publish job if changed; the workflow_run branch "
+                          f"must keep requiring needs.gate.outputs.is_release == 'true' "
+                          f"(got {publish_condition or 'missing if'!r})"
+                      )
+
+          if not docker_publish_seen:
+              errors.append(f"{root / 'workflows' / 'docker-publish.{yml,yaml}'}:1: docker-publish workflow is missing; fork-gate invariant cannot be verified")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              raise SystemExit(1)
+          print("Workflow security invariants passed.")
+          PY
+
       - name: Run unit tests with coverage
         id: tests
         run: |
@@ -154,84 +328,149 @@ jobs:
           fi
           
           # Branch coverage is part of the 100% target, not just statements
-          # (issue #278). A statement-only report cannot see an untested
-          # branch, so require the branch columns `term-missing` only emits
-          # when [tool.coverage.run] branch = true is set in pyproject.toml.
-          if ! grep -q "^Name.*Branch" test_output.txt; then
-            echo "❌ Coverage report has no branch columns: set [tool.coverage.run] branch = true in pyproject.toml"
-            exit 1
-          fi
+          # (issue #278). coverage.json is the source of truth for this gate:
+          # the rendered `term-missing` table pins verdicts to column
+          # positions, while the JSON report holds the exact statement and
+          # branch counts, so the 100% contract is judged on exact counts,
+          # never the rounded Cover percentage. meta.branch_coverage is
+          # false (and the branch summary fields absent) when
+          # [tool.coverage.run] branch = true is missing from
+          # pyproject.toml — exactly what the old branch-column grep caught.
+          uv run python <<'CHECK_COVERAGE'
+          import json
+          import os
+          import sys
 
-          # With the branch columns present the row layout is
-          #   Name Stmts Miss Branch BrPart Cover [Missing]
-          # so Miss is field 3, BrPart field 5 and Cover field 6. The 100%
-          # contract is judged on the exact Miss/BrPart counts, because Cover
-          # is rounded to whole percent and still reads 100% while a few
-          # branches go untaken (issue #278).
-          TOTAL_ROW=$(grep "^TOTAL" test_output.txt || true)
-          COVERAGE=$(echo "$TOTAL_ROW" | awk '{print $6}' | sed 's/%//')
-          echo "coverage=$COVERAGE" >> $GITHUB_OUTPUT
-          echo "Overall Coverage: $COVERAGE%"
+          # Every summary field this gate reads, with its type. Validating them
+          # once, before any verdict is printed, turns a report whose schema
+          # drifted into one named failure instead of a traceback that names
+          # nothing after some ✅ File lines already printed.
+          REQUIRED_KEYS = (
+              ("num_statements", int, "integer"),
+              ("covered_lines", int, "integer"),
+              ("num_branches", int, "integer"),
+              ("covered_branches", int, "integer"),
+              ("percent_covered_display", str, "string"),
+          )
 
-          # Check if overall coverage is 100%
-          if [ -z "$COVERAGE" ]; then
-            echo "❌ Could not extract coverage percentage"
-            exit 1
-          fi
+          def misses(summary: dict) -> tuple[int, int]:
+              """Missed statements and untaken branches, from exact counts."""
+              return (
+                  summary["num_statements"] - summary["covered_lines"],
+                  summary["num_branches"] - summary["covered_branches"],
+              )
 
-          TOTAL_MISS=$(echo "$TOTAL_ROW" | awk '{print $3}')
-          TOTAL_BRPART=$(echo "$TOTAL_ROW" | awk '{print $5}')
-          if [ "$TOTAL_MISS" != "0" ] || [ "$TOTAL_BRPART" != "0" ]; then
-            echo "❌ Overall coverage $COVERAGE% is below 100%: $TOTAL_MISS missed statement(s), $TOTAL_BRPART untaken branch(es)"
-            exit 1
-          fi
+          def emit(line: str) -> None:
+              """Write one step output line; $GITHUB_OUTPUT is unset off a runner."""
+              output_path = os.environ.get("GITHUB_OUTPUT")
+              if output_path:
+                  with open(output_path, "a", encoding="utf-8") as output:
+                      output.write(f"{line}\n")
 
-          echo "✅ Overall coverage: $COVERAGE% (100% of statements and branches required)"
+          try:
+              with open("coverage.json", encoding="utf-8") as handle:
+                  report = json.load(handle)
+              totals, files = report["totals"], report["files"]
+          except (OSError, ValueError, KeyError) as exc:
+              print(f"❌ Could not read coverage.json: {exc}", file=sys.stderr)
+              sys.exit(1)
 
-          # Check per-file coverage (no file below 100%)
-          echo "Checking per-file coverage..."
-          MIN_FILE_COVERAGE=100
-          FAILED_FILES=""
-          
-          while IFS= read -r line; do
-            # Skip header and separator lines
-            if echo "$line" | grep -q "^-\|^Name\|^TOTAL"; then
-              continue
-            fi
-            
-            # Extract filename, coverage percentage and the exact miss counts
-            FILENAME=$(echo "$line" | awk '{print $1}')
-            FILE_COVERAGE=$(echo "$line" | awk '{print $6}')
-            FILE_MISS=$(echo "$line" | awk '{print $3}')
-            FILE_BRPART=$(echo "$line" | awk '{print $5}')
+          # Shape of the report before anything reads it: the branch check below
+          # also probes totals, so a non-mapping totals must be named here.
+          if not isinstance(totals, dict) or not isinstance(files, dict):
+              print("❌ coverage.json has no usable totals/files mapping", file=sys.stderr)
+              sys.exit(1)
 
-            # Skip if not a coverage row (the 6th field is the Cover column)
-            if ! [[ "$FILE_COVERAGE" =~ ^[0-9]+%$ ]]; then
-              continue
-            fi
-            FILE_COVERAGE=${FILE_COVERAGE%\%}
+          # An empty files mapping measures nothing, so it can never earn a pass.
+          if not files:
+              print("❌ coverage.json lists no measured files", file=sys.stderr)
+              sys.exit(1)
 
-            # Check if the file misses any statement or branch
-            if [ "$FILE_MISS" != "0" ] || [ "$FILE_BRPART" != "0" ]; then
-              echo "❌ File $FILENAME has coverage $FILE_COVERAGE% ($FILE_MISS missed statement(s), $FILE_BRPART untaken branch(es), below $MIN_FILE_COVERAGE% threshold)"
-              FAILED_FILES="${FAILED_FILES}\n- $FILENAME: $FILE_COVERAGE%"
-            else
-              echo "✅ File $FILENAME: $FILE_COVERAGE%"
-            fi
-          done < test_output.txt
-          
-          # Fail if any files below threshold
-          if [ -n "$FAILED_FILES" ]; then
-            echo ""
-            echo "❌ The following files have coverage below $MIN_FILE_COVERAGE%:"
-            echo -e "$FAILED_FILES"
-            echo "failed_files=$FAILED_FILES" >> $GITHUB_OUTPUT
-            exit 1
-          fi
-          
-          echo ""
-          echo "✅ All files have $MIN_FILE_COVERAGE% statement and branch coverage"
-          echo "✅ All unit tests passed!"
+          if not report.get("meta", {}).get("branch_coverage") or "num_branches" not in totals:
+              print(
+                  "❌ Coverage report has no branch columns: set "
+                  "[tool.coverage.run] branch = true in pyproject.toml",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          summaries = {"TOTAL": totals}
+          malformed = {}
+          for name, entry in files.items():
+              summary = entry.get("summary") if isinstance(entry, dict) else None
+              if not isinstance(summary, dict):
+                  malformed[name] = ["summary is missing or is not a mapping"]
+                  continue
+              summaries[name] = summary
+
+          for name, summary in summaries.items():
+              problems = []
+              for key, kind, label in REQUIRED_KEYS:
+                  if key not in summary:
+                      problems.append(f"{key} is missing")
+                  elif isinstance(summary[key], bool) or not isinstance(summary[key], kind):
+                      problems.append(f"{key} is not a {label}")
+              if problems:
+                  malformed[name] = problems
+
+          if malformed:
+              detail = "; ".join(f"{name}: {', '.join(problems)}" for name, problems in sorted(malformed.items()))
+              print(f"❌ coverage.json summaries are malformed: {detail}", file=sys.stderr)
+              sys.exit(1)
+
+          # percent_covered_display is the exact Cover string the term-missing
+          # table prints, so the coverage= output is unchanged.
+          coverage = totals["percent_covered_display"]
+          emit(f"coverage={coverage}")
+          print(f"Overall Coverage: {coverage}%")
+
+          # Both the overall and the per-file verdicts are reported before
+          # exiting: a miss must still name the offending file.
+          overall_missed, overall_untaken = misses(totals)
+          if overall_missed or overall_untaken:
+              print(
+                  f"❌ Overall coverage {coverage}% is below 100%: "
+                  f"{overall_missed} missed statement(s), "
+                  f"{overall_untaken} untaken branch(es)"
+              )
+          else:
+              print(
+                  f"✅ Overall coverage: {coverage}% "
+                  "(100% of statements and branches required)"
+              )
+
+          print("Checking per-file coverage...")
+          failed_lines = []
+          for name in sorted(files):
+              summary = summaries[name]
+              file_missed, file_untaken = misses(summary)
+              file_coverage = summary["percent_covered_display"]
+              if file_missed or file_untaken:
+                  print(
+                      f"❌ File {name} has coverage {file_coverage}% "
+                      f"({file_missed} missed statement(s), "
+                      f"{file_untaken} untaken branch(es), below 100% threshold)"
+                  )
+                  failed_lines.append(f"- {name}: {file_coverage}%")
+              else:
+                  print(f"✅ File {name}: {file_coverage}%")
+
+          if failed_lines or overall_missed or overall_untaken:
+              if failed_lines:
+                  print("")
+                  print("❌ The following files have coverage below 100%:")
+                  for line in failed_lines:
+                      print(line)
+                  # failed_files keeps its existing $GITHUB_OUTPUT format:
+                  # literal \n separators, leading separator first.
+                  failed_value = "".join(f"\\n{line}" for line in failed_lines)
+                  emit(f"failed_files={failed_value}")
+              sys.exit(1)
+
+          print("")
+          print("✅ All files have 100% statement and branch coverage")
+          print("✅ All unit tests passed!")
+          CHECK_COVERAGE
 
       - name: Verify the auto-merge GraphQL payload contract
         env:

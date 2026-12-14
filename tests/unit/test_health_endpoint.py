@@ -23,7 +23,7 @@ from nextdns_mcp.health import (
     HEALTH_PROBE_TIMEOUT,
     ReadinessProber,
 )
-from nextdns_mcp.openapi import create_mcp_server
+from nextdns_mcp.server_factory import create_mcp_server
 
 
 class FakeProbeTransport:

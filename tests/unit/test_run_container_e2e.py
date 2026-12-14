@@ -180,6 +180,37 @@ async def test_execute_call_success(runner: ContainerE2ERunner):
 
 
 @pytest.mark.asyncio
+async def test_execute_call_decodes_a_tool_result_once(runner: ContainerE2ERunner, monkeypatch):
+    """One tools/call answer is parsed once, not once per retry/failure/success path.
+
+    The call path read the same result in the 429 retry probe, the failure
+    classifier, and the success recorder, so every one of the suite's ~127 calls
+    paid for the same decode three times. This counts the decodes: the suite's
+    behaviour is unchanged, the work per call is not.
+    """
+    real_loads = json.loads
+    decoded: list[str] = []
+
+    def _counting_loads(text, *args, **kwargs):
+        decoded.append(str(text)[:40])
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr("scripts.container_e2e_validation.json.loads", _counting_loads)
+
+    session = AsyncMock()
+    mock_result = MagicMock()
+    mock_result.is_error = False
+    mock_result.content = [TextContent(type="text", text='{"data":[{"id":"p123","name":"Test"}]}')]
+    session.call_tool.return_value = mock_result
+
+    ok, res = await runner.execute_call(session, "listProfiles", {})
+
+    assert ok is True
+    assert res == {"data": [{"id": "p123", "name": "Test"}]}
+    assert decoded == ['{"data":[{"id":"p123","name":"Test"}]}']
+
+
+@pytest.mark.asyncio
 async def test_execute_call_error_in_json(runner: ContainerE2ERunner):
     """Test tool call returning an error field in JSON payload."""
     session = AsyncMock()

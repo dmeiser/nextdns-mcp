@@ -35,11 +35,10 @@ from .tool_search_rank import (
     _CatalogWordMemos,
     _CatalogWords,
     _flat_key,
-    _tool_properties,
     _word_scorer,
     _words,
 )
-from .utils import schema_required
+from .utils import schema_required, tool_properties
 
 # Keep this logger name stable: deployed filters key shape-repair warnings to it.
 logger = logging.getLogger("nextdns_mcp.tool_search")
@@ -346,13 +345,10 @@ def _passthrough_resolution(resolved: str, by_name: dict[str, Tool]) -> tuple[st
 def _resolved_entry(
     resolved: str, by_name: dict[str, Tool], catalog: _CatalogWords | None = None
 ) -> tuple[str, Tool] | None:
-    """The (name, entry) the supplied name refers to in the catalog, or None if it matches nothing.
+    """The (name, entry) a name that is not a tool normalises to, or None if it matches nothing.
 
-    A name that is itself a tool is used as given; one that normalises to exactly
-    one entry is corrected to it.
+    The caller owns the exact-name fast path, so only normalised matching runs here.
     """
-    if resolved in by_name:
-        return resolved, by_name[resolved]
     matched = _match_tool_name(resolved, list(by_name), catalog)
     if matched:
         logger.warning("call_tool name %r is not a tool; it matches %r once normalised", resolved, matched)
@@ -509,13 +505,13 @@ class CallToolShapeMiddleware(Middleware):
         entry = _resolved_entry(resolved, by_name, catalog)
         if entry is None:
             raise ToolError(_unknown_tool_message(resolved, tools, catalog))
-        if self._loose_write_refused(resolved, by_name, entry):
+        if self._loose_write_refused(entry):
             raise ToolError(_unknown_tool_message(resolved, tools, catalog))
         return entry
 
-    def _loose_write_refused(self, resolved: str, by_name: dict[str, Tool], entry: tuple[str, Tool]) -> bool:
+    def _loose_write_refused(self, entry: tuple[str, Tool]) -> bool:
         """Whether a loosely matched name landed on a write operation."""
-        return resolved not in by_name and is_write_tool(entry[0], self._endpoints, entry[1])
+        return is_write_tool(entry[0], self._endpoints, entry[1])
 
     def _refuse_ambiguous_write(self, supplied: Any, by_name: Mapping[str, Tool]) -> None:
         """Refuse a multi-entry answer whose head is a write; resolve everything else.
@@ -556,7 +552,7 @@ class CallToolShapeMiddleware(Middleware):
         already inside ``arguments``. Anything else is left where it is for the
         filter to report.
         """
-        properties = _tool_properties(tool)
+        properties = tool_properties(tool)
         nested = _dict_or_empty(arguments.get("arguments"))
         taken = {"name", "arguments"} | set(nested)
         moved = frozenset(key for key in arguments if key in properties and key not in taken)

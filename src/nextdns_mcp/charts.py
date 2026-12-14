@@ -480,11 +480,15 @@ def series_budget_error(
     """Return a typed error when the series response would exceed the point budget.
 
     The API returns one point per interval across the requested range, so a wide
-    range with a small interval asks for hundreds of thousands of points, all of
-    which ``_api_request`` buffers and ``_render_series_chart`` then plots. The
-    budget is enforced where the series request is constructed - as a rejection
-    naming the limit, never as a silent substitution of the caller's interval,
-    which would return a different series than the one asked for (issue #267).
+    range with a small interval asks for hundreds of thousands of points. A
+    ``;series`` call under this budget is streamed by ``_api_request`` under
+    ``MAX_SERIES_RESPONSE_BYTES`` (enforced mid-stream, with a serialized
+    backstop in ``spec_series.series_refusal``), and ``plotAnalytics`` renders
+    it through ``tools.plots._plot_rendered_series`` and ``_build_series_chart``.
+    The point budget is enforced where the series request is constructed - as a
+    rejection naming the limit, never as a silent substitution of the caller's
+    interval, which would return a different series than the one asked for
+    (issue #267).
 
     The budget boundary is exact, not approximate: a series answers one point
     per interval *including both endpoints*, so a span of ``n * interval`` is

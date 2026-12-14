@@ -576,6 +576,75 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         asyncio.run(go())
 
+    @staticmethod
+    async def _spawn_stream():
+        return await asyncio.create_subprocess_exec(
+            "sh",
+            "-c",
+            "while :; do echo tick; sleep 0.02; done",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+
+    @staticmethod
+    def _assert_no_drain_tasks_left() -> None:
+        leaked = [task for task in asyncio.all_tasks() if getattr(task.get_coro(), "__name__", None) == "_drain"]
+        assert not leaked, f"leaked drain tasks: {leaked}"
+
+    def test_cancellation_cancels_the_drain_tasks(self, h):
+        """A cancelled stream collection must not leave pipe-drain tasks pending."""
+
+        async def go():
+            proc = await self._spawn_stream()
+            task = asyncio.ensure_future(h._collect_streams(proc, 60))
+            await asyncio.sleep(0.5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            self._assert_no_drain_tasks_left()
+            assert proc.returncode is not None
+            self._assert_group_reaped(proc.pid)
+
+        asyncio.run(go())
+
+    def test_timeout_reaps_the_killed_actor(self, h):
+        """After a timeout the killed actor must already be reaped."""
+
+        async def go():
+            proc = await asyncio.create_subprocess_exec("sleep", "30", start_new_session=True)
+            _out, _err, timed_out = await h._collect_streams(proc, 0.3)
+            assert timed_out
+            assert proc.returncode is not None
+            self._assert_group_reaped(proc.pid)
+
+        asyncio.run(go())
+
+    def test_cancellation_during_the_reap_propagates(self, h, monkeypatch):
+        """Cancellation arriving during timeout reap is a cancellation, not a timeout return."""
+        from scripts import ai_e2e_actor
+
+        started = asyncio.Event()
+
+        async def _parked_reap(_proc):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(ai_e2e_actor, "_reap_killed_process", _parked_reap)
+
+        async def go():
+            proc = await self._spawn()
+            task = asyncio.ensure_future(h._collect_streams(proc, 0.1))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            self._assert_no_drain_tasks_left()
+            assert proc.returncode is not None
+            self._assert_group_reaped(proc.pid)
+
+        asyncio.run(go())
+
     def test_scratch_cleanup_restores_a_preexisting_explicit_tempdir(self, h, monkeypatch, tmp_path):
         """The scratch restore used to reset ``tempfile.tempdir`` to None.
 

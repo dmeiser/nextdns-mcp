@@ -2,7 +2,7 @@
 
 The server's mutable state - the API client, the probe transport, the DoH
 client, the download registry, and the redirect client - belongs to a
-per-server ``ServerResources`` owner (see ``nextdns_mcp.openapi``). A state
+per-server ``ServerResources`` owner (see ``nextdns_mcp.server_factory``). A state
 holder is reachable from a call in three ways, and all three are explicit:
 
 - a caller published an owner into the current context with the owning
