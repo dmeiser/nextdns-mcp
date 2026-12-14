@@ -181,7 +181,7 @@ class _BumpHarness:
         self, lock_variant: str = "valid", include_pyproject: bool = True
     ) -> subprocess.CompletedProcess[str]:
         self.seed()
-        names = ("pyproject.toml", "src/nextdns_mcp/__init__.py", "Dockerfile", "Dockerfile.alpine")
+        names: tuple[str, ...] = ("pyproject.toml", "src/nextdns_mcp/__init__.py", "Dockerfile", "Dockerfile.alpine")
         if not include_pyproject:
             names = names[1:]
         for name in names:
