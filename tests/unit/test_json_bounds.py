@@ -200,6 +200,26 @@ class TestFloatNormalization:
         spec = BoundSpec(max_string_chars=2, string_marker="…", bound_keys=True)
         assert bound_json({float("inf"): 1, "infinite": 2}, spec) == ({"in…": 1, "in… [duplicate 2]": 2}, True)
 
+    def test_a_normalized_float_key_that_equals_a_literal_key_does_not_overwrite_it(self):
+        spec = BoundSpec(max_string_chars=200)
+        bounded, cut = bound_json({float("inf"): 1, "inf": 2}, spec)
+        assert bounded == {"inf": 1, "inf [duplicate 2]": 2}
+        assert cut is False
+
+    def test_a_normalized_float_is_still_cut_by_the_string_cap(self):
+        spec = BoundSpec(max_string_chars=2, string_marker="…")
+        assert bound_json(float("inf"), spec) == ("in…", True)
+        assert bound_json(float("-inf"), spec) == ("-i…", True)
+
+    def test_a_normalized_float_under_a_generous_cap_is_not_flagged_as_cut(self):
+        spec = BoundSpec(max_string_chars=200)
+        assert bound_json(float("nan"), spec) == ("nan", False)
+
+    def test_positional_construction_keeps_bound_keys_in_its_original_slot(self):
+        spec = BoundSpec(10, "", 1, "omitted", 5, 3, True)
+        assert spec.bound_keys is True
+        assert spec.max_nodes is None
+
 
 class TestNodeBudget:
     def test_a_wide_list_stops_at_the_node_budget_and_marks_unvisited_items(self):

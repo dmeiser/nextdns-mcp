@@ -50,8 +50,8 @@ class BoundSpec:
     omitted_key: str | None = None
     max_keys: int | None = None
     max_depth: int | None = None
-    max_nodes: int | None = None
     bound_keys: bool = False
+    max_nodes: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_items is not None and self.omitted_key is None:
@@ -123,7 +123,12 @@ def _json_safe_scalar(value: Any) -> Any:
 def _bound_scalar(value: Any, spec: BoundSpec) -> tuple[Any, bool]:
     if isinstance(value, str):
         return _bound_string(value, spec)
-    return _json_safe_scalar(value), False
+    safe = _json_safe_scalar(value)
+    if isinstance(safe, str):
+        # A normalized non-finite float is a string in the output, so the same
+        # cap that holds for a string the document carried holds for it too.
+        return _bound_string(safe, spec)
+    return safe, False
 
 
 def _bound_string(value: str, spec: BoundSpec) -> tuple[str, bool]:
@@ -189,7 +194,13 @@ def bound_key(bounded: dict[Any, Any], key: Any, spec: BoundSpec, collisions: di
     walks, alongside ``bounded``.
     """
     key = _json_safe_scalar(key)
-    if not spec.bound_keys or not isinstance(key, str):
+    if not isinstance(key, str):
+        return key, False
+    if not spec.bound_keys:
+        # Normalizing a float key can make it equal a key the document already
+        # carries, and renaming it is the only way to keep both fields.
+        if key in bounded:
+            key = _distinct_key(bounded, key, collisions)
         return key, False
     cut_key, truncated = _bound_string(key, spec)
     if cut_key in bounded:
