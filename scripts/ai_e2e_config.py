@@ -136,7 +136,26 @@ def _credential_suppressed(server: dict[str, Any]) -> bool:
     return not _expand_env_refs(declared).get("NEXTDNS_API_KEY", "").strip()
 
 
-def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
+def _key_file_unusable_for_run(server: dict[str, Any], config: HarnessConfig | None) -> bool:
+    """Whether the serialized server env must stop naming NEXTDNS_API_KEY_FILE.
+
+    Two ways a run ends up with no credential of its own, and both have to reach
+    the environment opencode spawns the ACTOR's server from (this is that map,
+    not a launch map): the config declares a credential that resolves to nothing,
+    or the probe already ANSWERED "no credential" for this run
+    (``run_probe_api_key == ""``). The second is the timing case the first misses:
+    a config that names only ``NEXTDNS_API_KEY_FILE``, whose file is absent or
+    empty when the probe runs, has no credential to protect an account with — if
+    the path stayed in the generated config, a file mounted or restored mid-run
+    would authenticate the actor's server as an account whose profiles were never
+    listed, with NEXTDNS_WRITABLE_PROFILES=ALL in force.
+    """
+    if config is not None and config.run_probe_api_key == "":
+        return True
+    return _credential_suppressed(server)
+
+
+def _redacted_server_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
     """The server's environment with the API key reduced to its ``{env:...}`` reference.
 
     Anything built from the server env that can LEAVE this process — the generated
@@ -146,12 +165,14 @@ def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
 
     It is a serialization view, not a launch environment: only opencode expands the
     reference written here, so a stdio child the harness launches itself must be
-    started from :func:`child_server_env` instead.
+    started from :func::`child_server_env` instead. Pass the run's ``config`` so a
+    run with no credential also stops handing the key file to opencode
+    (:func:`_key_file_unusable_for_run`).
     """
     env = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
     if env.get("NEXTDNS_API_KEY"):
         env["NEXTDNS_API_KEY"] = ENV_REF_API_KEY
-    if _credential_suppressed(server):
+    if _key_file_unusable_for_run(server, config):
         env.pop("NEXTDNS_API_KEY_FILE", None)
     return env
 
@@ -1003,7 +1024,7 @@ def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:
     # still receives the key while the file carries only a reference. The
     # redaction also covers a `--config` file that inlined a real key: it is
     # reduced to the reference before it reaches this document too.
-    srv_env = _redacted_server_env(srv)
+    srv_env = _redacted_server_env(srv, config)
     # The server records here every tool call it actually executes. A read
     # leaves no trace in the NextDNS API, so this is the only evidence that a
     # step's operation really happened — the harness reads it back per step.

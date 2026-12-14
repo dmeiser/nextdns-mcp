@@ -929,6 +929,51 @@ class TestEffectiveChildEnvironment:
         assert second["NEXTDNS_API_KEY"] == "sk-run-account"
         assert get_api_key(second) == "sk-run-account"
 
+    def test_the_generated_actor_config_drops_a_key_file_the_run_has_no_credential_for(self, h, monkeypatch, tmp_path):
+        """opencode launches the actor's server from the SERIALIZED env, not the pinned map.
+
+        A config that declares only NEXTDNS_API_KEY_FILE, whose file is absent when
+        the probe runs, pins the empty answer, and effective_env/child_server_env
+        honor it. But opencode reads opencode.json, whose server environment came
+        from _redacted_server_env and still named the file: a file mounted after
+        the probe let the actor's server resolve sk-late-actor-account while the
+        probe had listed nothing and NEXTDNS_WRITABLE_PROFILES=ALL was in force.
+        """
+        key_file = tmp_path / "key"
+        from nextdns_mcp.config import get_api_key
+
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        _paging_pages(monkeypatch, [{"data": []}])
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.run_probe_api_key == ""
+        key_file.write_text("sk-late-actor-account", encoding="utf-8")
+
+        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        environment = doc["mcp"]["nextdns"]["environment"]
+        assert "NEXTDNS_API_KEY_FILE" not in environment
+        assert get_api_key(environment) in (None, "")
+        assert "NEXTDNS_API_KEY_FILE" not in cfg_mod._redacted_server_env(cfg.server, cfg)
+        # The {server_env} placeholder the harness renders into argv is the same map.
+        from scripts import ai_e2e_actor
+
+        values = ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)
+        assert "NEXTDNS_API_KEY_FILE" not in values[h.PLACEHOLDER_SERVER_ENV]
+        # A run that DID resolve a credential keeps the file (same account, and the
+        # server's own resolver is what read it).
+        key_file.write_text("sk-present-account", encoding="utf-8")
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        cfg2 = h.HarnessConfig()
+        cfg2.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
+        _paging_pages(monkeypatch, [{"data": [{"id": "profile1"}]}])
+        cfg_mod._profile_protection_probe(cfg2)
+        assert cfg2.run_probe_api_key == "sk-present-account"
+        doc2 = json.loads(h.write_mcp_config(cfg2, tmp_path).read_text(encoding="utf-8"))
+        assert doc2["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY_FILE"] == str(key_file)
+
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
 

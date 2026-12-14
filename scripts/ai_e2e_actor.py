@@ -409,7 +409,11 @@ def _argv_values(config: HarnessConfig, prompt: str, workdir: Path) -> dict[str,
         # Redacted, like the config file: a template that places {server_env}
         # into the actor's argv must never render the real key into it (SEC-4) —
         # the reference expands inside the child, from the child's environment.
-        PLACEHOLDER_SERVER_ENV: json.dumps(_redacted_server_env(config.server)),
+        # The config travels too: a run the probe answered "no credential" for
+        # must not hand NEXTDNS_API_KEY_FILE to opencode either, or a file
+        # mounted after the probe authenticates the actor's server as an account
+        # nothing protected.
+        PLACEHOLDER_SERVER_ENV: json.dumps(_redacted_server_env(config.server, config)),
     }
 
 
