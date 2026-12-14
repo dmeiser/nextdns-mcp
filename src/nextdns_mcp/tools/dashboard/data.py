@@ -417,6 +417,21 @@ class ExtraDashboardPayloads(NamedTuple):
     dnssec: list[dict[str, Any]]
 
 
+class OverviewPayloads(NamedTuple):
+    """Named payloads and typed error returned by ``fetch_overview_payloads``.
+
+    ``error`` is always ``None`` on success, and the payload fields are empty
+    on error.
+    """
+
+    status: dict[str, Any]
+    series: dict[str, Any]
+    resolved_domains: list[dict[str, Any]]
+    blocked_domains: list[dict[str, Any]]
+    extra: ExtraDashboardPayloads | None
+    error: dict[str, Any] | None
+
+
 class PreparedExtraSections(NamedTuple):
     """Extra dashboard sections with the aggregate math already done.
 
@@ -524,14 +539,7 @@ def _extract_extra_payloads(
 def _unpack_overview_results(
     results: Mapping[str, FetchResult],
     include_extra: bool,
-) -> tuple[
-    dict[str, Any],
-    dict[str, Any],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    ExtraDashboardPayloads | None,
-    dict[str, Any] | None,
-]:
+) -> OverviewPayloads:
     """Unpack status, series, domain payloads and any extra dashboard rows.
 
     Every payload is read by the key it was fetched under; nothing here depends
@@ -543,17 +551,19 @@ def _unpack_overview_results(
     blocked_payload, blocked_err = results["blocked_domains"]
     err = _first_error(status_err, series_err, resolved_err, blocked_err)
     if err:
-        return {}, {}, [], [], None, err
+        return OverviewPayloads(status={}, series={}, resolved_domains=[], blocked_domains=[], extra=None, error=err)
     extra_payloads, extra_err = _extract_extra_payloads(results, include_extra)
     if extra_err:
-        return {}, {}, [], [], None, extra_err
-    return (
-        (status_payload or {}),
-        (series_payload or {}),
-        payload_data(resolved_payload),
-        payload_data(blocked_payload),
-        extra_payloads,
-        None,
+        return OverviewPayloads(
+            status={}, series={}, resolved_domains=[], blocked_domains=[], extra=None, error=extra_err
+        )
+    return OverviewPayloads(
+        status=(status_payload or {}),
+        series=(series_payload or {}),
+        resolved_domains=payload_data(resolved_payload),
+        blocked_domains=payload_data(blocked_payload),
+        extra=extra_payloads,
+        error=None,
     )
 
 
@@ -563,14 +573,7 @@ async def fetch_overview_payloads(
     to_time: str | int,
     limit: int,
     include_extra: bool = False,
-) -> tuple[
-    dict[str, Any],
-    dict[str, Any],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    ExtraDashboardPayloads | None,
-    dict[str, Any] | None,
-]:
+) -> OverviewPayloads:
     """Fetch all datasets required for main overview cards (and extra sections if include_extra).
 
     The window arrives already normalized from the dashboard preflight, which is
@@ -580,7 +583,9 @@ async def fetch_overview_payloads(
     interval = _overview_interval(from_time, to_time)
     budget_err = series_budget_error(from_time, to_time, interval)
     if budget_err:
-        return {}, {}, [], [], None, budget_err
+        return OverviewPayloads(
+            status={}, series={}, resolved_domains=[], blocked_domains=[], extra=None, error=budget_err
+        )
 
     params = build_analytics_params(from_time=from_time, to_time=to_time)
     dom_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=limit, status="default")

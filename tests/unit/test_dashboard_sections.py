@@ -59,10 +59,10 @@ class TestFanoutShortCircuit:
             data_mod, "_fetch_analytics_payload", self._fake_fetch(started, ("status", rejection), "status")
         )
 
-        _, _, _, _, extra, err = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
+        payloads = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
 
-        assert err == rejection
-        assert extra is None
+        assert payloads.error == rejection
+        assert payloads.extra is None
         assert started == ["status", "status;series", "domains", "domains"]
 
     @pytest.mark.asyncio
@@ -82,10 +82,10 @@ class TestFanoutShortCircuit:
             data_mod, "_fetch_analytics_payload", self._fake_fetch(started, ("status", failure), "status")
         )
 
-        _, _, _, _, extra, err = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
+        payloads = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
 
-        assert err == failure
-        assert extra is None
+        assert payloads.error == failure
+        assert payloads.extra is None
         assert started == ["status", "status;series", "domains", "domains"]
 
     def test_stop_signal_latches_the_first_error_and_only_errors(self):
@@ -172,11 +172,11 @@ class TestExtraSectionBinding:
 
         monkeypatch.setattr(data_mod, "_build_extra_tasks", desynced_build)
 
-        _, _, _, _, extra, err = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
+        payloads = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
 
-        assert err is None
-        assert extra is not None
-        assert {section: getattr(extra, section)[0]["label"] for section in self.EXTRA_SECTIONS} == {
+        assert payloads.error is None
+        assert payloads.extra is not None
+        assert {section: getattr(payloads.extra, section)[0]["label"] for section in self.EXTRA_SECTIONS} == {
             "reasons": "reasons",
             "devices": "devices",
             "ips": "ips",

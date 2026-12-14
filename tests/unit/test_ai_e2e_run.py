@@ -753,7 +753,7 @@ class TestEvidenceBackedExtraction:
         row = {
             "endpoint": "POST /profiles",
             "ok": True,
-            "result": '{"truncated": true, "head": "{\\"data\\": {\\"nam"}',
+            "result": '{"truncated": true, "head": "{"data": {"nam"}',
             "evidence": {"created_id": "pid-created-77"},
         }
         assert h._created_ids_from_records([row]) == {"pid-created-77"}
@@ -804,3 +804,28 @@ def test_never_delete_ids_use_the_server_normalization(h, monkeypatch):
     monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "Home12 , PLOT99,")
     monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "Plot99")
     assert h._never_delete_ids() == {"home12", "plot99"}
+
+
+async def test_equivalent_truth_skips_child_read_when_no_call_landed_on_it():
+    """The child endpoint is not fetched when no call reached the equivalent endpoint."""
+    m = _FakeClient(by_path={"/profiles/pid/logs": {"status": 200, "ok": True, "body": {"data": {"x": 1}}}})
+    expect = {
+        "endpoints": ["GET /profiles/{profile_id}/logs"],
+        "equivalent": {"endpoint": "GET /profiles/{profile_id}/child", "field": "x"},
+    }
+    result = await run_mod._equivalent_truth(m, expect, "pid", [])
+    assert result is None
+    assert m.got == []
+
+
+async def test_equivalent_truth_reads_child_when_a_call_landed_on_it():
+    """The child endpoint is fetched only when a call landed on it."""
+    m = _FakeClient(by_path={"/profiles/pid/logs": {"status": 200, "ok": True, "body": {"data": {"x": 1}}}})
+    expect = {
+        "endpoints": ["GET /profiles/{profile_id}/logs"],
+        "equivalent": {"endpoint": "GET /profiles/{profile_id}/child", "field": "x"},
+    }
+    records = [{"endpoint": "GET /profiles/{profile_id}/child"}]
+    result = await run_mod._equivalent_truth(m, expect, "pid", records)
+    assert result == {"x": 1}
+    assert m.got == [("/profiles/pid/logs", None)]

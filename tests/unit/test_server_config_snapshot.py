@@ -20,8 +20,8 @@ from nextdns_mcp import server as server_module
 from nextdns_mcp.call_log import CallLogMiddleware, call_log_path
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.lifespan import ServerResources, server_lifespan, server_resources
-from nextdns_mcp.openapi import create_mcp_server
 from nextdns_mcp.server import build_mcp_server
+from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh
 from nextdns_mcp.tools.logs import redirects
 from nextdns_mcp.tools.logs import stream as stream_module

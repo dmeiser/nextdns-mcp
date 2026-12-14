@@ -2,7 +2,7 @@
 
 Status: accepted (4.0.0, and the default since). Applies to `src/nextdns_mcp/tool_search.py`,
 `src/nextdns_mcp/tool_search_rank.py`, `src/nextdns_mcp/tool_search_answer.py`,
-`src/nextdns_mcp/tool_search_shape.py`, the transform mount in `src/nextdns_mcp/openapi.py`,
+`src/nextdns_mcp/tool_search_shape.py`, the transform mount in `src/nextdns_mcp/server_factory.py`,
 the `NEXTDNS_TOOL_SEARCH` flag in `src/nextdns_mcp/config.py`, and the `initialize`
 instructions in `src/nextdns_mcp/usage.py`. It sits **on top of** ADR 0001: the catalog is
 generated there, disclosed here.
@@ -45,7 +45,7 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   the explicit opt-out.
 - The transform is mounted when the `FastMCP` instance is constructed, because the
   middleware that repairs `call_tool` shape has to exist on the instance before any call
-  is served (`src/nextdns_mcp/openapi.py`). A mode that config accepts and this
+  is served (`src/nextdns_mcp/server_factory.py`). A mode that config accepts and this
   module has not implemented raises at startup rather than silently meaning "no
   disclosure" (`src/nextdns_mcp/tool_search.py`).
 - The synthetic names stay FastMCP's: `search_tools` plural, `call_tool` singular. That
@@ -100,7 +100,7 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   fewer. Above that they point at `search_tools`: exact names and schemas come back in a
   search answer, while `tools/list` publishes the catalog only when
   `NEXTDNS_TOOL_SEARCH=off` (`src/nextdns_mcp/usage.py`,
-  `src/nextdns_mcp/openapi.py`).
+  `src/nextdns_mcp/server_factory.py`).
 - Disclosure hides names; it does not grant or withhold permission. The ACL, the
   destination allow-list, redaction, and the typed error contract live on the client every
   call path goes through, so a hidden tool is still callable and a visible tool is still
