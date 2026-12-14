@@ -302,9 +302,12 @@ class TestExactNamedToolPrecedence:
             Tool.from_function(lambda: None, name="dohLookup"),
             Tool.from_function(lambda: None, name="listProfiles"),
         ]
-        ranked = await transform._search(tools, "dohLookup")
-        assert ts.exact_named_answer.get() == frozenset({"dohLookup"})
-        await transform._render_results(ranked)
+        # Publish happens inside the answer scope, which is how the server
+        # reaches the search; a bare ``_search()`` leaves the context alone.
+        async with ts.fallback_answer_scope():
+            ranked = await transform._search(tools, "dohLookup")
+            assert ts.exact_named_answer.get() == frozenset({"dohLookup"})
+            await transform._render_results(ranked)
         assert ts.exact_named_answer.get() == frozenset()
 
 
@@ -1135,6 +1138,42 @@ class TestFallbackAnswerScope:
                 await transform._render_results(ranked)
         assert ts.exact_named_answer.get() == frozenset()
         assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
+    async def test_a_standalone_search_publishes_no_answer_state(self):
+        """A search outside the scope leaves both answer contexts untouched.
+
+        Exact names are published for the render, so a search that never
+        renders must not publish them either - the same contract as the mode.
+        """
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        await transform._search(self._catalog(), "getProfile")
+
+        assert ts.exact_named_answer.get() == frozenset()
+        assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
+    async def test_a_standalone_search_does_not_break_the_next_server_search(self):
+        """A bare search must not poison a later server search in the same process.
+
+        The search runs in the test's context and the tool body in a child task;
+        state the search leaves behind is inherited by that task, and a reset
+        token from the parent context fails there.
+        """
+        from fastmcp import Client, FastMCP
+
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        await transform._search(self._catalog(), "getProfile")
+
+        server = FastMCP("inherit-after-search-test")
+        server.add_transform(transform)
+        for tool in self._catalog():
+            server.add_tool(tool)
+
+        async with Client(server) as client:
+            failed = await client.call_tool("search_tools", {"query": "getProfile"}, raise_on_error=False)
+            assert not failed.is_error, failed
+            assert ts.exact_named_answer.get() == frozenset()
 
     @pytest.mark.asyncio
     async def test_a_standalone_search_leaves_the_task_mode_alone(self):

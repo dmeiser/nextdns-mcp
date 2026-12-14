@@ -30,14 +30,11 @@ fallback_answer: contextvars.ContextVar[bool] = contextvars.ContextVar("nextdns_
 exact_named_answer: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "nextdns_exact_named_answer", default=frozenset()
 )
-_exact_named_token: contextvars.ContextVar[contextvars.Token[frozenset[str]] | None] = contextvars.ContextVar(
-    "nextdns_exact_named_token", default=None
-)
 
 
 # Publishing happens only inside a scope, so a search that never renders
-# (a direct ``_search`` call) cannot leave its budget published for the
-# next answer in the task.
+# (a direct ``_search`` call) cannot leave its budget or its exact names
+# published for the next answer in the task.
 _answer_scope_open: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "nextdns_fallback_answer_scope", default=False
 )
@@ -56,36 +53,46 @@ def begin_fallback_answer(fell_back: bool) -> None:
 
 @asynccontextmanager
 async def fallback_answer_scope() -> AsyncIterator[None]:
-    """Restore the search state this task published when the entry point exits.
+    """Restore the answer state this task published when the entry point exits.
 
     Scoping the whole call (rather than resetting inside the serializer)
-    restores the flag even when rendering raises or a caller-supplied
-    serializer never reaches ``_serialize_results`` - and the same holds for
-    the exact-name context, whose ``_serialize_results`` finally a supplied
-    serializer also bypasses.
+    restores both the mode and the exact names even when rendering raises or a
+    caller-supplied serializer never reaches ``_serialize_results``.
+
+    The outer values live in this frame, never in a ``ContextVar``: a
+    ``contextvars.Token`` belongs to the Context that created it, and a server
+    runs the tool body in a child task, so a token an earlier search left in the
+    parent context raises ``ValueError`` when that child resets it.
     """
     outer = fallback_answer.get()
+    outer_exact = exact_named_answer.get()
     scope_token = _answer_scope_open.set(True)
     try:
         yield
     finally:
         _answer_scope_open.reset(scope_token)
         fallback_answer.set(outer)
-        end_exact_named_answer()
+        exact_named_answer.set(outer_exact)
 
 
 def begin_exact_named_answer(names: frozenset[str]) -> None:
-    """Publish the exact full-name matches of the search now being answered."""
-    end_exact_named_answer()
-    _exact_named_token.set(exact_named_answer.set(names))
+    """Publish the exact full-name matches of the search now being answered.
+
+    Scoped like the mode, because only the answer of this search reads them: a
+    standalone ``_search()`` leaves the exact-name context as it found it.
+    """
+    if _answer_scope_open.get():
+        exact_named_answer.set(frozenset(names))
 
 
 def end_exact_named_answer() -> None:
-    """Restore the exact-name context held before the search being answered."""
-    token = _exact_named_token.get()
-    if token is not None:
-        exact_named_answer.reset(token)
-        _exact_named_token.set(None)
+    """Clear the exact-name context for the task answering the search.
+
+    A plain set rather than a token reset: the answer is rendered in whatever
+    task the server ran the search in, which need not be the Context that
+    published the names.
+    """
+    exact_named_answer.set(frozenset())
 
 
 def _truncate_description(dumped: dict[str, Any]) -> None:
