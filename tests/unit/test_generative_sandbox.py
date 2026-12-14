@@ -1065,6 +1065,49 @@ def test_has_live_worker_reports_the_published_worker():
     assert not sandbox.has_live_worker()
 
 
+def test_start_on_a_live_worker_spawns_nothing(monkeypatch):
+    """A live pooled worker's start() is a no-op that never spawns Deno (issue #996).
+
+    The liveness decision and the boot share the sandbox's own lock, so a worker
+    that is already live neither re-checks liveness again in a racy way nor
+    spawns a second subprocess.
+    """
+
+    def fail_spawn(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("start() spawned a worker for a live pool worker")
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fail_spawn)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    live = _StubProcess()
+    _attach_worker(sandbox, live)
+    import asyncio as _asyncio
+
+    _asyncio.run(sandbox.start())
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_logs_a_failed_reap(caplog, monkeypatch):
+    """A reap that fails during a cancelled start is logged, not surfaced as the failure (issue #996)."""
+    import logging
+
+    pending: asyncio.Future = asyncio.get_running_loop().create_future()
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env, _cache, _scratch, *, cache_writable=False: pending)
+    monkeypatch.setattr(
+        sandbox_module, "_reap_process", lambda process: (_ for _ in ()).throw(RuntimeError("reap blew up"))
+    )
+    sandbox = sandbox_module.DenoPyodideSandbox()
+
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative_sandbox"):
+        task = asyncio.ensure_future(sandbox._start())
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        pending.set_result(_StubProcess())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert "Failed to reap a cancelled sandbox startup" in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_reap_cancelled_startup_survives_repeated_cancellation(monkeypatch):
     """Further cancels of the waiter must not abandon a spawn still running in the executor."""

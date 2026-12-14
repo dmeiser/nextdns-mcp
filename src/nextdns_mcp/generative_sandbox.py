@@ -842,7 +842,12 @@ class DenoPyodideSandbox:
         except asyncio.CancelledError:
             # Popen may still be running in its executor thread; reclaim it and
             # hold ownership until that reap is done before surfacing the cancel.
-            await _reap_cancelled_startup(starting)
+            # The reap's own failure is logged, not allowed to replace the
+            # cancellation that reached this start (#996).
+            try:
+                await _reap_cancelled_startup(starting)
+            except Exception:
+                logger.warning("Failed to reap a cancelled sandbox startup", exc_info=True)
             raise
         try:
             await _await_ready(process)

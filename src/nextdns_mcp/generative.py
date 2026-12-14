@@ -1001,6 +1001,23 @@ async def _start_within_budget(worker: DenoPyodideSandbox) -> None:
         raise TimeoutError(f"Pyodide sandbox cold start exceeded {SANDBOX_START_TIMEOUT}s") from None
 
 
+async def _await_uninterruptibly(task: asyncio.Future[Any]) -> bool:
+    """Wait for ``task`` to finish even if this caller is cancelled repeatedly.
+
+    Teardown work that owns a subprocess cannot be abandoned part-way: the
+    thread running it outlives the await. Returns ``True`` when a cancellation
+    reached the caller, so the caller can finish its work and re-raise it
+    afterwards instead of swallowing it (issue #996).
+    """
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
 async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker: DenoPyodideSandbox) -> PrefabApp:
     """Run the generated code on the execution timeout, and tag the app it rendered.
 
@@ -1126,18 +1143,22 @@ class PrefabGenerativeUI(Provider):
     async def _discard_worker(self, worker: DenoPyodideSandbox) -> None:
         """Reap one worker off the event loop, owning it until the reap ends.
 
-        The worker stays tracked while its reap runs: a cancel landing on the
-        reap must not hand the subprocess back to a teardown sweep that no
-        longer waits for it (#996).
+        The reap survives repeated cancellation and the worker stays tracked
+        until its thread ends, so no teardown can return over a subprocess still
+        being stopped. A stop failure reached through a cancellation is logged
+        rather than allowed to replace that cancellation; on an uncancelled
+        render it still propagates to the caller's typed error contract (#996).
         """
         stop_task = asyncio.create_task(asyncio.to_thread(worker.stop))
-        try:
-            await asyncio.shield(stop_task)
-        except asyncio.CancelledError:
-            await stop_task
-            raise
-        finally:
-            self._active_workers.discard(worker)
+        cancelled = await _await_uninterruptibly(stop_task)
+        self._active_workers.discard(worker)
+        if not cancelled:
+            stop_task.result()
+            return
+        error = stop_task.exception()
+        if error is not None:
+            logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)
+        raise asyncio.CancelledError
 
     def _new_worker(self) -> DenoPyodideSandbox:
         """Create a hardened, bounded Pyodide worker owned by exactly one render.
@@ -1149,13 +1170,16 @@ class PrefabGenerativeUI(Provider):
         self._active_workers.add(worker)
         return worker
 
-    async def _join_warm_tasks(self, warm_tasks: set[asyncio.Task[None]]) -> None:
-        """Join cancelled warm-ups, logging what they surfaced beyond a plain cancellation."""
+    async def _join_warm_tasks(self, warm_tasks: set[asyncio.Task[None]]) -> bool:
+        """Join cancelled warm-ups uninterruptibly; ``True`` when a cancel reached us."""
         if not warm_tasks:
-            return
-        for result in await asyncio.gather(*warm_tasks, return_exceptions=True):
+            return False
+        join = asyncio.ensure_future(asyncio.gather(*warm_tasks, return_exceptions=True))
+        cancelled = await _await_uninterruptibly(join)
+        for result in join.result():
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 logger.warning("Failed to stop a Generative UI sandbox warm-up worker", exc_info=result)
+        return cancelled
 
     async def _stop_workers(self) -> None:
         """Cancel warm-up tasks and stop every worker this provider owns, off the event loop.
@@ -1172,14 +1196,25 @@ class PrefabGenerativeUI(Provider):
         warm_tasks, self._warm_tasks = self._warm_tasks, set()
         for task in warm_tasks:
             task.cancel()
-        await self._join_warm_tasks(warm_tasks)
+        cancelled = await self._join_warm_tasks(warm_tasks)
         self._ready_workers.clear()
         workers, self._active_workers = self._active_workers, set()
+        if await self._stop_active_workers(workers):
+            cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _stop_active_workers(self, workers: set[DenoPyodideSandbox]) -> bool:
+        """Stop each worker uninterruptibly; ``True`` when a cancel reached us."""
+        cancelled = False
         for worker in workers:
-            try:
-                await asyncio.to_thread(worker.stop)
-            except Exception:  # teardown is best-effort: it must not abort the rest of shutdown
-                logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=True)
+            stop_task = asyncio.create_task(asyncio.to_thread(worker.stop))
+            if await _await_uninterruptibly(stop_task):
+                cancelled = True
+            error = stop_task.exception()
+            if error is not None:
+                logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)
+        return cancelled
 
     async def _run_in_sandbox(self, code: str, data: dict[str, Any] | None) -> PrefabApp:
         """Execute on a pooled pre-started worker or cold-start one, then discard it.
@@ -1193,12 +1228,16 @@ class PrefabGenerativeUI(Provider):
         async with self._semaphore:
             worker, prestarted = self._checkout_worker()
             try:
-                if not prestarted or not worker.has_live_worker():
-                    # A pooled worker may die in the queue; its replacement boots
-                    # on the cold-start budget, never inside EXECUTION_TIMEOUT (#996).
-                    if prestarted:
-                        logger.warning("Pooled Generative UI sandbox worker died while idle; it was re-started")
-                    await _start_within_budget(worker)
+                # _start is idempotent while the worker is live and decides
+                # liveness under the same lock _execute takes, so a boot is
+                # always charged to SANDBOX_START_TIMEOUT, never to
+                # EXECUTION_TIMEOUT; a pool worker that died idle is logged and
+                # re-started here. (A death between this call and _execute's own
+                # poll is the unavoidable residual window; _start re-boots it on
+                # the cold-start budget either way.) (#996)
+                if prestarted and not worker.has_live_worker():
+                    logger.warning("Pooled Generative UI sandbox worker died while idle; it was re-started")
+                await _start_within_budget(worker)
                 return await _execute_within_budget(code, data, worker)
             finally:
                 await self._discard_worker(worker)

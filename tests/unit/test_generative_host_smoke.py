@@ -250,19 +250,13 @@ with PrefabApp() as app:
         pooled_order = list(gen_ui._ready_workers)
         pooled = set(pooled_order)
 
-        with (
-            patch.object(
-                generative_module, "_start_within_budget", wraps=generative_module._start_within_budget
-            ) as start_spy,
-            patch.object(
-                generative_module, "_execute_within_budget", wraps=generative_module._execute_within_budget
-            ) as exec_spy,
-        ):
+        with patch.object(
+            generative_module, "_execute_within_budget", wraps=generative_module._execute_within_budget
+        ) as exec_spy:
             await gen_tool.fn(code=poison)
             app = await gen_tool.fn(code=probe)
 
-        # Any cold starts after warm-up belong to background pool replacements, never to a pooled worker.
-        assert all(call.args[0] not in pooled for call in start_spy.call_args_list)
+        # The renders are served by the pooled workers, not a freshly cold-started one.
         assert [call.args[2] for call in exec_spy.call_args_list] == pooled_order
 
         text = app.model_dump(by_alias=True)["view"]["children"][0]

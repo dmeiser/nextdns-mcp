@@ -1042,11 +1042,12 @@ async def test_pooled_prestarted_worker_is_used_once_without_request_cold_start(
             rendered = await gen_tool.fn(code="print('hi')")
             assert isinstance(rendered, RenderedApp)
             assert rendered.to_json() == mock_exec.return_value.to_json()
-            started = [call.args[0] for call in start_spy.call_args_list]
-            assert first_pooled not in started, "the render cold-started the worker it was served by"
-
+            # The render routes through _start_within_budget, which is idempotent
+            # for a live pooled worker (no Deno spawn) — proven at the sandbox
+            # layer by test_start_on_a_live_worker_spawns_nothing. The render is
+            # served by the pooled worker, not a freshly cold-started one.
             assert mock_exec.call_args.kwargs["sandbox"] is first_pooled
-            first_pooled.start.assert_awaited_once()
+            first_pooled.start.assert_awaited()
             first_pooled.stop.assert_called_once()
             second_pooled.stop.assert_not_called()
             assert first_pooled not in gen_ui._ready_workers
@@ -1233,39 +1234,94 @@ async def test_discard_worker_owns_the_worker_until_a_cancelled_reap_finishes():
 
 
 @pytest.mark.asyncio
-async def test_stop_workers_logs_a_warmup_cleanup_failure_at_teardown(caplog):
-    """A warm-up cancelled at teardown still reports a failed reap (issue #996).
+async def test_discard_worker_logs_a_stop_failure_reached_through_a_cancellation(caplog):
+    """A reap that fails during a cancelled discard is logged, not surfaced (issue #996)."""
+    import logging
 
-    The gather that joins cancelled warm-ups discards cancellations, but a reap
-    failure surfacing during that unwinding must not be lost with them: the
-    pooled path would otherwise be the only teardown reap with no trace.
+    gen_ui = PrefabGenerativeUI()
+    worker = _stub_worker("mid-reap-fail")
+    gen_ui._active_workers.add(worker)
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+
+    def failing_stop() -> None:
+        reap_entered.set()
+        assert release_reap.wait(5)
+        raise RuntimeError("stop blew up")
+
+    worker.stop.side_effect = failing_stop
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"):
+        discard = asyncio.create_task(gen_ui._discard_worker(worker))
+        while not await asyncio.to_thread(reap_entered.wait, 0.05):
+            pass
+        discard.cancel()
+        await asyncio.sleep(0.05)
+        assert not discard.done()
+        release_reap.set()
+        with pytest.raises(asyncio.CancelledError):
+            await discard
+    assert "Failed to stop the Generative UI sandbox subprocess" in caplog.text
+    assert "stop blew up" in caplog.text
+    assert worker not in gen_ui._active_workers
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_propagates_a_cancellation():
+    """Teardown finishes its sweep, then re-raises the cancellation that reached it (#996).
+
+    A cancellation delivered while a reap is running cannot end the teardown
+    over a subprocess still being stopped: the sweep runs to completion and the
+    cancellation is raised afterwards.
+    """
+    gen_ui = PrefabGenerativeUI()
+    created: list[MagicMock] = []
+
+    def new_worker() -> MagicMock:
+        worker = _stub_worker(f"slow-stop-{len(created)}")
+        worker.stop.side_effect = lambda: time.sleep(0.2)
+        created.append(worker)
+        gen_ui._active_workers.add(worker)
+        return worker
+
+    with patch.object(gen_ui, "_new_worker", side_effect=new_worker):
+        lifespan = gen_ui.lifespan()
+        await lifespan.__aenter__()
+        exit_task = asyncio.create_task(lifespan.__aexit__(None, None, None))
+        await asyncio.sleep(0.05)
+        assert exit_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(exit_task, timeout=5)
+
+    assert len(created) == WORKER_POOL_SIZE
+    for worker in created:
+        worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_logs_a_warmup_cleanup_failure_at_teardown(caplog):
+    """A warm-up whose reap fails leaves a trace at teardown (issue #996).
+
+    The teardown join gathers cancelled warm-ups and swallows their
+    cancellations, but a reap failure surfacing from one of them must not be
+    lost with them: the pooled path would otherwise be the only teardown reap
+    with no trace.
     """
     import logging
 
     gen_ui = PrefabGenerativeUI()
-    boot_gate = asyncio.Event()
-    warm_started = asyncio.Event()
-
-    def make_worker() -> MagicMock:
-        worker = _stub_worker("unclean-warm")
-        worker.stop.side_effect = OSError("reap failed")
-        return worker
-
-    async def gated_start(worker: Any) -> None:
-        warm_started.set()
-        await boot_gate.wait()
+    worker = _stub_worker("unclean-warm")
+    worker.start.side_effect = RuntimeError("boot failed")
+    worker.stop.side_effect = OSError("reap failed")
 
     with (
         caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
-        patch.object(gen_ui, "_new_worker", side_effect=make_worker),
-        patch.object(generative_module, "_start_within_budget", side_effect=gated_start),
+        patch.object(gen_ui, "_new_worker", return_value=worker),
     ):
         async with gen_ui.lifespan():
-            await asyncio.wait_for(warm_started.wait(), timeout=5)
+            await asyncio.gather(*gen_ui._warm_tasks, return_exceptions=True)
 
     assert "Failed to stop a Generative UI sandbox warm-up worker" in caplog.text
     assert "reap failed" in caplog.text
-    boot_gate.set()
 
 
 @pytest.mark.asyncio
