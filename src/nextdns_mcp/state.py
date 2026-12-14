@@ -35,6 +35,7 @@ context is the channel FastMCP itself provides for exactly this.
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -181,12 +182,32 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         self.config = config
         self._factory = factory
         self._client: ClientT | None = client
+        self._build_lock = asyncio.Lock()
 
     def get(self) -> ClientT:
-        """Return this owner's client, creating it on first use."""
+        """Return this owner's client, creating it on first use (synchronously)."""
         if self._client is None:
             self._client = self._factory(self.config)
         return self._client
+
+    async def get_async(self) -> ClientT:
+        """Return this owner's client, building it off the event loop on first use.
+
+        The factory reads a file-backed ``NEXTDNS_API_KEY_FILE`` synchronously,
+        so the build runs in a worker thread; the owner's build lock is held
+        while it runs so a close landing mid-build waits for it and closes what
+        it produced, rather than seeing an empty slot.
+        """
+        async with self._build_lock:
+            if self._client is None:
+                self._client = await self._build_off_loop()
+            return self._client
+
+    async def _build_off_loop(self) -> ClientT:
+        """Run one factory call in a worker thread, keeping its call shape."""
+        if self.config is None:
+            return await asyncio.to_thread(self._factory, None)
+        return await asyncio.to_thread(self._factory, self.config)
 
     def _detach_client(self) -> ClientT | None:
         """Take this owner's client slot and clear it, so a later :meth:`get` rebuilds."""
@@ -196,7 +217,8 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
 
     async def aclose(self) -> None:
         """Close this owner's client if one exists; the next :meth:`get` rebuilds."""
-        client = self._detach_client()
+        async with self._build_lock:
+            client = self._detach_client()
         if client is not None:
             await client.aclose()
 

@@ -698,6 +698,10 @@ class RawProbeTransport(_WrappedHttpxClient):
         _check_destination(self._client.base_url, method, _parse_request_url(url), self._configured_base)
         return await self._client.request(method, url, **kwargs)
 
+    async def head(self, url: Any, **kwargs: Any) -> httpx.Response:
+        """Send a header-only probe request through the one guarded request path."""
+        return await self.request("HEAD", url, **kwargs)
+
 
 def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTransport:
     """Create the authenticated, ACL-free transport used by server-level probes.
@@ -809,6 +813,11 @@ def get_api_client() -> AccessControlledClient:
     effects and configuration changes (e.g. in tests) are picked up.
     """
     return current_api_client_owner().get()
+
+
+async def get_api_client_async() -> AccessControlledClient:
+    """Return the current owner's client without building it on the event loop."""
+    return await current_api_client_owner().get_async()
 
 
 async def close_api_client() -> None:

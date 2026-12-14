@@ -11,9 +11,15 @@ hammer the API; the cache and its single-flight lock are owned by one
 raw probe transport owner the server instance owns.
 """
 
+import asyncio
+import builtins
 import logging
+import threading
+from asyncio import CancelledError
+from contextlib import suppress
 
 import httpx
+import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp.config import ConfigurationError
@@ -38,6 +44,12 @@ class FakeProbeTransport:
         self.calls: list[tuple[str, str, dict]] = []
 
     async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
+        return await self._record(method, url, **kwargs)
+
+    async def head(self, url: str, **kwargs) -> httpx.Response:
+        return await self._record("HEAD", url, **kwargs)
+
+    async def _record(self, method: str, url: str, **kwargs) -> httpx.Response:
         self.calls.append((method, url, kwargs))
         if not self._outcomes:
             raise AssertionError("no probe outcome queued")
@@ -92,7 +104,156 @@ async def test_health_returns_200_when_the_credential_probe_succeeds(monkeypatch
 
     assert status_code == 200
     assert body == {"status": "ok"}
-    assert client.calls == [("GET", HEALTH_PROBE_PATH, {"timeout": HEALTH_PROBE_TIMEOUT})]
+    assert client.calls == [("HEAD", HEALTH_PROBE_PATH, {"timeout": HEALTH_PROBE_TIMEOUT})]
+
+
+async def test_probe_uses_head_so_no_response_body_is_read(monkeypatch, mock_api_key):
+    """The probe sends HEAD, so readiness comes from headers without buffering the body."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=b"x" * 4096)
+
+    def build_probe(_config=None):
+        return client_module.RawProbeTransport(
+            base_url="https://api.nextdns.io",
+            headers={"X-Api-Key": "secret"},
+            transport=httpx.MockTransport(handler),
+        )
+
+    monkeypatch.setattr(client_module, "create_raw_probe_client", build_probe)
+
+    status_code, body = await _call_health(create_mcp_server().http_app())
+
+    assert status_code == 200
+    assert body == {"status": "ok"}
+    assert [request.method for request in requests] == ["HEAD"]
+
+
+async def test_probe_build_does_not_survive_a_close_that_lands_mid_build(monkeypatch) -> None:
+    """A shutdown during an off-loop probe build closes what that build produced."""
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.is_closed = False
+
+        async def aclose(self) -> None:
+            self.is_closed = True
+
+    built = _FakeTransport()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_build(func, *args):
+        started.set()
+        await release.wait()
+        return built
+
+    monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+    owner = client_module.ProbeClientOwner()
+    build = asyncio.create_task(owner.get_async())
+    await started.wait()
+    close = asyncio.create_task(owner.aclose())
+    await asyncio.sleep(0)
+    release.set()
+
+    assert await build is built
+    await close
+    assert built.is_closed, "the probe owner stored a transport its close had already passed"
+    assert owner._client is None
+
+
+@pytest.mark.parametrize("unsupported", [405, 501])
+async def test_probe_falls_back_to_get_when_head_is_not_routed(monkeypatch, mock_api_key, unsupported):
+    """An upstream that refuses HEAD is still judged by a GET with the same credentials.
+
+    Reading 405/501 as an unusable answer would keep a healthy server reporting
+    itself unready forever, which is worse than the body it would buffer.
+    """
+    transport = _install_client(monkeypatch, _response(unsupported, ""), _response(200, "[]"))
+
+    status_code, body = await _call_health(create_mcp_server().http_app())
+
+    assert status_code == 200
+    assert body == {"status": "ok"}
+    assert [call[0] for call in transport.calls] == ["HEAD", "GET"]
+
+
+async def test_probe_does_not_read_the_key_file_on_the_event_loop(monkeypatch, tmp_path):
+    """Building the probe client reads NEXTDNS_API_KEY_FILE off the loop thread."""
+    key_file = tmp_path / "api-key"
+    key_file.write_text("file-key\n", encoding="utf-8")
+    monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+
+    real_open = builtins.open
+    open_tids: list[int] = []
+
+    def spy_open(*args, **kwargs):
+        open_tids.append(threading.get_native_id())
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", spy_open)
+
+    owner = client_module.ProbeClientOwner()
+    probe = await owner.get_async()
+    try:
+        assert probe.headers["X-Api-Key"] == "file-key"
+    finally:
+        await owner.aclose()
+
+    assert open_tids, "the probe build must read the key file"
+    assert threading.get_native_id() not in open_tids
+
+
+async def test_a_blocked_key_file_read_does_not_starve_the_event_loop(monkeypatch, tmp_path):
+    """The heartbeat keeps ticking while the key file read blocks in its worker thread."""
+    key_file = tmp_path / "api-key"
+    key_file.write_text("file-key\n", encoding="utf-8")
+    monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+
+    started = threading.Event()
+    release = threading.Event()
+    real_open = builtins.open
+
+    def blocking_open(*args, **kwargs):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", blocking_open)
+
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        while not release.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    owner = client_module.ProbeClientOwner()
+    task = asyncio.create_task(owner.get_async())
+    beat = asyncio.create_task(heartbeat())
+
+    try:
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        assert ticks > 0, "the loop starved while the key file read blocked"
+        release.set()
+        probe = await task
+        assert probe.headers["X-Api-Key"] == "file-key"
+        await owner.aclose()
+    finally:
+        release.set()
+        beat.cancel()
+        with suppress(CancelledError):
+            await beat
+        if not task.done():
+            task.cancel()
+            with suppress(CancelledError):
+                await task
 
 
 async def test_unauthenticated_health_does_not_disclose_auth_class(monkeypatch, mock_api_key):
@@ -289,7 +450,7 @@ async def test_probe_issues_a_raw_request_with_the_short_timeout(monkeypatch, mo
     assert (await _call_health(create_mcp_server().http_app()))[0] == 200
 
     method, url, kwargs = client.calls[0]
-    assert (method, url) == ("GET", "/profiles")
+    assert (method, url) == ("HEAD", "/profiles")
     assert kwargs["timeout"] == 5.0
 
 
