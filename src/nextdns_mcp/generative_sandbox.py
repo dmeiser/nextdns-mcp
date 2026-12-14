@@ -14,6 +14,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import atexit
+import contextlib
 import json
 import logging
 import os
@@ -857,15 +858,18 @@ class DenoPyodideSandbox:
         ``threading.Lock`` guarding the process slot, creates a private temp
         directory, canonicalizes it, and removes the previous worker's tree, and
         none of that may run on the event loop. A cancellation landing during that
-        prep is re-raised only once the thread finishes, so the directory it
-        creates is still owned and removed instead of leaked.
+        prep waits for the thread to finish, so the directory it creates is still
+        owned and removed instead of leaked, and it stays the reported failure: a
+        prep error arriving after the cancellation must not replace it, or a
+        cold-start timeout reaches the caller as an internal error.
         """
         preparing = asyncio.create_task(asyncio.to_thread(self._prepare_scratch_dir))
         try:
             try:
                 scratch_dir = await asyncio.shield(preparing)
             except asyncio.CancelledError:
-                await _await_uninterruptible(preparing)
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await _await_uninterruptible(preparing)
                 raise
             return await self._start_with_cache(scratch_dir)
         except (Exception, asyncio.CancelledError):
