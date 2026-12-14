@@ -718,7 +718,16 @@ def _restore_temp_environment(
 
 
 async def run_harness_scoped(api_key: str, config: Any) -> Any:
-    """The run flow: checklist selection, scratch setup, step loop, teardown, report."""
+    """The run flow: checklist selection, scratch setup, step loop, teardown, report.
+
+    The run's own answers land on ``config``, not on a copy: the profile-protection
+    probe's denylist and ``auto_protected`` delta, the auto-selected plot profile,
+    and the credential/base the probe pinned (``run_run_account_api_key`` /
+    ``_api_base``). ``_profile_protection_probe`` re-anchors the config to the
+    environment it was given at the top of every entry, so a caller that reuses
+    the config for a second run inherits none of them — see
+    ``HarnessConfig.run_origin_env``.
+    """
     tag = common._random_tag()
     resolved_profile_name = common._resolve_profile_name(config.profile_name or None)
     targets = TaskTargets(profile_name=resolved_profile_name, tag=tag)
