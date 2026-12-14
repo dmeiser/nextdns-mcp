@@ -19,6 +19,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from .call_log import CallLogMiddleware
 from .compat import register_compat_routes
+from .compression import GzipNegotiationMiddleware
 from .config import ServerConfig
 from .health import register_health_route
 from .lifespan import ServerResources, register_server_resources, server_lifespan
@@ -102,15 +103,28 @@ def _merged_http_app_kwargs(args: tuple[Any, ...], kwargs: dict[str, Any]) -> di
     return values
 
 
-def _with_gzip(values: dict[str, Any]) -> dict[str, Any]:
-    """Add the gzip responder once, and default the reply format to JSON."""
+def _with_compression(values: dict[str, Any]) -> dict[str, Any]:
+    """Add gzip and its Accept-Encoding negotiation, and default to JSON replies.
+
+    The negotiation middleware goes first in the list so it rewrites
+    ``accept-encoding`` before any gzip responder reads it — including one the
+    caller supplied — and gzip itself is appended only when the caller did not
+    already bring a responder, so their ``minimum_size`` is kept.
+    """
     combined = list(values.get("middleware") or [])
-    if not any(getattr(item, "cls", None) is GZipMiddleware for item in combined):
+    if not _has_middleware(combined, GZipMiddleware):
         combined.append(Middleware(GZipMiddleware, minimum_size=1024))
+    if not _has_middleware(combined, GzipNegotiationMiddleware):
+        combined.insert(0, Middleware(GzipNegotiationMiddleware))
     values["middleware"] = combined
     if values.get("json_response") is None:
         values["json_response"] = True
     return values
+
+
+def _has_middleware(middleware: list[Middleware], cls: type[Any]) -> bool:
+    """Tell whether the caller already supplied this middleware class."""
+    return any(getattr(item, "cls", None) is cls for item in middleware)
 
 
 class NextDNSMCP(FastMCP):
@@ -118,13 +132,15 @@ class NextDNSMCP(FastMCP):
 
     FastMCP 4.x ships no compression middleware, so a streamable-HTTP read of
     the bundled renderer transferred its ~7 MB document uncompressed. The
-    override appends Starlette's ``GZipMiddleware`` to whatever middleware the
-    caller supplies, so both ``http_app()`` and ``run(transport="http")`` (which
-    builds its app through ``http_app``) negotiate gzip when the client sends
-    ``Accept-Encoding: gzip``. The app also defaults to JSON responses, so the
-    >1 MiB renderer read is a plain JSON body rather than an SSE event.
-    SSE streams are excluded by Starlette's default
-    content-type list, so streaming is unaffected.
+    override appends Starlette's ``GZipMiddleware`` plus
+    :class:`~nextdns_mcp.compression.GzipNegotiationMiddleware` to whatever
+    middleware the caller supplies, so both ``http_app()`` and
+    ``run(transport="http")`` (which builds its app through ``http_app``) answer
+    with gzip when the client sends ``Accept-Encoding: gzip`` and without it
+    when the client declines gzip with ``q=0``. The app also defaults to JSON
+    responses, so the >1 MiB renderer read is a plain JSON body rather than an
+    SSE event. SSE streams are excluded by Starlette's default content-type
+    list, so streaming is unaffected.
     """
 
     def http_app(self, *args: Any, **kwargs: Any) -> StarletteWithLifespan:
@@ -141,7 +157,7 @@ class NextDNSMCP(FastMCP):
         HTTP entrypoint serves (``get_mcp_run_options``), so an explicit
         ``json_response=False`` still opts out.
         """
-        return super().http_app(**_with_gzip(_merged_http_app_kwargs(args, kwargs)))
+        return super().http_app(**_with_compression(_merged_http_app_kwargs(args, kwargs)))
 
 
 def _build_fastmcp_instance(

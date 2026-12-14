@@ -88,6 +88,22 @@ def test_http_app_does_not_duplicate_gzip_middleware():
     assert len(gzip_instances) == 1
 
 
+def test_http_app_does_not_duplicate_gzip_negotiation():
+    """A caller that already negotiates Accept-Encoding is not given a second pass."""
+    from starlette.middleware import Middleware
+
+    from nextdns_mcp.compression import GzipNegotiationMiddleware
+
+    server = build_mcp_server()
+    supplied = [Middleware(GzipNegotiationMiddleware), Middleware(GZipMiddleware, minimum_size=512)]
+    app = server.http_app(middleware=supplied)
+    negotiation = [m for m in app.user_middleware if getattr(m, "cls", None) is GzipNegotiationMiddleware]
+    gzip_instances = [m for m in app.user_middleware if getattr(m, "cls", None) is GZipMiddleware]
+    assert len(negotiation) == 1
+    assert len(gzip_instances) == 1
+    assert app.user_middleware.index(negotiation[0]) < app.user_middleware.index(gzip_instances[0])
+
+
 @pytest.mark.parametrize(
     ("label", "make_app"),
     [
@@ -134,3 +150,89 @@ def test_http_app_rejects_misbound_arguments():
     with pytest.raises(TypeError) as excinfo:
         server.http_app(*(["x"] * 15))
     assert "positional" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("accept_encoding", "expected_encoding"),
+    [
+        ("gzip", "gzip"),
+        ("gzip, deflate", "gzip"),
+        ("gzip;q=0.5, identity;q=0.5", "gzip"),
+        ("gzip;q=0", None),
+        ("gzip;q=0, identity;q=1", None),
+        ("identity", None),
+        ("*", None),
+    ],
+)
+def test_http_app_honors_gzip_quality_values(accept_encoding, expected_encoding):
+    """A client that refuses gzip with ``q=0`` is served the document uncompressed.
+
+    Starlette 1.10.0 selects its gzip responder with ``"gzip" in accept_encoding``,
+    so ``gzip;q=0`` — an explicit refusal under RFC 9110 §12.5.3 — used to come
+    back gzip-encoded anyway. The negotiation middleware strips declined codings
+    before that test runs.
+    """
+    app = build_mcp_server().http_app()
+    with TestClient(app, base_url="http://test") as client:
+        init = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "t", "version": "1"},
+                },
+            },
+            headers={"Content-Type": "application/json"},
+        )
+        session_headers = {"Content-Type": "application/json"}
+        session_id = init.headers.get("mcp-session-id")
+        if session_id:
+            session_headers["mcp-session-id"] = session_id
+        client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=session_headers)
+
+        with client.stream(
+            "POST",
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": _RENDERER_URI},
+            },
+            headers={**session_headers, "Accept-Encoding": accept_encoding},
+        ) as response:
+            raw = b"".join(response.iter_raw())
+            assert response.status_code == 200
+            assert response.headers.get("content-encoding") == expected_encoding, accept_encoding
+            if expected_encoding is None:
+                assert len(raw) > _RENDERER_BYTES, "a refused read keeps the full document"
+            else:
+                assert len(raw) < _RENDERER_BYTES // 2, accept_encoding
+
+
+@pytest.mark.parametrize(
+    ("advertised", "scrubbed"),
+    [
+        ("gzip", "gzip"),
+        ("GZIP", "GZIP"),
+        ("gzip;q=1", "gzip;q=1"),
+        ("gzip;q=0.5", "gzip;q=0.5"),
+        ("gzip;q=0", None),
+        ("gzip;q=0, identity;q=1", "identity;q=1"),
+        ("gzip;q=0, br", "br"),
+        ("*;q=0", None),
+        ("*;q=0, gzip", "gzip"),
+        ("br;q=0", "br;q=0"),
+        ("gzip;q=oops", "gzip;q=oops"),
+        (", ,", None),
+    ],
+)
+def test_scrubbed_accept_encoding_drops_declined_codings(advertised, scrubbed):
+    """``q=0`` on gzip or the wildcard is removed; every other entry is forwarded."""
+    from nextdns_mcp.compression import scrubbed_accept_encoding
+
+    assert scrubbed_accept_encoding(advertised) == scrubbed
