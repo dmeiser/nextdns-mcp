@@ -238,6 +238,7 @@ jobs:
           POLL_TIMEOUT_SECONDS=5400   # 90 minutes of wall-clock polling
           ATTEMPT=0
           EMPTY_POLLS=0
+          PREV_HEAD_SHA=
           START_SECONDS=$(date +%s)
           DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))
 
@@ -347,11 +348,16 @@ jobs:
             # started for this head (GitHub did not fire the workflows for the
             # token that opened the PR, or the head has moved). A failed fetch
             # above leaves CHECKS_JSON="[]"; that is not evidence CI is absent,
-            # so only a successful fetch counts toward the grace counter.
+            # so it does NOT advance the grace counter (the job retries instead).
+            # The counter is scoped to a single head: a mid-poll push resets it.
+            if [ "$HEAD_SHA" != "${PREV_HEAD_SHA:-}" ]; then
+              EMPTY_POLLS=0
+              PREV_HEAD_SHA="$HEAD_SHA"
+            fi
             if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ]; then
               EMPTY_POLLS=$((EMPTY_POLLS + 1))
               echo "⚠️ No check runs for $HEAD_SHA yet (empty poll $EMPTY_POLLS/3) — CI may still be registering"
-            else
+            elif [ "$CHECK_RUNS_FETCHED" -eq 1 ]; then
               EMPTY_POLLS=0
             fi
             if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ] && [ "$EMPTY_POLLS" -ge 3 ]; then
