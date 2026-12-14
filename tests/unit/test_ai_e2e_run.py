@@ -551,6 +551,49 @@ class TestActorStreamCollection:
         assert run.output_truncated is True
         assert os.path.getsize(run.raw_log_path) > 300000
 
+    async def test_tool_call_names_are_charged_against_the_memory_budget(self, h, tmp_path):
+        """Actor-supplied tool names must count toward the parsed-call budget."""
+        script = (
+            "import json;"
+            "[print(json.dumps({'type':'tool_use','part':{'tool':'n'*1000000,"
+            "'state':{'status':'completed','input':{'q':'x'*10},'output':'{}'}}})) for _ in range(100)]"
+        )
+        cfg = self._config(h, script, timeout_s=30)
+        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        assert run.calls_truncated is True
+        assert sum(len(c.name) + len(c.result_text) + len(str(c.args)) for c in run.tool_calls) <= 256 * 1024
+
+    async def test_stderr_fault_on_clean_exit_keeps_attempt_ok(self, h):
+        actor_mod = sys.modules["scripts.ai_e2e_actor"]
+
+        class _BrokenStderr:
+            def __init__(self):
+                self.calls = 0
+
+            async def read(self, n: int) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    raise ConnectionResetError("Connection reset by peer")
+                return b""
+
+        out = asyncio.StreamReader()
+        out.feed_eof()
+        proc = type("_Proc", (), {"stdout": out, "stderr": _BrokenStderr(), "pid": 999999, "returncode": 0})()
+        proc.wait = lambda: asyncio.sleep(0)
+        capture, timed_out = await actor_mod._collect_streams(proc, 5)
+        assert timed_out is False
+        run = h.ActorRun()
+        run.exit_code = 0
+        actor_mod._apply_stream_flags(run, capture)
+        assert run.stderr_error != ""
+        assert "ConnectionResetError" in run.stderr_error
+        assert run.stderr == ""
+        assert run.output_truncated is True
+        assert run.error == ""
+        actor_mod._settle_exit(run, proc)
+        assert run.ok is True
+        assert actor_mod._retry_after_attempt(run) is False
+
     async def test_spool_open_failure_degrades_to_bounded_capture(self, h, tmp_path):
         """A spool parent that cannot be a directory must not abort the attempt."""
         (tmp_path / "actor-streams").write_text("not a dir")
@@ -671,12 +714,13 @@ class TestActorStreamCollection:
 
         out = asyncio.StreamReader()
         out.feed_eof()
-        proc = type("_Proc", (), {"stdout": out, "stderr": _BrokenStderr(), "pid": 999999})()
+        proc = type("_Proc", (), {"stdout": out, "stderr": _BrokenStderr(), "pid": 999999, "returncode": 0})()
         proc.wait = lambda: asyncio.sleep(0)
         capture, timed_out = await actor_mod._collect_streams(proc, 5)
         assert timed_out is False
-        assert "actor event stream failed" in capture.error
-        assert "OSError" in capture.error
+        assert "actor stderr stream failed" in capture.stderr_error
+        assert "OSError" in capture.stderr_error
+        assert capture.error == ""
         assert capture.truncated is True
 
     async def test_spool_is_private_and_lives_outside_the_project_root(self, h, tmp_path):

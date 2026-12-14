@@ -70,6 +70,7 @@ class ActorRun:
     calls_truncated: bool = False
     transient_stderr: bool = False
     spool_error: str = ""
+    stderr_error: str = ""
     duration_ms: int = 0
 
     def tools_used(self) -> list[str]:
@@ -293,7 +294,7 @@ class _EventParser:
         for call in new_calls:
             if self.calls_truncated:
                 return
-            cost = len(call.result_text) + len(str(call.args))
+            cost = len(call.name) + len(call.result_text) + len(str(call.args))
             if len(self.tool_calls) >= _MAX_TOOL_CALLS or self._call_chars + cost > _MAX_CALL_CHARS:
                 self.calls_truncated = True
                 return
@@ -391,6 +392,7 @@ class _StreamCapture:
         self.truncated = False
         self.spool_error = ""
         self.error = ""
+        self.stderr_error = ""
         self.transient_seen = False
         self._carry = b""
 
@@ -421,6 +423,10 @@ class _StreamCapture:
     def note_stream_error(self, exc: Exception) -> None:
         if not self.error:
             self.error = f"actor event stream failed: {type(exc).__name__}: {exc}"
+
+    def note_stderr_error(self, exc: Exception) -> None:
+        if not self.stderr_error:
+            self.stderr_error = f"actor stderr stream failed: {type(exc).__name__}: {exc}"
 
     def _spool_chunk(self, chunk: bytes) -> None:
         if self.spool is None or self.spool_bytes + len(chunk) > _RAW_SPOOL_BYTES:
@@ -502,7 +508,7 @@ async def _collect_streams(
             try:
                 chunk = await stream.read(65536)
             except Exception as exc:  # noqa: BLE001 - record, then keep the pipe drained
-                capture.note_stream_error(exc)
+                capture.note_stderr_error(exc)
                 capture.truncated = True
                 await _drain_remainder(stream)
                 return
@@ -711,11 +717,19 @@ def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> 
 
 
 def _apply_stream_flags(run: ActorRun, capture: _StreamCapture) -> None:
-    """Propagate capture bounds, transient detection, and drain errors onto the run."""
+    """Propagate capture bounds, transient detection, and drain errors onto the run.
+
+    A stdout drain fault is an attempt failure (``run.error``): the event stream
+    is the attempt's result, so losing it is losing the run. A stderr read fault
+    is a capture diagnostic only (``run.stderr_error``): stderr feeds transient
+    classification, but a harness-side pipe fault there must not fail an
+    exit-0 attempt whose stdout parsed completely, nor make it retryable.
+    """
     run.output_truncated = capture.truncated or bool(run.spool_error)
     run.calls_truncated = capture.parser.calls_truncated
     run.transient_stderr = capture.transient_seen
     run.spool_error = run.spool_error or capture.spool_error
+    run.stderr_error = run.stderr_error or capture.stderr_error
     if capture.error:
         run.error = run.error or capture.error
 
