@@ -717,17 +717,18 @@ def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> 
 
 
 def _apply_stream_flags(run: ActorRun, capture: _StreamCapture) -> None:
-    """Propagate capture bounds, transient detection, and drain errors onto the run.
+    """Propagate capture bounds, transient detection, and drain errors onto the run."""
+    _apply_stream_bounds(run, capture)
+    _apply_stream_errors(run, capture)
 
-    A stdout drain fault is an attempt failure (``run.error``): the event stream
-    is the attempt's result, so losing it is losing the run. A stderr read fault
-    is a capture diagnostic only (``run.stderr_error``): stderr feeds transient
-    classification, but a harness-side pipe fault there must not fail an
-    exit-0 attempt whose stdout parsed completely, nor make it retryable.
-    """
+
+def _apply_stream_bounds(run: ActorRun, capture: _StreamCapture) -> None:
     run.output_truncated = capture.truncated or bool(run.spool_error)
     run.calls_truncated = capture.parser.calls_truncated
     run.transient_stderr = capture.transient_seen
+
+
+def _apply_stream_errors(run: ActorRun, capture: _StreamCapture) -> None:
     run.spool_error = run.spool_error or capture.spool_error
     run.stderr_error = run.stderr_error or capture.stderr_error
     if capture.error:

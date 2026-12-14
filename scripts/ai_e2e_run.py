@@ -306,6 +306,10 @@ def _note_capture_bounds(state: _RunState, run: Any) -> None:
         _note_once(state, _CALLS_TRUNCATED_NOTE)
     if run.output_truncated and not run.spool_error:
         _note_once(state, _OUTPUT_TRUNCATED_NOTE)
+    _note_capture_errors(state, run)
+
+
+def _note_capture_errors(state: _RunState, run: Any) -> None:
     if run.spool_error:
         _note_spool_error(state, run.spool_error)
     if run.stderr_error:
