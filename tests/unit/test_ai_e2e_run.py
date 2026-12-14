@@ -308,6 +308,58 @@ class TestInProcessEnvironmentIsolation:
             else:
                 os.environ.pop("TMPDIR", None)
 
+    def test_a_run_without_plot_steps_keeps_the_measuring_client_on_the_live_profile(self, h, monkeypatch):
+        """The verifiers read ``m.plot_profile``; the prompts read ``state.plot_profile``.
+
+        ``_resolve_plot_profile`` used to return early when the selection had no
+        plot/log step, so the measuring client kept whatever value was captured
+        at construction. With NEXTDNS_PLOT_PROFILE declared, an explicit
+        re-entry that clears it leaves the prompts targeting the test profile
+        while the plot/log verifiers read the stale id.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "home12")
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
+
+        seen: dict[str, object] = {}
+
+        class _StubClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                self.plot_profile = plot_profile
+                seen["client"] = self
+
+            async def __aenter__(self):
+                raise _Stop
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class _Stop(Exception):
+            pass
+
+        monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
+        cfg = h.HarnessConfig(steps="profiles.list")
+        with pytest.raises(_Stop):
+            asyncio.run(h.run_harness("sk-test", cfg))
+        client = seen["client"]
+        assert client.plot_profile == "home12"
+
+        # Same state, profile cleared: the client follows the live state rather
+        # than the construction-time value.
+        state = run_mod._RunState(
+            config=cfg,
+            targets=h.TaskTargets("name", "tag"),
+            report=h.Report(started_at=1.0),
+            workdir=Path("."),
+            call_log=Path("log"),
+            step_cfg=None,
+            selected=[],
+            total=1,
+        )
+        state.plot_profile = ""
+        asyncio.run(run_mod._resolve_plot_profile(state, client))
+        assert client.plot_profile == "", "the verifier must not read a cleared profile"
+
     def test_the_run_still_resolves_a_plot_profile_after_the_probe_protected_the_account(self, h, monkeypatch):
         """The real probe protects every pre-existing profile; the plot fallback still finds one.
 

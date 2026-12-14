@@ -431,7 +431,13 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # leaving it set while the effective key is empty would let the child write
     # under NEXTDNS_WRITABLE_PROFILES=ALL on an account the probe never protected
     # and the measurement never read. One credential source, one account.
+    # NEXTDNS_API_BASE travels with it. opencode.json declares server.env's
+    # base as a literal, but a literal entry does not override this process's
+    # environment for the child server, so an ambient base would keep winning
+    # there while the probe and MeasureClient talk to the config's base — the
+    # same wrong-account split, one variable over.
     effective = config.effective_env()
+    env["NEXTDNS_API_BASE"] = effective.get("NEXTDNS_API_BASE", "")
     key = effective.get("NEXTDNS_API_KEY", "")
     if key:
         env["NEXTDNS_API_KEY"] = key

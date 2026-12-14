@@ -248,6 +248,12 @@ def _reprotect_plot_profile(state: _RunState) -> None:
 
 async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
+    # The verifiers read ``m.plot_profile`` while the prompts read
+    # ``state.plot_profile``; they must be the same value on every path, not
+    # only on the path that resolves a fallback. A run with no plot steps, or a
+    # cleared NEXTDNS_PLOT_PROFILE, otherwise leaves the measuring client on the
+    # value captured at construction while the prompts follow the live state.
+    m.plot_profile = state.plot_profile
     if not _needs_plot_profile(state):
         return
     chosen, plot_note = await _ensure_plot_profile(
@@ -718,6 +724,18 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     report.actor_kind = "mcp-native-harness (per-step)"
     report.actor_command = config.command
 
+    # Fail closed BEFORE anything is built: the probe is what makes an
+    # ALL-writable server safe, and it lives here rather than only in
+    # run_harness because run_harness_scoped is itself an importable entrypoint
+    # (and was the de-facto one before the split). A caller that goes straight
+    # to scoped must not start a run with zero pre-existing profiles protected.
+    # It is paged HTTP with a 10 s timeout per page, so it runs off the event
+    # loop: a task pinned to the loop stalls every other in-process run's actor
+    # I/O and its ``asyncio.wait_for`` step deadlines, which count the stalled
+    # wall clock. Idempotent through ``config.probed``, so run_harness's lock
+    # holder does not pay for a second listing.
+    await asyncio.to_thread(_profile_protection_probe, config)
+
     steps = build_steps(targets)
     selected = select_steps(steps, config.step_selection(len(steps)))
     total = len(steps)
@@ -777,18 +795,17 @@ _RUN_HARNESS_LOCK = asyncio.Lock()
 async def run_harness(api_key: str, config: HarnessConfig) -> Report:
     """Run the harness; in-process runs serialize on the scratch-dir globals.
 
-    The fail-closed profile-protection probe runs here, against the config's
-    effective child environment, before any scratch dir or run artifact
-    exists: ``HarnessConfig.load`` assembles config without network I/O, so
-    every run entrypoint (the CLI and this function) probes before a
-    key-bearing run may start.
+    The fail-closed profile-protection probe runs inside
+    :func:`run_harness_scoped`, against the config's effective child
+    environment, before any scratch dir or run artifact exists:
+    ``HarnessConfig.load`` assembles config without network I/O, so every path
+    that can start a key-bearing run — the CLI, this function, and
+    ``run_harness_scoped`` called directly — probes first.
 
-    It is paged HTTP with a 10 s timeout per page, so it runs off the event
-    loop: a task pinned to the loop stalls every other in-process run's actor
-    I/O and its ``asyncio.wait_for`` step deadlines, which count the stalled
-    wall clock. Inside the lock, because it widens this config's protected set
-    and two runs probing at once would race on that answer.
+    The lock stays here because the probe widens this config's protected set
+    and two runs probing at once would race on that answer; the probe itself
+    runs off the event loop (paged HTTP, 10 s per page) so it cannot stall
+    another in-process run's actor I/O or step deadlines.
     """
     async with _RUN_HARNESS_LOCK:
-        await asyncio.to_thread(_profile_protection_probe, config)
         return await run_harness_scoped(api_key, config)

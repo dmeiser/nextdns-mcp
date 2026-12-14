@@ -266,9 +266,9 @@ def _display_catalog(env: Mapping[str, str] | None) -> frozenset[str]:
         return allowed_tools(None)
 
 
-def _display_known(env: Mapping[str, str] | None) -> frozenset[str]:
+def _display_known(catalog: frozenset[str]) -> frozenset[str]:
     """The catalog an attempt is measured against: published tools plus the harness's own names."""
-    return _display_catalog(env) | _BUILTIN_TOOLS
+    return catalog | _BUILTIN_TOOLS
 
 
 def _mcp_calls(run: ActorRun, catalog: frozenset[str]) -> list[ToolCall]:
@@ -379,7 +379,7 @@ def _feedback_block(
     lines, shown = _actor_lines(run, catalog)
     out.extend(lines)
     if verbose:
-        out.extend(_attempt_lines(run, shown, catalog | _BUILTIN_TOOLS))
+        out.extend(_attempt_lines(run, shown, _display_known(catalog)))
     if server_calls is not None:
         out.append(f"  SERVER  : {_server_calls_text(server_calls)}")
     out.append(_verify_line(rest_v))

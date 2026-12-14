@@ -31,10 +31,10 @@ from scripts.ai_e2e_common import (
 from scripts.ai_e2e_config import (
     HarnessAbortError,
     HarnessConfig,
-    _expand_env_refs,
     _PaginationError,
     _profile_list_cursor,
     _ProfilePagination,
+    _redacted_server_env,
 )
 from scripts.ai_e2e_task import TaskTargets
 
@@ -497,10 +497,12 @@ def _mcp_transport(server: dict[str, Any]) -> Any:
     return StdioTransport(
         command=str(server["command"]),
         args=[str(a) for a in server.get("args", [])],
-        # The config's env carries `{env:...}` references (SEC-4); this
-        # harness-launched server has no client config loader in front of it,
-        # so the references are expanded here, against this process's env.
-        env=_expand_env_refs(server.get("env") or {}),
+        # Same environment the actor's opencode.json declares for this server
+        # (SEC-4 key reference, and the NEXTDNS_API_KEY_FILE suppression that
+        # applies when the config declares an empty key). One definition, so
+        # the harness's own lifecycle server cannot end up authenticated as a
+        # different account than the one the protection probe guarded.
+        env=_redacted_server_env(server),
         cwd=str(server["cwd"]) if server.get("cwd") else None,
     )
 

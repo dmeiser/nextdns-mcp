@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from nextdns_mcp.config import get_api_base, get_api_key, is_generative_ui_enabled, is_read_only
+from nextdns_mcp.errors import ConfigurationError
 from nextdns_mcp.profile_access import normalized_profile_ids
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import CALL_LOG_NAME
@@ -66,11 +67,6 @@ def allowed_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
 _BUILTIN_TOOLS = frozenset(
     {"execute", "glob", "read", "write", "edit", "bash", "search", "websearch", "patch", "search_tools", "call_tool"}
 )
-
-
-def _known_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
-    """Catalog plus the harness-side tool names, for the server environment in play."""
-    return allowed_tools(env) | _BUILTIN_TOOLS
 
 
 DEFAULT_SERVER = {
@@ -133,6 +129,14 @@ def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
     env = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
     if env.get("NEXTDNS_API_KEY"):
         env["NEXTDNS_API_KEY"] = ENV_REF_API_KEY
+    elif "NEXTDNS_API_KEY" in env:
+        # A declared-but-empty key means "no credential", and that has to reach
+        # the server env the child is launched with too: _effective_api_key
+        # suppresses the NEXTDNS_API_KEY_FILE fallback for the probe and the
+        # measuring client, and if the file survived into this map the child
+        # would authenticate from it and write under NEXTDNS_WRITABLE_PROFILES=ALL
+        # on an account the probe never protected and the measurement never read.
+        env.pop("NEXTDNS_API_KEY_FILE", None)
     return env
 
 
@@ -157,10 +161,14 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     credential", and it has to suppress the file fallback for the child as well
     or the run writes on an account nothing protected.
     """
-    declared = server.get("env") or {}
-    env = {str(k): str(v) for k, v in os.environ.items()}
-    env.update({str(k): str(v) for k, v in declared.items()})
-    env = _expand_env_refs(env)
+    declared = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
+    ambient = {str(k): str(v) for k, v in os.environ.items()}
+    # Only config-authored values carry {env:NAME} references. Expanding the
+    # merged map would rewrite an inherited variable that legitimately contains
+    # that literal (a secret, a prompt template) — the child inherits those
+    # verbatim, so the probe would read a value the child never got.
+    expanded = _expand_env_refs({**ambient, **declared})
+    env = {**ambient, **{name: expanded[name] for name in declared}}
     env["NEXTDNS_API_KEY"] = _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
     return env
 
@@ -239,6 +247,11 @@ class HarnessConfig:
     # means no baseline was captured (a directly constructed config), in which
     # case the probe reads the effective child environment.
     operator_protected: frozenset[str] | None = None
+    # Whether the fail-closed protection probe has already answered for this
+    # config. The probe lives in run_harness_scoped (every path that can start
+    # an ALL-writable server), so a wrapper that probes first must not pay for a
+    # second whole-account listing.
+    probed: bool = False
 
     def _range_part(self, total: int) -> str:
         """The start_step/end_step shorthand as a range, or "" when unused."""
@@ -559,11 +572,29 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     run with a non-zero exit. A run that never starts cannot write to a
     profile it was never told to protect.
     """
+    if cfg.probed:
+        return
     env = effective_child_env(cfg.server)
     api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
+        # No credential for this config's child server: nothing to probe, and
+        # nothing the child can write either — the key is suppressed, so the
+        # server refuses every call. Mark it answered so scoped callers do not
+        # re-enter here on every attempt.
+        cfg.probed = True
         return
-    rows = _probe_listing(_probe_httpx(), get_api_base(env), api_key)
+    try:
+        api_base = get_api_base(env)
+    except ConfigurationError as exc:
+        # A malformed base is a probe failure like every other failure mode:
+        # the contract is HarnessAbortError, so a direct run_harness caller
+        # gets the documented fail-closed abort rather than a bare
+        # ConfigurationError escaping the probe.
+        raise HarnessAbortError(
+            f"profile-protection probe refused the configured NEXTDNS_API_BASE ({exc}); "
+            "refusing to run with an unknown pre-existing profile set"
+        ) from exc
+    rows = _probe_listing(_probe_httpx(), api_base, api_key)
     baseline = cfg.operator_protected
     if baseline is None:
         baseline = frozenset(normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
@@ -597,11 +628,16 @@ def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]], opera
     listed_ids = normalized_profile_ids(",".join(str(row["id"]) for row in rows))
     cfg.auto_protected = frozenset(listed_ids - operator_ids)
     _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
+    cfg.probed = True
 
 
 def _operator_protected_baseline(cfg: HarnessConfig) -> frozenset[str]:
     """The denylist as the operator stated it: config file plus the ACL environment."""
-    from_config = cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", "")
+    # A config may spell the denylist as a {env:NAME} reference, which the client
+    # expands for the child. Normalizing the literal would put "{env:name}" in the
+    # baseline and leave genuinely operator-protected ids in the probe's delta, so
+    # the plot fallback could auto-select a profile the operator excluded.
+    from_config = _expand_env_refs({"denylist": cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", "")})["denylist"]
     from_env = os.environ.get("NEXTDNS_PROTECTED_PROFILES", "")
     return frozenset(normalized_profile_ids(f"{from_config},{from_env}"))
 

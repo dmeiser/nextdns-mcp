@@ -205,7 +205,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
         cfg = h.HarnessConfig.load(None)
         cfg.server["env"]["NEXTDNS_API_BASE"] = "http://plain.example.test"
-        with pytest.raises(ValueError, match="https://"):
+        with pytest.raises(h.HarnessAbortError, match="NEXTDNS_API_BASE"):
             cfg_mod._profile_protection_probe(cfg)
         assert calls == []
 
@@ -469,6 +469,112 @@ class TestEffectiveChildEnvironment:
         assert cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES") is None
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"acct1"}), "the ambient denylist is not probe-written"
+
+    def test_a_declared_key_file_never_reaches_the_child_server(self, h, monkeypatch, tmp_path):
+        """The suppression must land where the child server's env is BUILT, not only in the actor's.
+
+        The probe and MeasureClient read the effective child env, but opencode
+        and the harness's own transport launch the server from ``server.env``
+        (through ``_redacted_server_env``). A declared ``NEXTDNS_API_KEY_FILE``
+        beside a declared empty key survived into opencode.json, so the child
+        authenticated from the file and wrote under ALL on an account nothing
+        had protected — with the probe reporting nothing to do.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-file", encoding="utf-8")
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": "", "NEXTDNS_API_KEY_FILE": str(key_file)}
+        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        environment = doc["mcp"]["nextdns"]["environment"]
+        assert "NEXTDNS_API_KEY_FILE" not in environment
+        assert cfg_mod._redacted_server_env(cfg.server) == {"NEXTDNS_API_KEY": ""}
+        assert cfg.effective_env()["NEXTDNS_API_KEY_FILE"] != str(key_file) or (
+            cfg.effective_env()["NEXTDNS_API_KEY"] == ""
+        )
+
+    def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
+        """A literal server.env entry does not beat the actor's own environment.
+
+        opencode.json declares the config's NEXTDNS_API_BASE literally, but the
+        literal does not override the actor process's ambient variable, so with
+        ambient base A and config base B the probe and MeasureClient used B
+        while the child server talked to A. The actor env carries the effective
+        base alongside the key.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child", "NEXTDNS_API_BASE": "https://child.example"}
+        marker = tmp_path / "child-base"
+        cfg.command = ["sh", "-c", f'printf %s "$NEXTDNS_API_BASE" > {marker}; exit 0']
+        h.write_mcp_config(cfg, tmp_path)
+        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        assert run.exit_code == 0
+        assert marker.read_text(encoding="utf-8") == "https://child.example"
+
+    def test_a_config_denylist_reference_expands_in_the_baseline(self, h, monkeypatch):
+        """A config that spells the denylist as {env:NAME} protects the referenced ids.
+
+        The baseline normalizes the config-supplied value, which is a supported
+        spelling the client expands for the child. Normalizing the literal left
+        "{env:name}" in the baseline, so genuinely operator-protected ids landed
+        in the probe's delta and the plot fallback could auto-select one.
+        """
+        monkeypatch.setenv("MY_DENYLIST", "realdlid,ReAl2")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "{env:MY_DENYLIST}"}
+        baseline = cfg_mod._operator_protected_baseline(cfg)
+        assert baseline == frozenset({"realdlid", "real2"})
+
+    def test_inherited_env_literals_are_not_re_expanded(self, h, monkeypatch):
+        """Only config-authored values carry {env:NAME} references.
+
+        Expanding the whole merged map rewrote an inherited variable that
+        legitimately contained that literal — a value the child inherits
+        verbatim — so the probe read something the child never got.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        monkeypatch.setenv("MY_TEMPLATE", "prefix {env:NEXTDNS_API_KEY} suffix")
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child"}
+        effective = cfg.effective_env()
+        assert effective["MY_TEMPLATE"] == "prefix {env:NEXTDNS_API_KEY} suffix"
+        assert effective["NEXTDNS_API_KEY"] == "sk-child"
+
+    def test_a_scoped_run_probes_too(self, h, monkeypatch):
+        """run_harness_scoped called directly must not start an ALL-writable server unguarded.
+
+        The probe lived only in run_harness, so every other entrypoint that
+        loads a config and drives the actor — run_harness_scoped is
+        importable and was the de-facto entrypoint before the split — started
+        the server with zero pre-existing profiles protected and no abort.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://api.example.test")
+        probed: list[str] = []
+
+        def _probe(cfg):
+            probed.append("probe")
+
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", _probe)
+        cfg = h.HarnessConfig.load(None)
+        # The scoped flow needs a scratch tree and a live actor; this test only
+        # cares that the probe happened BEFORE any of that, so the run is
+        # stopped at the scratch step and the probe ordering is read off the
+        # recorder.
+        order: list[str] = []
+
+        def _scratch():
+            order.append("scratch")
+            raise AssertionError("stopped after the probe point")
+
+        monkeypatch.setattr(run_mod, "_prepare_scratch_dir", _scratch)
+        with pytest.raises(AssertionError, match="stopped after the probe point"):
+            asyncio.run(run_mod.run_harness_scoped("sk-test", cfg))
+        assert probed == ["probe"], "scoped must probe before it builds anything"
+        assert order == ["scratch"], "the probe answer precedes scratch setup"
 
     def test_allowed_tools_is_not_cached_across_environment_changes(self, h, monkeypatch):
         monkeypatch.delenv("NEXTDNS_GENERATIVE_UI", raising=False)
