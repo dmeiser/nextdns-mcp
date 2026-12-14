@@ -302,12 +302,13 @@ async def _ensure_plot_profile(
     it so the caller can record it on run state/config (prompt routing, REST
     evidence, `_never_delete_ids`).
 
-    ``auto_protected`` is the part of ``NEXTDNS_PROTECTED_PROFILES`` the
-    profile-protection probe wrote (every profile the account already held).
-    It is subtracted from the exclusion set: those ids are a write guard, not
-    an operator's statement that a profile is off-limits to read, and the
-    probe runs before this resolution — subtracting nothing would put every
-    data-bearing profile on the exclusion list and leave no candidate at all.
+    ``auto_protected`` is *only* the probe's delta (see
+    ``_record_protected_rows``): ids the operator already protected are not in
+    it and stay excluded. It is subtracted from the exclusion set because those
+    ids are a write guard, not an operator's statement that a profile is
+    off-limits to read, and the probe runs before this resolution — subtracting
+    nothing would put every data-bearing profile on the exclusion list and
+    leave no candidate at all.
     """
     source = os.environ if env is None else env
     if source.get("NEXTDNS_PLOT_PROFILE", "").strip():

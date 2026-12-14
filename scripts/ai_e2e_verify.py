@@ -22,7 +22,6 @@ list and a lookup dict would be.
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from scripts import ai_e2e_common as common
@@ -350,8 +349,13 @@ async def _verify_analytics_step(
 
 
 def _plot_profile_id(m: Any, pid: str) -> str:
-    """The plot/log target id: the run's resolved profile, then the env, then the test profile."""
-    return getattr(m, "plot_profile", "") or os.environ.get("NEXTDNS_PLOT_PROFILE") or pid
+    """The plot/log target id: the run's resolved profile, then the test profile.
+
+    The run state carries the effective ``NEXTDNS_PLOT_PROFILE``; the process
+    environment is not a fallback, or a config that deliberately clears the
+    plot profile gets silently overridden by the ambient value.
+    """
+    return getattr(m, "plot_profile", "") or pid
 
 
 async def _verify_plot_step(

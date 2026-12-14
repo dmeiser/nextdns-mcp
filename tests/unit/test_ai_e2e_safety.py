@@ -520,6 +520,24 @@ class TestProtectionProbeFollowsPagination:
             "CCCCCC",
             "dddddd",
         ]
+    def test_auto_protected_excludes_the_operator_s_own_denylist(self, h, monkeypatch):
+        """An id the operator protected stays out of the probe's delta.
+
+        The probe re-lists it and ``_protect_server_profiles`` dedupes it into
+        the config, but it was never probe-written — if it landed in
+        ``auto_protected`` the plot fallback would subtract it and the
+        operator's explicit exclusion would stop applying.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "pre1")
+        self._paging_get(
+            monkeypatch,
+            [{"data": [{"id": "pre1"}, {"id": "pre2"}], "meta": {"pagination": {"cursor": None}}}],
+        )
+        cfg = h.HarnessConfig.load(None)
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"pre2"}), "operator ids must stay out of the probe delta"
+        assert "pre1" in cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
 
     def test_a_repeated_cursor_aborts_the_run(self, h, monkeypatch):
         """A cursor that never exhausts is a broken API, not an empty list.

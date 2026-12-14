@@ -473,9 +473,10 @@ def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]]) -> No
 
     ``auto_protected`` is the probe's delta ONLY: ids already in
     ``NEXTDNS_PROTECTED_PROFILES`` before this walk are the operator's own
-    denylist (never probe-written), so they must stay in the exclusion set the
-    plot fallback reads — an operator-protected id is not an auto-selected read
-    target either.
+    denylist (``_protect_server_profiles`` dedupes them into the config, but
+    they were never written by the probe), so they must stay in the exclusion
+    set the plot fallback reads — an operator-protected id is never an
+    auto-selected read target either.
     """
     operator_ids = _normalized_profile_ids(cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", ""))
     listed_ids = _normalized_profile_ids(",".join(str(row["id"]) for row in rows))
