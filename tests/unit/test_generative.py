@@ -37,7 +37,7 @@ from nextdns_mcp.generative import (
     _build_renderer_resource,
     _parse_ui_data,
 )
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES
+from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, DenoPyodideSandbox
 
 
 def test_parse_ui_data():
@@ -1295,6 +1295,44 @@ async def test_stop_workers_propagates_a_cancellation():
     assert len(created) == WORKER_POOL_SIZE
     for worker in created:
         worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_teardown_sweep_waits_for_a_render_reap_already_in_flight(monkeypatch):
+    """Teardown cannot return over a render's in-flight reap on the same worker (#996).
+
+    A render's finally-block is inside ``_discard_worker`` reaping the
+    worker when lifespan exit runs ``_stop_workers``. The sweep's second
+    ``stop()`` call finds the process slot already taken by the first; it
+    must wait for that reap rather than return over a still-live Deno
+    subprocess (and its pending scratch removal) — the own-the-reap
+    guarantee holds across the overlap, not only within one caller.
+    """
+    gen_ui = PrefabGenerativeUI()
+    worker = DenoPyodideSandbox()
+    worker._worker = MagicMock(name="in-flight-slot")
+    gen_ui._active_workers.add(worker)
+
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+
+    def gated_reap(process: Any) -> None:
+        reap_entered.set()
+        assert release_reap.wait(5)
+
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    discard = asyncio.create_task(gen_ui._discard_worker(worker))
+    assert await asyncio.to_thread(reap_entered.wait, 5)
+
+    exit_task = asyncio.create_task(gen_ui._stop_workers())
+    await asyncio.sleep(0.05)
+    assert not exit_task.done(), "teardown returned over a subprocess still being reaped"
+
+    release_reap.set()
+    await asyncio.wait_for(exit_task, timeout=5)
+    await asyncio.wait_for(discard, timeout=5)
+    assert worker._worker is None
 
 
 @pytest.mark.asyncio

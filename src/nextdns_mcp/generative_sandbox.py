@@ -690,19 +690,30 @@ class DenoPyodideSandbox:
         The slots are taken under ``_state_lock`` so a concurrent cold start
         cannot publish a worker behind the shutdown, and the reaping and scratch
         removal happen outside the lock because reaping blocks for up to 5s.
-        Calling ``stop()`` twice is safe: the second call finds nothing left.
+        Calling ``stop()`` twice is safe: the second call finds nothing left to
+        take, and once the first stop's reap has finished it is a cheap no-op.
+        A second call that arrives *while the first reap is still running*
+        waits for it on ``_stopped_reap_done`` instead of returning over a
+        live subprocess (issue #996): the render's finally-block and the
+        provider's teardown sweep overlap exactly there.
         """
         with self._state_lock:
             self._closed = True
             worker, self._worker = self._worker, None
             scratch_dir, self._scratch_dir = self._scratch_dir, None
+            stopped_reap_done = self._stopped_reap_done
             if worker is not None:
-                self._stopped_reap_done.clear()
+                stopped_reap_done.clear()
         if worker is not None:
             try:
                 _reap_process(worker.process)
             finally:
-                self._stopped_reap_done.set()
+                stopped_reap_done.set()
+        elif not stopped_reap_done.is_set():
+            # A concurrent stop already took the process slot and is reaping
+            # it in another thread. Returning now would let teardown finish
+            # over a still-living worker.
+            stopped_reap_done.wait()
         if scratch_dir is not None:
             _remove_sandbox_tree(scratch_dir)
 

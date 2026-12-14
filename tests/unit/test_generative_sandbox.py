@@ -932,6 +932,55 @@ def test_stop_is_locked_and_idempotent():
     assert sandbox._closed
 
 
+def test_concurrent_stop_waits_for_an_in_flight_reap(monkeypatch):
+    """A teardown sweep cannot return over a render's in-flight reap (#996).
+
+    The render's finally-block stops the worker first; the provider's
+    teardown sweep stops the same worker a heartbeat later. The second
+    stop must wait for the first reap to finish instead of finding an
+    empty process slot and returning over a still-live subprocess.
+    """
+    proc = _StubProcess()
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    _attach_worker(sandbox, proc)
+
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+
+    def gated_reap(process: Any) -> None:
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    first_stop = threading.Thread(target=sandbox.stop, name="first-stop")
+    first_stop.start()
+    assert reap_entered.wait(timeout=5)
+
+    second_finished = threading.Event()
+
+    def second_stop() -> None:
+        sandbox.stop()
+        second_finished.set()
+
+    second_thread = threading.Thread(target=second_stop, name="second-stop")
+    second_thread.start()
+    # The second stop blocks on the in-flight reap; it must not return early.
+    assert not second_finished.wait(timeout=1)
+    # A third stop started now also waits rather than returning.
+    third_thread = threading.Thread(target=sandbox.stop, name="third-stop")
+    third_thread.start()
+
+    release_reap.set()
+    first_stop.join(timeout=5)
+    second_thread.join(timeout=5)
+    third_thread.join(timeout=5)
+
+    assert second_finished.is_set()
+    assert sandbox._stopped_reap_done.is_set()
+    assert proc.terminate_calls == 0  # the gated stub replaced _reap_process; nothing else ran
+
+
 def _reap_mock(**poll_return: Any) -> MagicMock:
     proc = MagicMock(name="proc")
     proc.poll.return_value = poll_return.get("value")
@@ -1985,14 +2034,16 @@ async def test_stop_owned_bootstrap_reap_finishes_before_releasing_cache_lock(
     assert await asyncio.to_thread(reap_started.wait, 5)
     second_stop = threading.Thread(target=first_sandbox.stop)
     second_stop.start()
-    second_stop.join(timeout=5)
-    assert not first_sandbox._stopped_reap_done.is_set(), "a no-op second stop() signalled the first stop's reap done"
+    second_stop.join(timeout=1)
+    assert second_stop.is_alive(), "a second stop() returned over the first stop's in-flight reap"
+    assert not first_sandbox._stopped_reap_done.is_set(), "the running reap was reported as finished"
 
     with pytest.raises(RuntimeError, match="Sandbox is shut down"):
         await first
     assert not second.done()
 
     finish_reap.set()
+    second_stop.join(timeout=5)
     second_worker = await second
     second_sandbox.stop()
     assert grants == [True, True, False]
