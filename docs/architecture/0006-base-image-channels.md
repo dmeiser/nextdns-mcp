@@ -51,9 +51,12 @@ merge, not the nightly, promotes those bytes to the stable channel.**
 2. **The scheduled run floats the base and keeps today's tag set.** The
    override is applied on `schedule` only, exactly as the decision scopes it; a
    manual rebuild (`workflow_dispatch`, any ref) builds the Dockerfile's pinned
-   defaults, the same bytes a release merge ships. Widening that condition is a
-   change to the decision, not a pipeline detail. The tag expressions in the
-   metadata step are untouched — an unstable channel is allowed to sit on an
+   defaults, the same bytes a release merge ships. Publication on
+   `workflow_dispatch` is restricted to `refs/heads/main`; a dispatch on any
+   other ref builds without pushing tags, so it cannot repoint the rolling
+   channel. Widening that condition is a change to the decision, not a
+   pipeline detail. The tag expressions in the metadata step keep the floating
+   base in the rolling channel — an unstable channel is allowed to sit on an
    unpinned base, which is what makes it unstable.
    The override is not a second copy of the tag: the step reads the ARG default
    out of the variant's Dockerfile, strips the digest, and passes BuildKit the
