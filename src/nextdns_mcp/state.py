@@ -45,6 +45,7 @@ from fastmcp.server.context import Context
 from fastmcp.server.dependencies import fastmcp_request_ctx, get_context
 
 from .config import ServerConfig, get_http_timeout
+from .errors import StateOwnershipError
 
 RESOURCES_LIFESPAN_KEY = "nextdns_resources"
 
@@ -183,9 +184,23 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         self._factory = factory
         self._client: ClientT | None = client
         self._build_lock = asyncio.Lock()
+        self._async_build_in_flight = False
 
     def get(self) -> ClientT:
-        """Return this owner's client, creating it on first use (synchronously)."""
+        """Return this owner's client, creating it on first use (synchronously).
+
+        Raises:
+            StateOwnershipError: When an async build is in flight on this owner.
+                A synchronous build then would put the factory's blocking
+                ``NEXTDNS_API_KEY_FILE`` read back on the calling thread, and the
+                async build would later overwrite the slot and orphan this
+                client, so no :meth:`aclose` could ever close it. Async code
+                calls :meth:`get_async` instead.
+        """
+        if self._async_build_in_flight:
+            raise StateOwnershipError(
+                "An async client build is in flight on this owner; call get_async() instead of get()."
+            )
         if self._client is None:
             self._client = self._factory(self.config)
         return self._client
@@ -194,13 +209,20 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         """Return this owner's client, building it off the event loop on first use.
 
         The factory reads a file-backed ``NEXTDNS_API_KEY_FILE`` synchronously,
-        so the build runs in a worker thread; the owner's build lock is held
-        while it runs so a close landing mid-build waits for it and closes what
-        it produced, rather than seeing an empty slot.
+        so the build runs in a worker thread; the owner's build lock is held while
+        it runs so a close landing mid-build waits for it and closes what it
+        produced, rather than seeing an empty slot. While the build runs the
+        owner is marked in flight, which :meth:`get` checks, so a sync caller
+        cannot build a second client into the same slot.
         """
         async with self._build_lock:
             if self._client is None:
-                self._client = await self._build_off_loop()
+                self._async_build_in_flight = True
+                try:
+                    built = await self._build_off_loop()
+                finally:
+                    self._async_build_in_flight = False
+                self._client = built
             return self._client
 
     async def _build_off_loop(self) -> ClientT:

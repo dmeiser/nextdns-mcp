@@ -15,6 +15,7 @@ import asyncio
 import builtins
 import logging
 import threading
+import time
 from asyncio import CancelledError
 from contextlib import suppress
 
@@ -36,11 +37,18 @@ class FakeProbeTransport:
     """Stand-in for the raw probe transport that records probe calls.
 
     ``outcomes`` are consumed in order; each entry is either an
-    ``httpx.Response`` to return or an exception instance to raise.
+    ``httpx.Response`` to return or an exception instance to raise. ``delays``
+    optionally delays the matching call (by index) so a probe can be made to
+    answer near its deadline.
     """
 
-    def __init__(self, *outcomes: httpx.Response | Exception) -> None:
+    def __init__(
+        self,
+        *outcomes: httpx.Response | Exception,
+        delays: dict[int, float] | None = None,
+    ) -> None:
         self._outcomes = list(outcomes)
+        self._delays = delays or {}
         self.calls: list[tuple[str, str, dict]] = []
 
     async def request(self, method: str, url: str, **kwargs) -> httpx.Response:
@@ -51,6 +59,9 @@ class FakeProbeTransport:
 
     async def _record(self, method: str, url: str, **kwargs) -> httpx.Response:
         self.calls.append((method, url, kwargs))
+        delay = self._delays.get(len(self.calls) - 1, 0.0)
+        if delay:
+            await asyncio.sleep(delay)
         if not self._outcomes:
             raise AssertionError("no probe outcome queued")
         outcome = self._outcomes.pop(0)
@@ -179,6 +190,28 @@ async def test_probe_falls_back_to_get_when_head_is_not_routed(monkeypatch, mock
     assert status_code == 200
     assert body == {"status": "ok"}
     assert [call[0] for call in transport.calls] == ["HEAD", "GET"]
+    head_gap = transport.calls[0][2]["timeout"] - transport.calls[1][2]["timeout"]
+    assert 0 <= head_gap < HEALTH_PROBE_TIMEOUT
+
+
+async def test_probe_does_not_send_a_get_past_its_deadline(monkeypatch, mock_api_key):
+    """A 405 answered at the deadline yields no second request at all.
+
+    HEAD waited out the whole 5s budget before answering 405, so the fallback
+    would have been sent with a fresh timeout and held the single-flight lock
+    for a second probe's worth of waiting.
+    """
+    transport = FakeProbeTransport(_response(405, ""), _response(200, "[]"), delays={0: HEALTH_PROBE_TIMEOUT})
+    monkeypatch.setattr(client_module, "create_raw_probe_client", lambda _config=None: transport)
+
+    started_at = time.monotonic()
+    status_code, body = await _call_health(create_mcp_server().http_app())
+    elapsed = time.monotonic() - started_at
+
+    assert status_code == 503
+    assert body == {"status": "error"}
+    assert [call[0] for call in transport.calls] == ["HEAD"]
+    assert elapsed < HEALTH_PROBE_TIMEOUT * 1.5
 
 
 async def test_probe_does_not_read_the_key_file_on_the_event_loop(monkeypatch, tmp_path):

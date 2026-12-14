@@ -204,11 +204,17 @@ async def _probe_response(probe_client: RawProbeTransport) -> httpx.Response:
     ``HEAD`` answers without a body. When the target does not route that method
     (see :data:`_HEAD_UNSUPPORTED_STATUSES`) the probe repeats the request as
     the ``GET`` it has always sent, so an unrouted method cannot read as an
-    unhealthy API; only that retry pays the body-buffering cost.
+    unhealthy API; only that retry pays the body-buffering cost. The two calls
+    share one deadline, so :data:`HEALTH_PROBE_TIMEOUT` bounds the whole probe
+    rather than each attempt: a ``HEAD`` answered slowly at the deadline leaves
+    no budget for the retry, which is not sent.
     """
+    started_at = time.monotonic()
     response = await probe_client.head(HEALTH_PROBE_PATH, timeout=HEALTH_PROBE_TIMEOUT)
     if response.status_code in _HEAD_UNSUPPORTED_STATUSES:
-        return await probe_client.request("GET", HEALTH_PROBE_PATH, timeout=HEALTH_PROBE_TIMEOUT)
+        remaining = HEALTH_PROBE_TIMEOUT - (time.monotonic() - started_at)
+        if remaining > 0:
+            return await probe_client.request("GET", HEALTH_PROBE_PATH, timeout=remaining)
     return response
 
 

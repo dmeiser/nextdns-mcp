@@ -24,6 +24,14 @@ from nextdns_mcp import config, server
 from nextdns_mcp.errors import StateOwnershipError
 
 
+class _FakeBuildClient:
+    def __init__(self) -> None:
+        self.is_closed = False
+
+    async def aclose(self) -> None:
+        self.is_closed = True
+
+
 class TestLazyApiClient:
     """The API client must be created lazily, not at import time."""
 
@@ -124,6 +132,41 @@ class TestLazyApiClient:
 
         assert builds == 1, "the second caller rebuilt instead of waiting on the first build"
         assert first is second is fake
+
+    async def test_get_refuses_while_an_async_build_is_in_flight(self, monkeypatch) -> None:
+        """A sync get() mid-build is refused rather than building a second client."""
+        built = _FakeBuildClient()
+        sync_built = _FakeBuildClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sync_builds: list[int] = []
+
+        def factory(*args):
+            sync_builds.append(1)
+            return sync_built
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr(client_module, "create_nextdns_client", factory)
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        build = asyncio.create_task(owner.get_async())
+        await started.wait()
+
+        with pytest.raises(StateOwnershipError, match="get_async"):
+            owner.get()
+
+        release.set()
+        assert await build is built
+        assert owner._client is built, "the sync get() overwrote the slot mid-build"
+        await owner.aclose()
+        assert built.is_closed
+        assert sync_builds == [], "the sync get() built a second client on the calling thread"
+        assert not sync_built.is_closed  # never built, so never owed a close
 
     async def test_get_api_client_async_reads_key_file_off_the_loop_thread(self, monkeypatch, tmp_path: Path) -> None:
         """Async lazy creation keeps the synchronous NEXTDNS_API_KEY_FILE read off the loop."""
