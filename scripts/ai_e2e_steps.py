@@ -442,12 +442,14 @@ def _assert_dashboard_table_complete() -> None:
     from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
 
     covered = {spec[1] for spec in _DASHBOARD_SPECS}
-    assert covered.isdisjoint(_DASHBOARD_EXCLUDED), "excluded section also has a prompt step"
-    assert covered | _DASHBOARD_EXCLUDED == set(DASHBOARD_SECTIONS), (
-        "dashboard prompt table drift: "
-        f"missing={set(DASHBOARD_SECTIONS) - covered - _DASHBOARD_EXCLUDED}, "
-        f"extra={covered - set(DASHBOARD_SECTIONS)}"
-    )
+    if not covered.isdisjoint(_DASHBOARD_EXCLUDED):
+        raise RuntimeError("excluded section also has a prompt step")
+    if covered | _DASHBOARD_EXCLUDED != set(DASHBOARD_SECTIONS):
+        raise RuntimeError(
+            "dashboard prompt table drift: "
+            f"missing={set(DASHBOARD_SECTIONS) - covered - _DASHBOARD_EXCLUDED}, "
+            f"extra={covered - set(DASHBOARD_SECTIONS)}"
+        )
 
 
 def _dashboard_answer(section: str) -> tuple[str, ...]:

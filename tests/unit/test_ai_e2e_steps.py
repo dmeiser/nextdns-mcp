@@ -873,3 +873,32 @@ class TestStepRange:
     def test_report_records_harness_setup(self, h):
         r = h.Report(started_at=1.0, finished_at=2.0, setup="provisioned via createProfile")
         assert r.summary()["setup"] == "provisioned via createProfile"
+
+
+class TestDashboardTableCompleteness:
+    def test_excluded_section_in_prompt_table_raises_runtime_error(self, monkeypatch):
+        """The overlap guard must survive python -O: adding a prompt step for an excluded section fails."""
+        from scripts import ai_e2e_steps as steps
+
+        monkeypatch.setattr(steps, "_DASHBOARD_SPECS", (*steps._DASHBOARD_SPECS, ("dashboard.all", "all", "all")))
+
+        with pytest.raises(RuntimeError, match="excluded section also has a prompt step"):
+            steps._assert_dashboard_table_complete()
+
+    def test_dashboard_section_drift_raises_runtime_error(self, monkeypatch):
+        """The parity guard must survive python -O: an unmapped dashboard section raises RuntimeError."""
+        import nextdns_mcp.tools.dashboard as dashboard_module
+        from scripts import ai_e2e_steps as steps
+
+        # The drift guard compares the spec table against the published sections;
+        # widen ``DASHBOARD_SECTIONS`` through the import system so the patched
+        # attribute is the module the guard itself imports (the suite's sys.modules
+        # snapshot fixture can leave a stale parent attribute behind otherwise).
+        monkeypatch.setattr(
+            dashboard_module,
+            "DASHBOARD_SECTIONS",
+            (*dashboard_module.DASHBOARD_SECTIONS, "new_widget"),
+        )
+
+        with pytest.raises(RuntimeError, match="dashboard prompt table drift: missing={'new_widget'}"):
+            steps._assert_dashboard_table_complete()
