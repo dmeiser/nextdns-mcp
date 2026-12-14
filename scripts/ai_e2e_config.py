@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -341,6 +342,73 @@ class HarnessAbortError(RuntimeError):
 _MAX_PROFILE_PAGES = 10_000
 
 
+class _PaginationError(RuntimeError):
+    """A listing walk could not complete: its cursor cycled or never ended.
+
+    The shared pagination bookkeeping (``_ProfilePagination``) reports both
+    failure shapes with this base class so each caller can keep its own
+    outcome — the startup probe's fatal abort versus the measuring half's
+    indeterminate result — without re-deciding what counts as a cycle.
+    """
+
+
+class _PaginationLoopedError(_PaginationError):
+    """The listing handed back a cursor it had already handed back."""
+
+    def __init__(self, cursor: str) -> None:
+        super().__init__(cursor)
+        self.cursor = cursor
+
+
+class _PaginationExhaustedError(_PaginationError):
+    """The listing did not end within the page cap."""
+
+
+class _ProfilePagination:
+    """The shared cursor-cycle bookkeeping of a profile-listing walk.
+
+    Both walks of the profile listing — the startup probe's in
+    ``_profile_rows_from_listing`` and the measuring half's in
+    ``_all_profile_rows`` — accumulate rows page by page, refuse a cursor
+    that repeats (a server-side cycle, not the end of the list), and stop a
+    listing that never ends after ``_MAX_PROFILE_PAGES`` pages. That
+    bookkeeping lives here, once; the callers keep only how a failure is
+    reported (a fatal ``HarnessAbortError`` at startup, ``None`` mid-run).
+
+    Feed each page's ``(rows, next_cursor)`` to :meth:`advance`. It extends
+    :attr:`rows` and answers the cursor to fetch next, or ``None`` when the
+    listing ended. A repeated cursor raises :class:`_PaginationLoopedError`;
+    exhausting the page cap raises :class:`_PaginationExhaustedError`.
+    """
+
+    def __init__(self) -> None:
+        self.rows: list[Any] = []
+        self.cursor: str | None = None
+        self._seen_cursors: set[str] = set()
+        self._pages_left = _MAX_PROFILE_PAGES
+
+    def advance(self, page_rows: list[Any], next_cursor: str | None) -> str | None:
+        """Record one fetched page; return its next cursor, or None at the end.
+
+        The page cap is spent when the last permitted page still asks for a
+        follow-up, matching a ``range(_MAX_PROFILE_PAGES)`` loop: a listing
+        that ends exactly on the cap page completes, one that asks for page
+        cap+1 raises :class:`_PaginationExhaustedError` without it being
+        fetched.
+        """
+        self.rows.extend(page_rows)
+        self._pages_left -= 1
+        if next_cursor is None:
+            return None
+        if next_cursor in self._seen_cursors:
+            raise _PaginationLoopedError(next_cursor)
+        self._seen_cursors.add(next_cursor)
+        self.cursor = next_cursor
+        if self._pages_left <= 0:
+            raise _PaginationExhaustedError
+        return next_cursor
+
+
 def _probe_httpx() -> Any:
     try:
         import httpx as httpx_module
@@ -360,27 +428,31 @@ def _probe_page(client: Any, api_key: str, cursor: str | None) -> tuple[list[dic
 
 
 def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]]:
-    """Every row of the account's profile listing, following its cursor."""
-    rows: list[dict[str, Any]] = []
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    for _page in range(_MAX_PROFILE_PAGES):
-        page_rows, cursor = _probe_page(client, api_key, cursor)
-        rows.extend(page_rows)
-        if cursor is None:
-            return rows
-        if cursor in seen_cursors:
-            raise HarnessAbortError(
-                f"profile-protection probe pagination looped (cursor {cursor!r} repeated); refusing to "
-                "run with an unknown pre-existing profile set — set NEXTDNS_PROTECTED_PROFILES "
-                "explicitly or fix the API"
-            )
-        seen_cursors.add(cursor)
-    raise HarnessAbortError(
-        f"profile-protection probe did not exhaust the listing within {_MAX_PROFILE_PAGES} pages; "
-        "refusing to run with an unknown pre-existing profile set — set "
-        "NEXTDNS_PROTECTED_PROFILES explicitly or fix the API"
-    )
+    """Every row of the account's profile listing, following its cursor.
+
+    FAIL CLOSED: a cursor that repeats or a listing that never ends raises
+    ``HarnessAbortError`` — the probe must not protect a partial set and let
+    the run start anyway. The cycle bookkeeping is the shared
+    ``_ProfilePagination``; only this fatal translation is the probe's own.
+    """
+    pagination = _ProfilePagination()
+    try:
+        while True:
+            page_rows, next_cursor = _probe_page(client, api_key, pagination.cursor)
+            if pagination.advance(page_rows, next_cursor) is None:
+                return pagination.rows
+    except _PaginationLoopedError as exc:
+        raise HarnessAbortError(
+            f"profile-protection probe pagination looped (cursor {exc.cursor!r} repeated); refusing to "
+            "run with an unknown pre-existing profile set — set NEXTDNS_PROTECTED_PROFILES "
+            "explicitly or fix the API"
+        ) from exc
+    except _PaginationExhaustedError as exc:
+        raise HarnessAbortError(
+            f"profile-protection probe did not exhaust the listing within {_MAX_PROFILE_PAGES} pages; "
+            "refusing to run with an unknown pre-existing profile set — set "
+            "NEXTDNS_PROTECTED_PROFILES explicitly or fix the API"
+        ) from exc
 
 
 def _profile_protection_probe(cfg: HarnessConfig) -> None:
@@ -412,8 +484,7 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
             f"({type(exc).__name__}: {exc}); refusing to run with an unknown pre-existing "
             "profile set — set NEXTDNS_PROTECTED_PROFILES explicitly or fix the API reachability"
         ) from exc
-    for row in rows:
-        _protect_server_profile(cfg, str(row["id"]))
+    _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
 
 
 def _profile_page_data(payload: object) -> tuple[dict[str, Any], list[Any]]:
@@ -490,6 +561,31 @@ def _profile_list_cursor(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _protected_id_parts(raw: str) -> tuple[list[str], set[str]]:
+    """The existing protected ids (empties dropped) and their lower-cased set."""
+    ids = [p for p in raw.split(",") if p.strip()]
+    return ids, {p.strip().lower() for p in ids}
+
+
+def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:
+    """Add every id in ``profile_ids`` to NEXTDNS_PROTECTED_PROFILES in one pass.
+
+    The existing list is parsed once, the new ids are deduplicated against it
+    (and against each other) in a single lower-cased set, and the value is
+    serialized once at the end. The protection probe enumerates a whole
+    account across pages, so a per-id call would re-split, re-normalize and
+    re-join the growing string for every profile on the account - quadratic in
+    the account's profile count.
+    """
+    env = config.server["env"] = dict(config.server["env"])
+    ids, seen = _protected_id_parts(env.get("NEXTDNS_PROTECTED_PROFILES", ""))
+    for profile_id in profile_ids:
+        if profile_id.lower() not in seen:
+            seen.add(profile_id.lower())
+            ids.append(profile_id)
+    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
+
+
 def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
     """Add ``profile_id`` to the child server's NEXTDNS_PROTECTED_PROFILES.
 
@@ -499,11 +595,7 @@ def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
     fallback - go through here, so neither can select a profile the child
     server leaves writable.
     """
-    env = config.server["env"] = dict(config.server["env"])
-    ids = [p for p in env.get("NEXTDNS_PROTECTED_PROFILES", "").split(",") if p.strip()]
-    if profile_id.lower() not in {p.strip().lower() for p in ids}:
-        ids.append(profile_id)
-    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
+    _protect_server_profiles(config, (profile_id,))
 
 
 def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:

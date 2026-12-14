@@ -770,3 +770,26 @@ class TestCancellationDuringAWrite:
         assert watcher.loop_stayed_free, watcher.note
         assert created, "no temp directory was created, so the cleanup claim is unproven"
         assert not os.path.exists(created[0]), f"the cancelled download left {created[0]} behind"
+
+
+@pytest.mark.asyncio
+async def test_settle_task_raises_when_the_calling_task_is_missing(monkeypatch):
+    """The uncancel guard must survive python -O: losing the calling task raises RuntimeError."""
+    from types import SimpleNamespace
+
+    task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        await asyncio.sleep(0)
+        task.cancel()
+        module_asyncio = SimpleNamespace(
+            shield=asyncio.shield,
+            CancelledError=asyncio.CancelledError,
+            current_task=lambda: None,
+        )
+        monkeypatch.setattr(stream, "asyncio", module_asyncio)
+
+        with pytest.raises(RuntimeError, match="settle_task lost the calling task"):
+            await stream.settle_task(task)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

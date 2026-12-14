@@ -16,13 +16,19 @@ SPDX-License-Identifier: MIT
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastmcp.tools.base import Tool
 
+from .utils import tool_properties
+
 _WORD_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_\W]+")
+
+# Explicit separators only: the boundaries a caller put between words. CamelCase
+# transitions are inside one identifier, so they are not boundaries here.
+_EXPLICIT_SPLIT = re.compile(r"[_\W]+")
 
 
 def _fold_word(word: str) -> str:
@@ -139,7 +145,7 @@ _SCOPE_MENTION = re.compile(
 def _parameter_words(tool: Tool) -> set[str]:
     """The words of one tool's parameter names."""
     words: set[str] = set()
-    for parameter in _tool_properties(tool):
+    for parameter in tool_properties(tool):
         words.update(comparable_words(parameter))
     return words
 
@@ -264,7 +270,7 @@ def _vocabulary_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for tool in tools:
         words: set[str] = set()
-        for parameter, schema in _tool_properties(tool).items():
+        for parameter, schema in tool_properties(tool).items():
             words.update(comparable_words(parameter))
             words.update(_accepted_value_words(schema))
         out[tool.name] = words
@@ -358,13 +364,16 @@ class CatalogWords:
     raw_names: set[str]
     name_shared: set[str]
     vocab_shared: set[str]
-    flat_names: dict[str, str]
+    flat_names: dict[str, str] = field(default_factory=dict)
+    flat_lookup: dict[str, str] = field(default_factory=dict)
+    max_name_words: int = 0
 
 
 def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
     names = _name_words(tools)
     vocabulary = _vocabulary_words(tools)
     name_shared, vocab_shared = _shared_word_sets(names, vocabulary)
+    flat_names = {tool.name: _flat_key(tool.name) for tool in tools}
     return CatalogWords(
         names=names,
         vocabulary=vocabulary,
@@ -374,7 +383,9 @@ def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
         raw_names=_catalog_name_words(tools),
         name_shared=name_shared,
         vocab_shared=vocab_shared,
-        flat_names={tool.name: _flat_key(tool.name) for tool in tools},
+        flat_names=flat_names,
+        flat_lookup={flat: name for name, flat in flat_names.items()},
+        max_name_words=max((len(_WORD_SPLIT.split(name)) for name in flat_names), default=0),
     )
 
 
@@ -454,6 +465,52 @@ def _tool_named_by(
     return verb_match and _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
 
 
+def _query_segments(query: str) -> list[str]:
+    """Casefolded runs of the query broken only on EXPLICIT separators.
+
+    Whitespace, ``_`` and punctuation end a word; a camelCase transition does
+    not. The difference is the whole of the exact-name rule: ``clearLogs`` and
+    ``clear logs`` are spellings of a name, while ``clearLogsBackup`` is one
+    identifier that happens to contain one, and granting it the exemption let
+    a fragment outrank the tool the caller actually named.
+    """
+    return [raw.casefold() for raw in _EXPLICIT_SPLIT.split(query) if raw]
+
+
+def _exact_name_at(
+    segments: Sequence[str], start: int, max_span: int, flat_lookup: Mapping[str, str]
+) -> tuple[str | None, int]:
+    """The longest full tool name spelled by whole segments at ``segments[start]``."""
+    for end in range(min(len(segments), start + max_span), start, -1):
+        name = flat_lookup.get("".join(segments[start:end]))
+        if name is not None:
+            return name, end
+    return None, start + 1
+
+
+def exact_named_tools(query: str, flat_lookup: Mapping[str, str], max_span: int) -> set[str]:
+    """Tools whose own full name the caller spelled in the query.
+
+    A match is a complete identifier or a complete run of explicitly separated
+    name words: case and explicit separators do not distinguish a name from
+    its spelling (camelCase, snake_case and space-separated forms all match),
+    but a name buried inside a longer identifier does not. The longest match at
+    each position consumes its segments so ``getAnalyticsIPsSeries`` does not
+    also claim ``getAnalyticsIPs``. Matching runs on the caller's raw query so
+    a trailing scope identifier (``getProfile 87c444``) cannot strip the name.
+    Word-overlap and embedded matches stay with ``named_tools``, which is
+    ranked and budgeted normally.
+    """
+    segments = _query_segments(query)
+    found: set[str] = set()
+    index = 0
+    while index < len(segments):
+        name, index = _exact_name_at(segments, index, max_span, flat_lookup)
+        if name is not None:
+            found.add(name)
+    return found
+
+
 def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:
     """Tools the caller's own words reach by name, with the generic-verb gate.
 
@@ -497,6 +554,7 @@ def rank_by_name_overlap(
     tools: Sequence[Tool],
     query: str,
     catalog: CatalogWords | None = None,
+    query_words: set[str] | None = None,
 ) -> list[Tool]:
     """Order matched tools by how much of the query their own words account for.
 
@@ -516,11 +574,14 @@ def rank_by_name_overlap(
     equal for deleteProfile and deleteRewrite (both match on the verb "delete",
     "profile" is discounted), and only the raw name overlap says the caller also
     spelled deleteProfile itself. Pass `catalog` to reuse the memoized catalog
-    word structures instead of rebuilding them on every query.
+    word structures instead of rebuilding them on every query, and
+    `query_words` to reuse the caller's already-folded query words instead of
+    folding the same query again.
     """
     if catalog is None:
         catalog = _catalog_words_for(tools)
-    query_words = comparable_words(query)
+    if query_words is None:
+        query_words = comparable_words(query)
     if not query_words:
         return list(tools)
     scorer = _word_scorer(query_words, catalog)
@@ -584,8 +645,3 @@ _words = comparable_words
 _catalog_words_memo = catalog_words_memo
 _CatalogWords = CatalogWords
 _CatalogWordMemos = CatalogWordMemos
-
-
-def _tool_properties(tool: Tool) -> dict[str, Any]:
-    """The parameters a tool declares, as a name -> schema mapping (empty if none)."""
-    return (tool.parameters or {}).get("properties") or {}

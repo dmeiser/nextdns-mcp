@@ -28,13 +28,20 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
 
 from .constants import SYNTHETIC_TOOL_NAMES, escape_control_chars
-from .utils import BARE_NEGATIVE_RE, NOW_OFFSET_RE, is_float_shaped, is_integer_shaped
+from .utils import (
+    BARE_NEGATIVE_RE,
+    NOW_OFFSET_RE,
+    is_float_shaped,
+    is_integer_shaped,
+    parameters_properties,
+    tool_properties,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def _tool_property_names(tool: Any) -> list[str]:
-    return [str(prop) for prop in (tool.parameters or {}).get("properties") or {}]
+    return [str(prop) for prop in tool_properties(tool)]
 
 
 async def _catalog_argument_index(fastmcp_server: FastMCP, tool_names: Sequence[str]) -> dict[str, tuple[str, ...]]:
@@ -326,25 +333,28 @@ def _to_float_or_original(s: str) -> Any:
         return s
 
 
+# The coercion table: one row per JSON Schema scalar type — the declared type
+# that authorizes the coercion, the shape guard the string must pass, and the
+# cast to apply. The guards are lambdas resolving this module's globals at
+# call time, so a test patching ``is_float_shaped`` here still reaches the
+# guarded number cast. Built once at import: rebuilding the tuple for every
+# string was a per-element allocation on the list-coercion path.
+_STRING_COERCE_ROWS: tuple[tuple[str, Callable[[str], bool], Callable[[str], Any]], ...] = (
+    ("boolean", lambda s: _is_bool_shaped(s), _to_bool),
+    ("integer", lambda s: is_integer_shaped(s), int),
+    ("number", lambda s: is_float_shaped(s), _to_float_or_original),
+)
+
+
 def _coerce_string_by_type(s: str, schema_types: set[str]) -> Any:
     """Coerce a string to the scalar type the schema declares, or leave it.
 
-    One table, one row per JSON Schema scalar type: the declared type that
-    authorizes the coercion, the shape guard the string must pass, and the cast
-    to apply. The first match wins, so a schema declaring both ``integer`` and
-    ``number`` gets the int. A string no row claims is returned as written —
-    identifier-like values (profile and entry IDs) stay strings.
-
-    The rows are assembled per call so the shape guards are read from this
-    module's globals each time, which keeps a test that patches
-    ``is_float_shaped`` here able to reach the guarded number cast.
+    The first matching row of :data:`_STRING_COERCE_ROWS` wins, so a schema
+    declaring both ``integer`` and ``number`` gets the int. A string no row
+    claims is returned as written — identifier-like values (profile and entry
+    IDs) stay strings.
     """
-    rows: tuple[tuple[str, Callable[[str], bool], Callable[[str], Any]], ...] = (
-        ("boolean", _is_bool_shaped, _to_bool),
-        ("integer", is_integer_shaped, int),
-        ("number", is_float_shaped, _to_float_or_original),
-    )
-    for declared_type, is_shaped, cast in rows:
+    for declared_type, is_shaped, cast in _STRING_COERCE_ROWS:
         if declared_type in schema_types and is_shaped(s):
             return cast(s)
     return s
@@ -441,7 +451,9 @@ class StripExtraFieldsMiddleware(Middleware):
             return s
         return _coerce_string_by_type(s, schema_types)
 
-    def _coerce_value(self, value: Any, prop_schema: dict[str, Any] | None = None) -> Any:
+    def _coerce_value(
+        self, value: Any, prop_schema: dict[str, Any] | None = None, item_types: set[str] | None = None
+    ) -> Any:
         """Coerce a value using its property schema.
 
         A value with no schema comes back as it went in: there is nothing to
@@ -454,15 +466,22 @@ class StripExtraFieldsMiddleware(Middleware):
         if prop_schema is None:
             return value
         if isinstance(value, str):
-            return self._coerce_string_value(value, self._get_schema_property_types(prop_schema))
+            types = item_types if item_types is not None else self._get_schema_property_types(prop_schema)
+            return self._coerce_string_value(value, types)
         if isinstance(value, list):
             return self._coerce_list_value(value, prop_schema)
         return value
 
     def _coerce_list_value(self, value: list[Any], prop_schema: dict[str, Any] | None) -> list[Any]:
-        """Recurse into list items with the list's own item schema."""
+        """Recurse into list items with the list's own item schema.
+
+        The item types are extracted once for the whole list: every element
+        shares the one items schema, so re-deriving its declared types per
+        element was pure repeated work.
+        """
         items_schema = prop_schema.get("items") if isinstance(prop_schema, dict) else None
-        return [self._coerce_value(item, items_schema) for item in value]
+        items_types = self._get_schema_property_types(items_schema)
+        return [self._coerce_value(item, items_schema, items_types) for item in value]
 
     async def _prepare_arguments(
         self,
@@ -508,7 +527,7 @@ class StripExtraFieldsMiddleware(Middleware):
         losing them silently: silently dropping e.g. a `disguisedTrackers` field
         from an updateSettings call leaves the model believing it acted.
         """
-        properties = parameters.get("properties", {})
+        properties = parameters_properties(parameters)
         known_params = set(properties.keys())
         filtered_args = {k: v for k, v in arguments.items() if k in known_params}
         stripped_keys = set(arguments) - known_params
@@ -576,6 +595,4 @@ class StripExtraFieldsMiddleware(Middleware):
     async def _own_property_names(self, server: FastMCP, tool_name: str) -> tuple[str, ...]:
         """The called tool's own parameter names, read from its cached schema."""
         parameters = await self._tool_parameters(server, tool_name)
-        if not parameters:
-            return ()
-        return tuple((parameters.get("properties") or {}).keys())
+        return tuple(parameters_properties(parameters))

@@ -482,10 +482,10 @@ class TestUnknownNameReusesTheCatalogsWordData:
         assert counts["_catalog_words_for"] == 0
         assert normalized == []
 
-    def test_an_exact_name_resolves_from_the_map_without_matching(self, tools):
-        """The resolver answers an exact name from the map alone — no word data."""
+    def test_resolved_entry_leaves_exact_names_to_the_catalog_fast_path(self, tools):
+        """Exact names are answered by _resolve_against_catalog before the loose matcher runs."""
         by_name = {tool.name: tool for tool in tools}
-        assert search_shape._resolved_entry("plotAnalytics", by_name) == ("plotAnalytics", by_name["plotAnalytics"])
+        assert search_shape._resolved_entry("plotAnalytics", by_name) is None
 
     def test_the_unmemoized_fallback_normalizes_each_candidate_once(self, tools, work_counts):
         """Direct callers without a catalog keep the linear O(catalog) contract.
