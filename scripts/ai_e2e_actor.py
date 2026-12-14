@@ -444,13 +444,9 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # listed. Before any probe (a direct run_actor caller) fall back to this
     # config's own resolution, and an empty pinned key is still an answer: it
     # suppresses the key-file fallback below rather than reopening it.
-    if config.run_run_account_api_key is not None:
-        effective = {
-            **effective,
-            "NEXTDNS_API_KEY": config.run_run_account_api_key,
-        }
-    if config.run_run_account_api_base:
-        effective = {**effective, "NEXTDNS_API_BASE": config.run_run_account_api_base}
+    # effective_env already overlays the run's pinned credential and base
+    # (see _pin_run_account), so the child reads the probe's answer, not a
+    # fresh key-file resolution.
     # Presence, not truthiness. get_api_base falls back to the documented
     # default only when the variable is ABSENT; an explicitly empty value fails
     # its https check and the server refuses to start. Collapsing absent and

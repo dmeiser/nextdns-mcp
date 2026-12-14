@@ -718,6 +718,7 @@ class TestEffectiveChildEnvironment:
         # The file rotates AFTER the probe answered.
         key_file.write_text("sk-other-account", encoding="utf-8")
         assert get_api_key(effective := cfg.effective_env()) == "sk-run-account"
+        assert get_api_key(cfg_mod.effective_child_env(cfg.server, cfg)) == "sk-run-account"
         assert effective["NEXTDNS_API_KEY"] == "sk-run-account"
         launch_env = cfg_mod.child_server_env(cfg.server, cfg)
         assert get_api_key(launch_env) == "sk-run-account"

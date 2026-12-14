@@ -156,7 +156,7 @@ def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
     return env
 
 
-def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
+def effective_child_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
     """The environment the in-process stdio server actually gets.
 
     A subprocess inherits this process's environment and then has the
@@ -176,6 +176,14 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     one case where the resolver's precedence is overridden: it means "no
     credential", and it has to suppress the file fallback for the child as well
     or the run writes on an account nothing protected.
+
+    ``config`` carries the run's pinned account (see
+    :func:`_pin_run_account`): once the probe has answered, every caller that
+    needs the run's environment passes its config and reads the pinned
+    credential and base instead of re-resolving — ``get_api_key`` rereads the
+    key file on every call, so an unpinned read after a mid-run rotation would
+    answer for another account. A caller with no config (a test, a diagnostic)
+    reads a fresh resolution and says so by passing none.
     """
     declared = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
     ambient = {str(k): str(v) for k, v in os.environ.items()}
@@ -185,7 +193,7 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     # verbatim, so the probe would read a value the child never got.
     env = {**ambient, **_expand_env_refs(declared)}
     env["NEXTDNS_API_KEY"] = _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
-    return env
+    return _pin_run_account(env, config)
 
 
 def child_server_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
@@ -361,7 +369,7 @@ class HarnessConfig:
         # is an override of this process environment, and protecting the
         # ambient id while the server was told another profile is the plot
         # profile protects a profile the run will never read.
-        if plot_pid := effective_child_env(cfg.server).get("NEXTDNS_PLOT_PROFILE"):
+        if plot_pid := effective_child_env(cfg.server, cfg).get("NEXTDNS_PLOT_PROFILE"):
             _protect_server_profile(cfg, plot_pid.strip())
         # Loading stays pure: no network, no mutation of os.environ. The
         # fail-closed profile-protection probe runs in the run entrypoint
@@ -379,7 +387,7 @@ class HarnessConfig:
         reads one answer instead of re-resolving — a key file reread mid-run
         would otherwise point part of the run at another account.
         """
-        return _pin_run_account(effective_child_env(self.server), self)
+        return effective_child_env(self.server, self)
 
     def render_argv(self, values: dict[str, str]) -> list[str]:
         """Expand the command template's placeholders into a concrete argv."""
@@ -677,17 +685,17 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
             f"profile-protection probe refused the configured NEXTDNS_API_BASE ({exc}); "
             "refusing to run with an unknown pre-existing profile set"
         ) from exc
-    rows = _probe_listing(_probe_httpx(), api_base, api_key)
-    # The probe ANSWERED for this exact credential and base: pin them for the
-    # rest of the run. Every later consumer (the measuring client, the actor's
-    # child env, the lifecycle stdio server, teardown's REST delete) resolves
-    # them again otherwise, and get_api_key rereads NEXTDNS_API_KEY_FILE each
-    # time — a credential that rotates mid-run would let a child write through
-    # NEXTDNS_WRITABLE_PROFILES=ALL to an account whose profiles this listing
-    # never protected. Pinned only once the listing succeeded: a failed probe
-    # aborts, and a pinned answer must be a real one.
+    # Pin the run's account the moment both halves of it have resolved:
+    # every later consumer (the measuring client, the actor's child env, the
+    # lifecycle stdio server, teardown's REST delete) reads the pinned answer
+    # instead of re-resolving, and get_api_key rereads NEXTDNS_API_KEY_FILE on
+    # every call — a credential that rotates mid-run would otherwise send part
+    # of the run to an account this probe never listed, writes allowed. The
+    # listing below is the last consumer of the unpinned resolution; a failed
+    # listing aborts the run, and the next entry clears the pins again.
     cfg.run_run_account_api_key = api_key
     cfg.run_run_account_api_base = api_base
+    rows = _probe_listing(_probe_httpx(), api_base, api_key)
     baseline = cfg.operator_protected
     if baseline is None:
         baseline = frozenset(normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
@@ -877,6 +885,7 @@ def _begin_run(config: HarnessConfig, env: dict[str, str]) -> bool:
     """
     config.run_run_account_api_key = None
     config.run_run_account_api_base = ""
+    config.auto_protected = frozenset()
     _roll_env_to_run_origin(config, _capture_run_origin(config))
     return bool(env.get("NEXTDNS_API_KEY"))
 
