@@ -4,57 +4,111 @@ on:
   workflow_run:
     workflows: ["E2E Container"]
     types: [completed]
-    branches: [main]
+    branches: [main, "post-merge-validate/*"]
+
+concurrency:
+  # Serialize duplicate runs for the same commit. (A single global group would
+  # also collapse two *different* commits' pending releases: GitHub keeps only
+  # one pending run per group, silently cancelling the older one. The cross-SHA
+  # overlap is instead handled idempotently via 422 already_exists below.)
+  group: auto-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
   pull-requests: read
+  actions: read
 
 jobs:
   release:
     if: |
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main'
+      (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.event == 'push') ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+        startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))
     runs-on: ubuntu-latest
     steps:
       - name: Verify unit tests passed for this head
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Auto Release fires when E2E Container completes, but Unit Tests
-          # on the same head may still be running (or queued) at that point,
-          # so its check-run has a null conclusion. Poll until it resolves
-          # instead of reading it once (WORK-197).
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "❌ E2E Container concluded '$CONCLUSION'; refusing to release."
+            exit 1
+          fi
+          # A weekly-maintenance validation ref is only releasable once its
+          # commit is reachable from main.
+          if [ "$HEAD_BRANCH" != "main" ]; then
+            status=$(gh api "repos/${REPO}/compare/${HEAD_SHA}...main" --jq '.status')
+            if [ "$status" != "ahead" ] && [ "$status" != "identical" ]; then
+              echo "❌ $HEAD_SHA is not on main (compare status: $status); refusing to release."
+              exit 1
+            fi
+          fi
+
+          # Auto Release fires when E2E Container completes, but the Unit
+          # Tests workflow on the same head may still be running (or queued)
+          # at that point. Gate on the dispatched Unit Tests *workflow run*
+          # conclusion (not a single check-run name): that workflow also runs
+          # mypy, ruff and complexity as separate jobs, so polling only the
+          # "unit-tests" job would let a red sibling job through (OCR).
           deadline=$((SECONDS + 1800))  # 30-minute bound
+          no_run_polls=0
           conclusion=""
           while [ "$SECONDS" -lt "$deadline" ]; do
-            unit=$(gh api "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.name == "unit-tests")] | .[0]')
-            if [ -n "$unit" ] && [ "$unit" != "null" ]; then
-              conclusion=$(echo "$unit" | jq -r .conclusion)
+            # Keep query errors visible: a hard error (bad workflow id, revoked
+            # token, rate limit) must not masquerade as "run not created yet".
+            err_file=$(mktemp)
+            if ! run_json=$(gh api "repos/${REPO}/actions/workflows/unit-tests.yml/runs?head_sha=${HEAD_SHA}&per_page=10" \
+              --jq '[.workflow_runs[] | select(.head_sha == "'"$HEAD_SHA"'")] | .[0]' 2>"$err_file"); then
+              # Transient API errors get their own log, never enter the JSON
+              # parser, and don't count toward the "run never appeared" bound.
+              echo "⚠️ Unit Tests run query failed for $HEAD_SHA: $(tr '\n\r' '  ' < "$err_file"); waiting 30s..." >&2
+              rm -f "$err_file"
+              sleep 30
+              continue
+            fi
+            rm -f "$err_file"
+            if [ -n "$run_json" ] && [ "$run_json" != "null" ]; then
+              no_run_polls=0
+              status=$(echo "$run_json" | jq -r '.status // empty')
+              conclusion=$(echo "$run_json" | jq -r '.conclusion // empty')
               if [ -n "$conclusion" ] && [ "$conclusion" != "null" ]; then
                 break
               fi
+              echo "⏳ Unit Tests run status='${status:-none}' conclusion='${conclusion:-none}' for $HEAD_SHA; waiting 30s..."
+            else
+              no_run_polls=$((no_run_polls + 1))
+              # Fail fast if no run ever appears (e.g. the unit-tests dispatch
+              # failed and its ERR trap kept the ref alive): polling the full
+              # 30-minute deadline would just hide that behind a timeout.
+              if [ "$no_run_polls" -ge 10 ]; then
+                echo "❌ No Unit Tests workflow run appeared for $HEAD_SHA after ~5 minutes; refusing to release." >&2
+                exit 1
+              fi
+              echo "⏳ No Unit Tests workflow run found yet for $HEAD_SHA (poll $no_run_polls); waiting 30s..."
             fi
-            echo "⏳ unit-tests not yet concluded for $HEAD_SHA (conclusion='${conclusion:-none}'); waiting 30s..."
             conclusion=""
             sleep 30
           done
           if [ -z "$conclusion" ] || [ "$conclusion" = "null" ]; then
-            echo "❌ Timed out waiting for a unit-tests check-run conclusion for $HEAD_SHA; refusing to release."
+            echo "❌ Timed out waiting for a Unit Tests workflow-run conclusion for $HEAD_SHA; refusing to release."
             exit 1
           fi
           if [ "$conclusion" != "success" ]; then
-            echo "❌ unit-tests conclusion is '$conclusion' for $HEAD_SHA; refusing to release."
+            echo "❌ Unit Tests conclusion is '$conclusion' for $HEAD_SHA; refusing to release."
             exit 1
           fi
-          echo "✅ unit-tests passed for $HEAD_SHA"
+          echo "✅ Unit Tests passed for $HEAD_SHA"
 
       - name: Find merged PR and validate release labels
+        if: github.event.workflow_run.conclusion == 'success'
         id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -131,12 +185,13 @@ jobs:
                 // Not found, proceed
               }
 
-              // 2. Generate the release notes
+              // 2. Generate the release notes against the tested commit, so
+              // notes never list changes outside the published tag.
               const { data: notes } = await github.rest.repos.generateReleaseNotes({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 tag_name: tagName,
-                target_commitish: 'main'
+                target_commitish: headSha
               });
 
               // 3. Create the GitHub release
@@ -154,6 +209,32 @@ jobs:
 
               console.log(`✅ Successfully created release ${tagName}`);
             } catch (error) {
+              // Idempotent under concurrent runs on different SHAs that share a
+              // version: if the tag already points at this commit, it's a no-op.
+              if (error.status === 422 && /already_exists|already been taken/i.test(error.message || '')) {
+                console.log(`⚠️ Release ${tagName} was created concurrently (already_exists); treating as idempotent no-op.`);
+                return;
+              }
               console.error(`❌ Failed to create release: ${error.message}`);
               core.setFailed(error.message);
             }
+
+      - name: Delete post-merge validation ref
+        if: always() && startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_BRANCH" == post-merge-validate/* ]]; then
+            # The ref may already be gone (a re-run, or the weekly ERR trap);
+            # a missing ref is not a release failure, but a genuine API error
+            # (bad ref path, missing contents:write, ...) must not be hidden.
+            if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${HEAD_BRANCH}" 2>&1); then
+              case "$out" in
+                *"Reference does not exist"*|*"Not Found"*) : ;; # already gone
+                *) msg=$(printf '%s' "$out" | tr '\n\r' '  '); echo "::warning::Failed to delete ${HEAD_BRANCH}: ${msg}"; echo "⚠️ Failed to delete ${HEAD_BRANCH}: $out" >&2 ;;
+              esac
+            fi
+          fi

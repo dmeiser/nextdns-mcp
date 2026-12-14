@@ -762,7 +762,7 @@ async def test_prefab_generative_ui_publishes_its_tools():
     ):
         mock_exec.return_value = fake_app
         res = await gen_tool.fn(code="print('hi')", data='{"a": 1}')
-        assert res is fake_app
+        assert res.to_json() == fake_app.to_json()
         assert mock_exec.call_count == 1
         call_code = mock_exec.call_args[0][0]
         assert SANDBOX_PRELUDE in call_code
@@ -1089,7 +1089,7 @@ async def test_generate_ui_serializes_valid_dict_data_once():
 
         mock_exec.side_effect = _record_dumps
         res = await gen_tool.fn(code="print('hi')", data={"a": 1})
-        assert res is fake_app
+        assert res.to_json() == fake_app.to_json()
         assert dumps_before_execute == [1]
         assert mock_exec.call_args[1]["data"] == {"a": 1}
 

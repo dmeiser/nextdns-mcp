@@ -11,6 +11,8 @@ concurrency:
   group: dependabot-auto-merge-invalidation-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
+permissions: {}
+
 jobs:
   prune-stale-auto-merge:
     name: Remove stale auto-merge after a non-Dependabot push

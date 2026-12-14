@@ -30,6 +30,7 @@ import os
 import threading
 from collections.abc import Iterator
 
+from ...errors import StateOwnershipError
 from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ def _remove_temp_file(path: str) -> bool:
     return removed
 
 
-class MissingDownloadRegistryError(RuntimeError):
+class MissingDownloadRegistryError(StateOwnershipError):
     """A download has no owning server lifespan to register with.
 
     Registration is what bounds the CSV's lifetime: the owning lifespan

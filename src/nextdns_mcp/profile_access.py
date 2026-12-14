@@ -35,9 +35,6 @@ BOOL_TRUE_TOKENS = frozenset(("true", "1", "yes", "on"))
 BOOL_FALSE_TOKENS = frozenset(("false", "0", "no", "off", ""))
 _BOOL_TOKENS = BOOL_TRUE_TOKENS | BOOL_FALSE_TOKENS
 
-_BOOL_TRUE_TOKENS = BOOL_TRUE_TOKENS
-_BOOL_FALSE_TOKENS = BOOL_FALSE_TOKENS
-
 
 def _parse_bool_env(value: str) -> bool | None:
     """Parse a boolean environment value.
@@ -87,7 +84,7 @@ def _is_allow_all(profile_str: str) -> bool:
     return profile_str.strip().upper() == "ALL"
 
 
-def _normalized_profile_ids(raw: str) -> set[str]:
+def normalized_profile_ids(raw: str) -> set[str]:
     """The comma-separated profile ids in ``raw``, stripped and lowercased.
 
     The one parsing rule every profile list in the environment goes through,
@@ -114,7 +111,7 @@ def parse_profile_list(profile_str: str) -> set[str] | None:
         return None
     if _is_allow_all(profile_str):
         return set()
-    ids = _normalized_profile_ids(profile_str)
+    ids = normalized_profile_ids(profile_str)
     if not ids:
         return None
     return ids
@@ -141,12 +138,12 @@ def _profile_ids_env(name: str) -> set[str]:
     For lists that are not allowlists and therefore have no deny-all/allow-all
     sentinel - the protected-profile denylist reads its members through here so
     its parsing cannot diverge from the allowlists' (see
-    :func:`_normalized_profile_ids`).
+    :func:`normalized_profile_ids`).
 
     Returns:
         set[str]: Lowercased ids, empty when the variable is unset or blank.
     """
-    return _normalized_profile_ids(os.getenv(name, ""))
+    return normalized_profile_ids(os.getenv(name, ""))
 
 
 @dataclass(frozen=True)

@@ -192,6 +192,217 @@ class TestStepRangeCli:
         assert seen == {"steps": "20-21,profiles.delete", "start": "logs.get", "end": "99"}
 
 
+class TestCliConfigOverrides:
+    """CLI flags override a --config JSON only when the flag was actually given."""
+
+    def _write_config(self, tmp_path: Path) -> Path:
+        cfg_file = tmp_path / "run.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "command": ["custom-actor", "--standalone"],
+                    "model": "custom/model",
+                    "profile_name": "custom-profile",
+                    "steps": "profiles.delete",
+                    "start_step": "logs.get",
+                    "end_step": "99",
+                    "timeout_s": 120,
+                    "step_timeout_s": 45,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cfg_file
+
+    def _capture_config(self, h, monkeypatch) -> dict[str, object]:
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        seen: dict[str, object] = {}
+
+        async def fake_run(api_key, config):
+            seen["steps"] = config.steps
+            seen["start"] = config.start_step
+            seen["end"] = config.end_step
+            seen["timeout_s"] = config.timeout_s
+            seen["step_timeout_s"] = config.step_timeout_s
+            seen["command"] = config.command
+            seen["model"] = config.model
+            seen["profile_name"] = config.profile_name
+            return h.Report(started_at=1.0, finished_at=2.0)
+
+        monkeypatch.setattr(run_mod, "run_harness", fake_run)
+        return seen
+
+    def test_omitted_step_flags_keep_config_filters_and_zero_timeouts_apply(self, h, monkeypatch, tmp_path):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--budget",
+                    "0",
+                    "--step-timeout",
+                    "0",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen == {
+            "steps": "profiles.delete",
+            "start": "logs.get",
+            "end": "99",
+            "timeout_s": 0.0,
+            "step_timeout_s": 0.0,
+            "command": ["custom-actor", "--standalone"],
+            "model": "custom/model",
+            "profile_name": "custom-profile",
+        }
+
+    def test_partial_cli_overrides_keep_unspecified_config_fields(self, h, monkeypatch, tmp_path):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--steps",
+                    "20-21",
+                    "--budget",
+                    "10",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen == {
+            "steps": "20-21",
+            "start": "logs.get",
+            "end": "99",
+            "timeout_s": 10.0,
+            "step_timeout_s": 45.0,
+            "command": ["custom-actor", "--standalone"],
+            "model": "custom/model",
+            "profile_name": "custom-profile",
+        }
+
+    def test_empty_actor_string_flags_keep_configured_actor(self, h, monkeypatch, tmp_path):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--harness-cmd",
+                    "",
+                    "--model",
+                    "",
+                    "--profile-name",
+                    "",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["command"] == ["custom-actor", "--standalone"]
+        assert seen["model"] == "custom/model"
+        assert seen["profile_name"] == "custom-profile"
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--harness-cmd",
+                    "other-actor --print",
+                    "--model",
+                    "other/model",
+                    "--profile-name",
+                    "other-profile",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["command"] == ["other-actor", "--print"]
+        assert seen["model"] == "other/model"
+        assert seen["profile_name"] == "other-profile"
+
+    def test_empty_step_string_flags_keep_configured_filters(self, h, monkeypatch, tmp_path, capsys):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--steps",
+                    "",
+                    "--start-step",
+                    "",
+                    "--end-step",
+                    "",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["steps"] == "profiles.delete"
+        assert seen["start"] == "logs.get"
+        assert seen["end"] == "99"
+        assert "targeted selection: 4 of 100 steps (logs.get, logs.download, logs.clear, profiles.delete)" in (
+            capsys.readouterr().err
+        )
+
+    def test_merged_config_and_cli_selection_is_echoed_and_validated(self, h, monkeypatch, tmp_path, capsys):
+        cfg_file = self._write_config(tmp_path)
+        seen = self._capture_config(h, monkeypatch)
+
+        assert (
+            h.main(
+                [
+                    "--config",
+                    str(cfg_file),
+                    "--steps",
+                    "20-21",
+                    "--quiet",
+                    "--report",
+                    str(tmp_path / "r.jsonl"),
+                ]
+            )
+            == 0
+        )
+        assert seen["steps"] == "20-21"
+        assert (
+            "targeted selection: 5 of 100 steps "
+            "(lists.allowlist.replace, lists.allowlist.add, logs.get, logs.download, logs.clear)"
+        ) in capsys.readouterr().err
+
+        bad_cfg = tmp_path / "bad.json"
+        bad_cfg.write_text(json.dumps({"steps": "not-a-step"}), encoding="utf-8")
+        seen.clear()
+        assert h.main(["--config", str(bad_cfg), "--quiet", "--report", str(tmp_path / "r2.jsonl")]) == 2
+        assert "is not a step id" in capsys.readouterr().err
+        assert seen == {}, "an invalid merged config selection must not start the run"
+
+
 class TestFailureModeSummary:
     """The tuning loop fixes one failure mode at a time, so a report has to say
     which modes cost the most steps - not list 89 verdicts and leave the reader
@@ -481,14 +692,14 @@ class TestActorStreamCollection:
     def test_capture_bounds_are_recorded_once_in_report_notes(self, h):
         report = h.Report()
         state = type("_State", (), {"report": report})()
-        run = h.ActorRun(calls_truncated=True, output_truncated=True)
+        run = h.ActorRun(calls_truncated=True, output_truncated=True, raw_truncated=True)
         run_mod._note_capture_bounds(state, run)
         run_mod._note_capture_bounds(state, run)
         assert len(report.notes) == 2
         assert any("first parsed calls" in n for n in report.notes)
         assert any("bounded tails of raw output and stderr" in n for n in report.notes)
 
-        degraded = h.ActorRun(output_truncated=True, spool_error="OSError: disk full")
+        degraded = h.ActorRun(output_truncated=True, raw_truncated=True, spool_error="OSError: disk full")
         run_mod._note_capture_bounds(state, degraded)
         run_mod._note_capture_bounds(state, degraded)
         assert len(report.notes) == 3
@@ -501,6 +712,21 @@ class TestActorStreamCollection:
         run = h.ActorRun(raw_log_path="/tmp/actor-streams/actor-stream-1.jsonl")
         run_mod._note_capture_bounds(state, run)
         assert report.notes == []
+
+    def test_a_stderr_only_fault_reports_one_note_not_two(self, h):
+        """A stderr read fault is a stderr-side bound, not a raw-output one.
+
+        The generic "bounded tails of raw output" note described a stdout bound
+        the run never hit, so a run whose only truncation was stderr carried
+        both it and the stderr-specific note.
+        """
+        report = h.Report()
+        state = type("_State", (), {"report": report})()
+        run = h.ActorRun(output_truncated=True, stderr_error="actor stderr stream failed: OSError: boom")
+        run_mod._note_capture_bounds(state, run)
+        assert len(report.notes) == 1
+        assert "stderr capture error" in report.notes[0]
+        assert not any("bounded tails" in n for n in report.notes)
 
     async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, h, tmp_path, monkeypatch):
         """A noisy actor must not retain its whole stdout/stderr in memory.
@@ -721,7 +947,8 @@ class TestActorStreamCollection:
         assert "actor stderr stream failed" in capture.stderr_error
         assert "OSError" in capture.stderr_error
         assert capture.error == ""
-        assert capture.truncated is True
+        assert capture.stderr_truncated is True
+        assert capture.truncated is False
 
     async def test_spool_is_private_and_lives_outside_the_project_root(self, h, tmp_path):
         script = "import json; print(json.dumps({'type':'text','part':{'text':'hi'}}))"
@@ -901,7 +1128,7 @@ class TestEvidenceBackedExtraction:
         row = {
             "endpoint": "POST /profiles",
             "ok": True,
-            "result": '{"truncated": true, "head": "{\\"data\\": {\\"nam"}',
+            "result": '{"truncated": true, "head": "{"data": {"nam"}',
             "evidence": {"created_id": "pid-created-77"},
         }
         assert h._created_ids_from_records([row]) == {"pid-created-77"}
@@ -952,3 +1179,28 @@ def test_never_delete_ids_use_the_server_normalization(h, monkeypatch):
     monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "Home12 , PLOT99,")
     monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "Plot99")
     assert h._never_delete_ids() == {"home12", "plot99"}
+
+
+async def test_equivalent_truth_skips_child_read_when_no_call_landed_on_it():
+    """The child endpoint is not fetched when no call reached the equivalent endpoint."""
+    m = _FakeClient(by_path={"/profiles/pid/logs": {"status": 200, "ok": True, "body": {"data": {"x": 1}}}})
+    expect = {
+        "endpoints": ["GET /profiles/{profile_id}/logs"],
+        "equivalent": {"endpoint": "GET /profiles/{profile_id}/child", "field": "x"},
+    }
+    result = await run_mod._equivalent_truth(m, expect, "pid", [])
+    assert result is None
+    assert m.got == []
+
+
+async def test_equivalent_truth_reads_child_when_a_call_landed_on_it():
+    """The child endpoint is fetched only when a call landed on it."""
+    m = _FakeClient(by_path={"/profiles/pid/logs": {"status": 200, "ok": True, "body": {"data": {"x": 1}}}})
+    expect = {
+        "endpoints": ["GET /profiles/{profile_id}/logs"],
+        "equivalent": {"endpoint": "GET /profiles/{profile_id}/child", "field": "x"},
+    }
+    records = [{"endpoint": "GET /profiles/{profile_id}/child"}]
+    result = await run_mod._equivalent_truth(m, expect, "pid", records)
+    assert result == {"x": 1}
+    assert m.got == [("/profiles/pid/logs", None)]

@@ -284,9 +284,11 @@ def _actor_lines(run: ActorRun) -> tuple[list[str], set[int]]:
     if not visible:
         return _invisible_call_lines(run), shown
     lines = [_actor_call_line(call) for call in visible[:_ACTOR_SAMPLE]]
-    extra = len(_mcp_calls(run)) - _ACTOR_SAMPLE
+    # Count what is actually shown: when no MCP operation ran, `visible` holds
+    # the discovery calls, and the remainder must be measured against them.
+    extra = len(visible) - _ACTOR_SAMPLE
     if extra > 0:
-        lines.append(f"  ACTOR   : ... {extra} more MCP call(s)")
+        lines.append(f"  ACTOR   : ... {extra} more call(s)")
     return lines, shown
 
 

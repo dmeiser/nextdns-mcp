@@ -9,6 +9,7 @@ execution half lives in ``test_dashboard.py``.
 import asyncio
 import inspect
 from collections.abc import Mapping
+from typing import get_args, get_type_hints
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,6 +17,7 @@ from fastmcp.tools.base import ToolResult
 
 from nextdns_mcp import utils as utils_mod
 from nextdns_mcp.tools import dashboard as dash_module
+from nextdns_mcp.tools.dashboard import constants as constants_mod
 from nextdns_mcp.tools.dashboard import data as data_mod
 from nextdns_mcp.tools.dashboard import formatters as fmt
 from nextdns_mcp.tools.dashboard import tool as tool_mod
@@ -57,10 +59,10 @@ class TestFanoutShortCircuit:
             data_mod, "_fetch_analytics_payload", self._fake_fetch(started, ("status", rejection), "status")
         )
 
-        _, _, _, _, extra, err = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
+        payloads = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
 
-        assert err == rejection
-        assert extra is None
+        assert payloads.error == rejection
+        assert payloads.extra is None
         assert started == ["status", "status;series", "domains", "domains"]
 
     @pytest.mark.asyncio
@@ -80,10 +82,10 @@ class TestFanoutShortCircuit:
             data_mod, "_fetch_analytics_payload", self._fake_fetch(started, ("status", failure), "status")
         )
 
-        _, _, _, _, extra, err = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
+        payloads = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
 
-        assert err == failure
-        assert extra is None
+        assert payloads.error == failure
+        assert payloads.extra is None
         assert started == ["status", "status;series", "domains", "domains"]
 
     def test_stop_signal_latches_the_first_error_and_only_errors(self):
@@ -170,11 +172,11 @@ class TestExtraSectionBinding:
 
         monkeypatch.setattr(data_mod, "_build_extra_tasks", desynced_build)
 
-        _, _, _, _, extra, err = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
+        payloads = await data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True)
 
-        assert err is None
-        assert extra is not None
-        assert {section: getattr(extra, section)[0]["label"] for section in self.EXTRA_SECTIONS} == {
+        assert payloads.error is None
+        assert payloads.extra is not None
+        assert {section: getattr(payloads.extra, section)[0]["label"] for section in self.EXTRA_SECTIONS} == {
             "reasons": "reasons",
             "devices": "devices",
             "ips": "ips",
@@ -819,3 +821,87 @@ class TestSanitizeLabel:
     def test_summaries_escape_existing_backslashes_before_brackets(self):
         summary = fmt.format_items_summary("Devices", "devices", [(r"Office \[Guest]", 5)], 5)
         assert summary == r"[Rendered Devices (1 devices, 5 queries): Office \\\[Guest\] (5)]"
+
+
+class TestDashboardConsolidatedHelpers:
+    """Shared shapers, view-type aliases, and domain-card metadata stay single-sourced."""
+
+    def test_shape_items_pairs_label_with_coerced_query_count(self):
+        rows = [{"domain": "a.example", "queries": "7"}, {"domain": "b.example", "queries": "bad"}]
+        assert data_mod.shape_items(rows, data_mod.domain_label) == [("a.example", 7), ("b.example", 0)]
+
+    def test_ip_summary_items_delegates_to_shape_items(self, monkeypatch):
+        monkeypatch.setattr(fmt, "shape_items", lambda rows, label: [(label(rows[0]), 1)])
+        assert fmt.ip_summary_items([{"ip": "1.2.3.4", "queries": 9}]) == [("1.2.3.4", 1)]
+
+    def test_view_type_aliases_are_the_published_annotations(self):
+        hints = get_type_hints(tool_mod.overviewDashboard)
+        assert hints["view_type"] == constants_mod.DashboardViewType
+        assert hints["domain_view"] == constants_mod.DomainViewType
+        assert get_args(constants_mod.DashboardViewType) == ("auto", "bar", "table", "pie")
+        assert get_args(constants_mod.DomainViewType) == ("table", "bar", "pie")
+
+    @pytest.mark.asyncio
+    async def test_root_domains_description_matches_between_widget_and_all(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+
+        async def fake_fetch(pid, endpoint, params=None):
+            if endpoint == "status":
+                return {"data": [{"status": "default", "queries": 10}]}, None
+            return {"data": [{"domain": "example.com", "queries": 10}]}, None
+
+        def descriptions(res: ToolResult) -> set[str]:
+            found: set[str] = set()
+
+            def walk(node):
+                if isinstance(node, dict):
+                    if node.get("type") == "CardDescription":
+                        found.add(node["content"])
+                    for value in node.values():
+                        walk(value)
+                elif isinstance(node, list):
+                    for item in node:
+                        walk(item)
+
+            walk(res.structured_content)
+            return found
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        widget = await dash_module.overviewDashboard(profile_id="abc123", section="root_domains")
+        full_page = await dash_module.overviewDashboard(profile_id="abc123", section="all")
+
+        assert isinstance(widget, ToolResult)
+        assert isinstance(full_page, ToolResult)
+        assert constants_mod.ROOT_DOMAINS_DESCRIPTION in descriptions(widget)
+        assert constants_mod.ROOT_DOMAINS_DESCRIPTION in descriptions(full_page)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("section", ["domains", "root_domains", "gafam", "kpi"])
+    async def test_object_data_field_returns_typed_error_without_leaking_rows(self, section, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        malformed = {"domain": "leak.example", "queries": 999}
+
+        async def fake_fetch(pid, endpoint, params=None):
+            return {"data": malformed}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        res = await dash_module.overviewDashboard(profile_id="abc123", section=section)
+
+        assert isinstance(res, dict)
+        assert res["code"] == "internal_error"
+        assert "data" not in res
+        assert "leak.example" not in str(res)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [{}, {"data": None}])
+    async def test_missing_data_field_still_renders_empty_card(self, payload, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+
+        async def fake_fetch(pid, endpoint, params=None):
+            return payload, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        res = await dash_module.overviewDashboard(profile_id="abc123", section="domains")
+
+        assert isinstance(res, ToolResult)
+        assert "No resolved domains available for this period." in str(res.structured_content)

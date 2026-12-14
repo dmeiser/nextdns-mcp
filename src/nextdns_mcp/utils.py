@@ -13,6 +13,7 @@ call log does not inherit this module's server state.
 
 import math
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, get_default_profile
@@ -312,7 +313,10 @@ def _normalize_time_text(value: Any) -> Any:
     text = str(value).strip()
     match = NOW_OFFSET_RE.match(text)
     if match:
-        return "now" if match.group(1) is None else f"-{match.group(1).replace(' ', '')}"
+        # ``NOW_OFFSET_RE`` matches any whitespace between amount and unit, so
+        # the rewrite strips all of it - an ASCII-space-only replace left
+        # "now - 1\td" as the "-1\td" the API refuses (issue #979).
+        return "now" if match.group(1) is None else f"-{re.sub(r'\s+', '', match.group(1))}"
     if BARE_NEGATIVE_RE.match(text):
         return f"{text}s"
     return value
@@ -349,6 +353,20 @@ def _query_bool(value: Any) -> Any:
 def build_query_params(**kwargs: Any) -> dict[str, Any]:
     """Build a query-param dict, dropping None values and normalizing booleans."""
     return {k: _query_bool(v) for k, v in kwargs.items() if v is not None}
+
+
+def tool_properties(tool: Any) -> dict[str, Any]:
+    """The parameters a tool declares, as a name -> schema mapping (empty if none).
+
+    One reading of the one contract: the tool's parameter schema is optional,
+    and both search ranking and argument relaxation ask for the same mapping.
+    """
+    return parameters_properties(getattr(tool, "parameters", None))
+
+
+def parameters_properties(parameters: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The ``properties`` mapping of an already-fetched parameters schema (empty if none)."""
+    return (parameters or {}).get("properties") or {}
 
 
 def schema_required(schema: dict[str, Any] | None) -> list[str]:

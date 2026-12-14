@@ -50,6 +50,17 @@ class TestCallLogConfig:
         path.write_text('{"tool": "x"}\nnot json\n\n[]\n', encoding="utf-8")
         assert get_call_log() == [{"tool": "x"}]
 
+    def test_get_call_log_skips_non_utf8_lines(self, monkeypatch, tmp_path):
+        """A corrupt byte sequence skips its line instead of raising ``UnicodeDecodeError``.
+
+        ``errors="replace"`` would turn corrupt bytes inside a JSON string into
+        U+FFFD and keep the row; a log reader must drop a non-UTF-8 line whole.
+        """
+        path = tmp_path / "calls.jsonl"
+        monkeypatch.setenv(CALL_LOG_ENV, str(path))
+        path.write_bytes(b'{"tool": "before"}\n\xff\xfe\n{"tool": "br\xffoken"}\n{"tool": "after"}\n')
+        assert get_call_log() == [{"tool": "before"}, {"tool": "after"}]
+
 
 class TestResultError:
     class _R:
@@ -293,7 +304,7 @@ class TestCallLogMiddleware:
 
     @pytest.mark.asyncio
     async def test_server_logs_only_when_the_env_var_is_set(self, monkeypatch, tmp_path):
-        from nextdns_mcp.openapi import create_mcp_server
+        from nextdns_mcp.server_factory import create_mcp_server
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv(CALL_LOG_ENV, raising=False)
@@ -311,6 +322,34 @@ class TestCallLogMiddleware:
         """An explicitly empty path must not attempt to write."""
         mw = CallLogMiddleware(path="")
         assert mw._path == ""
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_tool_is_not_cached_and_late_registration_resolves(self, tmp_path):
+        """A catalog miss must not pin ``write=False`` for the process lifetime."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        path = tmp_path / "calls.jsonl"
+        mw = CallLogMiddleware(path=str(path), endpoints={})
+        fastmcp = SimpleNamespace(get_tool=AsyncMock(return_value=None))
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="lateWrite", arguments={}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp),
+        )
+
+        async def call_next(ctx):
+            return SimpleNamespace(is_error=False, structured_content=None)
+
+        await mw.on_call_tool(context, call_next)
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {}
+        assert fastmcp.get_tool.await_count == 2
+
+        late_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=False))
+        fastmcp.get_tool.return_value = late_tool
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {"lateWrite": True}
+        assert [row["write"] for row in _rows(path)] == [False, False, True]
 
 
 class TestFileIsSensitiveByDefault:
@@ -447,6 +486,34 @@ class TestOffsetReader:
         path = tmp_path / "calls.jsonl"
         path.write_text('{"tool": "ok"}\n{"tool": "cut', encoding="utf-8")
         assert read_call_log_rows(str(path)) == [{"tool": "ok"}]
+
+    def test_non_utf8_lines_are_skipped_before_and_after_a_byte_offset(self, tmp_path):
+        """Binary line splitting keeps byte offsets exact and never splits a UTF-8 sequence."""
+        from nextdns_mcp.call_log import read_call_log_rows
+
+        path = tmp_path / "calls.jsonl"
+        first = b'{"tool": "first"}\n'
+        corrupt = b'{"tool": "cut\xff"}\n\x80\n'
+        second = '{"tool": "s\u00e9cond"}\n'.encode()
+        path.write_bytes(first + corrupt + second)
+        expected = [{"tool": "s\u00e9cond"}]
+        assert read_call_log_rows(str(path)) == [{"tool": "first"}, *expected]
+        assert read_call_log_rows(str(path), offset=len(first)) == expected
+        assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
+
+    def test_universal_newlines_are_preserved_around_non_utf8_lines(self, tmp_path):
+        """Bare ``\r`` and mixed ``\r\n``/``\n`` boundaries still split rows at byte offsets."""
+        from nextdns_mcp.call_log import read_call_log_rows
+
+        path = tmp_path / "calls.jsonl"
+        first = b'{"tool": "first"}\r'
+        corrupt = b"\xff\r\n"
+        rest = b'{"tool": "second"}\n' + '{"tool": "s\u00e9cond"}\r{"tool": "third"}\r'.encode()
+        path.write_bytes(first + corrupt + rest)
+        expected = [{"tool": "second"}, {"tool": "s\u00e9cond"}, {"tool": "third"}]
+        assert read_call_log_rows(str(path)) == [{"tool": "first"}, *expected]
+        assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
+        assert get_call_log(str(path)) == [{"tool": "first"}, *expected]
 
 
 class TestLoggingCannotBreakACall:
@@ -696,6 +763,52 @@ def test_an_over_cap_result_is_a_valid_truncation_envelope():
     parsed = json.loads(text)
     assert parsed["truncated"] is True
     assert parsed["head"]
+
+
+def test_a_content_only_result_keeps_its_block_kinds():
+    """Under cap, the content-only fallback still records every block type."""
+    from types import SimpleNamespace
+
+    from nextdns_mcp.call_log.projection import result_text
+
+    result = SimpleNamespace(
+        structured_content=None, content=[SimpleNamespace(type="text"), SimpleNamespace(type="image")]
+    )
+    assert json.loads(result_text(result)) == {"content": ["text", "image"]}
+
+
+def test_an_over_cap_content_only_result_is_a_valid_truncation_envelope():
+    """The fallback is bounded through the envelope, not by slicing the column.
+
+    Three hundred ``text`` blocks dump to far more than the cap; slicing that
+    dump cut inside a string and left the row column unparseable, which is
+    what the harness ``json.loads`` trips over.
+    """
+    from types import SimpleNamespace
+
+    from nextdns_mcp.call_log.projection import RESULT_CHARS, result_text
+
+    result = SimpleNamespace(structured_content=None, content=[SimpleNamespace(type="text") for _ in range(300)])
+    text = result_text(result)
+    assert len(text) <= RESULT_CHARS
+    parsed = json.loads(text)
+    assert parsed["truncated"] is True
+    assert parsed["head"].startswith('{"content": ["text"')
+    assert not text.endswith(",")
+
+
+def test_a_cap_below_the_envelope_overhead_keeps_no_head():
+    """A tiny cap must not slice from the end and keep almost the whole dump."""
+    from nextdns_mcp.call_log.projection import result_text
+
+    class _Wide:
+        structured_content: ClassVar[dict[str, str]] = {f"key{i}": "x" * 200 for i in range(50)}
+
+    text = result_text(_Wide(), cap=50)
+    assert len(text) <= 50
+    parsed = json.loads(text)
+    assert parsed["truncated"] is True
+    assert parsed["head"] == ""
 
 
 class TestEvidenceColumn:

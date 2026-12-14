@@ -67,6 +67,7 @@ class ActorRun:
     error_events: list[str] = field(default_factory=list)
     raw_log_path: str = ""
     output_truncated: bool = False
+    raw_truncated: bool = False
     calls_truncated: bool = False
     transient_stderr: bool = False
     spool_error: str = ""
@@ -390,6 +391,7 @@ class _StreamCapture:
         self.spool = spool
         self.spool_bytes = 0
         self.truncated = False
+        self.stderr_truncated = False
         self.spool_error = ""
         self.error = ""
         self.stderr_error = ""
@@ -409,7 +411,7 @@ class _StreamCapture:
 
     def feed_stderr(self, chunk: bytes) -> None:
         if self.err_tail.append(chunk):
-            self.truncated = True
+            self.stderr_truncated = True
         self._scan_transient(chunk)
 
     def _scan_transient(self, chunk: bytes) -> None:
@@ -462,6 +464,39 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
+async def _reap_killed_process(proc: asyncio.subprocess.Process) -> None:
+    """Reap the killed actor so it cannot linger as a zombie until GC.
+
+    Only the bounded wait itself is best-effort: a reap that times out is
+    swallowed, but cancellation or KeyboardInterrupt still propagates so the
+    caller tears the drain tasks down before returning.
+    """
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except TimeoutError:
+        pass
+
+
+async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
+    """Cancel and gather pending pipe drains, then reap the actor process."""
+    for drain in drains:
+        drain.cancel()
+    with _suppress():
+        await asyncio.gather(*drains, return_exceptions=True)
+    with _suppress():
+        await asyncio.wait_for(proc.wait(), timeout=5)
+
+
+async def _teardown_after_timeout(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
+    """Kill and reap after a timeout, preserving cancellation semantics."""
+    _kill_process_group(proc)
+    try:
+        await _reap_killed_process(proc)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        await _cancel_drains_and_reap(proc, drains)
+        raise
+
+
 async def _collect_streams(
     proc: asyncio.subprocess.Process, timeout_s: float, spool: BinaryIO | None = None
 ) -> tuple[_StreamCapture, bool]:
@@ -509,7 +544,7 @@ async def _collect_streams(
                 chunk = await stream.read(65536)
             except Exception as exc:  # noqa: BLE001 - record, then keep the pipe drained
                 capture.note_stderr_error(exc)
-                capture.truncated = True
+                capture.stderr_truncated = True
                 await _drain_remainder(stream)
                 return
             if not chunk:
@@ -525,9 +560,10 @@ async def _collect_streams(
         await asyncio.wait_for(proc.wait(), timeout=timeout_s)
     except TimeoutError:
         timed_out = True
-        _kill_process_group(proc)
+        await _teardown_after_timeout(proc, drains)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
+        await _cancel_drains_and_reap(proc, drains)
         raise
     # The pipes close when the process does, so the drains finish on their own;
     # bounded so a child that leaves a grandchild holding a pipe cannot hang the
@@ -540,6 +576,7 @@ async def _collect_streams(
             await asyncio.wait_for(asyncio.gather(*drains, return_exceptions=True), timeout=10)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
+        await _cancel_drains_and_reap(proc, drains)
         raise
     return capture, timed_out
 
@@ -723,7 +760,8 @@ def _apply_stream_flags(run: ActorRun, capture: _StreamCapture) -> None:
 
 
 def _apply_stream_bounds(run: ActorRun, capture: _StreamCapture) -> None:
-    run.output_truncated = capture.truncated or bool(run.spool_error)
+    run.raw_truncated = capture.truncated or bool(run.spool_error)
+    run.output_truncated = run.raw_truncated or capture.stderr_truncated
     run.calls_truncated = capture.parser.calls_truncated
     run.transient_stderr = capture.transient_seen
 

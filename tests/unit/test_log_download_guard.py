@@ -25,6 +25,7 @@ import httpx
 import pytest
 
 from nextdns_mcp import client as client_module
+from nextdns_mcp import state as state_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard, redirects
 
@@ -996,11 +997,11 @@ class TestUnauthenticatedFollowUp:
                 _FakeResponse("https://storage.example/two.csv", chunks=["b\n"]),
             ]
         )
-        monkeypatch.setattr(redirects.client, "get_http_timeout", lambda: 5.0)
+        monkeypatch.setattr(state_module, "get_http_timeout", lambda: 5.0)
         await logs_module._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/one.csv"), str(tmp_path / "one.csv")
         )
-        monkeypatch.setattr(redirects.client, "get_http_timeout", lambda: 9.0)
+        monkeypatch.setattr(state_module, "get_http_timeout", lambda: 9.0)
         await logs_module._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/two.csv"), str(tmp_path / "two.csv")
         )

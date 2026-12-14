@@ -17,12 +17,18 @@ import math
 import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastmcp.tools.base import Tool
 
+from .utils import tool_properties
+
 _WORD_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_\W]+")
+
+# Explicit separators only: the boundaries a caller put between words. CamelCase
+# transitions are inside one identifier, so they are not boundaries here.
+_EXPLICIT_SPLIT = re.compile(r"[_\W]+")
 
 
 def _fold_word(word: str) -> str:
@@ -139,7 +145,7 @@ _SCOPE_MENTION = re.compile(
 def _parameter_words(tool: Tool) -> set[str]:
     """The words of one tool's parameter names."""
     words: set[str] = set()
-    for parameter in _tool_properties(tool):
+    for parameter in tool_properties(tool):
         words.update(comparable_words(parameter))
     return words
 
@@ -264,7 +270,7 @@ def _vocabulary_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for tool in tools:
         words: set[str] = set()
-        for parameter, schema in _tool_properties(tool).items():
+        for parameter, schema in tool_properties(tool).items():
             words.update(comparable_words(parameter))
             words.update(_accepted_value_words(schema))
         out[tool.name] = words
@@ -336,13 +342,59 @@ def _generic_leading_words(names: dict[str, set[str]]) -> set[str]:
     return {word for word, count in counts.items() if count > 1}
 
 
+@dataclass(frozen=True)
+class CatalogWords:
+    """One catalog's word structures, computed once and reused on every query.
+
+    The catalog is registered at startup and static while the server runs, so
+    every structure here is a constant of its tool NAMES; the memos on the
+    search transform and the call-shape middleware key on the sorted names,
+    and a catalog under a different set of names rebuilds them. FastMCP's
+    own content hash still detects re-registered descriptions for the BM25
+    index; these memos deliberately key on names only, because names are
+    what these structures are keyed by. Passed as one value through the
+    ranking chain so interchangeable word sets cannot swap positions.
+    """
+
+    names: dict[str, set[str]]
+    vocabulary: dict[str, set[str]]
+    leading: dict[str, str]
+    generic_verbs: frozenset[str]
+    scope: set[str]
+    raw_names: set[str]
+    name_shared: set[str]
+    vocab_shared: set[str]
+    flat_names: dict[str, str] = field(default_factory=dict)
+    flat_lookup: dict[str, str] = field(default_factory=dict)
+    max_name_words: int = 0
+
+
+def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
+    names = _name_words(tools)
+    vocabulary = _vocabulary_words(tools)
+    name_shared, vocab_shared = _shared_word_sets(names, vocabulary)
+    flat_names = {tool.name: _flat_key(tool.name) for tool in tools}
+    return CatalogWords(
+        names=names,
+        vocabulary=vocabulary,
+        leading={name: _leading_word(name) for name in names},
+        generic_verbs=frozenset(_generic_leading_words(names)),
+        scope=_scope_words(tools),
+        raw_names=_catalog_name_words(tools),
+        name_shared=name_shared,
+        vocab_shared=vocab_shared,
+        flat_names=flat_names,
+        flat_lookup={flat: name for name, flat in flat_names.items()},
+        max_name_words=max((len(_WORD_SPLIT.split(name)) for name in flat_names), default=0),
+    )
+
+
 def _matches_beyond_verb(
     query_words: set[str],
     name_words: set[str] | None,
     vocabulary_words: set[str] | None,
     leading_word: str,
-    name_shared: set[str],
-    vocab_shared: set[str],
+    catalog: CatalogWords,
 ) -> bool:
     """Whether the query reaches a tool on an INFORMATIVE word that is not its verb.
 
@@ -354,7 +406,7 @@ def _matches_beyond_verb(
     the privacy tools' updater, "performance" for updatePerformanceSettings) is
     the query naming a subject.
     """
-    informative = ((name_words or set()) - name_shared) | ((vocabulary_words or set()) - vocab_shared)
+    informative = ((name_words or set()) - catalog.name_shared) | ((vocabulary_words or set()) - catalog.vocab_shared)
     return bool((query_words - {leading_word}) & informative)
 
 
@@ -363,24 +415,20 @@ def _verb_counts(
     name_words: set[str] | None,
     vocabulary_words: set[str] | None,
     leading_word: str,
-    generic_verbs: set[str] | frozenset[str],
-    name_shared: set[str],
-    vocab_shared: set[str],
+    catalog: CatalogWords,
 ) -> bool:
     """Whether a name's leading word carries weight for this query."""
-    if leading_word not in generic_verbs:
+    if leading_word not in catalog.generic_verbs:
         return True
-    return _matches_beyond_verb(query_words, name_words, vocabulary_words, leading_word, name_shared, vocab_shared)
+    return _matches_beyond_verb(query_words, name_words, vocabulary_words, leading_word, catalog)
 
 
 def _words_score(
     query_words: set[str],
     name_words: set[str] | None,
     vocabulary_words: set[str] | None,
-    name_shared: set[str],
-    vocab_shared: set[str],
     leading_word: str,
-    generic_verbs: set[str] | frozenset[str] = frozenset(),
+    catalog: CatalogWords,
 ) -> int:
     """How much of the caller's wording one tool's own words account for.
 
@@ -394,15 +442,13 @@ def _words_score(
     query of verb plus shared scope word ("update profile") says what to do and
     where, not to what, and must not lift every ``update*`` tool at once.
     """
-    name_hits = query_words & (name_words - name_shared) if name_words else set()
+    name_hits = query_words & (name_words - catalog.name_shared) if name_words else set()
     verb_hit = leading_word in query_words
-    gate = _verb_counts(
-        query_words, name_words, vocabulary_words, leading_word, generic_verbs, name_shared, vocab_shared
-    )
+    gate = _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
     if verb_hit and not gate:
         name_hits -= {leading_word}
         verb_hit = False
-    return len(name_hits) * 2 + int(verb_hit) + _overlap(query_words, vocabulary_words, vocab_shared)
+    return len(name_hits) * 2 + int(verb_hit) + _overlap(query_words, vocabulary_words, catalog.vocab_shared)
 
 
 def _tool_named_by(
@@ -410,28 +456,62 @@ def _tool_named_by(
     name_words: set[str],
     vocabulary_words: set[str] | None,
     leading_word: str,
-    generic_verbs: set[str] | frozenset[str],
-    name_shared: set[str],
-    vocab_shared: set[str],
+    catalog: CatalogWords,
 ) -> bool:
     """Whether the caller's own words name this tool (see named_tools)."""
     if (query_words & name_words) - {leading_word}:
         return True
     verb_match = leading_word in query_words and leading_word in name_words
-    return verb_match and _verb_counts(
-        query_words, name_words, vocabulary_words, leading_word, generic_verbs, name_shared, vocab_shared
-    )
+    return verb_match and _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
 
 
-def named_tools(
-    query_words: set[str],
-    names: dict[str, set[str]],
-    vocabulary: dict[str, set[str]],
-    name_shared: set[str],
-    vocab_shared: set[str],
-    leading: Mapping[str, str],
-    generic_verbs: set[str] | frozenset[str],
-) -> set[str]:
+def _query_segments(query: str) -> list[str]:
+    """Casefolded runs of the query broken only on EXPLICIT separators.
+
+    Whitespace, ``_`` and punctuation end a word; a camelCase transition does
+    not. The difference is the whole of the exact-name rule: ``clearLogs`` and
+    ``clear logs`` are spellings of a name, while ``clearLogsBackup`` is one
+    identifier that happens to contain one, and granting it the exemption let
+    a fragment outrank the tool the caller actually named.
+    """
+    return [raw.casefold() for raw in _EXPLICIT_SPLIT.split(query) if raw]
+
+
+def _exact_name_at(
+    segments: Sequence[str], start: int, max_span: int, flat_lookup: Mapping[str, str]
+) -> tuple[str | None, int]:
+    """The longest full tool name spelled by whole segments at ``segments[start]``."""
+    for end in range(min(len(segments), start + max_span), start, -1):
+        name = flat_lookup.get("".join(segments[start:end]))
+        if name is not None:
+            return name, end
+    return None, start + 1
+
+
+def exact_named_tools(query: str, flat_lookup: Mapping[str, str], max_span: int) -> set[str]:
+    """Tools whose own full name the caller spelled in the query.
+
+    A match is a complete identifier or a complete run of explicitly separated
+    name words: case and explicit separators do not distinguish a name from
+    its spelling (camelCase, snake_case and space-separated forms all match),
+    but a name buried inside a longer identifier does not. The longest match at
+    each position consumes its segments so ``getAnalyticsIPsSeries`` does not
+    also claim ``getAnalyticsIPs``. Matching runs on the caller's raw query so
+    a trailing scope identifier (``getProfile 87c444``) cannot strip the name.
+    Word-overlap and embedded matches stay with ``named_tools``, which is
+    ranked and budgeted normally.
+    """
+    segments = _query_segments(query)
+    found: set[str] = set()
+    index = 0
+    while index < len(segments):
+        name, index = _exact_name_at(segments, index, max_span, flat_lookup)
+        if name is not None:
+            found.add(name)
+    return found
+
+
+def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:
     """Tools the caller's own words reach by name, with the generic-verb gate.
 
     Inclusion rides on the UNDISCOUNTED name overlap minus the leading verb:
@@ -444,59 +524,37 @@ def named_tools(
     """
     return {
         name
-        for name, name_words in names.items()
+        for name, name_words in catalog.names.items()
         if _tool_named_by(
             query_words,
             name_words,
-            vocabulary.get(name),
-            leading.get(name, ""),
-            generic_verbs,
-            name_shared,
-            vocab_shared,
+            catalog.vocabulary.get(name),
+            catalog.leading.get(name, ""),
+            catalog,
         )
     }
 
 
-def _word_scorer(
-    query_words: set[str],
-    names: dict[str, set[str]],
-    vocabulary: dict[str, set[str]],
-    shared: tuple[set[str], set[str]] | None = None,
-    leading: Mapping[str, str] | None = None,
-    generic: set[str] | frozenset[str] | None = None,
-) -> Callable[[str], int]:
+def _word_scorer(query_words: set[str], catalog: CatalogWords) -> Callable[[str], int]:
     """A scorer for how much of the query each tool's own words account for.
 
-    Binds the catalog-wide discounting (shared names/values), the per-name
-    leading word, and the generic-verb set once, so ranking callers score by
-    tool name alone. `shared` carries the precomputed ``(name_shared,
-    vocab_shared)``, and `leading`/`generic` the per-name leading words and
-    the catalog's generic leading verbs, when the caller already has them
-    (the catalog word memo stores all four); without them they are derived
-    here, which is what direct callers of this function expect.
+    Binds the catalog-wide word structures once, so ranking callers score by
+    tool name alone.
     """
-    name_shared, vocab_shared = _shared_word_sets(names, vocabulary) if shared is None else shared
-    leading_map = {name: _leading_word(name) for name in names} if leading is None else leading
-    generic_verbs = frozenset(_generic_leading_words(names)) if generic is None else frozenset(generic)
     return lambda name: _words_score(
         query_words,
-        names.get(name),
-        vocabulary.get(name),
-        name_shared,
-        vocab_shared,
-        leading_map.get(name, ""),
-        generic_verbs,
+        catalog.names.get(name),
+        catalog.vocabulary.get(name),
+        catalog.leading.get(name, ""),
+        catalog,
     )
 
 
 def rank_by_name_overlap(
     tools: Sequence[Tool],
     query: str,
-    names: dict[str, set[str]] | None = None,
-    vocabulary: dict[str, set[str]] | None = None,
-    shared: tuple[set[str], set[str]] | None = None,
-    leading: Mapping[str, str] | None = None,
-    generic: set[str] | frozenset[str] | None = None,
+    catalog: CatalogWords | None = None,
+    query_words: set[str] | None = None,
 ) -> list[Tool]:
     """Order matched tools by how much of the query their own words account for.
 
@@ -515,22 +573,22 @@ def rank_by_name_overlap(
     to the underlying rank: the shared-word discount made "delete profile" score
     equal for deleteProfile and deleteRewrite (both match on the verb "delete",
     "profile" is discounted), and only the raw name overlap says the caller also
-    spelled deleteProfile itself. `names`/`vocabulary`/`shared`/`leading`/`generic`
-    let the transform hand in its memoized catalog structures instead of
-    rebuilding them: without the last two, every warm rank re-derived each
-    name's leading word and the catalog's generic verbs - 162 regex splits at
-    the shipped 81-tool catalog, on every query.
+    spelled deleteProfile itself. Pass `catalog` to reuse the memoized catalog
+    word structures instead of rebuilding them on every query, and
+    `query_words` to reuse the caller's already-folded query words instead of
+    folding the same query again.
     """
-    names = _name_words(tools) if names is None else names
-    vocabulary = _vocabulary_words(tools) if vocabulary is None else vocabulary
-    query_words = comparable_words(query)
+    if catalog is None:
+        catalog = _catalog_words_for(tools)
+    if query_words is None:
+        query_words = comparable_words(query)
     if not query_words:
         return list(tools)
-    scorer = _word_scorer(query_words, names, vocabulary, shared, leading, generic)
+    scorer = _word_scorer(query_words, catalog)
 
     def _key(pair: tuple[int, Tool]) -> tuple[int, int, int]:
         index, tool = pair
-        raw_overlap = len(query_words & names.get(tool.name, set()))
+        raw_overlap = len(query_words & catalog.names.get(tool.name, set()))
         return (-scorer(tool.name), -raw_overlap, index)
 
     indexed = sorted(enumerate(tools), key=_key)
@@ -540,47 +598,6 @@ def rank_by_name_overlap(
 def _overlap(query_words: set[str], words: set[str] | None, shared: set[str]) -> int:
     """How many of a tool's own words the caller used."""
     return len(query_words & (words - shared)) if words else 0
-
-
-@dataclass
-class CatalogWords:
-    """One catalog's word structures, computed once and reused on every query.
-
-    The catalog is registered at startup and static while the server runs, so
-    every structure here is a constant of its tool NAMES; the memos on the
-    search transform and the call-shape middleware key on the sorted names,
-    and a catalog under a different set of names rebuilds them. FastMCP's
-    own content hash still detects re-registered descriptions for the BM25
-    index; these memos deliberately key on names only, because names are
-    what these structures are keyed by.
-    """
-
-    names: dict[str, set[str]]
-    vocabulary: dict[str, set[str]]
-    leading: dict[str, str]
-    generic_verbs: frozenset[str]
-    scope: set[str]
-    raw_names: set[str]
-    name_shared: set[str]
-    vocab_shared: set[str]
-    flat_names: dict[str, str]
-
-
-def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
-    names = _name_words(tools)
-    vocabulary = _vocabulary_words(tools)
-    name_shared, vocab_shared = _shared_word_sets(names, vocabulary)
-    return CatalogWords(
-        names=names,
-        vocabulary=vocabulary,
-        leading={name: _leading_word(name) for name in names},
-        generic_verbs=frozenset(_generic_leading_words(names)),
-        scope=_scope_words(tools),
-        raw_names=_catalog_name_words(tools),
-        name_shared=name_shared,
-        vocab_shared=vocab_shared,
-        flat_names={tool.name: _flat_key(tool.name) for tool in tools},
-    )
 
 
 class CatalogWordMemos:
@@ -628,8 +645,3 @@ _words = comparable_words
 _catalog_words_memo = catalog_words_memo
 _CatalogWords = CatalogWords
 _CatalogWordMemos = CatalogWordMemos
-
-
-def _tool_properties(tool: Tool) -> dict[str, Any]:
-    """The parameters a tool declares, as a name -> schema mapping (empty if none)."""
-    return (tool.parameters or {}).get("properties") or {}

@@ -25,7 +25,7 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
@@ -283,7 +283,7 @@ def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = 
 def _spawn_deno(
     env: dict[str, str], cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
 ) -> "asyncio.Future[subprocess.Popen[bytes]]":
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     return loop.run_in_executor(
         None,
         lambda: subprocess.Popen(
@@ -296,25 +296,37 @@ def _spawn_deno(
     )
 
 
+def _close_pipe(stream: Any) -> None:
+    """Close one pipe, ignoring an already-broken descriptor so the rest still close."""
+    if stream is None:
+        return
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
 def _reap_process(process: subprocess.Popen[bytes]) -> None:
     """Terminate the worker, escalate to kill if it ignores that, and close its pipes.
 
-    Blocking: ``communicate`` waits up to 5s for the worker to exit. Event-loop
-    callers must offload it to a worker thread (``asyncio.to_thread`` /
-    ``run_in_executor``); the call sites below do.
+    Blocking: waits up to 5s for the worker to exit without draining its pipes
+    into host memory — buffering a dead worker's unread stdout/stderr here would
+    defeat the wire cap on teardown — then escalates to ``kill`` and waits
+    unbounded on the killed process. Event-loop callers must offload it to a
+    worker thread (``asyncio.to_thread`` / ``run_in_executor``); the call sites
+    below do.
     """
     if process.poll() is None:
         process.terminate()
     try:
-        process.communicate(timeout=5)
+        process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         logger.warning("Generative UI sandbox worker ignored terminate for 5s; it was killed")
         process.kill()
-        process.communicate()
+        process.wait()
     finally:
         for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is not None:
-                stream.close()
+            _close_pipe(stream)
 
 
 def _discard_startup(future: "asyncio.Future[subprocess.Popen[bytes]]") -> None:
@@ -339,6 +351,34 @@ def _diagnostic_lines(tail: bytes) -> list[str]:
     return tail.decode(errors="replace").splitlines()
 
 
+class _ChunkedPipeReader:
+    """Chunked pipe reader that splits reads at newlines and buffers the remainder.
+
+    ``read1`` returns as soon as any bytes are available; ``read(n)`` would
+    block trying to fill the whole chunk and stall short responses or boot logs.
+    Streams without ``read1`` fall back to ``read``.
+    """
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+        self._pending = b""
+
+    def next_piece(self) -> tuple[bytes, bool, bool]:
+        """Return ``(piece, line_complete, eof)`` for the next line or partial-line chunk."""
+        if self._pending:
+            chunk, self._pending = self._pending, b""
+        else:
+            read1 = getattr(self._raw, "read1", None)
+            chunk = self._raw.read(_READ_CHUNK_SIZE) if read1 is None else read1(_READ_CHUNK_SIZE)
+        if not chunk:
+            return b"", True, True
+        newline = chunk.find(b"\n")
+        if newline == -1:
+            return chunk, False, False
+        self._pending = chunk[newline + 1 :]
+        return chunk[: newline + 1], True, False
+
+
 class _BoundedStderr:
     """File-like reader that retains a rolling ``limit``-byte stderr tail.
 
@@ -349,9 +389,8 @@ class _BoundedStderr:
     """
 
     def __init__(self, raw: Any, limit: int = MAX_STARTUP_STDERR_BYTES) -> None:
-        self._raw = raw
+        self._reader = _ChunkedPipeReader(raw)
         self._limit = limit
-        self._pending = b""
         self._tail = b""
         self._parts: deque[bytes] = deque()
         self._retained_bytes = 0
@@ -360,15 +399,6 @@ class _BoundedStderr:
     @property
     def diagnostics(self) -> bytes:
         return b"".join(self._parts)
-
-    def _next_chunk(self) -> bytes:
-        if self._pending:
-            chunk, self._pending = self._pending, b""
-            return chunk
-        read1 = getattr(self._raw, "read1", None)
-        if read1 is None:
-            return self._raw.read(_READ_CHUNK_SIZE)
-        return read1(_READ_CHUNK_SIZE)
 
     def _observe(self, chunk: bytes) -> None:
         """Record the readiness signal, including one split across chunks."""
@@ -401,19 +431,6 @@ class _BoundedStderr:
         self._trim_retained()
         return kept
 
-    def _next_piece(self) -> tuple[bytes, bool, bool]:
-        chunk = self._next_chunk()
-        if not chunk:
-            return b"", True, True
-        newline = chunk.find(b"\n")
-        if newline == -1:
-            piece, complete, eof = chunk, False, False
-        else:
-            self._pending = chunk[newline + 1 :]
-            piece, complete, eof = chunk[: newline + 1], True, False
-        self._observe(piece)
-        return piece, complete, eof
-
     def _diagnostic_line(self, line: bytes, eof: bool) -> bytes:
         if line:
             return line
@@ -437,7 +454,8 @@ class _BoundedStderr:
         line = bytearray()
         eof = False
         while True:
-            piece, complete, eof = self._next_piece()
+            piece, complete, eof = self._reader.next_piece()
+            self._observe(piece)
             self._retain(piece)
             self._append_line_piece(line, piece)
             if complete:
@@ -454,7 +472,7 @@ async def _read_startup_line(proc_stderr: Any) -> str:
     empty line instead would leave ``_await_ready`` submitting reads forever, one
     executor future per spin, until the caller's cold-start timeout cancelled it.
     """
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     line = await loop.run_in_executor(None, proc_stderr.readline)
     if not line:
         diagnostics = getattr(proc_stderr, "diagnostics", b"")
@@ -470,7 +488,8 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     Raises once stderr reaches EOF: the readiness signal can no longer arrive, so
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
-    assert proc.stderr is not None
+    if proc.stderr is None:
+        raise RuntimeError("Pyodide sandbox worker has no stderr pipe")
     bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
         decoded = await _read_startup_line(bounded_stderr)
@@ -501,38 +520,21 @@ class _BoundedStdout:
     """
 
     def __init__(self, raw: Any, limit: int, on_overflow: Callable[[], None]) -> None:
-        self._raw = raw
+        self._reader = _ChunkedPipeReader(raw)
         self._limit = limit
         self._on_overflow = on_overflow
-        self._pending = b""
-
-    def _next_chunk(self) -> bytes:
-        if self._pending:
-            chunk, self._pending = self._pending, b""
-            return chunk
-        # read1 returns as soon as any bytes are available; read(n) would
-        # block trying to fill the whole chunk and stall short responses.
-        read1 = getattr(self._raw, "read1", self._raw.read)
-        return read1(_READ_CHUNK_SIZE)
-
-    def _feed(self, chunk: bytes, chunks: list[bytes], total: int) -> tuple[bool, int]:
-        """Append one chunk, splitting at a newline; return (line_complete, new_total)."""
-        newline = chunk.find(b"\n")
-        if newline != -1:
-            self._pending = chunk[newline + 1 :]
-            chunk = chunk[: newline + 1]
-        chunks.append(chunk)
-        return newline != -1, total + len(chunk)
 
     def readline(self) -> bytes:
         chunks: list[bytes] = []
         total = 0
-        complete = False
-        while not complete and total <= self._limit:
-            chunk = self._next_chunk()
-            if not chunk:
+        while total <= self._limit:
+            piece, complete, _eof = self._reader.next_piece()
+            if not piece:
                 break
-            complete, total = self._feed(chunk, chunks, total)
+            chunks.append(piece)
+            total += len(piece)
+            if complete:
+                break
         if total > self._limit:
             logger.warning(
                 "Generative UI sandbox answer exceeded the %d byte wire cap; the worker was discarded", self._limit
@@ -540,16 +542,6 @@ class _BoundedStdout:
             self._on_overflow()
             raise _ResultTooLarge(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
         return b"".join(chunks)
-
-    def close(self) -> None:
-        self._raw.close()
-
-    @property
-    def closed(self) -> bool:
-        return bool(self._raw.closed)
-
-    def fileno(self) -> int:
-        return self._raw.fileno()
 
 
 class _WorkerGone(RuntimeError):
@@ -616,6 +608,24 @@ def _round_trip(stdin: Any, stdout: Any, frame: bytes) -> bytes:
     return stdout.readline()
 
 
+class _Worker(NamedTuple):
+    """A live worker process paired with its bounded stdout reader.
+
+    Held by composition so the raw ``process.stdout`` pipe is never overwritten
+    with a file-like wrapper that would have to impersonate ``Popen``'s pipe.
+    """
+
+    process: subprocess.Popen[bytes]
+    stdout: _BoundedStdout
+
+
+def _wrap_worker(process: subprocess.Popen[bytes], on_overflow: Callable[[], None]) -> _Worker:
+    """Pair a spawned process with its bounded stdout reader, rejecting unopened pipes."""
+    if process.stdin is None or process.stdout is None:
+        raise _WorkerGone("Sandbox failed to start")
+    return _Worker(process, _BoundedStdout(process.stdout, MAX_WIRE_LINE_BYTES, on_overflow))
+
+
 class DenoPyodideSandbox:
     """A Deno/Pyodide worker this class owns outright: sanitized env, bounded heap, disposable interpreter.
 
@@ -631,7 +641,7 @@ class DenoPyodideSandbox:
     """
 
     def __init__(self) -> None:
-        self._process: subprocess.Popen[bytes] | None = None
+        self._worker: _Worker | None = None
         self._lock = asyncio.Lock()
         # stop() runs in worker threads, including the stdout overflow callback,
         # so this threading lock guards the process slot and closed flag. An
@@ -660,13 +670,13 @@ class DenoPyodideSandbox:
         """
         with self._state_lock:
             self._closed = True
-            process, self._process = self._process, None
+            worker, self._worker = self._worker, None
             scratch_dir, self._scratch_dir = self._scratch_dir, None
-            if process is not None:
+            if worker is not None:
                 self._stopped_reap_done.clear()
-        if process is not None:
+        if worker is not None:
             try:
-                _reap_process(process)
+                _reap_process(worker.process)
             finally:
                 self._stopped_reap_done.set()
         if scratch_dir is not None:
@@ -698,34 +708,34 @@ class DenoPyodideSandbox:
         )
         return _decode_response(await self._exchange(worker, request_id, code, data), request_id)
 
-    async def _ensure_worker(self) -> subprocess.Popen[bytes]:
+    async def _ensure_worker(self) -> _Worker:
         """Return a live worker, cold-starting one when none is running.
 
         Raises once this sandbox has been stopped: a sandbox is disposable by
         design, and a render that arrives after teardown must not spawn a
         worker nothing will ever reap.
         """
-        process = self._process
-        if process is not None and process.poll() is None:
-            return process
+        worker = self._worker
+        if worker is not None and worker.process.poll() is None:
+            return worker
         if self._closed:
             raise _WorkerGone("Sandbox is shut down")
         return await self._start()
 
     async def _exchange(
         self,
-        process: subprocess.Popen[bytes],
+        worker: _Worker,
         request_id: str,
         code: str,
         data: dict[str, Any] | None,
     ) -> bytes:
         """Write one request frame and read the worker's answer line off bounded stdout."""
-        stdin, stdout = process.stdin, process.stdout
-        if stdin is None or stdout is None:
+        stdin = worker.process.stdin
+        if stdin is None:
             raise _WorkerGone("Sandbox failed to start")
         frame = _request_frame(request_id, code, data)
         try:
-            return await asyncio.get_running_loop().run_in_executor(None, _round_trip, stdin, stdout, frame)
+            return await asyncio.get_running_loop().run_in_executor(None, _round_trip, stdin, worker.stdout, frame)
         except OSError:
             raise _WorkerGone("Sandbox process died unexpectedly") from None
 
@@ -748,7 +758,7 @@ class DenoPyodideSandbox:
         if scratch_dir is not None:
             _remove_sandbox_tree(scratch_dir)
 
-    async def _start(self) -> subprocess.Popen[bytes]:
+    async def _start(self) -> _Worker:
         """Spawn the worker with a sanitized environment, a bounded heap, and a bounded stdout."""
         scratch_dir = self._prepare_scratch_dir()
         try:
@@ -757,7 +767,7 @@ class DenoPyodideSandbox:
             self._drop_scratch_dir()
             raise
 
-    async def _start_with_cache(self, scratch_dir: Path) -> subprocess.Popen[bytes]:
+    async def _start_with_cache(self, scratch_dir: Path) -> _Worker:
         """Ensure the shared cache is read-only, then start a scratch-only execution worker.
 
         The populate lock is held through the readiness check and any
@@ -774,14 +784,14 @@ class DenoPyodideSandbox:
         """Populate the cache in a throwaway worker, reap it, and publish the sealed cache last."""
         bootstrap = await self._spawn_and_ready(cache_dir, scratch_dir, cache_writable=True)
         with self._state_lock:
-            owned = self._process is bootstrap
+            owned = self._worker is bootstrap
             if owned:
-                self._process = None
+                self._worker = None
             closed = self._closed
             stopped_reap_done = self._stopped_reap_done
         seal_task: asyncio.Task[None] | None = None
         try:
-            await self._settle_bootstrap_teardown(bootstrap, owned, closed, stopped_reap_done)
+            await self._settle_bootstrap_teardown(bootstrap.process, owned, closed, stopped_reap_done)
             seal_task = asyncio.create_task(asyncio.to_thread(_seal_sandbox_cache, cache_dir))
             await asyncio.shield(seal_task)
         except BaseException:
@@ -798,9 +808,7 @@ class DenoPyodideSandbox:
             raise _WorkerGone("Sandbox is shut down")
         await _reap_process_off_loop(bootstrap)
 
-    async def _spawn_and_ready(
-        self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
-    ) -> subprocess.Popen[bytes]:
+    async def _spawn_and_ready(self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False) -> _Worker:
         """Launch Deno against the per-call scratch directory and wait for readiness."""
         starting = _spawn_deno(
             _sandbox_startup_env(cache_dir, scratch_dir), cache_dir, scratch_dir, cache_writable=cache_writable
@@ -813,21 +821,21 @@ class DenoPyodideSandbox:
             raise
         try:
             await _await_ready(process)
+            worker = _wrap_worker(process, self.stop)
         except (Exception, asyncio.CancelledError):
             await _reap_process_off_loop(process)
             raise
-        process.stdout = _BoundedStdout(process.stdout, MAX_WIRE_LINE_BYTES, self.stop)  # type: ignore[assignment]
-        if not self._register_worker(process):
+        if not self._register_worker(worker):
             await _reap_process_off_loop(process)
             raise _WorkerGone("Sandbox is shut down")
-        return process
+        return worker
 
-    def _register_worker(self, process: subprocess.Popen[bytes]) -> bool:
+    def _register_worker(self, worker: _Worker) -> bool:
         """Publish a cold-started worker, unless this sandbox was stopped while it booted."""
         with self._state_lock:
             if self._closed:
                 return False
-            self._process = process
+            self._worker = worker
             return True
 
 

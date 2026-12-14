@@ -268,6 +268,19 @@ def current_time() -> float:
     return time.time()
 
 
+def _relative_offset_seconds(match: re.Match[str]) -> int:
+    """One relative match as whole seconds, with the multiply kept in ``int``.
+
+    A ``float`` sign converts the amount to a double before the unit multiplies,
+    so a ~305-digit offset finishes past the float range and answers
+    ``inf``/``-inf`` with no ``OverflowError`` for the caller to catch
+    (issue #979). Python ints overflow nothing, so only the caller's final
+    ``now + offset`` can raise.
+    """
+    sign = -1 if match.group(1) else 1
+    return sign * int(match.group(2)) * RELATIVE_UNIT_SECONDS[match.group(3)]
+
+
 def _relative_time_seconds(text: str, now: float) -> float | None:
     """Resolve ``now`` and relative offsets (``-1d``, ``+2h``) to Unix seconds.
 
@@ -277,17 +290,23 @@ def _relative_time_seconds(text: str, now: float) -> float | None:
     CPython's 4300-digit integer-string limit (issue #544) ``int()`` itself
     raises ``ValueError`` on the same kind of input, and the same None is
     the answer.
+
+    The multiplication stays in ``int`` all the way to the addition (see
+    ``_relative_offset_seconds``), and the ``isfinite`` read-back covers the
+    window where the amount itself is still a representable double but the sum
+    is not - an ``inf`` range would have reached ``series_budget_error`` as
+    malformed diagnostics.
     """
     if text.lower() == "now":
         return now
     match = _RELATIVE_TIME_RE.match(text)
     if not match:
         return None
-    sign = -1.0 if match.group(1) else 1.0
     try:
-        return now + sign * int(match.group(2)) * RELATIVE_UNIT_SECONDS[match.group(3)]
+        resolved = now + _relative_offset_seconds(match)
     except (ValueError, OverflowError):
         return None
+    return resolved if math.isfinite(resolved) else None
 
 
 def _absolute_or_iso_seconds(text: str) -> float | None:
@@ -395,10 +414,13 @@ def _empty_range_error(from_time: str | int, to_time: str | int) -> dict[str, An
 def _budget_exceeded_error(start: float, end: float, span: float, interval: int) -> dict[str, Any]:
     """Typed error naming the point budget the resolved range blows and what to change."""
     max_span = PLOT_MAX_POINTS * interval
+    # Two finite endpoints can still subtract to ``inf`` (e.g. -1e308 to +1e308),
+    # so the span gets the same out-of-range honesty as its endpoints (issue #979).
+    span_text = f"{span:.0f}s" if math.isfinite(span) else "more than 1e308s"
     return error_payload(
         ErrorCode.INVALID_ARGUMENT,
         (
-            f"Requested range spans {span:.0f}s "
+            f"Requested range spans {span_text} "
             f"({_format_resolved(start)} to {_format_resolved(end)}), more than the {PLOT_MAX_POINTS}-point "
             f"series budget allows at interval={interval}s (at this interval the span must stay under "
             f"{max_span}s to answer at most {PLOT_MAX_POINTS} points); use a larger interval or a "
@@ -458,11 +480,15 @@ def series_budget_error(
     """Return a typed error when the series response would exceed the point budget.
 
     The API returns one point per interval across the requested range, so a wide
-    range with a small interval asks for hundreds of thousands of points, all of
-    which ``_api_request`` buffers and ``_render_series_chart`` then plots. The
-    budget is enforced where the series request is constructed - as a rejection
-    naming the limit, never as a silent substitution of the caller's interval,
-    which would return a different series than the one asked for (issue #267).
+    range with a small interval asks for hundreds of thousands of points. A
+    ``;series`` call under this budget is streamed by ``_api_request`` under
+    ``MAX_SERIES_RESPONSE_BYTES`` (enforced mid-stream, with a serialized
+    backstop in ``spec_series.series_refusal``), and ``plotAnalytics`` renders
+    it through ``tools.plots._plot_rendered_series`` and ``_build_series_chart``.
+    The point budget is enforced where the series request is constructed - as a
+    rejection naming the limit, never as a silent substitution of the caller's
+    interval, which would return a different series than the one asked for
+    (issue #267).
 
     The budget boundary is exact, not approximate: a series answers one point
     per interval *including both endpoints*, so a span of ``n * interval`` is
@@ -475,6 +501,8 @@ def series_budget_error(
     if isinstance(bounds, dict):
         return bounds
     start, end = bounds
+    # Both endpoints finite still leaves the subtraction able to answer ``inf``,
+    # which is over every budget and is formatted without ``inf`` below.
     span = end - start
     if span < PLOT_MAX_POINTS * interval:
         return None

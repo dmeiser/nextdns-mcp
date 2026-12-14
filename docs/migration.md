@@ -10,7 +10,6 @@ the arguments its own endpoint takes. There is no behavioural replacement
 for `streamLogs`: polling `getLogs` (query search) or `downloadLogs` (full
 CSV) covers what it was used for.
 
-<!-- migration-table:start -->
 | Old tool | New tools |
 |---|---|
 | manageProfiles | createProfile, deleteProfile, getProfile, listProfiles, updateProfile |
@@ -21,7 +20,6 @@ CSV) covers what it was used for.
 | queryAnalytics | getAnalyticsDomains, getAnalyticsDevices, getAnalyticsIPs, getAnalyticsIPVersions, getAnalyticsQueryTypes, getAnalyticsProtocols, getAnalyticsEncryption, getAnalyticsDNSSEC, getAnalyticsDestinations, getAnalyticsReasons, getAnalyticsStatus (totals); getAnalyticsDevicesSeries, getAnalyticsIPsSeries, getAnalyticsIPVersionsSeries, getAnalyticsQueryTypesSeries, getAnalyticsProtocolsSeries, getAnalyticsEncryptionSeries, getAnalyticsDNSSECSeries, getAnalyticsDestinationsSeries, getAnalyticsReasonsSeries, getAnalyticsStatusSeries (`;series` time series, each under the same 2000-point budget `plotAnalytics` has always enforced) |
 | dohLookup | dohLookup (unchanged) |
 | plotAnalytics | plotAnalytics (unchanged) |
-<!-- migration-table:end -->
 
 Entry ids changed meaning: the grouped list and rewrite tools took a
 hostname or domain and addressed entries by value, where the new tools

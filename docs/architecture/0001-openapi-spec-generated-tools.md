@@ -137,7 +137,7 @@ environment snapshot so the decision and request share authorization state (issu
 
 Progressive disclosure is a separate layer over this catalog, not part of the generation
 decision. `NEXTDNS_TOOL_SEARCH` (default `bm25`) replaces `tools/list` with FastMCP's
-synthetic `search_tools` + `call_tool` pair so an 80-tool listing does not have to fit in
+synthetic `search_tools` + `call_tool` pair so an 81-tool listing does not have to fit in
 a context window; the generated tools stay callable, and access control is unchanged —
 disclosure hides names, it does not grant or withhold permission. `NEXTDNS_TOOL_SEARCH=off`
 publishes the full listing. The decision is independent of this ADR: turning disclosure off

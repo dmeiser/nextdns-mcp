@@ -26,6 +26,7 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import config
+from nextdns_mcp import state as state_module
 from nextdns_mcp.client import AccessDeniedError
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.tools import logs as logs_module
@@ -440,7 +441,7 @@ class TestDownloadTool:
             return made
 
         monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
-        monkeypatch.setattr(client_module, "get_http_timeout", lambda: 0.0)
+        monkeypatch.setattr(state_module, "get_http_timeout", lambda: 0.0)
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with owned_api_client(
@@ -1457,6 +1458,59 @@ class TestSettlingThroughCancellation:
         with pytest.raises(asyncio.CancelledError):
             await closing_task
         assert closed, "a cancellation skipped the abandoned handle's close"
+
+    async def test_close_offloaded_survives_a_level_triggered_cancellation(self):
+        from nextdns_mcp.tools.logs import stream
+
+        closing = threading.Event()
+        release = threading.Event()
+        closed: list[bool] = []
+
+        def parked_close() -> None:
+            closing.set()
+            release.wait(_RELEASE_SECONDS)
+            closed.append(True)
+
+        closing_task = asyncio.create_task(stream._close_offloaded(parked_close))
+        assert await asyncio.to_thread(closing.wait, _WRITE_START_SECONDS)
+        closing_task.cancel()
+        await asyncio.sleep(0.01)
+        loop = asyncio.get_running_loop()
+        for _ in range(3):  # a level-based source fires again at every await
+            loop.call_soon(closing_task.cancel)
+        await asyncio.sleep(0.05)
+        assert not closing_task.done(), "the caller returned before the offloaded close finished"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing_task
+        assert closed, "a repeated cancellation skipped the offloaded close"
+
+    async def test_a_failing_offloaded_close_does_not_mask_the_cancellation(self):
+        from nextdns_mcp.tools.logs import stream
+
+        closing = threading.Event()
+        release = threading.Event()
+
+        def failing_close() -> None:
+            closing.set()
+            release.wait(_RELEASE_SECONDS)
+            raise OSError("close failed")
+
+        closing_task = asyncio.create_task(stream._close_offloaded(failing_close))
+        assert await asyncio.to_thread(closing.wait, _WRITE_START_SECONDS)
+        closing_task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing_task
+
+    async def test_a_failing_offloaded_close_without_cancellation_raises(self):
+        from nextdns_mcp.tools.logs import stream
+
+        def failing_close() -> None:
+            raise OSError("close failed")
+
+        with pytest.raises(OSError, match="close failed"):
+            await stream._close_offloaded(failing_close)
 
     async def test_a_failing_close_does_not_mask_the_cancellation(self, tmp_path, monkeypatch):
         path = str(tmp_path / "download.csv")

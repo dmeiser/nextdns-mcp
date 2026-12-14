@@ -1,4 +1,4 @@
-"""Regression tests for repository hygiene: #416 (.worktrees/), #594 (artifacts/)."""
+"""Regression tests for repository hygiene: #416 (.worktrees/), #594 (artifacts/), #1023 (base-record/)."""
 
 import tomllib
 from pathlib import Path
@@ -9,6 +9,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_worktrees_gitignored():
     gitignore = (REPO_ROOT / ".gitignore").read_text()
     assert ".worktrees/" in gitignore.splitlines()
+
+
+def test_base_record_gitignored():
+    gitignore = (REPO_ROOT / ".gitignore").read_text()
+    assert "base-record/" in gitignore.splitlines()
+
+
+def test_worktrees_and_base_record_dockerignored():
+    dockerignore = (REPO_ROOT / ".dockerignore").read_text().splitlines()
+    assert ".worktrees/" in dockerignore
+    assert "base-record/" in dockerignore
 
 
 def test_artifacts_gitignored():

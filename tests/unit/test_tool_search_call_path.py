@@ -12,9 +12,9 @@ import re
 import pytest
 
 from nextdns_mcp import tool_search as ts
-from nextdns_mcp import tool_search_answer as search_answer
 from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.server import build_mcp_server
+from tests.unit.conftest import compact_search_results
 
 
 def _call_tool_context(name, arguments=None):
@@ -482,10 +482,10 @@ class TestUnknownNameReusesTheCatalogsWordData:
         assert counts["_catalog_words_for"] == 0
         assert normalized == []
 
-    def test_an_exact_name_resolves_from_the_map_without_matching(self, tools):
-        """The resolver answers an exact name from the map alone — no word data."""
+    def test_resolved_entry_leaves_exact_names_to_the_catalog_fast_path(self, tools):
+        """Exact names are answered by _resolve_against_catalog before the loose matcher runs."""
         by_name = {tool.name: tool for tool in tools}
-        assert search_shape._resolved_entry("plotAnalytics", by_name) == ("plotAnalytics", by_name["plotAnalytics"])
+        assert search_shape._resolved_entry("plotAnalytics", by_name) is None
 
     def test_the_unmemoized_fallback_normalizes_each_candidate_once(self, tools, work_counts):
         """Direct callers without a catalog keep the linear O(catalog) contract.
@@ -544,6 +544,22 @@ class TestTheGenericVerbGate:
     when a second query word also reaches that tool.
     """
 
+    @staticmethod
+    def _catalog(*, generic_verbs: frozenset[str] = frozenset()):
+        from nextdns_mcp.tool_search_rank import CatalogWords
+
+        return CatalogWords(
+            names={},
+            vocabulary={},
+            leading={},
+            generic_verbs=generic_verbs,
+            scope=set(),
+            raw_names=set(),
+            name_shared=set(),
+            vocab_shared=set(),
+            flat_names={},
+        )
+
     def test_a_generic_verb_alone_scores_nothing(self):
         from nextdns_mcp.tool_search_rank import _words_score
 
@@ -551,14 +567,12 @@ class TestTheGenericVerbGate:
             {"get", "rewrite"},
             {"get", "privacy", "settings"},
             {"profile", "id"},
-            {"profile"},
-            {"profile", "id"},
             "get",
         )
-        gated = _words_score(*args, frozenset({"get"}))
+        gated = _words_score(*args, self._catalog(generic_verbs=frozenset({"get"})))
         assert gated == 0
-        # Omitting the generic set leaves the leading verb ungated.
-        assert _words_score(*args) == 3
+        # An empty generic set leaves the leading verb ungated.
+        assert _words_score(*args, self._catalog()) == 3
 
     def test_a_second_word_the_tool_carries_restores_the_verb(self):
         from nextdns_mcp.tool_search_rank import _words_score
@@ -567,10 +581,8 @@ class TestTheGenericVerbGate:
             {"get", "privacy"},
             {"get", "privacy", "settings"},
             {"profile", "id"},
-            {"profile"},
-            {"profile", "id"},
             "get",
-            frozenset({"get"}),
+            self._catalog(generic_verbs=frozenset({"get"})),
         )
         assert score == 5
 
@@ -584,7 +596,14 @@ class TestTheGenericVerbGate:
     def test_a_tool_with_no_name_words_scores_nothing(self):
         from nextdns_mcp.tool_search_rank import _words_score
 
-        assert _words_score({"x"}, None, None, set(), set(), "") == 0
+        assert _words_score({"x"}, None, None, "", self._catalog()) == 0
+
+    def test_catalog_words_is_frozen(self):
+        from dataclasses import FrozenInstanceError
+
+        catalog = self._catalog()
+        with pytest.raises(FrozenInstanceError):
+            catalog.name_shared = {"other"}  # type: ignore[misc]
 
 
 class TestTieBreakOnUndiscountedNameOverlap:
@@ -798,7 +817,7 @@ class TestAnswerByteBudget:
         cost_two = ts.compact_entry(small_two)[1]
         assert cost_huge > cost_one and cost_huge > cost_two
         monkeypatch.setattr(nextdns_mcp.tool_search_answer, "SEARCH_ANSWER_MAX_BYTES", cost_one + len(",") + cost_two)
-        names = [result["name"] for result in search_answer._compact_search_results([small_one, huge, small_two])]
+        names = [result["name"] for result in compact_search_results([small_one, huge, small_two])]
         assert names == ["smallOne", "smallTwo"]
 
     def test_the_first_result_is_kept_even_when_it_alone_overflows(self, monkeypatch):
@@ -810,7 +829,7 @@ class TestAnswerByteBudget:
         monkeypatch.setattr(nextdns_mcp.tool_search_answer, "SEARCH_ANSWER_MAX_BYTES", 1)
         huge = Tool.from_function(lambda: None, name="hugeOne", description="x" * 5000)
         small = Tool.from_function(lambda: None, name="smallOne", description="b")
-        assert [result["name"] for result in search_answer._compact_search_results([huge, small])] == ["hugeOne"]
+        assert [result["name"] for result in compact_search_results([huge, small])] == ["hugeOne"]
 
     async def test_the_cached_render_encodes_what_the_uncached_reference_encodes(self):
         """The memoized serializer must not drift from the uncached one, in either mode.
@@ -829,7 +848,7 @@ class TestAnswerByteBudget:
             Tool.from_function(lambda: None, name="listProfiles", description="List the profiles on the account."),
             Tool.from_function(lambda: None, name="getDenylist", description="Read the denylist entries of a profile."),
         ]
-        expected = encoded(search_answer._compact_search_results(tools))
+        expected = encoded(compact_search_results(tools))
         assert encoded(await transform._render_results(tools)) == expected
         assert encoded(await transform._render_results(await transform._search(tools, "profile"))) == expected
         assert encoded(await transform._render_results(await transform._search(tools, "zzz unmatchable"))) == expected

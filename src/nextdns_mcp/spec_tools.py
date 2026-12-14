@@ -170,8 +170,15 @@ class SpecApiTool(Tool):
         """The payload when this call's path arguments must not be sent at all."""
         unsafe = unsafe_path_arguments(self._route, args)
         if unsafe:
+            # The record names this tool and the published argument names, both from
+            # the shipped document. The refused values never reach it: one can carry
+            # a credential, and the caller-facing payload already reports them.
+            logger.warning("Spec tool %s refused unsafe path arguments: %s", self.name, ", ".join(unsafe))
             return self._unsafe_path_payload(unsafe)
-        return malformed_profile_id_payload(self._route, args)
+        payload = malformed_profile_id_payload(self._route, args)
+        if payload is not None:
+            logger.warning("Spec tool %s refused a malformed profile_id", self.name)
+        return payload
 
     async def _dispatch_rendered(self, path: str, query: dict[str, Any], body: Any, args: dict[str, Any]) -> ToolResult:
         unfilled = PATH_PLACEHOLDER.findall(path)
@@ -239,7 +246,8 @@ class SpecApiTool(Tool):
         body is still arriving, so an over-wide answer never fills transport
         memory and is never JSON-decoded. An injected transport predating the
         cap keeps its legacy four-argument signature (see
-        :func:`_transport_accepts_cap`) and is called the old way; either way
+        :func:`nextdns_mcp.spec_series._transport_accepts_cap`) and is called
+        the old way; either way
         ``series_refusal`` renders the ceiling as the typed series refusal.
         """
         request = self._transport or api_request_payload
