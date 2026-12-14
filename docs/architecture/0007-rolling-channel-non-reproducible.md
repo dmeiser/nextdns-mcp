@@ -81,6 +81,7 @@ Dockerfile separates them: `ARG FLOATING_CHANNEL=false`.
   that report.
 - A manual `workflow_dispatch` rebuild builds release bytes: digest pin, no
   upgrades, pinned Deno. Only dispatches from `refs/heads/main` publish tags; a
-  dispatch on another ref is build-only.
+  dispatch on another ref is build-only, in a `contents: read` job that holds
+  no write credential and pushes nothing.
 - Verifying the rolling build means reading the build log, not rebuilding it:
   reproducibility was never a property of this channel.

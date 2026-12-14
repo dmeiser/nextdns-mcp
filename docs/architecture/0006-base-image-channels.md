@@ -53,8 +53,9 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    manual rebuild (`workflow_dispatch`, any ref) builds the Dockerfile's pinned
    defaults, the same bytes a release merge ships. Publication on
    `workflow_dispatch` is restricted to `refs/heads/main`; a dispatch on any
-   other ref builds without pushing tags, so it cannot repoint the rolling
-   channel. Widening that condition is a change to the decision, not a
+   other ref builds in a separate `contents: read` job that holds no write
+   credential and pushes no tags, so it cannot repoint the rolling channel.
+   Widening that condition is a change to the decision, not a
    pipeline detail. The tag expressions in the metadata step keep the floating
    base in the rolling channel — an unstable channel is allowed to sit on an
    unpinned base, which is what makes it unstable.
