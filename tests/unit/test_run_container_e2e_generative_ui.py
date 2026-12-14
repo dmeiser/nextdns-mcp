@@ -28,6 +28,7 @@ from scripts.run_container_e2e import (
     _missing_generative_ui_tools,
     _search_components_failure,
     parse_args,
+    parse_response_content,
 )
 
 
@@ -227,20 +228,24 @@ def test_search_components_failure_rejects_an_error_result_and_a_missing_payload
 
 def test_generative_ui_failure_accepts_a_prefab_document():
     """A $prefab payload with no error flag is an executed UI document."""
-    assert _generative_ui_failure(_prefab_result(), json.dumps({"$prefab": {"type": "view"}})) == ""
+    result = _prefab_result()
+    assert _generative_ui_failure(result, parse_response_content(result)) == ""
 
 
 def test_generative_ui_failure_names_the_missing_deno_runtime():
     """The sandbox's Deno error is reported as an image regression, not a generic failure."""
     text = '{"error": "RuntimeError: Deno is required for the Prefab sandbox"}'
-    failure = _generative_ui_failure(_prefab_result(payload={}, text=text), text)
+    result = _prefab_result(payload={}, text=text)
+    failure = _generative_ui_failure(result, parse_response_content(result))
     assert "no runnable Deno" in failure
 
 
 def test_generative_ui_failure_rejects_an_error_result_and_a_missing_payload():
     """Either half of a broken answer fails: the error flag, or no $prefab document."""
-    assert "error result" in _generative_ui_failure(_prefab_result(is_error=True, text="{}"), "{}")
-    assert "no $prefab payload" in _generative_ui_failure(_prefab_result(payload={}), "{}")
+    errored = _prefab_result(is_error=True, text="{}")
+    empty = _prefab_result(payload={})
+    assert "error result" in _generative_ui_failure(errored, parse_response_content(errored))
+    assert "no $prefab payload" in _generative_ui_failure(empty, parse_response_content(empty))
 
 
 def test_missing_generative_ui_tools_reports_the_pair():

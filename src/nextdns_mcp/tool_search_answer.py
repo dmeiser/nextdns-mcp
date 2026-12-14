@@ -180,20 +180,3 @@ def _fit_under_budget(entries: Sequence[tuple[dict[str, Any], int]], budget: int
         spent += framing + cost
         results.append(dumped)
     return results
-
-
-def _compact_search_results(tools: Sequence[Tool]) -> list[dict[str, Any]]:
-    """FastMCP's search-result shape, with each description cut to a budget.
-
-    A tool's own description is its full contract, and under disclosure the
-    search answer is the only place a caller reads it. But the answer is also
-    the biggest thing the model has to hold per discovery: with the full text
-    and four results it measured 10-18 KB for a one-line task, and the run that
-    did that stalled 27 times across 29 steps. So the search payload carries a
-    bounded excerpt - cut at a line boundary when one exists early enough,
-    otherwise hard-cut at the budget, which can land mid-sentence - and the
-    input schema, which is the part that decides whether the call is valid, is
-    never cut. The transform's cached serializer is the mounted one; this module-level
-    form is the uncached reference version.
-    """
-    return budget_results([compact_entry(tool) for tool in tools])

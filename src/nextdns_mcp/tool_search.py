@@ -388,7 +388,7 @@ def _split_series(ranked: Sequence[Tool]) -> tuple[list[Tool], list[Tool]]:
 
 def _select_results(ranked: Sequence[Tool], exact: set[str], max_results: int, fell_back: bool) -> list[Tool]:
     """Put exact full-name matches first and fill the remaining count budget."""
-    named, rest = _partition_named(ranked, exact)
+    named, rest = _partition(ranked, lambda tool: tool.name in exact)
     limit = len(ranked) if fell_back else max_results
     chosen = [*named, *rest[: max(0, limit - len(named))]]
     begin_exact_named_answer(frozenset(tool.name for tool in named))
@@ -434,10 +434,8 @@ def build_search_transform(mode: str, endpoints: Mapping[str, tuple[str, str]]) 
 
 from fastmcp.exceptions import ToolError
 
-from .constants import is_write_operation
 from .tool_search_answer import SEARCH_DESCRIPTION_CHARS
 from .tool_search_shape import CallToolShapeMiddleware
-from .utils import schema_required
 
 __all__ = [
     "CATALOG_MAX_RESULTS",
@@ -448,6 +446,4 @@ __all__ = [
     "FallbackBM25SearchTransform",
     "ToolError",
     "build_search_transform",
-    "is_write_operation",
-    "schema_required",
 ]

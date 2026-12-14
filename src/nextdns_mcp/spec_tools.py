@@ -246,7 +246,8 @@ class SpecApiTool(Tool):
         body is still arriving, so an over-wide answer never fills transport
         memory and is never JSON-decoded. An injected transport predating the
         cap keeps its legacy four-argument signature (see
-        :func:`_transport_accepts_cap`) and is called the old way; either way
+        :func:`nextdns_mcp.spec_series._transport_accepts_cap`) and is called
+        the old way; either way
         ``series_refusal`` renders the ceiling as the typed series refusal.
         """
         request = self._transport or api_request_payload

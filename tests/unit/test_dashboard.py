@@ -1035,6 +1035,56 @@ class TestDashboardToolsExecution:
             assert "2000-point series budget" in res["error"], section
             assert calls == [], section
 
+    @pytest.mark.asyncio
+    async def test_overview_budget_error_answers_empty_named_payloads(self, clean_env, monkeypatch):
+        """The producer's own contract: named fields, and every payload emptied beside an error.
+
+        ``fetch_overview_payloads`` answers ``OverviewPayloads``, so the caller reads
+        ``payloads.error`` and each payload by name. The budget rejection is the one path
+        that answers without an upstream call, and it must empty every field rather than
+        hand back half a page.
+        """
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        calls: list[tuple] = []
+
+        async def fake_fetch(pid, endpoint, params=None):
+            calls.append((endpoint, params))
+            return ({"data": []}, None)
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        payloads = await data_mod.fetch_overview_payloads("abc123", "-3650d", "now", 10, include_extra=True)
+        err = payloads.error
+        assert err is not None
+        assert err["code"] == "invalid_argument"
+        assert "2000-point series budget" in err["error"]
+        assert (payloads.status, payloads.series) == ({}, {})
+        assert (payloads.resolved_domains, payloads.blocked_domains, payloads.extra) == ([], [], None)
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_overview_page_reads_each_payload_by_name(self, clean_env, monkeypatch):
+        """Each field carries rows only its own card may render, so a rotated field cannot pass.
+
+        The caller used to destructure an anonymous six-tuple positionally, which made a
+        swapped pair of ``OverviewPayloads`` fields a silent wrong page. The summary line
+        names which rows were resolved and which were blocked, and the KPI totals come
+        from ``status``, so a rotation fails here.
+        """
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        payloads = data_mod.OverviewPayloads(
+            status={"data": [{"status": "default", "queries": 90}, {"status": "blocked", "queries": 10}]},
+            series={"meta": {"series": {"times": []}}, "data": []},
+            resolved_domains=[{"domain": "resolved.test", "queries": 7}],
+            blocked_domains=[{"domain": "blocked.test", "queries": 3}],
+            extra=None,
+            error=None,
+        )
+        monkeypatch.setattr(tool_mod, "fetch_overview_payloads", AsyncMock(return_value=payloads))
+        res = await tool_mod.overviewDashboard(profile_id="abc123", section="overview")
+        assert isinstance(res, ToolResult)
+        assert "Top resolved: resolved.test (7); Top blocked: blocked.test (3)" in res.content[0].text
+        assert "100 queries, 10 blocked" in res.content[0].text
+
     def test_prepare_queries_series_exception_handling(self, monkeypatch):
         monkeypatch.setattr(data_mod, "extract_series_fields", MagicMock(side_effect=ValueError("bad data")))
         assert data_mod.prepare_queries_series({"meta": {}}) is None
