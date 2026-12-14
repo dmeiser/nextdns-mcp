@@ -25,14 +25,11 @@ Import the surface from here (``from nextdns_mcp.tools.logs import
 cleanup_successful_downloads``): ``__all__`` is that supported surface, and
 nothing else is part of the package's contract. The internal rebinds below it
 are not exports - they stay out of ``__all__`` - but they are still rebinds of
-the owning module's names, the same objects and not copies. Only the
-downloader is resolved on this package at call time, by ``server``'s
-``_delegate_download_logs``; ``lifespan`` never imports ``download_registry``
-from here - it owns each server's ``DownloadRegistry`` on ``ServerResources``,
-and ``current_download_registry`` resolves it from the published server
-resources or an explicit ``downloads_owned`` block. Monkeypatching a rebinding
-here would not reach the owning module's global; patch the owning submodule
-instead. The redirect client's
+the owning module's names, the same objects and not copies, because in-repo
+callers resolve them on this package (``spec_tools`` resolves the downloader
+here at call time on purpose, and ``lifespan`` binds the registry context var
+from here). Monkeypatching a rebinding here would not reach the owning
+module's global; patch the owning submodule instead. The redirect client's
 owner global lives on ``redirects`` for the same reason: only the functions
 and the owner names are re-exported here, never a mutable client singleton -
 the client itself is per-server state on ``ServerResources`` (issue #774).

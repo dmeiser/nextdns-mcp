@@ -1,13 +1,12 @@
 """The ``downloadLogs`` entrypoint: temp-file lifecycle and typed error mapping.
 
-:func:`_download_logs_to_tempfile` implements the ``downloadLogs`` operation,
-which ``server._delegate_download_logs`` resolves on ``tools.logs`` at call
-time and passes to ``spec_tools`` as its delegated handler (so tests can
-replace it on the package). It streams the CSV through :mod:`.redirects`,
-registers a successful download with :mod:`.retention` for lifespan reclaim,
-and maps every failure mode to the typed payload the tool returns - including
-removal of the temp file and its ``mkdtemp`` parent on every exit that is not
-a successful download.
+:func:`_download_logs_to_tempfile` is what ``spec_tools`` delegates the
+``downloadLogs`` operation to (resolved on the package at call time, so tests
+can replace it). It streams the CSV through :mod:`.redirects`, registers a
+successful download with :mod:`.retention` for lifespan reclaim, and maps
+every failure mode to the typed payload the tool returns - including removal
+of the temp file and its ``mkdtemp`` parent on every exit that is not a
+successful download.
 
 SPDX-License-Identifier: MIT
 """
