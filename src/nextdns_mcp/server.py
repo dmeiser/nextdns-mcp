@@ -37,13 +37,13 @@ from .config import (
     validate_configuration,
 )
 from .errors import StateOwnershipError
+from .openapi import create_mcp_server
 from .run_options import (  # noqa: F401
     _is_loopback_host,
     _parse_port,
     _resolve_transport,
     get_mcp_run_options,
 )
-from .server_factory import create_mcp_server
 from .spec_tools import (
     DelegatedHandler,
     endpoints_for_routes,

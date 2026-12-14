@@ -3,7 +3,7 @@
 Status: accepted (3.x; the pattern predates the 4.0.0 tool-surface rewrite and now
 holds explicit per-server owners). Applies to `src/nextdns_mcp/server.py`,
 `src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`,
-`src/nextdns_mcp/lifespan.py`, and the server wiring in `src/nextdns_mcp/server_factory.py`.
+`src/nextdns_mcp/lifespan.py`, and the server wiring in `src/nextdns_mcp/openapi.py`.
 
 ## Context
 
@@ -53,7 +53,7 @@ import; shutdown has exactly one owner — that server's lifespan.**
   but never mutates FastMCP's already-built live settings (issue #643).
 - **The clients** are held by `ApiClientOwner` and `DohClientOwner`, one of each attached
   to every `FastMCP` instance as `ServerResources` by `create_mcp_server()`
-  (`src/nextdns_mcp/server_factory.py`, `src/nextdns_mcp/lifespan.py`). Each `get()`
+  (`src/nextdns_mcp/openapi.py`, `src/nextdns_mcp/lifespan.py`). Each `get()`
   builds lazily on first use and reuses its client until `aclose()`; the owner clears its
   slot *before* awaiting the close, so a call arriving during teardown builds a fresh
   client rather than joining one that is shutting down
