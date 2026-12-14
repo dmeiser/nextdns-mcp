@@ -639,14 +639,16 @@ def _select_reported(selection: list[tuple[int, Any]]) -> str:
 
 
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
+    # effective_env carries the credential and base the probe answered for once
+    # it has answered, so the measuring client, the actor's child env, the
+    # lifecycle transport and teardown all read ONE resolution. Resolving again
+    # per consumer (get_api_key rereads NEXTDNS_API_KEY_FILE) let a credential
+    # that rotates mid-run send part of the run to an account whose existing
+    # profiles the probe never protected — with writes allowed throughout.
     env = state.config.effective_env()
     async with MeasureClient(
-        # The config's key as the child server itself will resolve it — the
-        # effective environment materializes NEXTDNS_API_KEY through the
-        # server's own get_api_key, key-file fallback included. An override to
-        # an empty value (or a {env:NAME} reference that resolves empty) stays
-        # empty rather than quietly measuring the ambient account the run meant
-        # to leave, and a key-file account is measured, not skipped.
+        # "" is a legitimate probe answer (the config declared no credential):
+        # it must not fall back to the CLI's ambient api_key argument.
         env.get("NEXTDNS_API_KEY", api_key),
         api_base=common.get_api_base(env),
         plot_profile=state.plot_profile,

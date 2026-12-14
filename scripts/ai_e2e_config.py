@@ -188,7 +188,7 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     return env
 
 
-def child_server_env(server: dict[str, Any]) -> dict[str, str]:
+def child_server_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
     """The environment a harness-launched stdio MCP server starts with.
 
     Built from :func:`effective_child_env`, never from the declared
@@ -209,6 +209,24 @@ def child_server_env(server: dict[str, Any]) -> dict[str, str]:
     if _credential_suppressed(server):
         env["NEXTDNS_API_KEY"] = ""
         env.pop("NEXTDNS_API_KEY_FILE", None)
+    return _pin_run_account(env, config)
+
+
+def _pin_run_account(env: dict[str, str], config: HarnessConfig | None = None) -> dict[str, str]:
+    """Overlay the credential and base the current run's probe answered for.
+
+    A run pins its answer on the config (HarnessConfig.run_run_account_api_key);
+    callers that have no config in hand — a server dict built directly, a run
+    that never probed — keep their resolved map. An empty pinned key IS an
+    answer: the config declared no credential, and the child must not resolve
+    one for itself.
+    """
+    if config is None:
+        return env
+    if config.run_run_account_api_key is not None:
+        env["NEXTDNS_API_KEY"] = config.run_run_account_api_key
+    if config.run_run_account_api_base:
+        env["NEXTDNS_API_BASE"] = config.run_run_account_api_base
     return env
 
 
@@ -277,6 +295,30 @@ class HarnessConfig:
     # reads only this delta: it must be able to find a data-bearing profile to
     # read, and must not pick one the operator protected on purpose.
     auto_protected: frozenset[str] = frozenset()
+    # server["env"] the CURRENT run was given, captured before that run writes
+    # into it. A run's own answers — the profile-protection denylist, the
+    # auto-selected plot profile, the tool-search switch — land on
+    # ``server["env"]``, which is shared by reference with every child builder
+    # (effective_child_env, child_server_env, the actor's opencode.json). Left
+    # unwrapped, a caller that reuses the config for a second run inherits run
+    # one's plot profile as if the operator had SELECTED it — discovery is then
+    # skipped and the read-only steps query the previous account's id — and
+    # inherits its denylist, which is no longer this run's probe answer.
+    # Every mutation site swaps in a fresh dict (never mutates the one it was
+    # handed), so restoring this snapshot at the next run's entry leaves nothing
+    # generated behind.
+    run_origin_env: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    # The credential and API base the fail-closed probe ANSWERED for, pinned for
+    # the duration of one run. Every consumer — the measuring client, the
+    # actor's child env, the lifecycle stdio server, cleanup's REST delete —
+    # otherwise resolves them again, and each resolution rereads
+    # NEXTDNS_API_KEY_FILE: a credential that rotates mid-run would let a child
+    # write through NEXTDNS_WRITABLE_PROFILES=ALL to an account whose existing
+    # profiles the probe never protected. None means no probe has answered this
+    # run (a standalone run_actor caller), and "" is an answer: the config
+    # declared no credential.
+    run_run_account_api_key: str | None = None
+    run_run_account_api_base: str = ""
     # The baseline denylist as the OPERATOR wrote it, captured in ``load`` before
     # this process's own defaults and its own plot-profile protection are folded
     # into ``server.env``. ``auto_protected`` is measured against this, not
@@ -329,8 +371,15 @@ class HarnessConfig:
         return cfg
 
     def effective_env(self) -> dict[str, str]:
-        """The environment the run's server gets — the probe's and the measurement's."""
-        return effective_child_env(self.server)
+        """The environment the run's server gets — the probe's and the measurement's.
+
+        Carries the credential and base the probe answered for, once it has
+        answered: every consumer that builds its client from this map (the
+        measuring client, the actor's child env, teardown's REST path) then
+        reads one answer instead of re-resolving — a key file reread mid-run
+        would otherwise point part of the run at another account.
+        """
+        return _pin_run_account(effective_child_env(self.server), self)
 
     def render_argv(self, values: dict[str, str]) -> list[str]:
         """Expand the command template's placeholders into a concrete argv."""
@@ -607,6 +656,8 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     profile it was never told to protect.
     """
     env = effective_child_env(cfg.server)
+    if not _begin_run(cfg, env):
+        return
     api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
         # No credential for this config's child server: nothing to probe, and
@@ -627,6 +678,16 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
             "refusing to run with an unknown pre-existing profile set"
         ) from exc
     rows = _probe_listing(_probe_httpx(), api_base, api_key)
+    # The probe ANSWERED for this exact credential and base: pin them for the
+    # rest of the run. Every later consumer (the measuring client, the actor's
+    # child env, the lifecycle stdio server, teardown's REST delete) resolves
+    # them again otherwise, and get_api_key rereads NEXTDNS_API_KEY_FILE each
+    # time — a credential that rotates mid-run would let a child write through
+    # NEXTDNS_WRITABLE_PROFILES=ALL to an account whose profiles this listing
+    # never protected. Pinned only once the listing succeeded: a failed probe
+    # aborts, and a pinned answer must be a real one.
+    cfg.run_run_account_api_key = api_key
+    cfg.run_run_account_api_base = api_base
     baseline = cfg.operator_protected
     if baseline is None:
         baseline = frozenset(normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
@@ -753,6 +814,73 @@ def _protected_id_parts(raw: str) -> tuple[list[str], set[str]]:
     return ids, {p.strip().lower() for p in ids}
 
 
+# Server-env keys a run WRITES: the protection probe's denylist, its auto-selected
+# plot profile, and the CLI's tool-search switch. None of them is an operator
+# input a run may inherit — they are this run's answers, and they expire with it.
+_GENERATED_SERVER_ENV_VARS = ("NEXTDNS_PROTECTED_PROFILES", "NEXTDNS_PLOT_PROFILE", "NEXTDNS_TOOL_SEARCH")
+
+
+def _run_local_env(config: HarnessConfig) -> dict[str, str]:
+    """The config's server env, detached from whatever map the caller handed in.
+
+    Every write of a generated value goes through here so it swaps in a NEW
+    dict: the map an operator (or a previous run) owns stays untouched, and
+    :func:`_begin_run` can roll the config back to it at the next run's entry
+    instead of picking run one's answers up as run two's inputs.
+    """
+    env = {str(k): str(v) for k, v in (config.server.get("env") or {}).items()}
+    config.server["env"] = env
+    return env
+
+
+def _capture_run_origin(config: HarnessConfig) -> dict[str, str]:
+    """The server env this config was GIVEN, remembered on its first run.
+
+    The materialized NEXTDNS_API_KEY is excluded on purpose: effective_child_env
+    re-materializes it per run, and freezing run one's resolved value into the
+    config would pin a credential that rotates.
+    """
+    if config.run_origin_env is None:
+        origin = {str(k): str(v) for k, v in (config.server.get("env") or {}).items()}
+        origin.pop("NEXTDNS_API_KEY", None)
+        config.run_origin_env = origin
+    return config.run_origin_env
+
+
+def _generated_diverge(env: dict[str, str], origin: dict[str, str]) -> bool:
+    """Whether any generated key moved since the run origin was captured."""
+    return any(env.get(k, None) != origin.get(k, None) for k in _GENERATED_SERVER_ENV_VARS)
+
+
+def _roll_env_to_run_origin(config: HarnessConfig, origin: dict[str, str]) -> None:
+    """Drop the previous run's generated answers from the config's server env.
+
+    Compares only the generated keys, so the common case (a fresh config, or a
+    run that wrote nothing new) leaves the operator's map object untouched.
+    """
+    if not _generated_diverge(config.server.get("env") or {}, origin):
+        return
+    keep = {k: origin[k] for k in _GENERATED_SERVER_ENV_VARS if k in origin}
+    config.server["env"] = {**origin, **keep}
+
+
+def _begin_run(config: HarnessConfig, env: dict[str, str]) -> bool:
+    """Start one run on this config: re-anchor it to the environment it was given.
+
+    Returns False when the run has no credential to probe with. The snapshot is
+    taken on the FIRST run only — the one that sees the operator's map — and the
+    generated values (protection denylist, auto-selected plot profile,
+    tool-search) are cleared against it on every later run. A run two's probe
+    answer therefore cannot be seeded from run one's, and a NEXTDNS_PLOT_PROFILE
+    the operator genuinely declared survives, because it is part of the captured
+    origin rather than a generated key.
+    """
+    config.run_run_account_api_key = None
+    config.run_run_account_api_base = ""
+    _roll_env_to_run_origin(config, _capture_run_origin(config))
+    return bool(env.get("NEXTDNS_API_KEY"))
+
+
 def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:
     """Add every id in ``profile_ids`` to NEXTDNS_PROTECTED_PROFILES in one pass.
 
@@ -763,7 +891,7 @@ def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) 
     re-join the growing string for every profile on the account - quadratic in
     the account's profile count.
     """
-    env = config.server["env"] = dict(config.server["env"])
+    env = _run_local_env(config)
     ids, seen = _protected_id_parts(env.get("NEXTDNS_PROTECTED_PROFILES", ""))
     for profile_id in profile_ids:
         if profile_id.lower() not in seen:

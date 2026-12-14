@@ -144,7 +144,11 @@ class TestSecretHandling:
 
 
 def _paging_pages(monkeypatch, pages: list[dict]) -> list[dict]:
-    """Serve ``pages`` from httpx.get in order, recording the params of each call."""
+    """Serve ``pages`` from httpx.get in order, recording the params of each call.
+
+    Pages without a cursor end the listing (the normalized NextDNS shape puts the
+    cursor at ``meta.pagination.cursor``); a page served without one is terminal.
+    """
     calls: list[dict] = []
 
     class _Resp:
@@ -152,7 +156,11 @@ def _paging_pages(monkeypatch, pages: list[dict]) -> list[dict]:
             return None
 
         def json(self):
-            return pages[len(calls) - 1]
+            page = pages[len(calls) - 1]
+            pagination = page.get("meta", {}).get("pagination", {})
+            if "cursor" not in pagination:
+                pagination = {**pagination, "cursor": None}
+            return {**page, "meta": {**page.get("meta", {}), "pagination": pagination}}
 
     def _get(url, **kw):
         calls.append(kw.get("params") or {})
@@ -518,7 +526,7 @@ class TestEffectiveChildEnvironment:
         cfg.server["env"] = {"NEXTDNS_API_KEY": declared_key, "NEXTDNS_API_KEY_FILE": str(key_file)}
         assert cfg.effective_env()["NEXTDNS_API_KEY"] == ""
         assert "NEXTDNS_API_KEY_FILE" not in cfg_mod._redacted_server_env(cfg.server)
-        launch_env = cfg_mod.child_server_env(cfg.server)
+        launch_env = cfg_mod.child_server_env(cfg.server, cfg)
         assert "NEXTDNS_API_KEY_FILE" not in launch_env
         assert launch_env.get("NEXTDNS_API_KEY", "") == ""
         assert not cfg_mod._credential_suppressed({"env": {"NEXTDNS_API_KEY": "sk-real"}})
@@ -536,7 +544,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-ambient")
         cfg = h.HarnessConfig.load(None)
         assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
-        launch_env = cfg_mod.child_server_env(cfg.server)
+        launch_env = cfg_mod.child_server_env(cfg.server, cfg)
         assert launch_env["NEXTDNS_API_KEY"] == "sk-real-ambient"
 
     def test_a_config_declared_literal_key_reaches_the_lifecycle_server(self, h, monkeypatch, tmp_path):
@@ -546,13 +554,13 @@ class TestEffectiveChildEnvironment:
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-from-config"}
         doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
         assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
-        assert cfg_mod.child_server_env(cfg.server)["NEXTDNS_API_KEY"] == "sk-from-config"
+        assert cfg_mod.child_server_env(cfg.server, cfg)["NEXTDNS_API_KEY"] == "sk-from-config"
 
     def test_the_measuring_transport_launches_with_the_resolved_key(self, h, monkeypatch):
         """_mcp_transport is the harness's own server launch; it must not get a reference."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-ambient")
         cfg = h.HarnessConfig.load(None)
-        transport = measure_mod._mcp_transport(cfg.server)
+        transport = measure_mod._mcp_transport(cfg)
         assert transport.env["NEXTDNS_API_KEY"] == "sk-real-ambient"
         assert h.ENV_REF_API_KEY not in str(transport.env.get("NEXTDNS_API_KEY"))
 
@@ -630,7 +638,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
         cfg = h.HarnessConfig()
-        launch_env = cfg_mod.child_server_env(cfg.server)
+        launch_env = cfg_mod.child_server_env(cfg.server, cfg)
         assert get_api_key(launch_env) == "sk-from-ambient-key-file"
         assert get_api_key(cfg.effective_env()) == "sk-from-ambient-key-file"
 
@@ -638,7 +646,7 @@ class TestEffectiveChildEnvironment:
         cfg2 = h.HarnessConfig()
         cfg2.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
         assert get_api_key(cfg2.effective_env()) == "sk-ambient-account"
-        assert get_api_key(cfg_mod.child_server_env(cfg2.server)) == "sk-ambient-account"
+        assert get_api_key(cfg_mod.child_server_env(cfg2.server, cfg2)) == "sk-ambient-account"
 
     def test_the_measuring_transport_child_resolves_the_probe_s_account(self, h, monkeypatch, tmp_path):
         """End to end through the real transport spawn, not just the composed map."""
@@ -656,7 +664,7 @@ class TestEffectiveChildEnvironment:
         cfg = h.HarnessConfig()
         cfg.server["command"] = "python3"
         cfg.server["args"] = [str(script)]
-        transport = measure_mod._mcp_transport(cfg.server)
+        transport = measure_mod._mcp_transport(cfg)
         env = transport.env
         assert env["NEXTDNS_API_KEY"] == "sk-from-ambient-key-file"
 
@@ -683,6 +691,83 @@ class TestEffectiveChildEnvironment:
         child = ai_e2e_actor._child_env(tmp_path, cfg)
         assert "NEXTDNS_API_BASE" in child
         assert child["NEXTDNS_API_BASE"] == ""
+
+    def test_a_credential_that_rotates_mid_run_cannot_split_the_run(self, h, monkeypatch, tmp_path):
+        """One resolution per run: the probe's answer, pinned for every consumer.
+
+        The probe resolves the environment once (rereading NEXTDNS_API_KEY_FILE
+        through get_api_key). Measurement, the actor child, the lifecycle
+        transport and teardown then resolve it AGAIN, so a key file that rotates
+        mid-run lets a later consumer act on another account while
+        NEXTDNS_WRITABLE_PROFILES=ALL still lets it write — an account whose
+        profiles the probe never protected. Pinning at the probe makes the whole
+        run answer for the account that was listed.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-run-account", encoding="utf-8")
+        from nextdns_mcp.config import get_api_key
+
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        calls = _paging_pages(monkeypatch, [{"data": [{"id": "runprofile"}]}])
+        assert calls == []
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.run_run_account_api_key == "sk-run-account"
+        # The file rotates AFTER the probe answered.
+        key_file.write_text("sk-other-account", encoding="utf-8")
+        assert get_api_key(effective := cfg.effective_env()) == "sk-run-account"
+        assert effective["NEXTDNS_API_KEY"] == "sk-run-account"
+        launch_env = cfg_mod.child_server_env(cfg.server, cfg)
+        assert get_api_key(launch_env) == "sk-run-account"
+        from scripts import ai_e2e_actor
+
+        child_env = ai_e2e_actor._child_env(tmp_path, cfg)
+        assert child_env.get("NEXTDNS_API_KEY") == "sk-run-account"
+
+    def test_a_plot_profile_selected_by_one_run_is_not_inherited_by_the_next(self, h, monkeypatch):
+        """Generated env carries per-run answers; a reused config must not inherit them.
+
+        Run one auto-selects a data-bearing plot profile and writes it into the
+        shared ``server.env`` (which is also the step config). Run two reads it
+        back there as if the operator had SELECTED it: discovery is skipped
+        (MeasureClient._ensure_plot_profile treats a non-empty env value as an
+        explicit selection) and the read-only plot/log steps query run one's
+        account on an id that may not exist — or, on a shared account, belongs
+        to someone else's data. The protection denylist had the same failure:
+        run two's baseline was seeded from run one's probe answer.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        # one page per probe call: run 1, run 2, and the two operator-declared runs
+        account = [{"id": "dataprofile"}, {"id": "keepme"}]
+        grew = account + [{"id": "newprofile"}]
+        calls = _paging_pages(
+            monkeypatch,
+            [{"data": account}, {"data": grew}, {"data": grew}, {"data": grew}],
+        )
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        # Simulate run one's plot resolution writing its answer into server.env.
+        h._protect_server_profile(cfg, "dataprofile")
+        cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] = "dataprofile"
+        assert cfg.effective_env().get("NEXTDNS_PLOT_PROFILE") == "dataprofile"
+        # Run two over the SAME config re-probes; its origin must be restored.
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"].get("NEXTDNS_PLOT_PROFILE") is None
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "dataprofile,keepme,newprofile"
+        assert "newprofile" in cfg.auto_protected
+        # The operator's own declared plot profile is part of the origin and
+        # survives the rollover.
+        cfg2 = h.HarnessConfig()
+        cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] = "operatorchosen"
+        cfg_mod._profile_protection_probe(cfg2)
+        cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] = "runautopick"
+        cfg_mod._profile_protection_probe(cfg2)
+        assert cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] == "operatorchosen"
+        assert len(calls) == 4
 
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.

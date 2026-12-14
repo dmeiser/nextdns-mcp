@@ -491,9 +491,10 @@ async def _self_heal_profile(m: MeasureClient, pid: str, targets: TaskTargets) -
     return _self_heal_outcome(pid, created)
 
 
-def _mcp_transport(server: dict[str, Any]) -> Any:
+def _mcp_transport(config: HarnessConfig) -> Any:
     from fastmcp.client.transports import StdioTransport
 
+    server = config.server
     return StdioTransport(
         command=str(server["command"]),
         args=[str(a) for a in server.get("args", [])],
@@ -503,7 +504,7 @@ def _mcp_transport(server: dict[str, Any]) -> Any:
         # suppression applies as it does for the probe and the measuring client.
         # One rule for every child server, so createProfile/deleteProfile for a
         # targeted run cannot authenticate as another account.
-        env=child_server_env(server),
+        env=child_server_env(server, config),
         cwd=str(server["cwd"]) if server.get("cwd") else None,
     )
 
@@ -528,7 +529,7 @@ def _mcp_verdict(res: Any) -> dict[str, Any]:
     return {"ok": not error, "data": data, "error": error}
 
 
-async def _mcp_call(server: dict[str, Any], tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+async def _mcp_call(config: HarnessConfig, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Call one tool on the configured MCP server as an ordinary MCP client.
 
     Only used for harness-owned lifecycle work: provisioning and tearing down
@@ -541,7 +542,7 @@ async def _mcp_call(server: dict[str, Any], tool: str, arguments: dict[str, Any]
     """
     from fastmcp import Client
 
-    async with Client(_mcp_transport(server)) as client:
+    async with Client(_mcp_transport(config)) as client:
         res = await client.call_tool(tool, arguments)
     return _mcp_verdict(res)
 
@@ -572,7 +573,7 @@ async def _harness_provision_profile(config: HarnessConfig, targets: TaskTargets
     way, so it creates it the way the server exposes it.
     """
     tool, arguments, label = _profile_lifecycle_call("create", name=targets.profile_name)
-    res = await _mcp_call(config.server, tool, arguments)
+    res = await _mcp_call(config, tool, arguments)
     data = res.get("data")
     pid = _provisioned_profile_id(data)
     if not pid:
@@ -583,7 +584,7 @@ async def _harness_provision_profile(config: HarnessConfig, targets: TaskTargets
 async def _harness_delete_profile(config: HarnessConfig, pid: str) -> str:
     """Delete the test profile through the MCP tool; returns an error string."""
     tool, arguments, _label = _profile_lifecycle_call("delete", pid=pid)
-    res = await _mcp_call(config.server, tool, arguments)
+    res = await _mcp_call(config, tool, arguments)
     return str(res.get("error") or "")
 
 
