@@ -388,7 +388,7 @@ def _split_series(ranked: Sequence[Tool]) -> tuple[list[Tool], list[Tool]]:
 
 def _select_results(ranked: Sequence[Tool], exact: set[str], max_results: int, fell_back: bool) -> list[Tool]:
     """Put exact full-name matches first and fill the remaining count budget."""
-    named, rest = _partition_named(ranked, exact)
+    named, rest = _partition(ranked, lambda tool: tool.name in exact)
     limit = len(ranked) if fell_back else max_results
     chosen = [*named, *rest[: max(0, limit - len(named))]]
     begin_exact_named_answer(frozenset(tool.name for tool in named))
