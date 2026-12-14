@@ -2210,6 +2210,16 @@ async def test_await_ready_consumes_lines_until_ready():
 
 
 @pytest.mark.asyncio
+async def test_await_ready_raises_when_stderr_is_missing():
+    """The pipe guard must survive python -O: an absent stderr fails startup with RuntimeError."""
+    proc = _FakeProc([])
+    proc.stderr = None
+
+    with pytest.raises(RuntimeError, match="Pyodide sandbox worker has no stderr pipe"):
+        await sandbox_module._await_ready(proc)
+
+
+@pytest.mark.asyncio
 async def test_await_ready_raises_when_worker_dies():
     proc = _FakeProc([b"import error\n", b""], returncode=1)
     with pytest.raises(RuntimeError, match="Pyodide sandbox failed to start"):

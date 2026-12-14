@@ -11,7 +11,9 @@ for i in $(seq 1 30); do
   # would concatenate into "000000" and defeat the check below, declaring a
   # still-booting container ready.
   HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "http://127.0.0.1:${PORT}/mcp" 2>/dev/null || true)
-  if [ "$HTTP_STATUS" != "000" ]; then
+  # An empty status means curl failed before emitting %{http_code} at all;
+  # only a non-empty status other than 000 means the endpoint answered.
+  if [ -n "$HTTP_STATUS" ] && [ "$HTTP_STATUS" != "000" ]; then
     echo "Container is ready (HTTP $HTTP_STATUS at attempt $i)"
     READY=1
     break

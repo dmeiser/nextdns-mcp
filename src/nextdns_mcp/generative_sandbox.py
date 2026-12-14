@@ -488,7 +488,8 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     Raises once stderr reaches EOF: the readiness signal can no longer arrive, so
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
-    assert proc.stderr is not None
+    if proc.stderr is None:
+        raise RuntimeError("Pyodide sandbox worker has no stderr pipe")
     bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
         decoded = await _read_startup_line(bounded_stderr)

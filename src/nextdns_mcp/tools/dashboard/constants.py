@@ -6,9 +6,10 @@ the actor harness read so they cannot drift from the published tool (#470).
 ``DashboardViewType`` and ``DomainViewType`` are the shared format aliases for
 the widget and page arguments, and the domain-card titles and descriptions are
 the single copy shared by the standalone widgets and the overview layout.
-They live in a module of their own so a consumer of the metadata alone imports
-no Prefab UI component tree: ``tool`` pulls that tree in to render, and reading
-a section name must not (issue #780).
+``DASHBOARD_SECTION_ENDPOINTS`` names the single analytics endpoint a
+card-recipe section fetches. They live in a module of their own so a consumer
+of the metadata alone imports no Prefab UI component tree: ``tool`` pulls that
+tree in to render, and reading the section metadata must not (issue #780).
 
 SPDX-License-Identifier: MIT
 """
@@ -41,3 +42,17 @@ BLOCKED_DOMAINS_TITLE = "Blocked Domains"
 BLOCKED_DOMAINS_DESCRIPTION = "Domains blocked by security, privacy, or parental controls."
 ROOT_DOMAINS_TITLE = "Root Domains"
 ROOT_DOMAINS_DESCRIPTION = "Aggregate queries for root domains and subdomains."
+
+# The single analytics endpoint a card-recipe section fetches to draw its card
+# (parity-tested against ``tool._WIDGET_DISPATCH``). Composite sections
+# (overview, all, kpi, gafam, security) fan out across several endpoints and
+# have no single-endpoint answer.
+DASHBOARD_SECTION_ENDPOINTS: dict[str, str] = {
+    "domains": "domains",
+    "blocked_domains": "domains",
+    "reasons": "reasons",
+    "devices": "devices",
+    "ips": "ips",
+    "root_domains": "domains",
+    "countries": "destinations",
+}

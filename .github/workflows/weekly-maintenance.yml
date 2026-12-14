@@ -447,7 +447,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           # Try with labels first; fall back without if labels don't exist
-          gh issue create \
+          gh issue create --repo "$REPO" \
             --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
             --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 
@@ -460,7 +460,7 @@ jobs:
           ---
           *Opened automatically by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml).*" \
             --label "security,needs-human-review" 2>/dev/null || \
-          gh issue create \
+          gh issue create --repo "$REPO" \
             --title "⚠️ Weekly maintenance PR #${PR_NUMBER} blocked — critical Copilot review" \
             --body "The weekly maintenance workflow detected a potentially critical issue in Copilot's review of PR #${PR_NUMBER}.
 
@@ -481,6 +481,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: write
       contents: write
       pull-requests: write
 
@@ -522,40 +523,61 @@ jobs:
           echo "❌ Timed out waiting for merge"
           exit 1
 
-
-  release:
-    name: Create GitHub Release
-    needs: [prepare, merge]
-    if: needs.merge.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Create release
+      - name: Dispatch post-merge checks on the merge commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW_VERSION: ${{ needs.prepare.outputs.new_version }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="v${NEW_VERSION}"
+          set -euo pipefail
 
-          # Idempotent: skip if the release already exists
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists — skipping"
-            exit 0
+          # Merging with GITHUB_TOKEN does not emit a push event, so the
+          # push-triggered Unit Tests and E2E Container workflows never start
+          # on the merge commit unless they are dispatched here. workflow_dispatch
+          # accepts only a branch or tag, never a raw SHA: pin an immutable ref
+          # at the merge commit so both checks run on this exact SHA even if
+          # main advances before or between the two dispatches. Auto Release
+          # deletes the ref once E2E finishes.
+          MERGE_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')
+          if ! [[ "$MERGE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "❌ Could not resolve merge commit SHA for PR #$PR_NUMBER (got '$MERGE_SHA')." >&2
+            exit 1
           fi
 
-          echo "Creating release $TAG..."
-          gh release create "$TAG" \
-            --generate-notes \
-            --title "$TAG" \
-            --target main
+          VALIDATE_REF="post-merge-validate/${MERGE_SHA}"
+          E2E_DISPATCHED=false
+          cleanup_ref() {
+            # Once the release-gating E2E run is in flight, Auto Release owns
+            # the ref: deleting it here would pull the checkout out from under
+            # a queued run. Also runs on INT/TERM so a cancelled job cannot
+            # leave the ref behind.
+            if [ "$E2E_DISPATCHED" != "true" ]; then
+              # Log (don't hide) a real delete failure so a leaked
+              # post-merge-validate/* ref is visible; tolerate only not-found.
+              if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" 2>&1); then
+                case "$out" in
+                  *"Reference does not exist"*|*"Not Found"*) : ;;
+                  *) msg=$(printf '%s' "$out" | tr '\n\r' '  '); echo "::warning::Failed to delete ${VALIDATE_REF}: ${msg}"; echo "⚠️ Failed to delete ${VALIDATE_REF}: $out" >&2 ;;
+                esac
+              fi
+            fi
+          }
+          trap cleanup_ref ERR
+          trap 'cleanup_ref; exit 1' INT TERM
 
-          echo "✅ Release $TAG created — Docker images will build automatically"
+          if ! gh api --method POST "repos/${REPO}/git/refs" \
+            -f "ref=refs/heads/${VALIDATE_REF}" \
+            -f "sha=${MERGE_SHA}" >/dev/null 2>&1; then
+            existing=$(gh api "repos/${REPO}/git/ref/heads/${VALIDATE_REF}" --jq '.object.sha' 2>/dev/null || echo "")
+            if [ "$existing" != "$MERGE_SHA" ]; then
+              echo "❌ Could not create ${VALIDATE_REF} at $MERGE_SHA." >&2
+              exit 1
+            fi
+          fi
+
+          # E2E first: it is the release gate, so a failure here leaves no
+          # dispatched run behind for the trap to race with.
+          gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true
+          E2E_DISPATCHED=true
+          gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"
+          echo "✅ Dispatched E2E Container and Unit Tests on ${VALIDATE_REF} (${MERGE_SHA})"

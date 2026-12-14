@@ -39,7 +39,7 @@ Tip: For local development, set environment variables in your shell before launc
 ## What your client will see first
 
 By default the server discloses its tools progressively: `tools/list` shows only
-`search_tools` and `call_tool`, and the 80 operation tools are found by searching
+`search_tools` and `call_tool`, and the 81 tools are found by searching
 — ask `search_tools` for what you want to do, then call the name it returned
 through `call_tool`. The hidden tools are still callable; the listing is what
 changes. Set `NEXTDNS_TOOL_SEARCH=off` to have the server advertise all of them
