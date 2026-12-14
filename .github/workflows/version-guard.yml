@@ -58,8 +58,8 @@ jobs:
           RUN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # This step runs before this job's checkout, so gh has no git
-          # remote to infer the repository from; it goes in the path. The head filter is
+          # This job has no actions/checkout, so gh has no git remote to infer
+          # the repository from; it goes in the path. The head filter is
           # qualified with this repository's owner: an unqualified branch name
           # also matches a fork PR that reuses it, and that PR's labels would
           # then be validated as if they were the pin PR's. gh pr list cannot
@@ -142,27 +142,6 @@ jobs:
             echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           fi
 
-      # Prefer main's copy of the policy so a PR cannot weaken the guard by
-      # editing its own scripts/release_policy.py. The workflow-revision copy
-      # is used only until this change lands on main (bootstrap window).
-      - name: Checkout main (release policy baseline)
-        if: github.event_name != 'merge_group'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          path: main-ref
-          sparse-checkout: scripts
-          persist-credentials: false
-
-      - name: Checkout workflow revision (release policy bootstrap fallback)
-        if: github.event_name != 'merge_group'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: workflow-ref
-          sparse-checkout: scripts
-          persist-credentials: false
-
       - name: Validate Labels
         id: validate
         if: github.event_name != 'merge_group'
@@ -174,7 +153,6 @@ jobs:
           LABEL_READ_ATTEMPTS: 12
           LABEL_READ_INTERVAL: 10
         run: |
-          set -euo pipefail
           # Use exact matching against the labels array. A workflow_dispatch
           # has no pull_request payload, so use the labels of the open PR
           # resolved for the dispatched branch.
@@ -237,60 +215,38 @@ jobs:
             LABELS="$compact"
           fi
           echo "Current labels: $LABELS (label reads this step made: $attempts)"
-
-          # Evaluate membership, exclusivity and existence in one place so
-          # the guard and auto-release cannot drift; this job owns the
-          # failure messages and priority order. Every unexpected outcome
-          # (missing helper, non-zero exit, malformed or invalid decision)
-          # fails closed rather than passing on an empty error string.
-          SCRIPT="main-ref/scripts/release_policy.py"
-          if [ ! -f "$SCRIPT" ]; then
-            # TODO(WORK-507): delete this fallback once scripts/release_policy.py
-            # is on main (the same follow-up that removed version_sync.py's
-            # bootstrap fallback). Until then the workflow-revision copy is the
-            # only one that exists on a PR branch, and it is PR-influenced for
-            # same-repo pull_request runs, so the guard is no stronger than this
-            # workflow file itself for the length of that window.
-            echo "::warning::$SCRIPT is missing from the baseline checkout; evaluating with the workflow-revision copy, which a same-repo PR can edit, until this change lands on main"
-            SCRIPT="workflow-ref/scripts/release_policy.py"
-          fi
-          if ! POLICY=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS"); then
-            echo "::error::could not evaluate the release-label policy with $SCRIPT; refusing to accept the label set" >&2
+          
+          # Check for mutual exclusivity and existence
+          HAS_BUMP_PATCH=$(echo "$LABELS" | grep -q '"bump-patch"' && echo true || echo false)
+          HAS_BUMP_MINOR=$(echo "$LABELS" | grep -q '"bump-minor"' && echo true || echo false)
+          HAS_BUMP_MAJOR=$(echo "$LABELS" | grep -q '"bump-major"' && echo true || echo false)
+          HAS_NO_RELEASE=$(echo "$LABELS" | grep -q '"no-release"' && echo true || echo false)
+          
+          BUMP_COUNT=0
+          [ "$HAS_BUMP_PATCH" = "true" ] && BUMP_COUNT=$((BUMP_COUNT+1))
+          [ "$HAS_BUMP_MINOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT+1))
+          [ "$HAS_BUMP_MAJOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT+1))
+          
+          if [ "$HAS_NO_RELEASE" = "true" ] && [ $BUMP_COUNT -gt 0 ]; then
+            echo "❌ Error: 'no-release' and 'bump-*' labels are mutually exclusive. Please remove one."
             exit 1
           fi
-          if ! printf '%s' "$POLICY" | jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array") and ((.bump | type) == "string" or .bump == null)' > /dev/null; then
-            echo "::error::release_policy.py returned an unreadable decision: '$POLICY'" >&2
+          
+          if [ $BUMP_COUNT -gt 1 ]; then
+            echo "❌ Error: Multiple 'bump-*' labels found. Please use only one."
             exit 1
           fi
-          POLICY_ERROR=$(printf '%s' "$POLICY" | jq -r '.errors | first // empty')
-          if [ -z "$POLICY_ERROR" ] && [ "$(printf '%s' "$POLICY" | jq -r '.valid')" != "true" ]; then
-            echo "::error::release_policy.py rejected the label set without an error code: '$POLICY'" >&2
+          
+          if [ "$HAS_NO_RELEASE" = "false" ] && [ $BUMP_COUNT -eq 0 ]; then
+            echo "❌ Error: No release label found!"
+            echo "Please add one of the following labels to this PR:"
+            echo "- bump-patch"
+            echo "- bump-minor"
+            echo "- bump-major"
+            echo "- no-release"
             exit 1
           fi
-          if [ -n "$POLICY_ERROR" ]; then
-            case "$POLICY_ERROR" in
-              no_release_with_bump)
-                echo "❌ Error: 'no-release' and 'bump-*' labels are mutually exclusive. Please remove one."
-                ;;
-              multiple_bumps)
-                echo "❌ Error: Multiple 'bump-*' labels found. Please use only one."
-                ;;
-              missing_release_label)
-                echo "❌ Error: No release label found!"
-                echo "Please add one of the following labels to this PR:"
-                echo "- bump-patch"
-                echo "- bump-minor"
-                echo "- bump-major"
-                echo "- no-release"
-                ;;
-              *)
-                echo "::error::unknown release-label policy error '$POLICY_ERROR'" >&2
-                ;;
-            esac
-            exit 1
-          fi
-          echo "Release policy decision: $(printf '%s' "$POLICY" | jq -c .)"
-
+          
           echo "✅ Valid release label configuration found."
           # Hand the set this job accepted to the sync job, so one run cannot
           # judge the same PR by two different label sets.

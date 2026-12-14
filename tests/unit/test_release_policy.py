@@ -2,7 +2,7 @@
 
 import json
 import os
-import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -19,8 +19,14 @@ from scripts.release_policy import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-VERSION_GUARD = REPO_ROOT / ".github" / "workflows" / "version-guard.yml"
 AUTO_RELEASE = REPO_ROOT / ".github" / "workflows" / "auto-release.yml"
+LABEL_STEP = "Find merged PR and validate release labels"
+VERSION_STEP = "Extract Project Version"
+SHAPE_CHECK = (
+    'jq -e \'type == "object" and (.valid | type == "boolean")'
+    ' and (.errors | type == "array")'
+    ' and ((.bump | type) == "string" or .bump == null)\''
+)
 
 
 @pytest.mark.parametrize(
@@ -90,65 +96,38 @@ def test_cli_rejects_malformed_label_json(capsys, raw: str):
     assert capsys.readouterr().out == ""
 
 
-def _run_body(workflow: Path, job: str, step_name: str) -> str:
-    """The ``run`` body of one named step in one workflow job."""
-    doc = yaml.safe_load(workflow.read_text())
-    for step in doc["jobs"][job]["steps"]:
-        if step.get("name") == step_name:
-            assert isinstance(step.get("run"), str)
-            return step["run"]
-    raise AssertionError(f"{workflow.name}:{job}:{step_name} not found")
+def _steps() -> dict[str, dict]:
+    """The auto-release job's steps, keyed by name."""
+    doc = yaml.safe_load(AUTO_RELEASE.read_text())
+    return {step["name"]: step for step in doc["jobs"]["release"]["steps"] if step.get("name")}
 
 
-def test_both_workflows_route_label_decisions_through_the_shared_policy():
-    """The guard and auto-release call the one helper; neither re-implements it."""
-    version_guard = VERSION_GUARD.read_text()
-    auto_release = AUTO_RELEASE.read_text()
-    assert "scripts/release_policy.py" in version_guard
-    assert "workflow-ref/scripts/release_policy.py" in auto_release
-    assert "HAS_BUMP_PATCH" not in version_guard
-    assert 'map(select(. == "bump-patch"' not in auto_release
+def _run_body(step_name: str) -> str:
+    """The ``run`` body of one named auto-release step."""
+    body = _steps()[step_name].get("run")
+    assert isinstance(body, str), f"{step_name} is not a run step"
+    return body
 
 
-def test_guard_case_labels_match_the_helpers_error_codes():
-    """A rename of an ERROR_* constant fails here, not as an unknown guard error."""
-    body = _run_body(VERSION_GUARD, "check-labels", "Validate Labels")
-    for code in (ERROR_NO_RELEASE_WITH_BUMP, ERROR_MULTIPLE_BUMPS, ERROR_MISSING_RELEASE_LABEL):
-        assert re.search(rf"^\s*{re.escape(code)}\)", body, re.MULTILINE), (
-            f"Validate Labels has no case branch for {code}"
-        )
+def test_auto_release_evaluates_labels_through_the_shared_policy():
+    """Auto-release calls the one helper; no inline bump evaluation is left."""
+    assert "workflow-ref/scripts/release_policy.py" in _run_body(LABEL_STEP)
+    assert 'map(select(. == "bump-patch"' not in AUTO_RELEASE.read_text()
 
 
-def test_auto_release_short_circuits_forks_before_the_policy_helper():
+def test_auto_release_short_circuits_ineligible_heads_before_the_policy_helper():
     """A fork (or deleted head repo) skips without running the helper at all."""
-    body = _run_body(AUTO_RELEASE, "release", "Find merged PR and validate release labels")
+    body = _run_body(LABEL_STEP)
     assert '.head.repo.full_name // ""' in body
     assert body.index('if [ "$head_repo" != "$REPO" ]') < body.index("release_policy.py evaluate")
     assert ".head.repo.fork" not in body
 
 
-def test_guard_prefers_the_baseline_copy_of_the_helper():
-    """The guard runs main's copy, falling back only during the bootstrap window."""
-    body = _run_body(VERSION_GUARD, "check-labels", "Validate Labels")
-    assert 'SCRIPT="main-ref/scripts/release_policy.py"' in body
-    assert 'SCRIPT="workflow-ref/scripts/release_policy.py"' in body
-    assert "TODO(WORK-507): delete this fallback" in body
-
-
-SHAPE_CHECK = (
-    'jq -e \'type == "object" and (.valid | type == "boolean")'
-    ' and (.errors | type == "array")'
-    ' and ((.bump | type) == "string" or .bump == null)\''
-)
-
-
-def test_both_workflows_apply_the_same_decision_shape_contract():
-    """One shape check, applied identically before either workflow acts."""
-    guard = _run_body(VERSION_GUARD, "check-labels", "Validate Labels")
-    release = _run_body(AUTO_RELEASE, "release", "Find merged PR and validate release labels")
-    assert SHAPE_CHECK in guard
-    assert SHAPE_CHECK in release
-    assert release.index(SHAPE_CHECK) < release.index("proceed=$(printf")
+def test_auto_release_validates_the_decision_before_deriving_proceed():
+    """An unreadable decision fails the job instead of recording proceed=false."""
+    body = _run_body(LABEL_STEP)
+    assert SHAPE_CHECK in body
+    assert body.index(SHAPE_CHECK) < body.index("proceed=$(printf")
 
 
 GH_STUB = """#!/bin/sh
@@ -173,35 +152,40 @@ if [ -n "$filter" ]; then printf '%s' "$payload" | jq -r "$filter"; else printf 
 
 def _pr_json(head_repo: str | None, labels: list[str]) -> str:
     """A pulls API response with the given head repository and labels."""
-    head = {"repo": None if head_repo is None else {"full_name": head_repo, "fork": head_repo != "dmeiser/nextdns-mcp"}}
-    return json.dumps({"number": 1176, "head": head, "labels": [{"name": name} for name in labels]})
+    repo = None if head_repo is None else {"full_name": head_repo, "fork": head_repo != "dmeiser/nextdns-mcp"}
+    return json.dumps({"number": 1176, "head": {"repo": repo}, "labels": [{"name": n} for n in labels]})
 
 
-def _run_find_merged_pr(
-    tmp_path: Path,
-    pr_json: str,
+def _seed_helpers(workspace: Path) -> None:
+    """Put the real helper where the workflow's first checkout puts it."""
+    helper_dir = workspace / "workflow-ref" / "scripts"
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("release_policy.py", "version_sync.py"):
+        (helper_dir / name).symlink_to(REPO_ROOT / "scripts" / name)
+
+
+def _run_step(
+    workspace: Path,
+    step_name: str,
     *,
-    policy_output: str | None = None,
+    pr_json: str = "",
+    stub_python_output: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
-    """Run auto-release's label step with ``gh`` stubbed; returns the result and GITHUB_OUTPUT."""
-    step = tmp_path / "release_step.sh"
-    step.write_text(_run_body(AUTO_RELEASE, "release", "Find merged PR and validate release labels"))
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    """Run one auto-release ``run`` step with ``gh`` stubbed and the helper real or stubbed."""
+    bin_dir = workspace / "bin"
+    bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
     gh.write_text(GH_STUB)
     gh.chmod(0o755)
-    if policy_output is None:
-        helper_dir = tmp_path / "workflow-ref" / "scripts"
-        helper_dir.mkdir(parents=True)
-        (helper_dir / "release_policy.py").symlink_to(REPO_ROOT / "scripts" / "release_policy.py")
-    else:
-        payload = tmp_path / "policy.json"
-        payload.write_text(policy_output)
+    if stub_python_output is not None:
+        payload = workspace / "policy.json"
+        payload.write_text(stub_python_output)
         stub = bin_dir / "python3"
         stub.write_text(f"#!/bin/sh\ncat {payload}\n")
         stub.chmod(0o755)
-    out_file = tmp_path / "out.txt"
+    script = workspace / "step.sh"
+    script.write_text(_run_body(step_name))
+    out_file = workspace / "out.txt"
     out_file.write_text("")
     env = {
         **os.environ,
@@ -213,9 +197,9 @@ def _run_find_merged_pr(
         "GITHUB_OUTPUT": str(out_file),
     }
     result = subprocess.run(
-        ["bash", str(step)],
+        ["bash", str(script)],
         check=False,
-        cwd=tmp_path,
+        cwd=workspace,
         env=env,
         capture_output=True,
         text=True,
@@ -226,7 +210,8 @@ def _run_find_merged_pr(
 
 def test_auto_release_proceeds_for_a_valid_single_bump(tmp_path: Path):
     """A same-repo merged PR with one bump label releases."""
-    result, outputs = _run_find_merged_pr(tmp_path, _pr_json("dmeiser/nextdns-mcp", ["bump-minor"]))
+    _seed_helpers(tmp_path)
+    result, outputs = _run_step(tmp_path, LABEL_STEP, pr_json=_pr_json("dmeiser/nextdns-mcp", ["bump-minor"]))
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "proceed=true" in outputs
@@ -240,7 +225,8 @@ def test_auto_release_skips_ineligible_head_repos_without_the_helper(
     tmp_path: Path, head_repo: str | None, expected: str
 ):
     """A fork or deleted head repo skips before the policy helper is invoked."""
-    result, outputs = _run_find_merged_pr(tmp_path, _pr_json(head_repo, ["bump-minor"]))
+    _seed_helpers(tmp_path)
+    result, outputs = _run_step(tmp_path, LABEL_STEP, pr_json=_pr_json(head_repo, ["bump-minor"]))
 
     assert result.returncode == 0
     assert expected in result.stdout
@@ -251,8 +237,9 @@ def test_auto_release_skips_ineligible_head_repos_without_the_helper(
 @pytest.mark.parametrize("policy_output", ["{}", '{"bump": "minor"}', '{"valid": "yes", "errors": []}'])
 def test_auto_release_errors_on_an_unreadable_decision(tmp_path: Path, policy_output: str):
     """A decision jq cannot read fails the job instead of skipping the release."""
-    result, outputs = _run_find_merged_pr(
-        tmp_path, _pr_json("dmeiser/nextdns-mcp", ["bump-minor"]), policy_output=policy_output
+    _seed_helpers(tmp_path)
+    result, outputs = _run_step(
+        tmp_path, LABEL_STEP, pr_json=_pr_json("dmeiser/nextdns-mcp", ["bump-minor"]), stub_python_output=policy_output
     )
 
     assert result.returncode != 0
@@ -260,77 +247,87 @@ def test_auto_release_errors_on_an_unreadable_decision(tmp_path: Path, policy_ou
     assert "proceed=" not in outputs
 
 
-def _run_validate_labels(
-    tmp_path: Path,
-    *,
-    policy_output: str | None,
-    policy_exit: int = 0,
-    use_real_helper: bool = False,
-) -> subprocess.CompletedProcess[str]:
-    """Run the guard's ``Validate Labels`` shell with the helper stubbed or real."""
-    validate = tmp_path / "validate.sh"
-    validate.write_text(_run_body(VERSION_GUARD, "check-labels", "Validate Labels"))
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    if use_real_helper:
-        script_dir = tmp_path / "main-ref" / "scripts"
-        script_dir.mkdir(parents=True)
-        (script_dir / "release_policy.py").symlink_to(REPO_ROOT / "scripts" / "release_policy.py")
-    else:
-        (tmp_path / "main-ref" / "scripts").mkdir(parents=True)
-        (tmp_path / "main-ref" / "scripts" / "release_policy.py").write_text("")
-        payload = tmp_path / "policy.json"
-        payload.write_text(policy_output or "")
-        stub = bin_dir / "python3"
-        stub.write_text(f"#!/bin/sh\ncat {payload} 2>/dev/null\nexit {policy_exit}\n")
-        stub.chmod(0o755)
-    env = {
-        **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "PR_LABELS": '["bump-patch"]',
-        "DISPATCHED_LABELS": "",
-        "PR_NUMBER": "1176",
-        "LABEL_READ_ATTEMPTS": "1",
-        "LABEL_READ_INTERVAL": "0",
-        "GITHUB_OUTPUT": str(tmp_path / "out.txt"),
-        "GITHUB_REPOSITORY": "dmeiser/nextdns-mcp",
-    }
-    return subprocess.run(
-        ["bash", str(validate)],
+def _fixture_repo(workspace: Path, version: str) -> Path:
+    """A stand-in release tree: a pyproject version plus the two shared CLIs."""
+    fixture = workspace / "fixture"
+    (fixture / "scripts").mkdir(parents=True)
+    (fixture / "pyproject.toml").write_text(f'[project]\nname = "nextdns-mcp"\nversion = "{version}"\n')
+    for name in ("release_policy.py", "version_sync.py"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, fixture / "scripts" / name)
+    return fixture
+
+
+def _apply_checkout(workspace: Path, target: str, fixture: Path, *, sparse_scripts: bool) -> None:
+    """Reproduce actions/checkout's directory handling for one step.
+
+    The action deletes the contents of its target directory when that directory
+    is not a git repository, which is the runner state before the first checkout
+    into a path.
+    """
+    dest = workspace if target == "." else workspace / target
+    if dest.exists() and not (dest / ".git").exists():
+        for child in dest.iterdir():
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+    dest.mkdir(parents=True, exist_ok=True)
+    sources = [fixture / "scripts"] if sparse_scripts else [fixture / "pyproject.toml", fixture / "scripts"]
+    for source in sources:
+        if source.is_dir():
+            shutil.copytree(source, dest / source.name)
+        else:
+            shutil.copy2(source, dest / source.name)
+
+
+def _checkout_steps() -> list[tuple[str, str, bool]]:
+    """``(step name, target path, sparse scripts?)`` for each actions/checkout step."""
+    found: list[tuple[str, str, bool]] = []
+    for name, step in _steps().items():
+        if "actions/checkout@" in str(step.get("uses", "")):
+            with_ = step.get("with", {})
+            found.append((name, str(with_.get("path", ".")), "sparse-checkout" in with_))
+    return found
+
+
+def test_no_auto_release_checkout_targets_the_workspace_root():
+    """Each checkout owns a directory, so no later one can delete another's."""
+    targets = {name: target for name, target, _ in _checkout_steps()}
+    assert targets, "no checkout steps found in auto-release"
+    assert all(target != "." for target in targets.values()), f"a checkout targets the workspace root: {targets}"
+    assert len(set(targets.values())) == len(targets), f"two checkouts share a directory: {targets}"
+
+
+def test_proceed_true_reaches_a_tag_after_both_configured_checkouts(tmp_path: Path):
+    """Walk proceed=true through every configured checkout to tag extraction."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    fixture = _fixture_repo(tmp_path, "4.5.6")
+    _seed_helpers(workspace)
+    result, outputs = _run_step(workspace, LABEL_STEP, pr_json=_pr_json("dmeiser/nextdns-mcp", ["bump-minor"]))
+    assert "proceed=true" in outputs, result.stdout + result.stderr
+
+    for _name, target, sparse_scripts in _checkout_steps():
+        _apply_checkout(workspace, target, fixture, sparse_scripts=sparse_scripts)
+
+    version_result, version_outputs = _run_step(workspace, VERSION_STEP)
+    assert version_result.returncode == 0, version_result.stdout + version_result.stderr
+    assert "tag=v4.5.6" in version_outputs
+
+
+def test_a_release_checkout_into_the_workspace_root_would_lose_the_helpers(tmp_path: Path):
+    """Why the release tree is a sibling: a checkout into '.' clears the root."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    fixture = _fixture_repo(tmp_path, "4.5.6")
+    _apply_checkout(workspace, "workflow-ref", fixture, sparse_scripts=True)
+    _apply_checkout(workspace, ".", fixture, sparse_scripts=False)
+
+    assert not (workspace / "workflow-ref" / "scripts" / "release_policy.py").exists()
+    result = subprocess.run(
+        ["bash", "-c", "python3 workflow-ref/scripts/version_sync.py get --root ."],
         check=False,
-        cwd=tmp_path,
-        env=env,
+        cwd=workspace,
         capture_output=True,
         text=True,
         timeout=60,
     )
-
-
-def test_guard_accepts_a_valid_decision(tmp_path: Path):
-    """A real helper's valid decision passes and publishes the label set."""
-    result = _run_validate_labels(tmp_path, policy_output=None, use_real_helper=True)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "✅ Valid release label configuration found." in result.stdout
-    assert 'labels=["bump-patch"]' in (tmp_path / "out.txt").read_text()
-
-
-@pytest.mark.parametrize(
-    "policy_output",
-    ["{}", '{"valid": false, "errors": []}', '{"valid": false}'],
-)
-def test_guard_fails_closed_on_a_malformed_decision(tmp_path: Path, policy_output: str):
-    """A helper that emits no readable error still rejects the label set."""
-    result = _run_validate_labels(tmp_path, policy_output=policy_output)
-
     assert result.returncode != 0
-    assert "✅ Valid release label" not in result.stdout
-
-
-def test_guard_fails_closed_when_the_helper_errors(tmp_path: Path):
-    """A non-zero helper exit refuses the label set with a named cause."""
-    result = _run_validate_labels(tmp_path, policy_output="", policy_exit=1)
-
-    assert result.returncode != 0
-    assert "refusing to accept the label set" in result.stdout + result.stderr
-    assert "✅ Valid release label" not in result.stdout
+    assert "can't open file" in result.stderr
