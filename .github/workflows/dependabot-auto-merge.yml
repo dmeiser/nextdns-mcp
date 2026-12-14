@@ -15,6 +15,9 @@ concurrency:
   # any moved head.
   cancel-in-progress: false
 
+# Every job declares its own permissions; disable the implicit default token.
+permissions: {}
+
 jobs:
   auto-merge:
     runs-on: ubuntu-latest

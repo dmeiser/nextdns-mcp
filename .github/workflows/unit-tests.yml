@@ -138,6 +138,180 @@ jobs:
       - name: Check generated uv build inputs
         run: uv run python scripts/uv_release_sync.py --check
 
+      - name: Lint GitHub Actions workflows
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256_AMD64: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+          ACTIONLINT_SHA256_ARM64: '325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6'
+        run: |
+          set -euo pipefail
+          # Map the runner architecture to its actionlint tarball and pinned
+          # checksum (from the official v1.7.12 checksums manifest:
+          # 8aca8db9…  actionlint_1.7.12_linux_amd64.tar.gz
+          # 325e971b…  actionlint_1.7.12_linux_arm64.tar.gz).
+          case "$(uname -m)" in
+            x86_64) arch=amd64; expected_sha="$ACTIONLINT_SHA256_AMD64" ;;
+            aarch64 | arm64) arch=arm64; expected_sha="$ACTIONLINT_SHA256_ARM64" ;;
+            *) echo "no actionlint asset pinned for arch $(uname -m); add its tarball checksum here" >&2; exit 1 ;;
+          esac
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          curl -fsSL --retry 3 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}" \
+            -o "$tmpdir/$archive"
+          echo "${expected_sha}  $tmpdir/$archive" | sha256sum -c -
+          tar -xzf "$tmpdir/$archive" -C "$tmpdir" actionlint
+          # Picks up .github/actionlint.yaml from the repository root. actionlint
+          # only reads local-action metadata when the directory exists on disk at
+          # lint time (rhysd/actionlint#25/#40); verified against the actual CI
+          # runs on this PR (49080208443, 49119920246), where the
+          # version-bumper.yml ./main-ref/... reference passes with exit 0.
+          # Lint both .yml and .yaml so neither extension bypasses the gate.
+          shopt -s nullglob
+          workflow_files=(.github/workflows/*.yml .github/workflows/*.yaml)
+          if [ "${#workflow_files[@]}" -eq 0 ]; then
+            echo "no workflow files found" >&2
+            exit 1
+          fi
+          "$tmpdir/actionlint" -shellcheck= "${workflow_files[@]}"
+
+      - name: Check workflow security invariants
+        run: |
+          uv run python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          root = Path(".github")
+          pinned_uses = re.compile(r"^(?:\./\S+|[^@\s]+@[0-9a-fA-F]{40})$")
+          errors: list[str] = []
+
+          def as_map(node: yaml.Node | None) -> dict[str, yaml.Node]:
+              if not isinstance(node, yaml.MappingNode):
+                  return {}
+              return {key.value: value for key, value in node.value}
+
+          def normalize_condition(expression: str) -> str:
+              # Whole-expression comparison: only whitespace shape is forgiven
+              # (runs, and space just inside grouping parentheses) so genuine
+              # edits fail closed while reformatting the same expression passes.
+              collapsed = " ".join(expression.split())
+              collapsed = re.sub(r"\(\s+", "(", collapsed)
+              return re.sub(r"\s+\)", ")", collapsed)
+
+          # The fork gate as a whole, whitespace-normalized. A legitimate edit
+          # must keep `github.event_name == 'workflow_run'`,
+          # `github.event.workflow_run.event == 'push'`, and
+          # `github.event.workflow_run.head_repository.full_name == github.repository`
+          # as mandatory conjuncts of this expression.
+          expected_gate_condition = (
+              "github.event_name == 'workflow_run' && "
+              "github.event.workflow_run.event == 'push' && "
+              "github.event.workflow_run.head_repository.full_name == github.repository"
+          )
+          # The registry-credentialed job as a whole, whitespace-normalized.
+          # A legitimate edit must keep the `workflow_run` branch requiring
+          # `needs.gate.outputs.is_release == 'true'`.
+          expected_publish_condition = (
+              "always() && !contains(github.event.workflow_run.head_commit.message || '', "
+              "'[skip-docker]') && ((github.event_name == 'workflow_run' && "
+              "github.event.workflow_run.conclusion == 'success' && "
+              "github.event.workflow_run.event == 'push' && "
+              "github.event.workflow_run.head_repository.full_name == github.repository && "
+              "github.event.workflow_run.head_branch == 'main' && "
+              "needs.gate.outputs.is_release == 'true') || "
+              "((github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && "
+              "needs.quality.result == 'success'))"
+          )
+
+          docker_publish_seen = False
+          for path in sorted((*root.rglob("*.yml"), *root.rglob("*.yaml"))):
+              node = yaml.compose(path.read_text(encoding="utf-8"))
+              if node is None:
+                  continue
+
+              def walk(current: yaml.Node) -> None:
+                  if isinstance(current, yaml.MappingNode):
+                      for key, value in current.value:
+                          if key.value == "uses" and not pinned_uses.match(value.value):
+                              errors.append(f"{path}:{value.start_mark.line + 1}: unpinned uses: {value.value!r}")
+                          if key.value == "permissions" and value.value == "write-all":
+                              errors.append(
+                                  f"{path}:{value.start_mark.line + 1}: write-all permissions: {value.value!r}"
+                              )
+                          walk(value)
+                  elif isinstance(current, yaml.SequenceNode):
+                      for item in current.value:
+                          walk(item)
+
+              walk(node)
+              if path.parent != root / "workflows":
+                  continue
+
+              top = as_map(node)
+              if "permissions" not in top:
+                  errors.append(f"{path}:1: missing top-level permissions block (got {sorted(top)!r})")
+
+              if path.stem == "docker-publish" and path.suffix in {".yml", ".yaml"}:
+                  perms = as_map(top.get("permissions"))
+                  contents = perms.get("contents")
+                  if contents is None or contents.value != "read":
+                      line = top["permissions"].start_mark.line + 1 if "permissions" in top else 1
+                      actual = contents.value if contents is not None else "missing contents: read"
+                      errors.append(f"{path}:{line}: docker-publish top-level permissions.contents: {actual!r}")
+                  docker_publish_seen = True
+                  gate = as_map(as_map(top.get("jobs")).get("gate"))
+                  condition = gate.get("if")
+                  normalized = normalize_condition(condition.value) if condition is not None else ""
+                  if normalized != expected_gate_condition:
+                      line = condition.start_mark.line + 1 if condition is not None else 1
+                      actual = condition.value if condition is not None else "missing gate if"
+                      errors.append(
+                          f"{path}:{line}: docker-publish gate if changed; it must stay the "
+                          f"mandatory conjunction github.event_name == 'workflow_run' && "
+                          f"github.event.workflow_run.event == 'push' && "
+                          f"github.event.workflow_run.head_repository.full_name == github.repository "
+                          f"(got {actual or 'missing if'!r})"
+                      )
+
+                  # The gate job only decides is_release; the job holding registry
+                  # credentials must keep requiring that output to stay reachable.
+                  publish = as_map(as_map(top.get("jobs")).get("docker-publish"))
+                  publish_needs = publish.get("needs")
+                  if isinstance(publish_needs, yaml.SequenceNode):
+                      needs_values = {n.value for n in publish_needs.value if isinstance(n, yaml.ScalarNode)}
+                      rendered_needs = ", ".join(sorted(needs_values)) or "empty needs"
+                  elif isinstance(publish_needs, yaml.ScalarNode):
+                      needs_values = {publish_needs.value}
+                      rendered_needs = publish_needs.value
+                  else:
+                      needs_values = set()
+                      rendered_needs = "missing needs" if publish_needs is None else repr(publish_needs.value)
+                  if not {"quality", "gate"} <= needs_values:
+                      line = publish_needs.start_mark.line + 1 if publish_needs is not None else 1
+                      errors.append(f"{path}:{line}: docker-publish job needs must include quality and gate: {rendered_needs!r}")
+                  publish_if = publish.get("if")
+                  publish_condition = normalize_condition(publish_if.value) if publish_if is not None else ""
+                  if publish_condition != expected_publish_condition:
+                      line = publish_if.start_mark.line + 1 if publish_if is not None else 1
+                      errors.append(
+                          f"{path}:{line}: docker-publish job if changed; the workflow_run branch "
+                          f"must keep requiring needs.gate.outputs.is_release == 'true' "
+                          f"(got {publish_condition or 'missing if'!r})"
+                      )
+
+          if not docker_publish_seen:
+              errors.append(f"{root / 'workflows' / 'docker-publish.{yml,yaml}'}:1: docker-publish workflow is missing; fork-gate invariant cannot be verified")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              raise SystemExit(1)
+          print("Workflow security invariants passed.")
+          PY
+
       - name: Run unit tests with coverage
         id: tests
         run: |
