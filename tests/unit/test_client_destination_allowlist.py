@@ -10,7 +10,7 @@ the transport neither at all nor with the key attached.
 """
 
 from collections.abc import Callable
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import httpx
 import pytest
@@ -452,6 +452,35 @@ class TestEmptyOrUnparseableDestinationRefused:
             client_module._check_destination(httpx.AsyncClient(), "GET", "/profiles")
 
         assert exc_info.value.code == "access_denied"
+
+    def test_destination_refuses_when_httpxs_merge_step_refuses(self) -> None:
+        """A URL that parses but breaks httpx's base join is denied, never raised (issue #747)."""
+
+        class _MergeRefuses(httpx.AsyncClient):
+            def build_request(self, *args: Any, **kwargs: Any) -> httpx.Request:
+                raise httpx.InvalidURL("the base join refused this URL")
+
+        with pytest.raises(AccessDeniedError) as exc_info:
+            client_module._check_destination(_MergeRefuses(base_url=API_BASE), "GET", "/profiles")
+
+        assert exc_info.value.code == "access_denied"
+        assert "destination host" in str(exc_info.value)
+
+    def test_parsed_none_from_the_caller_is_not_parsed_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A caller that already parsed hands its verdict down; the denied path pays one parse."""
+        calls: list[str] = []
+        real_parse = client_module._parse_request_url
+
+        def counting_parse(url: Any) -> httpx.URL | None:
+            calls.append(str(url))
+            return real_parse(url)
+
+        monkeypatch.setattr(client_module, "_parse_request_url", counting_parse)
+        with pytest.raises(AccessDeniedError) as exc_info:
+            client_module._check_destination(httpx.AsyncClient(), "GET", "http://[::1", parsed=None)
+
+        assert exc_info.value.code == "access_denied"
+        assert calls == []
 
     async def test_acl_client_without_base_url_refuses_relative_request(self) -> None:
         seen: list[httpx.Request] = []

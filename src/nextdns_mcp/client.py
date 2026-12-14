@@ -290,6 +290,13 @@ def _unmatchable_profile_url(request_path: str | None) -> bool:
 _HTTP_SCHEMES = frozenset({"http", "https"})
 
 
+class _NoParsedUrl:
+    """Sentinel: the caller has no already-parsed copy of the request URL."""
+
+
+_NO_PARSED_URL = _NoParsedUrl()
+
+
 def _outgoing_destination(
     client: httpx.AsyncClient, method: str, url: Any, parsed: httpx.URL | None
 ) -> tuple[str, str]:
@@ -301,14 +308,19 @@ def _outgoing_destination(
     (such as ``//host/path``) exactly as the send path does. A URL that supplies
     any other scheme is reported with that scheme even though httpx would merge
     its path onto the base, so the guard refuses it instead of silently
-    rewriting it (issue #969). An empty host, or a URL httpx cannot parse at
-    all, yields ``("", "")`` so the caller fails closed (issue #747).
+    rewriting it (issue #969). An empty host, or a URL httpx cannot parse or
+    merge at all, yields ``("", "")`` so the caller fails closed (issue #747):
+    a merge failure that httpx raises only while joining the base is still a
+    denial here, never an unhandled transport error.
     """
     if parsed is None:
         return "", ""
     if parsed.scheme and parsed.scheme not in _HTTP_SCHEMES:
         return _normalized_host(parsed.host), parsed.scheme
-    outgoing = client.build_request(method, url).url
+    try:
+        outgoing = client.build_request(method, url).url
+    except httpx.InvalidURL:
+        return "", ""
     return _normalized_host(outgoing.host), outgoing.scheme
 
 
@@ -333,7 +345,7 @@ def _check_destination(
     method: str,
     url: Any,
     configured_base: str = "",
-    parsed: httpx.URL | None = None,
+    parsed: httpx.URL | None | _NoParsedUrl = _NO_PARSED_URL,
 ) -> None:
     """Refuse a request whose outgoing destination host or scheme is not approved.
 
@@ -344,11 +356,14 @@ def _check_destination(
     cause only - never the URL (which may hold query-string PII) and never
     any credential. ``configured_base`` is the API base this client resolved
     when it was created; see :func:`_allowed_destination_hosts` for why it is
-    passed in rather than re-read here. ``parsed`` is the request URL the
-    caller already parsed for its own checks, reused here; it is parsed once
-    more only for a caller that has no copy to hand over.
+    passed in rather than re-read here. ``parsed`` is the request URL the caller
+    already parsed for its own checks, reused here; it is parsed here only for a
+    caller that has no copy to hand over, so an unparseable URL is parsed once
+    and denied without a second attempt.
     """
-    host, scheme = _outgoing_destination(client, method, url, _parse_request_url(url) if parsed is None else parsed)
+    if isinstance(parsed, _NoParsedUrl):
+        parsed = _parse_request_url(url)
+    host, scheme = _outgoing_destination(client, method, url, parsed)
     if host and _is_allowed_scheme(host, scheme) and host in _allowed_destination_hosts(configured_base):
         return
 
