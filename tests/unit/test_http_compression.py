@@ -8,6 +8,8 @@ default content-type and size rules.
 """
 
 import pytest
+from starlette.middleware import Middleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.testclient import TestClient
 
 from nextdns_mcp.server import build_mcp_server
@@ -24,7 +26,7 @@ async def test_http_app_compresses_renderer_read():
     and its wire size is materially below the uncompressed document.
     """
     server = build_mcp_server()
-    app = server.http_app(json_response=True)
+    app = server.http_app()  # the bare call the card's oracle names; no arguments
 
     with TestClient(app, base_url="http://test") as client:
         init = client.post(
@@ -84,3 +86,31 @@ def test_http_app_does_not_duplicate_gzip_middleware():
     app = server.http_app(middleware=supplied)
     gzip_instances = [m for m in app.user_middleware if getattr(m, "cls", None) is GZipMiddleware]
     assert len(gzip_instances) == 1
+
+
+@pytest.mark.parametrize(
+    ("label", "make_app"),
+    [
+        ("bare", lambda srv: srv.http_app()),
+        ("positional path", lambda srv: srv.http_app("/mcp")),
+        ("positional middleware", lambda srv: srv.http_app("/mcp", [Middleware(GZipMiddleware, minimum_size=512)])),
+        ("positional middleware and json_response", lambda srv: srv.http_app("/mcp", None, True)),
+        ("keyword path", lambda srv: srv.http_app(path="/mcp")),
+        ("keyword middleware", lambda srv: srv.http_app(middleware=[Middleware(GZipMiddleware, minimum_size=512)])),
+        ("keyword json_response", lambda srv: srv.http_app(json_response=False)),
+        ("sse", lambda srv: srv.http_app(transport="sse")),
+    ],
+)
+def test_http_app_shapes_build_one_gzip(label, make_app):
+    """Every FastMCP.http_app caller shape builds exactly one gzip responder.
+
+    Regression: the override used to move ``middleware`` keyword-only, so the
+    second positional argument (which FastMCP accepts) raised ``TypeError``.
+    """
+    server = build_mcp_server()
+    try:
+        app = make_app(server)
+    except Exception as exc:
+        raise AssertionError(f"{label}: http_app raised {type(exc).__name__}: {exc}") from exc
+    gzip_instances = [m for m in app.user_middleware if getattr(m, "cls", None) is GZipMiddleware]
+    assert len(gzip_instances) == 1, label
