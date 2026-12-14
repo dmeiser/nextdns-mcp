@@ -21,7 +21,7 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import config, server
-from nextdns_mcp.errors import StateOwnershipError
+from nextdns_mcp.errors import ConfigurationError, StateOwnershipError
 
 
 class _FakeBuildClient:
@@ -108,6 +108,56 @@ class TestLazyApiClient:
         assert await build is built
         await close
         assert built.is_closed, "the owner stored a client its close had already passed"
+        assert owner._client is None
+
+    async def test_a_close_scheduled_in_the_same_turn_waits_for_the_build(self, monkeypatch) -> None:
+        """A getter and a close queued in one turn cannot leave a client outliving shutdown.
+
+        The build task is created and registered before the getter yields, so the
+        close sees a pending build and waits for it. Without that registration the
+        close detaches an empty slot and returns while the factory is still queued,
+        and the build then stores an open client on an owner that is already closed -
+        a client no later shutdown will ever reach.
+        """
+        built = _FakeBuildClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        getter = asyncio.create_task(owner.get_async())
+        closer = asyncio.create_task(owner.aclose())
+
+        await started.wait()
+        release.set()
+
+        assert await getter is built
+        await closer
+        assert built.is_closed, "the close returned before the build stored its client"
+        assert owner._client is None
+
+    async def test_a_failed_build_leaves_the_close_nothing_to_wait_on(self, monkeypatch) -> None:
+        """A build that raised is awaited by the close, but its error stays the getter's."""
+        boom = ConfigurationError("NEXTDNS_API_KEY_FILE is unreadable")
+
+        async def failing_build(func, *args):
+            raise boom
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", failing_build)
+
+        owner = client_module.ApiClientOwner()
+        getter = asyncio.create_task(owner.get_async())
+        closer = asyncio.create_task(owner.aclose())
+
+        with pytest.raises(ConfigurationError):
+            await getter
+        await closer
         assert owner._client is None
 
     async def test_a_cancelled_caller_leaves_the_build_owned_not_orphaned(self, monkeypatch) -> None:

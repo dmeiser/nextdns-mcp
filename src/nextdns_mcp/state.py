@@ -37,7 +37,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Protocol
 
@@ -184,7 +184,7 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         self._factory = factory
         self._client: ClientT | None = client
         self._build_lock = asyncio.Lock()
-        self._async_build_in_flight = False
+        self._pending_builds: set[asyncio.Task[ClientT]] = set()
 
     def get(self) -> ClientT:
         """Return this owner's client, creating it on first use (synchronously).
@@ -197,7 +197,7 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
                 client, so no :meth:`aclose` could ever close it. Async code
                 calls :meth:`get_async` instead.
         """
-        if self._async_build_in_flight:
+        if self._pending_builds:
             raise StateOwnershipError(
                 "An async client build is in flight on this owner; call get_async() instead of get()."
             )
@@ -213,23 +213,24 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         interrupted. The build therefore runs as its own shielded task instead of
         inline in the caller: cancelling a caller stops that caller and never
         abandons a build mid-flight, so what the thread produced is stored and can
-        still be closed. The owner's build lock is held by the build task itself,
-        so a close landing mid-build waits for it and closes what it produced
-        rather than seeing an empty slot. While a build runs the owner is marked
-        in flight, which :meth:`get` checks, so a sync caller cannot build a
-        second client into the same slot.
+        still be closed. The build is registered in :attr:`_pending_builds`
+        synchronously, before this coroutine yields, so a close scheduled in the
+        same event-loop turn as this call can see it and synchronize; :meth:`aclose`
+        waits for pending builds before it detaches the slot, so it can never
+        return ahead of a client a build is about to store. That pending set is
+        also what :meth:`get` checks, so a sync caller cannot build a second client
+        into the same slot while a build runs.
         """
-        return await asyncio.shield(self._build_under_lock())
+        task = asyncio.create_task(self._build_under_lock())
+        self._pending_builds.add(task)
+        task.add_done_callback(self._pending_builds.discard)
+        return await asyncio.shield(task)
 
     async def _build_under_lock(self) -> ClientT:
         """Build once under the owner's build lock and hand the client to the slot."""
         async with self._build_lock:
             if self._client is None:
-                self._async_build_in_flight = True
-                try:
-                    self._client = await self._build_off_loop()
-                finally:
-                    self._async_build_in_flight = False
+                self._client = await self._build_off_loop()
             return self._client
 
     async def _build_off_loop(self) -> ClientT:
@@ -243,7 +244,19 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         return client
 
     async def aclose(self) -> None:
-        """Close this owner's client if one exists; the next :meth:`get` rebuilds."""
+        """Close this owner's client if one exists; the next :meth:`get` rebuilds.
+
+        Waits for every build registered at the moment of the close - the snapshot
+        is taken once, so an unbroken stream of getters cannot hold shutdown open.
+        A build that was registered but has not been scheduled yet holds neither the
+        build lock nor a client, so detaching the slot then would miss a client
+        landing a moment later: open, and owned by an owner already shut down. A
+        build that failed leaves nothing to close, and its error belongs to whoever
+        awaited it, not to this close.
+        """
+        for task in tuple(self._pending_builds):
+            with suppress(Exception):
+                await asyncio.shield(task)
         async with self._build_lock:
             client = self._detach_client()
         if client is not None:
