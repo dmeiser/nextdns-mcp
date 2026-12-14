@@ -104,6 +104,28 @@ def test_http_app_does_not_duplicate_gzip_negotiation():
     assert app.user_middleware.index(negotiation[0]) < app.user_middleware.index(gzip_instances[0])
 
 
+def test_gzip_negotiation_stays_outside_a_caller_supplied_gzip():
+    """A caller who puts their negotiation inside gzip still gets the refusal honored.
+
+    Starlette treats the first middleware in the list as the outermost, so
+    negotiation that arrives after a caller's ``GZipMiddleware`` would read
+    ``accept-encoding`` too late and a ``gzip;q=0`` client would be served a
+    gzip body again. The merge moves it ahead of the responder.
+    """
+    from starlette.middleware import Middleware
+
+    from nextdns_mcp.compression import GzipNegotiationMiddleware
+
+    server = build_mcp_server()
+    supplied = [Middleware(GZipMiddleware, minimum_size=512), Middleware(GzipNegotiationMiddleware)]
+    app = server.http_app(middleware=supplied)
+    classes = [getattr(m, "cls", None) for m in app.user_middleware]
+    negotiation = [m for m in app.user_middleware if getattr(m, "cls", None) is GzipNegotiationMiddleware]
+    gzip_instances = [m for m in app.user_middleware if getattr(m, "cls", None) is GZipMiddleware]
+    assert len(negotiation) == 1, classes
+    assert app.user_middleware.index(negotiation[0]) < app.user_middleware.index(gzip_instances[0]), classes
+
+
 @pytest.mark.parametrize(
     ("label", "make_app"),
     [
@@ -160,6 +182,11 @@ def test_http_app_rejects_misbound_arguments():
         ("gzip;q=0.5, identity;q=0.5", "gzip"),
         ("gzip;q=0", None),
         ("gzip;q=0, identity;q=1", None),
+        ("x-gzip;q=0", None),
+        ("x-gzip;q=0, identity", None),
+        ("x-gzip", "gzip"),
+        ("GZIP", "gzip"),
+        ("GZIP;q=0", None),
         ("identity", None),
         ("*", None),
     ],
@@ -208,6 +235,9 @@ def test_http_app_honors_gzip_quality_values(accept_encoding, expected_encoding)
             raw = b"".join(response.iter_raw())
             assert response.status_code == 200
             assert response.headers.get("content-encoding") == expected_encoding, accept_encoding
+            assert "accept-encoding" in (response.headers.get("vary") or "").lower(), (
+                f"{accept_encoding}: the response is conditional on the header, so it must vary on it"
+            )
             if expected_encoding is None:
                 assert len(raw) > _RENDERER_BYTES, "a refused read keeps the full document"
             else:
@@ -218,7 +248,12 @@ def test_http_app_honors_gzip_quality_values(accept_encoding, expected_encoding)
     ("advertised", "scrubbed"),
     [
         ("gzip", "gzip"),
-        ("GZIP", "GZIP"),
+        ("GZIP", "gzip"),
+        ("X-GZIP", "x-gzip"),
+        ("GZIP;q=0", None),
+        ("x-gzip;q=0", None),
+        ("x-gzip;q=0, identity", "identity"),
+        ("  gzip  ;q=1  ", "gzip;q=1"),
         ("gzip;q=1", "gzip;q=1"),
         ("gzip;q=0.5", "gzip;q=0.5"),
         ("gzip;q=0", None),

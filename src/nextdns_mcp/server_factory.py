@@ -10,6 +10,7 @@ SPDX-License-Identifier: MIT
 import inspect
 import logging
 from collections.abc import Mapping, Sequence
+from itertools import filterfalse
 from typing import Any
 
 from fastmcp import FastMCP
@@ -106,17 +107,17 @@ def _merged_http_app_kwargs(args: tuple[Any, ...], kwargs: dict[str, Any]) -> di
 def _with_compression(values: dict[str, Any]) -> dict[str, Any]:
     """Add gzip and its Accept-Encoding negotiation, and default to JSON replies.
 
-    The negotiation middleware goes first in the list so it rewrites
-    ``accept-encoding`` before any gzip responder reads it — including one the
-    caller supplied — and gzip itself is appended only when the caller did not
-    already bring a responder, so their ``minimum_size`` is kept.
+    Starlette treats the first middleware entry as the outermost, so exactly one
+    negotiation step is hoisted to the front: it must read ``accept-encoding``
+    before any gzip responder does, including one the caller supplied and
+    including a responder the caller placed ahead of their own negotiation.
+    ``GZipMiddleware`` itself is appended only when the caller brought none, so
+    their ``minimum_size`` is kept.
     """
     combined = list(values.get("middleware") or [])
     if not _has_middleware(combined, GZipMiddleware):
         combined.append(Middleware(GZipMiddleware, minimum_size=1024))
-    if not _has_middleware(combined, GzipNegotiationMiddleware):
-        combined.insert(0, Middleware(GzipNegotiationMiddleware))
-    values["middleware"] = combined
+    values["middleware"] = _negotiation_first(combined)
     if values.get("json_response") is None:
         values["json_response"] = True
     return values
@@ -125,6 +126,18 @@ def _with_compression(values: dict[str, Any]) -> dict[str, Any]:
 def _has_middleware(middleware: list[Middleware], cls: type[Any]) -> bool:
     """Tell whether the caller already supplied this middleware class."""
     return any(getattr(item, "cls", None) is cls for item in middleware)
+
+
+def _is_negotiation(item: Middleware) -> bool:
+    """Tell whether a middleware entry is the Accept-Encoding negotiation step."""
+    return item.cls is GzipNegotiationMiddleware
+
+
+def _negotiation_first(middleware: list[Middleware]) -> list[Middleware]:
+    """Return the list with one gzip negotiation step in the outermost slot."""
+    moved = next(filter(_is_negotiation, middleware), None)
+    kept = list(filterfalse(_is_negotiation, middleware))
+    return [moved or Middleware(GzipNegotiationMiddleware), *kept]
 
 
 class NextDNSMCP(FastMCP):
