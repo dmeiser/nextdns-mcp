@@ -1100,6 +1100,43 @@ class TestFallbackAnswerScope:
         assert result.data == [{"name": "falsy_supplied", "count": 2}]
 
     @pytest.mark.asyncio
+    async def test_a_supplied_serializer_scope_restores_the_exact_named_context(self):
+        """A supplied serializer that bypasses `_serialize_results` must not leak exact names.
+
+        The base renderer never reaches `_serialize_results`'s finally, so the
+        scope has to restore the exact-name context on exit like the fallback
+        flag. Asserted in the search's own task: a mounted `Client` call runs
+        the tool body in a different one and would never observe the leak.
+        """
+        transform = ts.FallbackBM25SearchTransform(search_result_serializer=lambda tools: [], endpoints={})
+        tools = self._catalog()
+
+        assert ts.exact_named_answer.get() == frozenset()
+        async with search_answer.fallback_answer_scope():
+            ranked = await transform._search(tools, "getProfile")
+            assert ts.exact_named_answer.get() == frozenset({"getProfile"}), "the search must publish exact names"
+            await transform._render_results(ranked)
+            assert ts.exact_named_answer.get() == frozenset({"getProfile"}), "the supplied serializer cannot clear them"
+        assert ts.exact_named_answer.get() == frozenset(), "leaving the scope must restore the exact-name context"
+
+    @pytest.mark.asyncio
+    async def test_a_raising_supplied_serializer_scope_erases_the_exact_named_context(self):
+        """A supplied serializer that raises must also leave no exact names behind."""
+
+        def exploding_serializer(tools):
+            raise RuntimeError("supplied serializer failed")
+
+        transform = ts.FallbackBM25SearchTransform(search_result_serializer=exploding_serializer, endpoints={})
+        tools = self._catalog()
+
+        async with search_answer.fallback_answer_scope():
+            ranked = await transform._search(tools, "getProfile")
+            with pytest.raises(RuntimeError, match="supplied serializer failed"):
+                await transform._render_results(ranked)
+        assert ts.exact_named_answer.get() == frozenset()
+        assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
     async def test_a_standalone_search_leaves_the_task_mode_alone(self):
         """A direct `_search` that never renders must not publish the fallback budget."""
         transform = ts.FallbackBM25SearchTransform(endpoints={})

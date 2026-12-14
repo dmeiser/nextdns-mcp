@@ -56,11 +56,13 @@ def begin_fallback_answer(fell_back: bool) -> None:
 
 @asynccontextmanager
 async def fallback_answer_scope() -> AsyncIterator[None]:
-    """Restore the prior fallback mode when the search-and-render entry point exits.
+    """Restore the search state this task published when the entry point exits.
 
     Scoping the whole call (rather than resetting inside the serializer)
     restores the flag even when rendering raises or a caller-supplied
-    serializer never reaches ``_serialize_results``.
+    serializer never reaches ``_serialize_results`` - and the same holds for
+    the exact-name context, whose ``_serialize_results`` finally a supplied
+    serializer also bypasses.
     """
     outer = fallback_answer.get()
     scope_token = _answer_scope_open.set(True)
@@ -69,6 +71,7 @@ async def fallback_answer_scope() -> AsyncIterator[None]:
     finally:
         _answer_scope_open.reset(scope_token)
         fallback_answer.set(outer)
+        end_exact_named_answer()
 
 
 def begin_exact_named_answer(names: frozenset[str]) -> None:
