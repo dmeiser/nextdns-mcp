@@ -208,13 +208,28 @@ jobs:
             exit 1
           fi
 
-          # uv.lock is the only input kept from the untrusted patch; bind its self
-          # version to the same next_version before committing.
-          LOCK_VERSION=$(grep -A1 '^name = "nextdns-mcp"$' uv.lock | grep -m1 '^version = ' | sed 's/^version = "\(.*\)"$/\1/')
-          if [ "$LOCK_VERSION" != "$NEXT_VERSION" ]; then
-            echo "Staged uv.lock version ($LOCK_VERSION) disagrees with computed version ($NEXT_VERSION); refusing to push." >&2
-            exit 1
-          fi
+          # uv.lock is the only input kept from the untrusted patch. Parse it as TOML
+          # with trusted stdlib code (not a text scan) and require exactly one local
+          # project entry carrying the computed version, so a duplicated, malformed or
+          # ambiguous lockfile cannot be committed and pushed as a successful bump.
+          python3 - "$NEXT_VERSION" <<'LOCKCHECK'
+          import sys, tomllib
+
+          want = sys.argv[1]
+          try:
+              with open("uv.lock", "rb") as handle:
+                  data = tomllib.load(handle)
+          except Exception as exc:  # malformed TOML (duplicate keys, bad syntax)
+              sys.exit(f"Staged uv.lock is not valid TOML ({exc}); refusing to push.")
+          entries = [p for p in data.get("package", []) if isinstance(p, dict) and p.get("name") == "nextdns-mcp"]
+          if len(entries) != 1:
+              sys.exit(f"Staged uv.lock holds {len(entries)} nextdns-mcp entries; expected exactly one. Refusing to push.")
+          source = entries[0].get("source")
+          if not isinstance(source, dict) or not (set(source) & {"editable", "virtual", "directory"}):
+              sys.exit(f"Staged uv.lock nextdns-mcp entry is not the local project ({source}); refusing to push.")
+          if entries[0].get("version") != want:
+              sys.exit(f"Staged uv.lock version ({entries[0].get('version')}) disagrees with computed version ({want}); refusing to push.")
+          LOCKCHECK
 
       - name: Commit Bump
         env:

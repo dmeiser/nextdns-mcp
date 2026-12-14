@@ -64,8 +64,8 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
     for forbidden in ("uv ", "pip ", "python3 scripts/"):
         assert forbidden not in runs, f"{name} must not execute PR-supplied code ({forbidden!r})"
     for python_call in re.findall(r"python3\s+([^\s]+)", runs):
-        assert python_call == "main-ref/scripts/version_sync.py", (
-            f"{name} may only run the trusted baseline version script, never PR code ({python_call!r})"
+        assert python_call in {"main-ref/scripts/version_sync.py", "-"}, (
+            f"{name} may only run the trusted baseline version script or stdin code ({python_call!r})"
         )
     assert "git apply" in runs, f"{name} must apply the patch produced by the read-only leg"
     assert "EXPECTED_HEAD_SHA" in runs, f"{name} must refuse to push onto a head that moved under the patch"
@@ -87,9 +87,9 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
     assert "STAGED_VERSION=$(python3 main-ref/scripts/version_sync.py get --root .)" in runs, (
         f"{name} must bind the staged version to NEXT_VERSION"
     )
-    assert "LOCK_VERSION=$(grep -A1 '^name = \"nextdns-mcp\"$'" in runs, (
-        f"{name} must bind the staged uv.lock self-version to NEXT_VERSION"
-    )
+    assert "python3 - \"$NEXT_VERSION\" <<'LOCKCHECK'" in runs, f"{name} must parse uv.lock as TOML"
+    assert "tomllib.load(handle)" in runs, f"{name} must use trusted stdlib TOML parsing"
+    assert "expected exactly one" in runs, f"{name} must require exactly one local project entry"
     assert "http.https://github.com/.extraheader" in runs, f"{name} must authenticate only the push call"
 
     push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
@@ -173,7 +173,41 @@ def test_apply_step_refuses_a_lockfile_version_mismatch(tmp_path: Path) -> None:
 
     tampered = run_step("9.9.9")
     assert tampered.returncode != 0, tampered.stdout + tampered.stderr
-    assert "uv.lock version (9.9.9)" in tampered.stderr
+    assert "disagrees with computed version (0.0.2)" in tampered.stderr
+
+    # Duplicated project entry must also be rejected (QA's failing probe).
+    def run_duplicate() -> subprocess.CompletedProcess[str]:
+        seed("0.0.1", "0.0.1")
+        for name in ("pyproject.toml", "src/nextdns_mcp/__init__.py", "Dockerfile", "Dockerfile.alpine"):
+            path = repo / name
+            path.write_text(path.read_text(encoding="utf-8").replace('"0.0.1"', '"0.0.2"'), encoding="utf-8")
+        lock = (repo / "uv.lock").read_text(encoding="utf-8").replace('version = "0.0.1"', 'version = "0.0.2"')
+        lock += '\n[[package]]\nname = "nextdns-mcp"\nversion = "0.0.2"\nsource = { editable = "." }\n'
+        (repo / "uv.lock").write_text(lock, encoding="utf-8")
+        git("add", "-A")
+        patch = subprocess.run(
+            ("git", "diff", "--cached", "--binary"), cwd=repo, check=True, capture_output=True, text=True
+        ).stdout
+        git("reset", "-q", "--hard", "HEAD")
+        (tmp_path / "version-bump.patch").write_text(patch, encoding="utf-8")
+        head_sha = subprocess.run(
+            ("git", "rev-parse", "HEAD"), cwd=repo, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        env = {
+            **os.environ,
+            "RUNNER_TEMP": str(tmp_path),
+            "VERSION_BUMP_FILES": "pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock",
+            "BUMP_LABEL": "bump-patch",
+            "EXPECTED_HEAD_SHA": head_sha,
+            "NEXT_VERSION": "0.0.2",
+        }
+        return subprocess.run(
+            ("bash", "-c", apply_step["run"]), check=False, cwd=repo, env=env, capture_output=True, text=True
+        )
+
+    duplicate = run_duplicate()
+    assert duplicate.returncode != 0, duplicate.stdout + duplicate.stderr
+    assert "holds 2 nextdns-mcp entries" in duplicate.stderr
 
 
 def test_allowlist_and_concurrency_stay_in_sync() -> None:
