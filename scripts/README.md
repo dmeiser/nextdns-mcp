@@ -6,7 +6,6 @@ This directory contains helper scripts and validation prompts for the NextDNS MC
 
 - **`run_container_e2e.py`** - Orchestrates the container E2E run modes against a running MCP server container over MCP (HTTP streamable transport), backed by focused sibling modules: `container_e2e_config.py` (grouped config, `RunMode`, pacing), `container_e2e_validation.py` (`/health`, catalog/spec, response, Prefab, and schema checks), `container_e2e_transport.py` (MCP sessions, retries/pacing, call reporting), and `container_e2e_phases.py` (preflight, profile lifecycle, and suite/generative-UI sweeps).
 - **`validate_schema.py`** - Validates tool responses against OpenAPI response schemas (see [Schema Validation](#schema-validation) below) and fails the E2E run when the served catalog drifts from the spec. The schema check is advisory: it reports drift, it does not enforce a strict response contract.
-- **`docker_base.py`** - Standard-library-only CLI backing `.github/workflows/docker-publish.yml`: `matrix` prints the build variant matrix, `resolve` records a nightly build leg's floating base and multi-arch index digest, `drift` compares floating digests against `main`'s Dockerfile pins for the pin-notifier PR, and `record` verifies BuildKit provenance across platforms.
 
 ## Usage
 
