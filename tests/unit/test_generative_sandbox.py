@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from prefab_ui.app import PrefabApp
@@ -1115,38 +1115,32 @@ def test_has_live_worker_reports_the_published_worker():
 
 
 @pytest.mark.asyncio
-async def test_run_refuses_a_worker_that_died_before_the_execution_poll(monkeypatch):
-    """A published worker that dies is refused, not re-booted under the execution budget (#996).
+async def test_dispatch_never_restarts_a_published_worker(monkeypatch):
+    """A published worker\u2019s death cannot reach a boot inside the execution budget (#996).
 
-    The provider charges a replacement boot to ``SANDBOX_START_TIMEOUT`` before
-    the render starts, but a worker can die between that check and the poll
-    ``_execute`` makes inside ``EXECUTION_TIMEOUT``. That poll must answer the
-    typed dead-worker error rather than cold-starting a worker the render
-    budget cannot afford.
+    Case B: the worker is live when the provider checks it and dies before the
+    render reaches the sandbox. Dispatch takes the published worker once and
+    never re-polls or re-enters ``_ensure_worker``, so there is no second poll
+    that could see the death and call ``_start()`` under
+    ``EXECUTION_TIMEOUT``. The exited worker surfaces through the exchange\u2019s
+    own dead-worker error instead.
     """
     sandbox = sandbox_module.DenoPyodideSandbox()
     proc = _StubProcess()
-    polls = 0
-
-    def dying_poll() -> int | None:
-        nonlocal polls
-        polls += 1
-        # The provider's idle check sees it live; the execution-side poll is
-        # the first to see the death.
-        return None if polls == 1 else 1
-
-    proc.poll = dying_poll
+    proc.stdin.write = Mock(side_effect=BrokenPipeError("worker exited"))
     _attach_worker(sandbox, proc)
-    assert sandbox.has_live_worker()
 
+    ensure = AsyncMock(side_effect=AssertionError("dispatch re-polled the published worker"))
     start = AsyncMock()
+    monkeypatch.setattr(sandbox, "_ensure_worker", ensure)
     monkeypatch.setattr(sandbox, "_start", start)
 
-    with pytest.raises(RuntimeError, match="Sandbox worker is no longer running"):
+    with pytest.raises(RuntimeError, match="Sandbox process died unexpectedly"):
         await sandbox.run("pass")
 
+    ensure.assert_not_awaited()
     start.assert_not_awaited()
-    assert polls >= 2
+    assert proc.terminated
 
 
 def test_start_on_a_live_worker_spawns_nothing(monkeypatch):

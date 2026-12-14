@@ -735,17 +735,20 @@ class DenoPyodideSandbox:
 
     async def _execute(self, code: str, data: dict[str, Any] | None) -> dict[str, Any]:
         request_id = uuid4().hex
-        # A worker already published for this render and then died is refused,
-        # never re-started here: this call runs under the caller's
-        # EXECUTION_TIMEOUT, and a replacement boot needs SANDBOX_START_TIMEOUT.
-        # The provider detects an idle pooled death before the render and
-        # re-boots it on the startup budget, so this path only ever answers the
-        # typed dead-worker error (#996). A sandbox that was never started still
-        # cold-starts normally below, which is the request-path contract.
         published = self._worker
-        if published is not None and published.process.poll() is not None:
-            raise _WorkerGone("Sandbox worker is no longer running")
-        worker = await self._ensure_worker()
+        if published is not None:
+            # Dispatch the worker the provider already started, taken once.
+            # Re-polling it here (or calling _ensure_worker again) leaves a
+            # window in which a death is discovered inside EXECUTION_TIMEOUT and
+            # answered with a replacement boot that budget cannot afford; a
+            # worker that exits is reported by the exchange's own dead-worker
+            # path instead (#996).
+            worker = published
+        else:
+            # Never started: the request-path contract still cold-starts here,
+            # and a sandbox the provider already stopped refuses rather than
+            # spawning a worker nothing will reap.
+            worker = await self._ensure_worker()
         # Only a live worker means a dispatched execution: a sandbox that was
         # already shut down must not leave an execution record behind.
         logger.info(
