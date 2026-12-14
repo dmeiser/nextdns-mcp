@@ -375,25 +375,31 @@ class _FanoutStop:
         self.error: dict[str, Any] | None = None
         self._in_flight: set[asyncio.Task[FetchResult]] = set()
 
-    def start(self, fetch: Awaitable[FetchResult]) -> asyncio.Task[FetchResult]:
-        """Start one wave as a task this signal can recall.
-
-        The wave runs as its own task rather than inline in the bounded wrapper
-        so cancelling it cannot cancel the wrapper that owns the fan-out slot:
-        the wrapper answers with the originating error and ``gather`` sees a
-        completed child, which keeps the typed-error contract intact.
-        """
-        task = asyncio.ensure_future(fetch)
-        self._in_flight.add(task)
-        task.add_done_callback(self._in_flight.discard)
-        return task
-
     def observe(self, err: dict[str, Any] | None) -> None:
         """Latch the first error and recall every wave still waiting on upstream."""
         if self.error is None and err is not None:
             self.error = err
             for task in list(self._in_flight):
                 task.cancel()
+
+    async def run(self, fetch: Awaitable[FetchResult]) -> FetchResult:
+        """Start one wave as a task this signal can recall, and wait for its answer.
+
+        The wave runs as its own task rather than inline in the bounded wrapper so
+        recalling it cannot cancel the wrapper that owns the fan-out slot: the
+        wrapper answers with the originating error and ``gather`` sees a completed
+        child, which keeps the typed-error contract intact. A cancellation this
+        signal did not order - the caller tearing the fan-out down - is not absorbed.
+        """
+        task = asyncio.ensure_future(fetch)
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self.error is None or not task.cancelled():
+                raise
+            return None, self.error
 
 
 async def _bounded_fetch_analytics_payload(
@@ -415,19 +421,19 @@ async def _bounded_fetch_analytics_payload(
     yet is cancelled the moment another one fails, and that cancellation is reported
     as the same originating error. A cancellation the wave did not cause - the caller
     tearing the fan-out down - is not absorbed: it keeps propagating.
+
+    Once the fan-out has stopped, every wave answers with the stopping error, even
+    one whose own request went on to fail differently or to succeed: the overview is
+    already decided by the wave that failed first, and a peer reporting its own
+    failure instead would let the unpacking layer name whichever error it reads
+    first in its own fixed order (issue #1042).
     """
     async with semaphore:
         if stop.error is not None:
             return None, stop.error
-        wave = stop.start(_fetch_analytics_payload(profile_id, endpoint, params))
-        try:
-            payload, err = await wave
-        except asyncio.CancelledError:
-            if stop.error is None or not wave.cancelled():
-                raise
-            return None, stop.error
-    stop.observe(err)
-    return payload, err
+        result = await stop.run(_fetch_analytics_payload(profile_id, endpoint, params))
+    stop.observe(result[1])
+    return (None, stop.error) if stop.error is not None else result
 
 
 def _first_error(*errs: Any) -> dict[str, Any] | None:

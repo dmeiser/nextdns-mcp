@@ -143,6 +143,38 @@ class TestFanoutShortCircuit:
         with pytest.raises(asyncio.CancelledError):
             await fan_out
 
+    @pytest.mark.asyncio
+    async def test_a_second_typed_failure_does_not_replace_the_latched_error(self, monkeypatch):
+        """The overview answers with the error that stopped the fan-out, not a later peer's.
+
+        Unpacking reads ``status`` before ``status;series``, so a second typed
+        failure on an earlier-read endpoint would otherwise win on order alone.
+        Here ``status;series`` fails first and ``status`` fails afterwards, so latch
+        order and unpacking order disagree, and the latched error has to be the one
+        handed back (issue #1042).
+        """
+        latched = {"code": "response_too_large", "error": "response crossed the byte budget"}
+        later = {"code": "http_error", "error": "upstream said 502", "status_code": 502}
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            if endpoint == "status;series":
+                await asyncio.sleep(0)
+                return None, latched
+            if endpoint == "status":
+                await asyncio.sleep(0.05)
+                return None, later
+            await asyncio.sleep(0)
+            return {"data": [{"domain": "example.com", "queries": 1}]}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+
+        _, _, _, _, extra, err = await asyncio.wait_for(
+            data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=False), timeout=1
+        )
+
+        assert err == latched
+        assert extra is None
+
     def test_stop_signal_latches_the_first_error_and_only_errors(self):
         """A success never latches; the first error is the one reported."""
         stop = data_mod._FanoutStop()
