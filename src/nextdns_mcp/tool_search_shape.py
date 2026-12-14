@@ -264,7 +264,7 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
-def _moved_into_arguments(arguments: dict[str, Any], nested: dict[str, Any], moved: list[str]) -> dict[str, Any]:
+def _moved_into_arguments(arguments: dict[str, Any], nested: dict[str, Any], moved: frozenset[str]) -> dict[str, Any]:
     """The wrapper with ``moved`` removed from it and folded into the nested block.
 
     Nested values win nothing here: ``moved`` never contains a key ``nested``
@@ -272,7 +272,7 @@ def _moved_into_arguments(arguments: dict[str, Any], nested: dict[str, Any], mov
     the caller put inside ``arguments``.
     """
     shaped = {key: value for key, value in arguments.items() if key not in moved}
-    shaped["arguments"] = {**nested, **{key: arguments[key] for key in moved}}
+    shaped["arguments"] = {**nested, **{key: arguments[key] for key in arguments if key in moved}}
     return shaped
 
 
@@ -559,7 +559,7 @@ class CallToolShapeMiddleware(Middleware):
         properties = _tool_properties(tool)
         nested = _dict_or_empty(arguments.get("arguments"))
         taken = {"name", "arguments"} | set(nested)
-        moved = [key for key in arguments if key in properties and key not in taken]
+        moved = frozenset(key for key in arguments if key in properties and key not in taken)
         if not moved:
             return arguments
         return _moved_into_arguments(arguments, nested, moved)

@@ -497,6 +497,7 @@ def rank_by_name_overlap(
     tools: Sequence[Tool],
     query: str,
     catalog: CatalogWords | None = None,
+    query_words: set[str] | None = None,
 ) -> list[Tool]:
     """Order matched tools by how much of the query their own words account for.
 
@@ -516,11 +517,14 @@ def rank_by_name_overlap(
     equal for deleteProfile and deleteRewrite (both match on the verb "delete",
     "profile" is discounted), and only the raw name overlap says the caller also
     spelled deleteProfile itself. Pass `catalog` to reuse the memoized catalog
-    word structures instead of rebuilding them on every query.
+    word structures instead of rebuilding them on every query, and
+    `query_words` to reuse the caller's already-folded query words instead of
+    folding the same query again.
     """
     if catalog is None:
         catalog = _catalog_words_for(tools)
-    query_words = comparable_words(query)
+    if query_words is None:
+        query_words = comparable_words(query)
     if not query_words:
         return list(tools)
     scorer = _word_scorer(query_words, catalog)

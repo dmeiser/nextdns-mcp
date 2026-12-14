@@ -129,8 +129,24 @@ _PROFILE_PREFIX = re.compile(r"^/profiles/([^/]+)(?:/|$)", re.IGNORECASE)
 _PROFILE_ROOT = re.compile(r"^/profiles/", re.IGNORECASE)
 
 
-def _relative_request_path(url: str) -> str | None:
+def _parse_request_url(url: Any) -> httpx.URL | None:
+    """Parse a request URL once, or None when httpx cannot parse it.
+
+    The parse failure is the fail-closed shape of _authorize() (issue #747):
+    an unparseable URL has no classifiable path and no destination host, so
+    both halves of the authorization deny it without raising.
+    """
+    try:
+        return httpx.URL(str(url))
+    except httpx.InvalidURL:
+        return None
+
+
+def _relative_request_path(parsed: httpx.URL | None) -> str | None:
     """Return the path of a relative, parseable request URL, or None.
+
+    ``parsed`` is the request URL already parsed by :func:`_parse_request_url`
+    (None when httpx could not parse it at all).
 
     None means the request cannot be classified against the profile ACL: an
     absolute or authority-bearing URL ("https://host/...", "//host/...") targets
@@ -143,16 +159,14 @@ def _relative_request_path(url: str) -> str | None:
     what the ACL must judge: "/profiles/abc123%0a/settings" arrives here as
     "/profiles/abc123\\n/settings".
     """
-    try:
-        parsed = httpx.URL(str(url))
-    except httpx.InvalidURL:
+    if parsed is None:
         return None
     if parsed.is_absolute_url or parsed.scheme or parsed.host:
         return None
     return parsed.path
 
 
-def _normalized_request_path(url: str) -> str | None:
+def _normalized_request_path(parsed: httpx.URL | None) -> str | None:
     """Return the canonical request path with a guaranteed leading slash.
 
     Relative paths are resolved the same way httpx joins them against the API
@@ -166,7 +180,7 @@ def _normalized_request_path(url: str) -> str | None:
     forwarding them would let the ACL judge a different target than the one
     sent upstream.
     """
-    path = _relative_request_path(url)
+    path = _relative_request_path(parsed)
     if path is None:
         return None
     if not path.startswith("/"):
@@ -200,7 +214,7 @@ def extract_profile_id_from_url(url: str) -> str | None:
         and absolute URLs are rejected (returns None) so callers can fail
         closed instead of silently skipping the access check.
     """
-    return _extract_profile_id_from_path(_normalized_request_path(url))
+    return _extract_profile_id_from_path(_normalized_request_path(_parse_request_url(url)))
 
 
 class AccessDeniedError(Exception):
@@ -273,27 +287,34 @@ def _unmatchable_profile_url(request_path: str | None) -> bool:
     return not _is_profiles_collection_path(request_path)
 
 
-def _destination_host(base_url: Any, url: Any) -> str:
+def _base_host(base_url: Any) -> str:
+    """The host of the client's base URL, read directly when already parsed."""
+    return base_url.host if isinstance(base_url, httpx.URL) else httpx.URL(str(base_url)).host
+
+
+def _destination_host(base_url: Any, parsed: httpx.URL | None) -> str:
     """Return the host a request would actually be sent to.
 
-    Relative URLs resolve against the client's ``base_url``, exactly as
-    httpx merges them, so a client built on a non-NextDNS base is caught
-    here too. A relative URL on a client with no base URL yields "", and so
-    does a URL httpx cannot parse: there is no destination to allow, and the
-    access-controlled client still denies the unclassifiable request (issue
-    #747). The ACL-free probe client hands such a URL to httpx, which rejects
-    it before any I/O.
+    ``parsed`` is the request URL already parsed by :func:`_parse_request_url`
+    (None when httpx could not parse it at all). Relative URLs resolve
+    against the client's ``base_url``, exactly as httpx merges them, so a
+    client built on a non-NextDNS base is caught here too; a base that is
+    already an ``httpx.URL`` (the wrapped client's own) contributes its
+    ``host`` directly instead of being re-parsed. A relative URL on a
+    client with no base URL yields "", and so does a URL httpx cannot
+    parse: there is no destination to allow, and the access-controlled
+    client still denies the unclassifiable request (issue #747). The
+    ACL-free probe client hands such a URL to httpx, which rejects it
+    before any I/O.
     """
-    try:
-        parsed = httpx.URL(str(url))
-    except httpx.InvalidURL:
+    if parsed is None:
         return ""
     if parsed.is_absolute_url or parsed.scheme or parsed.host:
         return _normalized_host(parsed.host)
-    return _normalized_host(httpx.URL(str(base_url)).host)
+    return _normalized_host(_base_host(base_url))
 
 
-def _check_destination(base_url: Any, method: str, url: Any, configured_base: str = "") -> None:
+def _check_destination(base_url: Any, method: str, parsed: httpx.URL | None, configured_base: str = "") -> None:
     """Refuse a request whose destination host is not an approved NextDNS host.
 
     Runs before the request is handed to httpx, so nothing is sent and the
@@ -303,7 +324,7 @@ def _check_destination(base_url: Any, method: str, url: Any, configured_base: st
     it was created; see :func:`_allowed_destination_hosts` for why it is passed
     in rather than re-read here.
     """
-    host = _destination_host(base_url, url)
+    host = _destination_host(base_url, parsed)
     if not host:
         return
     if host in _allowed_destination_hosts(configured_base):
@@ -490,10 +511,11 @@ class AccessControlledClient(_WrappedHttpxClient):
         no request leaves the process without both an approved destination host
         and an access-control decision.
         """
-        _check_destination(self._client.base_url, method, url, self._configured_base)
+        parsed = _parse_request_url(url)
+        _check_destination(self._client.base_url, method, parsed, self._configured_base)
 
         url_str = str(url)
-        request_path = _normalized_request_path(url_str)
+        request_path = _normalized_request_path(parsed)
         profile_id = _extract_profile_id_from_path(request_path)
 
         access = load_profile_access_control()
@@ -673,7 +695,7 @@ class RawProbeTransport(_WrappedHttpxClient):
             AccessDeniedError: If the destination host is not an approved
                 NextDNS host. No network request is made.
         """
-        _check_destination(self._client.base_url, method, url, self._configured_base)
+        _check_destination(self._client.base_url, method, _parse_request_url(url), self._configured_base)
         return await self._client.request(method, url, **kwargs)
 
 

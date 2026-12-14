@@ -138,8 +138,8 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
             variant_words(stripped, catalog.raw_names, exclude=catalog.name_shared | catalog.vocab_shared),
         )
         results = list(await super()._search(tools, scored) or [])
-        _removed = comparable_words(query) - comparable_words(stripped)
-        words = comparable_words(stripped) | (_removed & set(catalog.scope))
+        stripped_words = comparable_words(stripped)
+        words = stripped_words | ((comparable_words(query) - stripped_words) & catalog.scope)
         named = named_tools(words, catalog)
         if not results:
             results = sorted(
@@ -150,9 +150,9 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         else:
             fell_back = False
         merged = _merge_named_results(results, tools, named)
-        ranked = rank_by_name_overlap(merged, stripped, catalog)
-        ranked = prefer_intent(ranked, stripped, self._endpoints)
-        ranked = prefer_series(ranked, stripped)
+        ranked = rank_by_name_overlap(merged, stripped, catalog, query_words=stripped_words)
+        ranked = prefer_intent(ranked, stripped, self._endpoints, query_words=stripped_words)
+        ranked = prefer_series(ranked, stripped, query_words=stripped_words)
         begin_fallback_answer(fell_back)
         return ranked if fell_back else ranked[: self._max_results]
 
@@ -299,7 +299,12 @@ _WRITE_VERBS = frozenset(
 )
 
 
-def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tuple[str, str]] | None) -> list[Tool]:
+def prefer_intent(
+    ranked: Sequence[Tool],
+    query: str,
+    endpoints: Mapping[str, tuple[str, str]] | None,
+    query_words: set[str] | None = None,
+) -> list[Tool]:
     """Order reads before writes (or the reverse) when the query states which it wants.
 
     A stable partition, not a re-score: tools keep the order the name-overlap
@@ -308,9 +313,10 @@ def prefer_intent(ranked: Sequence[Tool], query: str, endpoints: Mapping[str, tu
     tools of the other direction carry the same nouns. A query with no verb of
     either kind, or with both, is left exactly as ranked.
     """
-    words = comparable_words(query)
-    wants_read = bool(words & _READ_VERBS)
-    wants_write = bool(words & _WRITE_VERBS)
+    if query_words is None:
+        query_words = comparable_words(query)
+    wants_read = bool(query_words & _READ_VERBS)
+    wants_write = bool(query_words & _WRITE_VERBS)
     if wants_read == wants_write:
         return list(ranked)
     reads, writes = _split_reads_writes(ranked, endpoints)
@@ -326,7 +332,7 @@ def _split_reads_writes(
     return reads, writes
 
 
-def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
+def prefer_series(ranked: Sequence[Tool], query: str, query_words: set[str] | None = None) -> list[Tool]:
     """Put the raw series (``*Series``) tools first when the query asks for series data.
 
     ``plotAnalytics`` renders a chart from a series endpoint, so its description
@@ -336,7 +342,7 @@ def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
     stable partition keeps their relative order and only settles the
     plot-versus-data case the ranker cannot see.
     """
-    if not _wants_series(query):
+    if not _wants_series(query, query_words):
         return list(ranked)
     series, rest = _split_series(ranked)
     if not series or not rest:
@@ -347,10 +353,11 @@ def prefer_series(ranked: Sequence[Tool], query: str) -> list[Tool]:
 _SERIES_WORDS = frozenset({"serie", "series"})
 
 
-def _wants_series(query: str) -> bool:
+def _wants_series(query: str, query_words: set[str] | None = None) -> bool:
     """The query names series data ("series" or its stem)."""
-    words = comparable_words(query)
-    return bool(words & _SERIES_WORDS or "series" in (query or "").casefold())
+    if query_words is None:
+        query_words = comparable_words(query)
+    return bool(query_words & _SERIES_WORDS or "series" in (query or "").casefold())
 
 
 def _split_series(ranked: Sequence[Tool]) -> tuple[list[Tool], list[Tool]]:
