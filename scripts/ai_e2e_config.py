@@ -174,6 +174,24 @@ def _redacted_server_env(server: dict[str, Any], config: HarnessConfig | None = 
         env["NEXTDNS_API_KEY"] = ENV_REF_API_KEY
     if _key_file_unusable_for_run(server, config):
         env.pop("NEXTDNS_API_KEY_FILE", None)
+    return _serialize_pinned_base(env, config)
+
+
+def _serialize_pinned_base(env: dict[str, str], config: HarnessConfig | None) -> dict[str, str]:
+    """Write the base this run's probe answered for into the SERIALIZED server env.
+
+    The configured value is often a ``{env:NAME}`` reference, and opencode expands
+    references itself when it loads the document — with the server's own
+    ``environment`` entry taking precedence over the actor process's inherited
+    environment for the server it spawns. So leaving the reference in place lets a
+    host that moves after the probe reach the actor's server: the probe protected
+    one account's profiles, the child writes to another's. The base is not a
+    secret, so the validated answer is written literally; the key stays a reference
+    (SEC-4).
+    """
+    if config is None or not config.run_probe_api_base:
+        return env
+    env["NEXTDNS_API_BASE"] = config.run_probe_api_base
     return env
 
 
@@ -378,8 +396,8 @@ class HarnessConfig:
     # profiles the probe never protected. None means no probe has answered this
     # run (a standalone run_actor caller), and "" is an answer: the config
     # declared no credential.
-    run_probe_api_key: str | None = None
-    run_probe_api_base: str = ""
+    run_probe_api_key: str | None = field(default=None, repr=False, compare=False)
+    run_probe_api_base: str = field(default="", repr=False, compare=False)
     # The baseline denylist as the OPERATOR wrote it, captured in ``load`` before
     # this process's own defaults and its own plot-profile protection are folded
     # into ``server.env``. ``auto_protected`` is measured against this, not
@@ -918,15 +936,16 @@ def _run_local_env(config: HarnessConfig) -> dict[str, str]:
 
 
 def _capture_run_origin(config: HarnessConfig) -> dict[str, str]:
-    """The server env this config was GIVEN, remembered verbatim on its first run.
+    """The generated keys as this config was GIVEN, remembered on its first run.
 
-    Verbatim matters: nothing in the harness ever writes a MATERIALIZED key
-    into ``server["env"]`` (``effective_child_env`` resolves into its own map,
-    and ``_apply_server_env_defaults`` stores only the ``{env:NEXTDNS_API_KEY}``
-    reference), so a key entry there is always an OPERATOR declaration — a
-    literal from the config file or a ``{env:NAME}`` reference. Dropping it
-    would take the credential away from the second run of a reused config: the
-    probe would guard the ambient account, or find nothing and be skipped.
+    Only :data:`_GENERATED_SERVER_ENV_VARS` are compared against it, and never is
+    the map restored wholesale: an operator or caller may change the credential,
+    the base, an ACL or a tool-search setting between two runs of one config, and
+    that input is this run's, not a previous run's to undo. (Nothing here ever
+    holds a MATERIALIZED key either — ``effective_child_env`` resolves into its own
+    map, and ``_apply_server_env_defaults`` stores only the ``{env:NEXTDNS_API_KEY}``
+    reference — so a key entry in the snapshot is an operator declaration that a
+    later run must keep.)
     """
     if config.run_origin_env is None:
         config.run_origin_env = {str(k): str(v) for k, v in (config.server.get("env") or {}).items()}
@@ -939,14 +958,26 @@ def _generated_diverge(env: dict[str, str], origin: dict[str, str]) -> bool:
 
 
 def _roll_env_to_run_origin(config: HarnessConfig, origin: dict[str, str]) -> None:
-    """Drop the previous run's generated answers from the config's server env.
+    """Drop the previous run's generated answers, keeping this run's caller input.
 
-    Compares only the generated keys, so the common case (a fresh config, or a
-    run that wrote nothing new) leaves the operator's map object untouched.
+    Only the generated keys are reverted — to the value the config was given, or
+    removed when it was never given one. Restoring the snapshot wholesale would
+    also undo whatever the caller changed between the two runs (a different
+    credential, base, ACL or tool-search setting), sending run two to the account
+    run one used despite the caller supplying a replacement. The comparison is on
+    the generated keys alone, so a fresh config that wrote nothing new leaves the
+    caller's map object untouched.
     """
-    if not _generated_diverge(config.server.get("env") or {}, origin):
+    env = config.server.get("env") or {}
+    if not _generated_diverge(env, origin):
         return
-    config.server["env"] = dict(origin)
+    rolled = dict(env)
+    for key in _GENERATED_SERVER_ENV_VARS:
+        if key in origin:
+            rolled[key] = origin[key]
+        else:
+            rolled.pop(key, None)
+    config.server["env"] = rolled
 
 
 def _begin_run(config: HarnessConfig) -> None:

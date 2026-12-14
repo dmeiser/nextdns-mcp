@@ -974,6 +974,72 @@ class TestEffectiveChildEnvironment:
         doc2 = json.loads(h.write_mcp_config(cfg2, tmp_path).read_text(encoding="utf-8"))
         assert doc2["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY_FILE"] == str(key_file)
 
+    def test_the_actor_config_carries_the_pinned_api_base(self, h, monkeypatch, tmp_path):
+        """opencode expands references itself, and its server env wins for the server.
+
+        The configured base is usually a {env:NAME} reference. If it stays in the
+        generated document, opencode expands it again when the actor runs, and the
+        server config takes precedence over the actor process's inherited
+        environment: a host that moves after the probe reaches the actor's server,
+        which writes under NEXTDNS_WRITABLE_PROFILES=ALL to an account whose
+        profiles the probe never listed.
+        """
+        monkeypatch.setenv("QA_PROBE_BASE_ONE", "https://account-one.example")
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_BASE", raising=False)
+        calls = _paging_pages(monkeypatch, [{"data": [{"id": "p1"}]}, {"data": [{"id": "p1"}]}])
+        cfg = h.HarnessConfig()
+        cfg.server["env"]["NEXTDNS_API_BASE"] = "{env:QA_PROBE_BASE_ONE}"
+        cfg_mod._profile_protection_probe(cfg)
+        assert calls[0] == {}
+        assert cfg.run_probe_api_base == "https://account-one.example"
+        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_API_BASE"] == "https://account-one.example"
+        # The host moves after the probe answered.
+        monkeypatch.setenv("QA_PROBE_BASE_ONE", "https://account-two.example")
+        assert cfg_mod._redacted_server_env(cfg.server, cfg)["NEXTDNS_API_BASE"] == "https://account-one.example"
+        assert cfg_mod.child_server_env(cfg.server, cfg)["NEXTDNS_API_BASE"] == "https://account-one.example"
+        from scripts import ai_e2e_actor
+
+        assert ai_e2e_actor._child_env(tmp_path, cfg)["NEXTDNS_API_BASE"] == "https://account-one.example"
+        values = ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)
+        assert "https://account-one.example" in values[h.PLACEHOLDER_SERVER_ENV]
+
+    def test_a_changed_credential_survives_config_reuse(self, h, monkeypatch):
+        """A reused config reverts its own answers, never the caller's input.
+
+        The rollover rebuilt server["env"] from the first run's whole snapshot, so
+        a caller that swapped in a different credential (or base) between two runs
+        had it undone before the second probe read it — run two ran on run one's
+        account. Only the generated keys may roll back.
+        """
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        calls = _paging_pages(
+            monkeypatch,
+            [{"data": [{"id": "one1"}]}, {"data": [{"id": "two1"}]}],
+        )
+        cfg = h.HarnessConfig()
+        cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-one"
+        cfg_mod._profile_protection_probe(cfg)
+        # Run one's generated answers.
+        h._protect_server_profile(cfg, "one1")
+        cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] = "one-data"
+        # The caller replaces the configured credential (and base) for the next run.
+        cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-two"
+        cfg.server["env"]["NEXTDNS_API_BASE"] = "https://account-two.example"
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.run_probe_api_key == "sk-account-two"
+        assert cfg.run_probe_api_base == "https://account-two.example"
+        assert "two1" in cfg.auto_protected
+        assert "one1" not in cfg.auto_protected
+        # ... while run one's plot selection still expires.
+        assert "NEXTDNS_PLOT_PROFILE" not in cfg.server["env"]
+        assert len(calls) == 2
+
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
 
