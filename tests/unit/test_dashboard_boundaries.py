@@ -295,6 +295,50 @@ def test_section_metadata_import_stays_free_of_prefab_ui():
     assert result.stdout.strip() == "ok"
 
 
+def test_section_endpoint_map_matches_single_endpoint_card_dispatch():
+    """The Prefab-free endpoint map stays in parity with the card recipes (issue #993).
+
+    ``scripts/ai_e2e_steps.py`` reads ``DASHBOARD_SECTION_ENDPOINTS`` instead of
+    reaching into ``tool._WIDGET_DISPATCH`` for ``_CardSpec.endpoint``. Every
+    single-card ``partial(_card_analytics_impl, _CardSpec)`` in the dispatch
+    table must have an entry with the same endpoint, and every entry must name
+    one of those card recipes.
+    """
+    from functools import partial
+
+    from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTION_ENDPOINTS
+    from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+
+    card_endpoints = {
+        section: handler.args[0].endpoint
+        for section, handler in _WIDGET_DISPATCH.items()
+        if isinstance(handler, partial) and handler.args
+    }
+    assert card_endpoints
+    assert DASHBOARD_SECTION_ENDPOINTS == card_endpoints
+
+
+def test_section_endpoint_map_import_stays_free_of_prefab_ui():
+    """Reading the single-endpoint card map loads neither Prefab UI nor ``tool`` (issue #993).
+
+    Runs in a fresh interpreter because this module has already imported the
+    render path for the dispatch-parity check above.
+    """
+    import subprocess
+    import sys
+
+    code = "import sys\n"
+    code += "from nextdns_mcp.tools.dashboard import DASHBOARD_SECTION_ENDPOINTS\n"
+    code += "from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTION_ENDPOINTS as FROM_CONSTANTS\n"
+    code += "assert DASHBOARD_SECTION_ENDPOINTS == FROM_CONSTANTS\n"
+    code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
+    code += "assert 'nextdns_mcp.tools.dashboard.tool' not in sys.modules\n"
+    code += "print('ok')\n"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
 def test_overview_dashboard_delegates_once():
     """The published wrapper ends in one delegation, with nothing after it (WORK-279).
 

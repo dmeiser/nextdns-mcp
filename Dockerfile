@@ -24,36 +24,25 @@ RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirement
 
 ARG FLOATING_CHANNEL
 COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
-RUN if [ "$FLOATING_CHANNEL" != "true" ]; then \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && case "$(uname -m)" in \
+         x86_64) DENO_ARCH=x86_64 ;; \
+         aarch64) DENO_ARCH=aarch64 ;; \
+         *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+       esac \
+    && if [ "$FLOATING_CHANNEL" != "true" ]; then \
         DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)" \
-        && case "$(uname -m)" in \
-             x86_64) DENO_ARCH=x86_64 ;; \
-             aarch64) DENO_ARCH=aarch64 ;; \
-             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
-           esac \
-        && DENO_SHA256="$(python3 deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH")" \
-        && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
-        && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" -o /tmp/deno.zip \
-        && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
-        && mkdir /deno && unzip -q /tmp/deno.zip -d /deno \
-        && chmod +x /deno/deno \
-        && rm -f /tmp/deno.zip && rm -rf /var/lib/apt/lists/*; \
-    else \
-        apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
-        && DENO_RELEASE="$(curl -fsSL https://api.github.com/repos/denoland/deno/releases/latest)" \
+        && DENO_SHA256="$(python3 deno_release_metadata.py .deno-release.json .dvmrc "$DENO_ARCH")"; \
+       else \
+        DENO_RELEASE="$(curl -fsSL https://api.github.com/repos/denoland/deno/releases/latest)" \
         && DENO_VERSION="$(printf '%s' "$DENO_RELEASE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')" \
-        && case "$(uname -m)" in \
-             x86_64) DENO_ARCH=x86_64 ;; \
-             aarch64) DENO_ARCH=aarch64 ;; \
-             *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
-           esac \
-        && DENO_SHA256="$(printf '%s' "$DENO_RELEASE" | DENO_ARCH="$DENO_ARCH" python3 -c 'import json,os,sys; assets=json.load(sys.stdin)["assets"]; digest=next(a["digest"] for a in assets if a["name"]=="deno-"+os.environ["DENO_ARCH"]+"-unknown-linux-gnu.zip"); assert digest.startswith("sha256:"), "GitHub served no sha256 digest for the Deno release asset"; print(digest.removeprefix("sha256:"))')" \
-        && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" -o /tmp/deno.zip \
-        && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
-        && mkdir /deno && unzip -q /tmp/deno.zip -d /deno \
-        && chmod +x /deno/deno \
-        && rm -f /tmp/deno.zip && rm -rf /var/lib/apt/lists/*; \
-    fi
+        && DENO_SHA256="$(printf '%s' "$DENO_RELEASE" | DENO_ARCH="$DENO_ARCH" python3 -c 'import json,os,sys; assets=json.load(sys.stdin)["assets"]; digest=next(a["digest"] for a in assets if a["name"]=="deno-"+os.environ["DENO_ARCH"]+"-unknown-linux-gnu.zip"); assert digest.startswith("sha256:"), "GitHub served no sha256 digest for the Deno release asset"; print(digest.removeprefix("sha256:"))')"; \
+       fi \
+    && curl -fsSL "https://github.com/denoland/deno/releases/download/v${DENO_VERSION}/deno-${DENO_ARCH}-unknown-linux-gnu.zip" -o /tmp/deno.zip \
+    && echo "${DENO_SHA256}  /tmp/deno.zip" | sha256sum -c - \
+    && mkdir /deno && unzip -q /tmp/deno.zip -d /deno \
+    && chmod +x /deno/deno \
+    && rm -f /tmp/deno.zip && rm -rf /var/lib/apt/lists/*
 
 FROM ${SLIM_BASE}
 

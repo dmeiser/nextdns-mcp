@@ -158,16 +158,21 @@ _ARG_OVERRIDES = (
     ("harness_cmd", "command", "argv"),
     ("model", "model", None),
     ("profile_name", "profile_name", None),
-    ("budget", "timeout_s", None),
-    ("step_timeout", "step_timeout_s", None),
+    ("budget", "timeout_s", "number"),
+    ("step_timeout", "step_timeout_s", "number"),
 )
+
+
+def _overrides_config(value: Any, kind: str | None) -> bool:
+    """Omitted flags and empty string flags keep the config's values; numbers allow 0."""
+    return value is not None and (kind == "number" or value != "")
 
 
 def _apply_cli_overrides(config: Any, args: Any) -> None:
     """Apply the CLI arguments that override a field of the loaded config."""
     for arg_name, config_attr, kind in _ARG_OVERRIDES:
         value = getattr(args, arg_name)
-        if value:
+        if _overrides_config(value, kind):
             setattr(config, config_attr, _as_argv(value) if kind == "argv" else value)
 
 
@@ -179,9 +184,10 @@ def _config_from_args(args: Any) -> tuple[Any, int | None]:
         print(f"error: {exc}", file=sys.stderr)
         return None, 2
     _apply_cli_overrides(config, args)
-    config.steps = args.steps or ""
-    config.start_step = args.start_step or ""
-    config.end_step = args.end_step or ""
+    for arg_name in ("steps", "start_step", "end_step"):
+        value = getattr(args, arg_name)
+        if _overrides_config(value, None):
+            setattr(config, arg_name, value)
     config.verbose = bool(args.verbose)
     config.codemode = args.codemode == "on"
     return config, None
@@ -249,9 +255,14 @@ def _report_skip(args: Any) -> int:
     return 0
 
 
-def _run_and_finalize(args: Any, api_key: str) -> int:
+def _run_and_finalize(args: Any, cli_steps: list[Any], api_key: str) -> int:
     config, error_code = _config_from_args(args)
     if error_code is not None:
+        return error_code
+    selection = config.step_selection(len(cli_steps))
+    if selection != _selection_from_args(args, len(cli_steps)) and (
+        error_code := _report_selection(cli_steps, selection)
+    ):
         return error_code
 
     try:
@@ -282,4 +293,4 @@ def main(argv: list[str] | None = None) -> int:
     if not api_key:
         return _report_skip(args)
 
-    return _run_and_finalize(args, api_key)
+    return _run_and_finalize(args, cli_steps, api_key)

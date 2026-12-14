@@ -442,42 +442,39 @@ def _assert_dashboard_table_complete() -> None:
     from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
 
     covered = {spec[1] for spec in _DASHBOARD_SPECS}
-    assert covered.isdisjoint(_DASHBOARD_EXCLUDED), "excluded section also has a prompt step"
-    assert covered | _DASHBOARD_EXCLUDED == set(DASHBOARD_SECTIONS), (
-        "dashboard prompt table drift: "
-        f"missing={set(DASHBOARD_SECTIONS) - covered - _DASHBOARD_EXCLUDED}, "
-        f"extra={covered - set(DASHBOARD_SECTIONS)}"
-    )
+    if not covered.isdisjoint(_DASHBOARD_EXCLUDED):
+        raise RuntimeError("excluded section also has a prompt step")
+    if covered | _DASHBOARD_EXCLUDED != set(DASHBOARD_SECTIONS):
+        raise RuntimeError(
+            "dashboard prompt table drift: "
+            f"missing={set(DASHBOARD_SECTIONS) - covered - _DASHBOARD_EXCLUDED}, "
+            f"extra={covered - set(DASHBOARD_SECTIONS)}"
+        )
 
 
 def _dashboard_answer(section: str) -> tuple[str, ...]:
     """The endpoint(s) that answer a dashboard section with the data it renders.
 
     ``overviewDashboard`` is a composition: each widget section fetches one
-    analytics endpoint and draws a card from it (see ``_WIDGET_DISPATCH`` and
-    ``_CardSpec.endpoint``). So a caller that fetched that endpoint itself has
-    answered the same question - observed: nemotron-3.5-lightning answered
-    dashboard.devices with ``getAnalyticsDevices`` - and the harness accepts it.
+    analytics endpoint and draws a card from it (see
+    ``DASHBOARD_SECTION_ENDPOINTS``). So a caller that fetched that endpoint
+    itself has answered the same question - observed:
+    nemotron-3.5-lightning answered dashboard.devices with
+    ``getAnalyticsDevices`` - and the harness accepts it.
 
-    Derived from the dispatch table, never hand-listed: a section whose handler is
-    not a card recipe (kpi, gafam, security - they aggregate several endpoints)
-    gets no alternative, because no single endpoint is that answer.
+    Read from the Prefab-free section metadata, never the private dispatch
+    table: a section whose handler is not a card recipe (kpi, gafam, security -
+    they aggregate several endpoints) gets no alternative, because no single
+    endpoint is that answer.
     """
-    from nextdns_mcp.spec_tools import load_spec, spec_routes
-    from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+    from nextdns_mcp.spec_tools import spec_routes
+    from nextdns_mcp.tools.dashboard import DASHBOARD_SECTION_ENDPOINTS
 
-    handler = _WIDGET_DISPATCH.get(section)
-    endpoint = _widget_endpoint(handler)
+    endpoint = DASHBOARD_SECTION_ENDPOINTS.get(section)
     if not endpoint:
         return ()
     wanted = f"/profiles/{{profile_id}}/analytics/{endpoint}"
-    return _answer_routes(wanted, spec_routes(load_spec()))
-
-
-def _widget_endpoint(handler: Any) -> str:
-    """The single analytics endpoint a card-recipe handler renders from, or ''."""
-    bound = getattr(handler, "args", ())
-    return getattr(bound[0], "endpoint", "") if bound else ""
+    return _answer_routes(wanted, spec_routes())
 
 
 def _answer_routes(wanted: str, routes: Any) -> tuple[str, ...]:

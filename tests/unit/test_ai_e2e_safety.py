@@ -247,6 +247,47 @@ class TestProtectionProbeFollowsPagination:
         protected = cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
         assert "pre1" in protected and "pre2" in protected
 
+    def test_the_protected_list_is_serialized_once_per_listing(self, h, monkeypatch):
+        """The probe accumulates ids and joins once, not once per row.
+
+        A per-row `_protect_server_profile` re-split, re-normalized and
+        re-joined the whole protected string for every profile on the account
+        (quadratic in the profile count). One batched write per listing is the
+        contract this pins.
+        """
+        from scripts import ai_e2e_config as config_mod
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "pre0")
+        self._paging_get(
+            monkeypatch,
+            [
+                {"data": [{"id": "pre1"}, {"id": "PRE2"}], "cursor": "c2"},
+                {"data": [{"id": "pre2"}, {"id": "pre3"}]},
+            ],
+        )
+        calls: list[list[str]] = []
+        monkeypatch.setattr(config_mod, "_protect_server_profiles", lambda cfg, ids: calls.append(list(ids)))
+        monkeypatch.setattr(
+            config_mod,
+            "_protect_server_profile",
+            lambda cfg, pid: pytest.fail("the probe must protect the listing in one batch, not per row"),
+        )
+        h.HarnessConfig.load(None)
+        assert calls == [["pre1", "PRE2", "pre2", "pre3"]]
+
+    def test_batched_protection_deduplicates_and_keeps_order(self, h):
+        """Case-insensitive dedupe against existing entries and within the batch."""
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "AAAAAA , bbbbbb,"}
+        h._protect_server_profiles(cfg, ["bbbbbb", "CCCCCC", "cccccc", "dddddd"])
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",") == [
+            "AAAAAA ",
+            " bbbbbb",
+            "CCCCCC",
+            "dddddd",
+        ]
+
     def test_a_repeated_cursor_aborts_the_run(self, h, monkeypatch):
         """A cursor that never exhausts is a broken API, not an empty list.
 
@@ -350,6 +391,53 @@ class TestProtectionProbeFollowsPagination:
         monkeypatch.setattr("httpx.get", _get)
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
             h.HarnessConfig.load(None)
+
+
+class TestSharedPaginationTracker:
+    """The one cursor-cycle bookkeeping both listing walks drive (WORK-506).
+
+    Both the startup probe and the measuring half follow the listing through
+    ``_ProfilePagination``; these tests pin the helper itself — accumulation,
+    the repeated-cursor cycle, and the exact page-cap boundary — so a change
+    to either walk cannot quietly re-decide what counts as a cycle.
+    """
+
+    def test_advance_accumulates_rows_and_ends_on_none(self):
+        from scripts.ai_e2e_config import _ProfilePagination
+
+        pagination = _ProfilePagination()
+        assert pagination.cursor is None
+        assert pagination.advance([{"id": "a1"}], "c2") == "c2"
+        assert pagination.cursor == "c2"
+        assert pagination.advance([{"id": "b2"}], None) is None
+        assert pagination.rows == [{"id": "a1"}, {"id": "b2"}]
+
+    def test_advance_raises_on_a_repeated_cursor(self):
+        from scripts.ai_e2e_config import _PaginationLoopedError, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        pagination.advance([{"id": "a1"}], "c2")
+        with pytest.raises(_PaginationLoopedError) as raised:
+            pagination.advance([{"id": "b2"}], "c2")
+        assert raised.value.cursor == "c2"
+
+    def test_advance_allows_a_listing_ending_on_the_cap_page(self):
+        from scripts.ai_e2e_config import _MAX_PROFILE_PAGES, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        for page in range(_MAX_PROFILE_PAGES - 1):
+            pagination.advance([{"id": f"p{page}"}], f"c{page}")
+        assert pagination.advance([{"id": "last"}], None) is None
+        assert len(pagination.rows) == _MAX_PROFILE_PAGES
+
+    def test_advance_raises_when_the_cap_page_still_asks_for_more(self):
+        from scripts.ai_e2e_config import _MAX_PROFILE_PAGES, _PaginationExhaustedError, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        for page in range(_MAX_PROFILE_PAGES - 1):
+            pagination.advance([{"id": f"p{page}"}], f"c{page}")
+        with pytest.raises(_PaginationExhaustedError):
+            pagination.advance([{"id": "last"}], f"c{_MAX_PROFILE_PAGES - 1}")
 
 
 class TestAbnormalExitKillsTheProcessGroup:

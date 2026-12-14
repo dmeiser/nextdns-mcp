@@ -96,27 +96,24 @@ jobs:
           # run grants READABLE/WRITABLE=ALL.
           PROTECTED_ENV=()
           if [ -n "${NEXTDNS_PLOT_PROFILE}" ]; then
-            PROTECTED_ENV=(-e NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}")
+            PROTECTED_ENV=(NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}")
           fi
           # Disclosure now defaults to bm25 (only search_tools + call_tool are
           # listed); this suite's preflight asserts tools/list equals the
           # shipped document's full tool set, so the served container pins the
           # full listing. The bm25 path is covered by the unit suite and the
           # live-model harness.
-          docker run -d \
-            --name nextdns-container-e2e \
-            -p 8000:8000 \
-            -e NEXTDNS_API_KEY="${NEXTDNS_API_KEY}" \
-            -e NEXTDNS_READABLE_PROFILES="ALL" \
-            -e NEXTDNS_WRITABLE_PROFILES="ALL" \
-            -e NEXTDNS_TOOL_SEARCH="off" \
-            -e MCP_TRANSPORT="http" \
-            -e MCP_HOST="0.0.0.0" \
-            -e MCP_PORT="8000" \
-            ${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"} \
-            nextdns-mcp:${{ matrix.variant }}
-
-          bash scripts/wait_for_container_ready.sh 8000 nextdns-container-e2e
+          bash scripts/start_container.sh \
+            "nextdns-mcp:${{ matrix.variant }}" \
+            nextdns-container-e2e 8000 \
+            "NEXTDNS_API_KEY=${NEXTDNS_API_KEY}" \
+            NEXTDNS_READABLE_PROFILES="ALL" \
+            NEXTDNS_WRITABLE_PROFILES="ALL" \
+            NEXTDNS_TOOL_SEARCH="off" \
+            MCP_TRANSPORT="http" \
+            MCP_HOST="0.0.0.0" \
+            MCP_PORT="8000" \
+            ${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"}
 
       - name: Start container with an invalid credential for the /health check
         run: |
@@ -125,17 +122,14 @@ jobs:
           # (without naming why in the body - that route is unauthenticated).
           # Needs no NextDNS credential and
           # performs no live write, so it runs on every PR including forks.
-          docker run -d \
-            --name nextdns-container-e2e-health \
-            -p 8001:8000 \
-            -e NEXTDNS_API_KEY="e2e-invalid-key-not-a-real-credential" \
-            -e NEXTDNS_READABLE_PROFILES="ALL" \
-            -e MCP_TRANSPORT="http" \
-            -e MCP_HOST="0.0.0.0" \
-            -e MCP_PORT="8000" \
-            nextdns-mcp:${{ matrix.variant }}
-
-          bash scripts/wait_for_container_ready.sh 8001 nextdns-container-e2e-health
+          bash scripts/start_container.sh \
+            "nextdns-mcp:${{ matrix.variant }}" \
+            nextdns-container-e2e-health 8001 \
+            "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential" \
+            NEXTDNS_READABLE_PROFILES="ALL" \
+            MCP_TRANSPORT="http" \
+            MCP_HOST="0.0.0.0" \
+            MCP_PORT="8000"
 
       - name: Validate /health readiness probe with an invalid credential (${{ matrix.variant }})
         run: |
@@ -159,18 +153,15 @@ jobs:
           # must report the upstream auth failure, while the Prefab sandbox
           # needs only the image's own Deno and the API's rate limit cannot
           # turn this check red or green.
-          docker run -d \
-            --name nextdns-container-e2e-prefab \
-            -p 8002:8000 \
-            -e NEXTDNS_API_KEY="e2e-invalid-key-not-a-real-credential" \
-            -e NEXTDNS_GENERATIVE_UI="on" \
-            -e NEXTDNS_TOOL_SEARCH="off" \
-            -e MCP_TRANSPORT="http" \
-            -e MCP_HOST="0.0.0.0" \
-            -e MCP_PORT="8000" \
-            nextdns-mcp:${{ matrix.variant }}
-
-          bash scripts/wait_for_container_ready.sh 8002 nextdns-container-e2e-prefab
+          bash scripts/start_container.sh \
+            "nextdns-mcp:${{ matrix.variant }}" \
+            nextdns-container-e2e-prefab 8002 \
+            "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential" \
+            NEXTDNS_GENERATIVE_UI="on" \
+            NEXTDNS_TOOL_SEARCH="off" \
+            MCP_TRANSPORT="http" \
+            MCP_HOST="0.0.0.0" \
+            MCP_PORT="8000"
 
       - name: Validate generate_prefab_ui end to end in the container (${{ matrix.variant }})
         run: |

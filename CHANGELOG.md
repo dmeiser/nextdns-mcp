@@ -4,6 +4,113 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.1]
+
+### Changed
+
+- Bumped Python dependencies (`exceptiongroup`, `sse-starlette`, `packaging`,
+  `certifi`, `uncalled-for`), the pinned Python base images, and GitHub
+  Actions (`github/codeql-action`, `actions/github-script`,
+  `docker/login-action`, `docker/metadata-action`, `docker/build-push-action`).
+- Weekly maintenance release bumping the version from 4.3.0 to 4.3.1, with no
+  feature or behavioural changes.
+
+## [4.3.0]
+
+### Security
+
+- Gated `generate_prefab_ui` on read-only mode and audited its execution,
+  scoped Deno launch flags to bounded filesystem paths, replaced the sandbox
+  environment blocklist with an explicit allowlist, and validated generated
+  Prefab trees server-side with passive prelude components allowlisted.
+- Bounded free-form dict keys and error-body structure/deduplication in linear
+  time, bounded UI JSON depth and rejected NaN/Infinity, sized results as
+  UTF-8 and rejected serializer failures, and sanitized chart failures, bar
+  colors, and dashboard labels.
+- Stopped a trailing newline in a profile ID from bypassing the
+  protected-profile ACL, coerced only integer profile IDs (treating `0` as
+  invalid rather than missing), raised ACL denials consistently in transport,
+  and limited ACL refusal warning metadata to the profile ID or host.
+- Escaped control characters in log records to stop log forging, opened
+  call-log and harness artifact files with `O_NOFOLLOW` and regular-file
+  checks, kept `/health` failure class and reason out of the unauthenticated
+  response body, and kept middleware notes out of the `$prefab` wire document.
+- Pinned Docker base images by digest and dropped build-time distro upgrades,
+  validated the API base URL and bounded retained sandbox startup stderr,
+  floored `opentelemetry-api>=1.45.2` to exclude CVE-2026-126360, and added
+  a `pip-audit` dependency CVE scan against `uv.lock`.
+
+### Fixed
+
+- Fixed dashboard and chart edge cases: bound overview extra sections to their
+  payloads by name rather than position, sorted share ratios numerically,
+  clamped negative pie counts and security progress, honored the pie-only
+  GAFAM view, narrowed series error catches, rejected charts attached to tabs
+  via `parent=`, walrus scopes, and all chart types, and named both rejected
+  tab forms in chart-placement errors.
+- Isolated sandbox renders with a per-render worker, a locked shutdown, and a
+  bounded worker semaphore, and failed sandbox startup when the worker closed
+  stderr before readiness.
+- Offloaded log-download disk writes and temp-file cleanup off the event loop,
+  reused a bounded httpx client for redirects, failed fast when a download had
+  no owning server lifespan, and reported log-download timeouts as
+  `http_error`.
+- Keyed the tool-search compaction cache on tool name rather than instance,
+  reused the catalog's word structures across unknown `call_tool` names, kept
+  English words in scope queries, fell back on a blank API key, and stopped
+  denying `execute` in the E2E harness (which had hidden every MCP tool).
+- Keyed `StripExtraFieldsMiddleware` caches on the server object rather than
+  `id(server)`, stored the `spec_routes` cache as a tuple and handed out
+  copies, snapshotted immutable server configuration at creation, resolved
+  mounted server resources from the active context, and registered the
+  composite Prefab renderer resource under `bm25` disclosure.
+- Fixed whole-second negative offsets in `normalize_time_value`, typed
+  `limit_range_error` payloads for non-numeric limits, and hardened the E2E
+  harness to capture long JSONL events, paginate profile listings, skip
+  ID-dependent steps, and validate responses with `jsonschema`.
+
+### Changed
+
+- `NEXTDNS_API_BASE` is now read at use time via `get_api_base()`, so a
+  recreated client picks up a changed value without a process restart; the
+  stale `NEXTDNS_BASE_URL` name was dropped from `config.__all__`.
+- Accepted profile IDs from 6 to 10 characters, refused NaN and fractional
+  floats in limit and interval validators, and used native Prefab tabs while
+  keeping the typed JSON error contract and aligned UI interfaces across
+  layers.
+- Widened the `prefab-ui` pin to `>=0.21.1,<0.22`, bumped the locked
+  `fastmcp` from 4.2.0 to 4.2.1 (keeping the `>=4.1.8` floor), and bumped
+  `cyclopts`, `cachetools`, `python-multipart`, `httpx2`, `pyyaml`, and
+  `librt`.
+- Split the large server, config, errors, OpenAPI, spec-tools, logs, call-log,
+  generative-UI, and AI E2E harness modules into focused modules, gave the
+  five process-global singletons explicit owners, and centralized shared
+  helpers.
+- Pinned Docker, npm, and GitHub Actions dependencies, centralized Python and
+  uv CI setup, and keyed E2E Container concurrency by ref.
+
+### Performance
+
+- Capped rendered dashboard rows, charts, and result size, read renderer HTML
+  and shaped dashboard rows once, and removed the no-op `Column` shell.
+- Stopped re-serializing series payloads and `generate_prefab_ui` payloads to
+  measure size, rendered search answers without copying entries, reused
+  catalog lookups on the disclosure hot path, and stopped failed fan-out
+  waves.
+- Memoized the transport capability probe per callable and the destination
+  allow-list per base URL, and skipped idle catalog reads and CSV decode work.
+
+### Docs
+
+- Added the missing 4.2.0 and 4.2.1 changelog sections, ADRs for generative
+  UI, progressive tool search, lazy singletons, and the dashboard split, and
+  documented the sandbox stdout bound's single live enforcement point,
+  `AreaChart` in `chart_series`, keyword `DataTable`, and dashboard view
+  formats.
+- Refreshed ADRs 0003/0004 and the FastMCP surface claim, repaired the ADR
+  lifespan citation, corrected `read_body_capped`'s docstring, and fixed
+  stale 3.x tool names in comments and docstrings.
+
 ## [4.2.1]
 
 ### Fixed
