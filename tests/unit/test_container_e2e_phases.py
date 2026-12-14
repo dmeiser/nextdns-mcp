@@ -59,6 +59,26 @@ async def test_restore_security_key_restores_a_present_null_value_to_false(runne
 
 
 @pytest.mark.asyncio
+async def test_verify_one_toggle_skips_restore_after_a_failed_patch_for_an_absent_key(runner: ContainerE2ERunner):
+    """A REJECTED True-patch on an omitted key must not create the key.
+
+    The round trip never changed the profile, so running the restore anyway
+    writes ``key: False`` into a profile that never carried the key — a new
+    write the toggle itself never made.
+    """
+    with (
+        patch.object(phases, "_get_security_settings", new=AsyncMock(return_value={})),
+        patch.object(
+            phases, "_patch_security_key", new=AsyncMock(return_value=(False, "HTTP 400: rejected"))
+        ) as patch_key,
+    ):
+        verdict = await phases._verify_one_toggle(runner, AsyncMock(), "prof", "dnssec")
+
+    assert verdict.startswith("REJECTED (HTTP 400")
+    assert [c.args[2:] for c in patch_key.await_args_list] == [("prof", "dnssec", True)]
+
+
+@pytest.mark.asyncio
 async def test_verify_one_toggle_restores_a_key_the_settings_omitted(runner: ContainerE2ERunner):
     """The toggle round-trip leaves an omitted key off, through the real read path.
 

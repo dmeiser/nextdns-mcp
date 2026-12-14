@@ -383,12 +383,23 @@ async def _restore_security_key(
 ) -> None:
     """Put a toggled key back as found; a key absent from the settings goes back to False.
 
-    An absent key is still patched, back to ``False``: the True-patch it is
-    restoring from made the key exist, so leaving it alone leaves the toggle on
-    in the operator's profile.
+    The caller runs this only after a True-patch actually landed (or when the
+    key was present): a landed True-patch made an absent key exist, so leaving
+    it alone would leave the toggle on in the operator's profile. If no patch
+    landed, the restore would create a key the toggle never touched.
     """
     restore_val = original_value if key_was_present and original_value is not None else False
     await _patch_security_key(runner, session, profile_id, key, restore_val)
+
+
+def _key_needs_restore(key_was_present: bool, original_value: Any, patched: bool) -> bool:
+    """Whether the restore PATCH may run: a landed True-patch, or a key that was there before.
+
+    A rejected toggle patch changed nothing, so restoring would create a key
+    the profile never carried; only a patch that actually landed — or a key
+    that existed before — may be written back.
+    """
+    return patched or key_was_present or original_value is not None
 
 
 async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, key: str) -> str:
@@ -400,13 +411,16 @@ async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession,
     original_value = sec_before.get(key)
     key_was_present = key in sec_before
 
+    patched_to_true = False
     try:
         ok_patch, error_detail = await _patch_security_key(runner, session, profile_id, key, True)
         if not ok_patch:
             return f"REJECTED ({error_detail})"
+        patched_to_true = True
         return await _verdict_after_patch(runner, session, profile_id, key)
     finally:
-        await _restore_security_key(runner, session, profile_id, key, key_was_present, original_value)
+        if _key_needs_restore(key_was_present, original_value, patched_to_true):
+            await _restore_security_key(runner, session, profile_id, key, key_was_present, original_value)
 
 
 async def verify_security_toggles(runner: ContainerE2ERunner, session: ClientSession, profile_id: str) -> None:
