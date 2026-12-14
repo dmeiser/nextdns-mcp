@@ -24,7 +24,7 @@ from .config import (
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
 from .errors import ErrorCode, StateOwnershipError, error_payload
-from .state import publish_owner, resolve_owner
+from .state import LazyAsyncClientOwner, publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
@@ -691,7 +691,29 @@ def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTrans
     return RawProbeTransport(**_authenticated_client_kwargs(config))
 
 
-class ApiClientOwner:
+def _create_owned_api_client(config: ServerConfig | None) -> AccessControlledClient:
+    """Build an API client from an owner's snapshot, or from the process environment when it has none.
+
+    A server-owned owner rebuilds from its unchanged creation-time snapshot
+    (including the key file path it names, which is re-read at rebuild); a
+    standalone owner picks up any updated process configuration.
+    """
+    return create_nextdns_client() if config is None else create_nextdns_client(config)
+
+
+def _create_owned_probe_client(config: ServerConfig | None) -> RawProbeTransport:
+    """Build an ACL-free probe transport from an owner's snapshot, or the process environment when it has none.
+
+    The /health readiness check uses this instead of the API client owner so
+    the class that enforces the profile ACL exposes no bypass at all, while
+    the probe still observes the true upstream state; a rebuild re-reads a
+    key file at the frozen snapshot path, or the process environment for a
+    standalone owner.
+    """
+    return create_raw_probe_client() if config is None else create_raw_probe_client(config)
+
+
+class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
     """Owns one authenticated NextDNS API client for one explicit lifetime.
 
     Explicit owner for the client state that used to live in the module-global
@@ -705,32 +727,7 @@ class ApiClientOwner:
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
-        self.config = config
-        self._client: AccessControlledClient | None = None
-
-    def get(self) -> AccessControlledClient:
-        """Return this owner's client, creating it on first use.
-
-        The client is built lazily so that importing this module has no side
-        effects. A server-owned client is built from that server's config
-        snapshot; a standalone owner keeps reading the environment at creation.
-        """
-        if self._client is None:
-            self._client = create_nextdns_client() if self.config is None else create_nextdns_client(self.config)
-        return self._client
-
-    async def aclose(self) -> None:
-        """Close this owner's client if one exists and reset it.
-
-        The next :meth:`get` constructs a fresh client. A server-owned owner
-        rebuilds from its unchanged creation-time snapshot (including the key
-        file path it names, which is re-read at rebuild); a standalone owner
-        picks up any updated process configuration.
-        """
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            await client.aclose()
+        super().__init__(_create_owned_api_client, config)
 
 
 api_client_owner: ContextVar[ApiClientOwner | None] = ContextVar("nextdns_api_client_owner", default=None)
@@ -766,7 +763,7 @@ def api_client_owned(owner: ApiClientOwner) -> Iterator[ApiClientOwner]:
         yield published
 
 
-class ProbeClientOwner:
+class ProbeClientOwner(LazyAsyncClientOwner[RawProbeTransport]):
     """Owns one ACL-free probe transport for one explicit lifetime.
 
     Explicit owner for the transport state that used to live in the
@@ -780,33 +777,7 @@ class ProbeClientOwner:
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
-        self.config = config
-        self._client: RawProbeTransport | None = None
-
-    def get(self) -> RawProbeTransport:
-        """Return this owner's ACL-free probe transport, creating it on first use.
-
-        The /health readiness check uses this instead of the API client owner
-        so the class that enforces the profile ACL exposes no bypass at all,
-        while the probe still observes the true upstream state. A server-owned
-        owner builds from that server's config snapshot; a standalone owner
-        keeps reading the environment at creation.
-        """
-        if self._client is None:
-            self._client = create_raw_probe_client() if self.config is None else create_raw_probe_client(self.config)
-        return self._client
-
-    async def aclose(self) -> None:
-        """Close this owner's probe transport if one exists and reset it.
-
-        The next :meth:`get` constructs a fresh transport from this owner's
-        snapshot (including re-reading a key file at the frozen path), or from
-        the process environment for a standalone owner.
-        """
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            await client.aclose()
+        super().__init__(_create_owned_probe_client, config)
 
 
 def get_api_client() -> AccessControlledClient:

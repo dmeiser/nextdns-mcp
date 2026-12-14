@@ -22,24 +22,23 @@ from ..coercion import OptionalProfileId
 from ..config import (
     ProfileAccessControl,
     ServerConfig,
-    get_http_timeout,
     load_profile_access_control,
 )
 from ..constants import DNS_STATUS_CODES, VALID_DNS_RECORD_TYPES, escape_control_chars
 from ..errors import ErrorCode, StateOwnershipError, error_payload, http_error_payload
-from ..state import publish_owner, resolve_owner
+from ..state import LazyAsyncClientOwner, publish_owner, resolve_http_timeout, resolve_owner
 from ..transport import access_denied_payload
 from ..utils import resolve_default_profile
 
 logger = logging.getLogger(__name__)
 
 
-def _doh_timeout(config: ServerConfig | None) -> float:
-    """Use the server snapshot timeout when one exists, otherwise the process environment."""
-    return config.http_timeout if config is not None else get_http_timeout()
+def _create_doh_client(config: ServerConfig | None) -> httpx.AsyncClient:
+    """Build a DoH client from an owner's snapshot, or the process environment when it has none."""
+    return httpx.AsyncClient(timeout=resolve_http_timeout(config))
 
 
-class DohClientOwner:
+class DohClientOwner(LazyAsyncClientOwner[httpx.AsyncClient]):
     """Owns one persistent DoH HTTP client for one explicit lifetime.
 
     Explicit owner for the client state that used to live in the module-global
@@ -55,29 +54,7 @@ class DohClientOwner:
         client: httpx.AsyncClient | None = None,
         config: ServerConfig | None = None,
     ) -> None:
-        self.config = config
-        self._client = client
-
-    def get(self) -> httpx.AsyncClient:
-        """Return this owner's DoH client, creating it on first use.
-
-        A server-owned owner uses its creation-time config snapshot; a
-        standalone owner keeps reading the process environment.
-        """
-        if self._client is None:
-            self._client = httpx.AsyncClient(timeout=_doh_timeout(self.config))
-        return self._client
-
-    async def aclose(self) -> None:
-        """Close this owner's DoH client if one exists and reset it.
-
-        The next :meth:`get` constructs a fresh client from this owner's
-        snapshot, or from the process environment for a standalone owner.
-        """
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            await client.aclose()
+        super().__init__(_create_doh_client, config, client)
 
 
 doh_client_owner: ContextVar[DohClientOwner | None] = ContextVar("nextdns_doh_client_owner", default=None)
