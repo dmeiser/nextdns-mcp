@@ -734,6 +734,12 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     # I/O and its ``asyncio.wait_for`` step deadlines, which count the stalled
     # wall clock. Idempotent through ``config.probed``, so run_harness's lock
     # holder does not pay for a second listing.
+    # The answer is per run: a config reused for a second in-process run must
+    # probe again, so profiles that appeared since the first answer are protected
+    # too. Clearing here keeps the guard inside run_harness_scoped (which then
+    # probes once even when run_harness entered it first) without caching the
+    # account's profile set on a long-lived config object.
+    config.probed = False
     await asyncio.to_thread(_profile_protection_probe, config)
 
     steps = build_steps(targets)
@@ -808,4 +814,6 @@ async def run_harness(api_key: str, config: HarnessConfig) -> Report:
     another in-process run's actor I/O or step deadlines.
     """
     async with _RUN_HARNESS_LOCK:
+        # The answer is per run invocation; scoped clears and probes once.
+        config.probed = False
         return await run_harness_scoped(api_key, config)

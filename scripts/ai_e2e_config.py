@@ -118,24 +118,62 @@ def _expand_env_refs(env: dict[str, Any]) -> dict[str, str]:
     return {name: _ENV_REF.sub(lambda m: os.environ.get(m.group(1), ""), value) for name, value in expanded.items()}
 
 
+def _credential_suppressed(server: dict[str, Any]) -> bool:
+    """True when the config DECLARES a credential that resolves to nothing.
+
+    The decision is taken on the resolved, ``{env:...}``-expanded, stripped value
+    rather than the raw string's truthiness: a whitespace-only key and a reference
+    to a missing variable are both "declared but empty", and
+    :func:`_effective_api_key` already treats them that way for the probe and the
+    measuring client. Without the same answer for the environment the child server
+    is built from, the child authenticates from ``NEXTDNS_API_KEY_FILE`` and writes
+    under ``NEXTDNS_WRITABLE_PROFILES=ALL`` on an account the probe never protected
+    and the measurement never read.
+    """
+    declared = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
+    if "NEXTDNS_API_KEY" not in declared:
+        return False
+    return not _expand_env_refs(declared).get("NEXTDNS_API_KEY", "").strip()
+
+
 def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
     """The server's environment with the API key reduced to its ``{env:...}`` reference.
 
-    Anything built from the server env that can leave this process — the generated
-    client config, the ``{server_env}`` placeholder, the report's command line — goes
-    through here, so an ``--config`` file that inlines a real key cannot smuggle it
-    into the actor's argv either.
+    Anything built from the server env that can LEAVE this process — the generated
+    client config, the ``{server_env}`` placeholder, the report's command line —
+    goes through here, so an ``--config`` file that inlined a real key cannot
+    smuggle it into the actor's argv either.
+
+    It is a serialization view, not a launch environment: only opencode expands the
+    reference written here, so a stdio child the harness launches itself must be
+    started from :func:`child_server_env` instead.
     """
     env = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
     if env.get("NEXTDNS_API_KEY"):
         env["NEXTDNS_API_KEY"] = ENV_REF_API_KEY
-    elif "NEXTDNS_API_KEY" in env:
-        # A declared-but-empty key means "no credential", and that has to reach
-        # the server env the child is launched with too: _effective_api_key
-        # suppresses the NEXTDNS_API_KEY_FILE fallback for the probe and the
-        # measuring client, and if the file survived into this map the child
-        # would authenticate from it and write under NEXTDNS_WRITABLE_PROFILES=ALL
-        # on an account the probe never protected and the measurement never read.
+    if _credential_suppressed(server):
+        env.pop("NEXTDNS_API_KEY_FILE", None)
+    return env
+
+
+def child_server_env(server: dict[str, Any]) -> dict[str, str]:
+    """The environment a harness-launched stdio MCP server starts with.
+
+    A stdio child has no config loader in front of it: opencode expands
+    ``{env:NAME}`` for the actor's server (and the actor process carries the
+    resolved key itself, SEC-4), so a reference handed to ``StdioTransport`` would
+    reach the server verbatim and every request would go out with the literal
+    ``{env:NEXTDNS_API_KEY}`` as its credential. Expanding here also recovers a key
+    a config declared literally, which the redacted view reduces to a reference.
+
+    The :func:`_credential_suppressed` rule applies to this map too, so the
+    harness's own lifecycle server (``createProfile`` / ``deleteProfile`` for a
+    targeted run) authenticates as the one account the protection probe guarded,
+    and never falls back to a key file the run declared away.
+    """
+    env = _expand_env_refs({str(k): str(v) for k, v in (server.get("env") or {}).items()})
+    if _credential_suppressed(server):
+        env["NEXTDNS_API_KEY"] = ""
         env.pop("NEXTDNS_API_KEY_FILE", None)
     return env
 
@@ -167,8 +205,7 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     # merged map would rewrite an inherited variable that legitimately contains
     # that literal (a secret, a prompt template) — the child inherits those
     # verbatim, so the probe would read a value the child never got.
-    expanded = _expand_env_refs({**ambient, **declared})
-    env = {**ambient, **{name: expanded[name] for name in declared}}
+    env = {**ambient, **_expand_env_refs(declared)}
     env["NEXTDNS_API_KEY"] = _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
     return env
 
@@ -247,10 +284,13 @@ class HarnessConfig:
     # means no baseline was captured (a directly constructed config), in which
     # case the probe reads the effective child environment.
     operator_protected: frozenset[str] | None = None
-    # Whether the fail-closed protection probe has already answered for this
-    # config. The probe lives in run_harness_scoped (every path that can start
-    # an ALL-writable server), so a wrapper that probes first must not pay for a
-    # second whole-account listing.
+    # Whether the CURRENT run invocation has already been answered by the
+    # fail-closed protection probe. The probe lives in run_harness_scoped (every
+    # path that can start an ALL-writable server), so a wrapper that enters
+    # scoped once must not pay for a second whole-account listing. It is cleared
+    # at the top of every entrypoint rather than left set on the config: the
+    # answer belongs to one run, and a second in-process run over a reused config
+    # must re-probe and protect whatever appeared since the first answer.
     probed: bool = False
 
     def _range_part(self, total: int) -> str:
@@ -572,16 +612,14 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     run with a non-zero exit. A run that never starts cannot write to a
     profile it was never told to protect.
     """
-    if cfg.probed:
-        return
     env = effective_child_env(cfg.server)
     api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
         # No credential for this config's child server: nothing to probe, and
         # nothing the child can write either — the key is suppressed, so the
-        # server refuses every call. Mark it answered so scoped callers do not
-        # re-enter here on every attempt.
-        cfg.probed = True
+        # server refuses every call. This is NOT recorded as an answer: a later
+        # run over the same config may have a credential (a key file populated
+        # between runs), and it must probe.
         return
     try:
         api_base = get_api_base(env)

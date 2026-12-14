@@ -437,7 +437,15 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # there while the probe and MeasureClient talk to the config's base — the
     # same wrong-account split, one variable over.
     effective = config.effective_env()
-    env["NEXTDNS_API_BASE"] = effective.get("NEXTDNS_API_BASE", "")
+    base = effective.get("NEXTDNS_API_BASE", "")
+    if base:
+        env["NEXTDNS_API_BASE"] = base
+    else:
+        # get_api_base falls back to the documented default only when the
+        # variable is ABSENT: an empty value fails its https check and the child
+        # server refuses to start. With no base anywhere, leave the variable
+        # unset and let the server resolve its own default.
+        env.pop("NEXTDNS_API_BASE", None)
     key = effective.get("NEXTDNS_API_KEY", "")
     if key:
         env["NEXTDNS_API_KEY"] = key

@@ -20,6 +20,7 @@ import pytest
 
 from scripts import ai_e2e_actor as actor_mod
 from scripts import ai_e2e_config as cfg_mod
+from scripts import ai_e2e_measure as measure_mod
 from scripts import ai_e2e_run as run_mod
 
 
@@ -492,6 +493,123 @@ class TestEffectiveChildEnvironment:
         assert cfg.effective_env()["NEXTDNS_API_KEY_FILE"] != str(key_file) or (
             cfg.effective_env()["NEXTDNS_API_KEY"] == ""
         )
+
+    @pytest.mark.parametrize(
+        "declared_key",
+        ["", "   ", "{env:QA_MISSING_KEY}"],
+        ids=["empty", "whitespace", "reference-to-nothing"],
+    )
+    def test_an_empty_credential_suppresses_the_key_file_however_it_is_written(
+        self, h, monkeypatch, tmp_path, declared_key: str
+    ):
+        """The suppression decision reads the RESOLVED value, not the raw string.
+
+        ``_effective_api_key`` treats a whitespace-only key and a {env:NAME}
+        reference that expands to empty as "declared but empty" and hides the key
+        file from the probe and the measuring client. Deciding the serialized /
+        launch env from the raw truthiness suppressed only the literal "" case, so
+        the child authenticated from the file and wrote under ALL on an account
+        the probe never guarded.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-file-account", encoding="utf-8")
+        monkeypatch.delenv("QA_MISSING_KEY", raising=False)
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": declared_key, "NEXTDNS_API_KEY_FILE": str(key_file)}
+        assert cfg.effective_env()["NEXTDNS_API_KEY"] == ""
+        assert "NEXTDNS_API_KEY_FILE" not in cfg_mod._redacted_server_env(cfg.server)
+        launch_env = cfg_mod.child_server_env(cfg.server)
+        assert "NEXTDNS_API_KEY_FILE" not in launch_env
+        assert launch_env.get("NEXTDNS_API_KEY", "") == ""
+        assert not cfg_mod._credential_suppressed({"env": {"NEXTDNS_API_KEY": "sk-real"}})
+
+    def test_the_lifecycle_stdio_server_gets_the_resolved_key(self, h, monkeypatch):
+        """A stdio child has no config loader, so the reference must be expanded.
+
+        ``_redacted_server_env`` is the SERIALIZATION view: it writes the literal
+        ``{env:NEXTDNS_API_KEY}``, which only opencode expands. Passing that map
+        to StdioTransport left the harness's own lifecycle server (the
+        createProfile/deleteProfile path a targeted run takes) authenticating with
+        that literal — every request 401 — and threw away a key the config
+        declared literally.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-ambient")
+        cfg = h.HarnessConfig.load(None)
+        assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        launch_env = cfg_mod.child_server_env(cfg.server)
+        assert launch_env["NEXTDNS_API_KEY"] == "sk-real-ambient"
+
+    def test_a_config_declared_literal_key_reaches_the_lifecycle_server(self, h, monkeypatch, tmp_path):
+        """SEC-4 keeps the literal out of opencode.json, but the launch env needs it."""
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-from-config"}
+        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        assert cfg_mod.child_server_env(cfg.server)["NEXTDNS_API_KEY"] == "sk-from-config"
+
+    def test_the_measuring_transport_launches_with_the_resolved_key(self, h, monkeypatch):
+        """_mcp_transport is the harness's own server launch; it must not get a reference."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-ambient")
+        cfg = h.HarnessConfig.load(None)
+        transport = measure_mod._mcp_transport(cfg.server)
+        assert transport.env["NEXTDNS_API_KEY"] == "sk-real-ambient"
+        assert h.ENV_REF_API_KEY not in str(transport.env.get("NEXTDNS_API_KEY"))
+
+    def test_no_base_anywhere_leaves_the_server_on_its_default(self, h, monkeypatch, tmp_path):
+        """An empty NEXTDNS_API_BASE is not the same as no NEXTDNS_API_BASE.
+
+        get_api_base only falls back to https://api.nextdns.io when the variable
+        is absent; an empty value fails its https check, so writing "" for a
+        config that never set a base left the child server unable to start.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_API_BASE", raising=False)
+        cfg = h.HarnessConfig()
+        marker = tmp_path / "base"
+        cfg.command = [
+            "sh",
+            "-c",
+            f'printf "%s" "${{NEXTDNS_API_BASE-unset}}" > {marker}; exit 0',
+        ]
+        h.write_mcp_config(cfg, tmp_path)
+        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        assert run.exit_code == 0
+        assert marker.read_text(encoding="utf-8") == "unset"
+        from nextdns_mcp.config import get_api_base
+        from scripts import ai_e2e_actor
+
+        assert get_api_base(ai_e2e_actor._child_env(tmp_path, cfg)) == "https://api.nextdns.io"
+
+    def test_a_reused_config_probes_again_on_the_next_run(self, h, monkeypatch):
+        """The probe answer belongs to one run, not to the config object forever.
+
+        A cached answer meant a second in-process run over the same config skipped
+        the probe entirely, so a profile that appeared between runs stayed
+        writable under NEXTDNS_WRITABLE_PROFILES=ALL.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        listings = [
+            [{"data": [{"id": "firstprofile"}]}],
+            [{"data": [{"id": "firstprofile"}, {"id": "newprofile"}]}],
+        ]
+
+        class _Resp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return listings[0][0]
+
+        monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "firstprofile"
+        listings.pop(0)
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "firstprofile,newprofile"
+        assert "newprofile" in cfg.auto_protected
 
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
