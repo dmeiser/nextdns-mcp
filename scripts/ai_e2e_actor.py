@@ -421,9 +421,13 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # process's environment (SEC-4). When the config overrides the key —
     # directly or through another {env:...} name — the actor must carry the
     # same effective value, or the child server authenticates as the ambient
-    # account while the protection probe and MeasureClient guard another.
-    if api_key := config.effective_env().get("NEXTDNS_API_KEY"):
-        env["NEXTDNS_API_KEY"] = api_key
+    # account while the protection probe and MeasureClient guard another. That
+    # holds for an override to an empty value too: the child then has no
+    # credential and fails loudly, which is what the probe and the measuring
+    # client already report for that config.
+    effective = config.effective_env()
+    if "NEXTDNS_API_KEY" in effective:
+        env["NEXTDNS_API_KEY"] = effective["NEXTDNS_API_KEY"]
     # asyncio's cwd= sets the child's working directory but NOT the $PWD env
     # var; opencode resolves its project config from $PWD. Without this it
     # reads the harness's directory, finds no opencode.json, and never mounts

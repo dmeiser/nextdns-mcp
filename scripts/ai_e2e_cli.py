@@ -270,7 +270,10 @@ def _run_and_finalize(args: Any, cli_steps: list[Any], api_key: str) -> int:
 
     try:
         report = asyncio.run(_run.run_harness(api_key, config))
-    except ValueError as exc:
+    except (ValueError, HarnessAbortError) as exc:
+        # The fail-closed probe aborts here now that it runs on the run
+        # entrypoint: an aborted run is a clean error and exit 2, not a
+        # traceback, exactly as when the probe lived in HarnessConfig.load.
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

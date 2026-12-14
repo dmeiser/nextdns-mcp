@@ -33,7 +33,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from nextdns_mcp.config import get_api_base, is_generative_ui_enabled, is_read_only
+from nextdns_mcp.config import (
+    _normalized_profile_ids,
+    get_api_base,
+    is_generative_ui_enabled,
+    is_read_only,
+)
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import CALL_LOG_NAME
 
@@ -188,6 +193,14 @@ class HarnessConfig:
     steps: str = ""
     start_step: str = ""
     end_step: str = ""
+    # The pre-existing profile ids THIS run's protection probe added to
+    # ``server.env[NEXTDNS_PROTECTED_PROFILES]``. The variable then carries two
+    # different statements — ids the operator wrote, and every profile the
+    # account happened to already hold — and readers that act on the operator's
+    # intent need to tell them apart. ``auto_protected`` is that distinction,
+    # never an environment variable: the stray sweep honours the whole set, the
+    # plot fallback honours only the operator's part of it.
+    auto_protected: frozenset[str] = frozenset()
 
     def _range_part(self, total: int) -> str:
         """The start_step/end_step shorthand as a range, or "" when unused."""
@@ -436,10 +449,14 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
         return
-    api_base = get_api_base(env)
-    client = _probe_httpx()
+    rows = _probe_listing(_probe_httpx(), get_api_base(env), api_key)
+    _record_protected_rows(cfg, rows)
+
+
+def _probe_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, Any]]:
+    """Fetch every page, translating transport/shape failures into a fail-closed abort."""
     try:
-        rows = _profile_rows_from_listing(client, api_base, api_key)
+        return _profile_rows_from_listing(client, api_base, api_key)
     except HarnessAbortError:
         raise
     except Exception as exc:
@@ -448,6 +465,21 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
             f"({type(exc).__name__}: {exc}); refusing to run with an unknown pre-existing "
             "profile set — set NEXTDNS_PROTECTED_PROFILES explicitly or fix the API reachability"
         ) from exc
+
+
+
+def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]]) -> None:
+    """Write the account's pre-existing profiles into the config and remember what the probe added.
+
+    ``auto_protected`` is the probe's delta ONLY: ids already in
+    ``NEXTDNS_PROTECTED_PROFILES`` before this walk are the operator's own
+    denylist (never probe-written), so they must stay in the exclusion set the
+    plot fallback reads — an operator-protected id is not an auto-selected read
+    target either.
+    """
+    operator_ids = _normalized_profile_ids(cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", ""))
+    listed_ids = _normalized_profile_ids(",".join(str(row["id"]) for row in rows))
+    cfg.auto_protected = frozenset(listed_ids - operator_ids)
     _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
 
 

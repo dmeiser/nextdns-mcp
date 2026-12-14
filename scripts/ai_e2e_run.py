@@ -250,7 +250,12 @@ async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
     if not _needs_plot_profile(state):
         return
-    chosen, plot_note = await _ensure_plot_profile(m, state.pid, env=state.config.effective_env())
+    chosen, plot_note = await _ensure_plot_profile(
+        m,
+        state.pid,
+        env=state.config.effective_env(),
+        auto_protected=state.config.auto_protected,
+    )
     if chosen:
         state.plot_profile = chosen
     m.plot_profile = state.plot_profile
@@ -630,7 +635,10 @@ def _select_reported(selection: list[tuple[int, Any]]) -> str:
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
     env = state.config.effective_env()
     async with MeasureClient(
-        env.get("NEXTDNS_API_KEY") or api_key,
+        # The config's key, held as configured: an override to an empty value
+        # (or a {env:NAME} reference that resolves empty) stays empty rather
+        # than quietly measuring the ambient account the run meant to leave.
+        env.get("NEXTDNS_API_KEY", api_key),
         api_base=common.get_api_base(env),
         plot_profile=state.plot_profile,
     ) as m:
@@ -771,7 +779,13 @@ async def run_harness(api_key: str, config: HarnessConfig) -> Report:
     exists: ``HarnessConfig.load`` assembles config without network I/O, so
     every run entrypoint (the CLI and this function) probes before a
     key-bearing run may start.
+
+    It is paged HTTP with a 10 s timeout per page, so it runs off the event
+    loop: a task pinned to the loop stalls every other in-process run's actor
+    I/O and its ``asyncio.wait_for`` step deadlines, which count the stalled
+    wall clock. Inside the lock, because it widens this config's protected set
+    and two runs probing at once would race on that answer.
     """
-    _profile_protection_probe(config)
     async with _RUN_HARNESS_LOCK:
+        await asyncio.to_thread(_profile_protection_probe, config)
         return await run_harness_scoped(api_key, config)

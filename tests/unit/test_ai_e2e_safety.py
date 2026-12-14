@@ -272,6 +272,19 @@ class TestEffectiveChildEnvironment:
         assert h.ENV_REF_API_KEY in doc
         assert "sk-child" not in " ".join(run.command)
 
+    def test_an_empty_key_override_reaches_the_child_actor_too(self, h, monkeypatch, tmp_path):
+        """An empty override stays empty in the child server as well as the probe and client."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": ""}
+        marker = tmp_path / "actor-key-len"
+        cfg.command = ["sh", "-c", f'printf %s "${{#NEXTDNS_API_KEY}}" > {marker}; exit 0']
+        h.write_mcp_config(cfg, tmp_path)
+
+        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        assert run.exit_code == 0
+        assert marker.read_text(encoding="utf-8") == "0"
+
     def test_actor_key_matches_probe_for_reference_and_empty_overrides(self, h, monkeypatch):
         """A {env:OTHER} override resolves identically for probe and actor; an empty key stays empty."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
@@ -304,7 +317,9 @@ class TestEffectiveChildEnvironment:
                 cfg = h.HarnessConfig()
                 cfg.server["env"] = {"NEXTDNS_API_KEY": override}
                 try:
-                    asyncio.run(h.run_harness(expected, cfg))
+                    # An explicit empty override must not fall back to the
+                    # ambient argument handed to run_harness.
+                    asyncio.run(h.run_harness("sk-ambient", cfg))
                 except _StopRun:
                     pass
                 assert seen["probe"] == expected
@@ -463,6 +478,7 @@ class TestProtectionProbeFollowsPagination:
         assert calls[1].get("cursor") == "c2"
         protected = cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
         assert "pre1" in protected and "pre2" in protected
+        assert cfg.auto_protected == frozenset({"pre1", "pre2"})
 
     def test_the_protected_list_is_serialized_once_per_listing(self, h, monkeypatch):
         """The probe accumulates ids and joins once, not once per row.

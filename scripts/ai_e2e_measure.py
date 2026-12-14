@@ -279,7 +279,12 @@ async def _first_plot_candidate(m: MeasureClient, listing: dict[str, str], never
     return ""
 
 
-async def _ensure_plot_profile(m: MeasureClient, pid: str, env: Mapping[str, str] | None = None) -> tuple[str, str]:
+async def _ensure_plot_profile(
+    m: MeasureClient,
+    pid: str,
+    env: Mapping[str, str] | None = None,
+    auto_protected: frozenset[str] = frozenset(),
+) -> tuple[str, str]:
     """Resolve the profile the read-only plot/log steps target.
 
     Returns ``(plot_profile, note)``. ``plot_profile`` is "" when one is
@@ -296,6 +301,13 @@ async def _ensure_plot_profile(m: MeasureClient, pid: str, env: Mapping[str, str
     keeps the test profile and protected ids out of candidates — and return
     it so the caller can record it on run state/config (prompt routing, REST
     evidence, `_never_delete_ids`).
+
+    ``auto_protected`` is the part of ``NEXTDNS_PROTECTED_PROFILES`` the
+    profile-protection probe wrote (every profile the account already held).
+    It is subtracted from the exclusion set: those ids are a write guard, not
+    an operator's statement that a profile is off-limits to read, and the
+    probe runs before this resolution — subtracting nothing would put every
+    data-bearing profile on the exclusion list and leave no candidate at all.
     """
     source = os.environ if env is None else env
     if source.get("NEXTDNS_PLOT_PROFILE", "").strip():
@@ -306,7 +318,7 @@ async def _ensure_plot_profile(m: MeasureClient, pid: str, env: Mapping[str, str
             "NEXTDNS_PLOT_PROFILE is unset and the profile listing failed, so no fallback "
             "could be resolved; plot/log steps fall back to the empty test profile"
         )
-    never = {pid.lower()} | _never_delete_ids(source)
+    never = {pid.lower()} | (_never_delete_ids(source) - auto_protected)
     candidate = await _first_plot_candidate(m, listing, never)
     if not candidate:
         return "", (
