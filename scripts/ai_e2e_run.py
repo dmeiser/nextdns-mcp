@@ -635,9 +635,12 @@ def _select_reported(selection: list[tuple[int, Any]]) -> str:
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
     env = state.config.effective_env()
     async with MeasureClient(
-        # The config's key, held as configured: an override to an empty value
-        # (or a {env:NAME} reference that resolves empty) stays empty rather
-        # than quietly measuring the ambient account the run meant to leave.
+        # The config's key as the child server itself will resolve it — the
+        # effective environment materializes NEXTDNS_API_KEY through the
+        # server's own get_api_key, key-file fallback included. An override to
+        # an empty value (or a {env:NAME} reference that resolves empty) stays
+        # empty rather than quietly measuring the ambient account the run meant
+        # to leave, and a key-file account is measured, not skipped.
         env.get("NEXTDNS_API_KEY", api_key),
         api_base=common.get_api_base(env),
         plot_profile=state.plot_profile,

@@ -36,6 +36,7 @@ from typing import Any
 from nextdns_mcp.config import (
     _normalized_profile_ids,
     get_api_base,
+    get_api_key,
     is_generative_ui_enabled,
     is_read_only,
 )
@@ -151,10 +152,37 @@ def effective_child_env(server: dict[str, Any]) -> dict[str, str]:
     server — which is what let one run probe a profile on account A, protect
     account A, protect the plot profile on A, and then measure and write on
     account B while reporting B's profile as protected.
+
+    ``NEXTDNS_API_KEY`` is materialized through the server's own resolver,
+    ``get_api_key``: the child resolves its credential that way, including the
+    ``NEXTDNS_API_KEY_FILE`` fallback, so a probe that looked only at the
+    variable would guard no account while the child wrote under
+    ``NEXTDNS_WRITABLE_PROFILES=ALL``. An empty key the config *declares* is the
+    one case where the resolver's precedence is overridden: it means "no
+    credential", and it has to suppress the file fallback for the child as well
+    or the run writes on an account nothing protected.
     """
+    declared = server.get("env") or {}
     env = {str(k): str(v) for k, v in os.environ.items()}
-    env.update({str(k): str(v) for k, v in (server.get("env") or {}).items()})
-    return _expand_env_refs(env)
+    env.update({str(k): str(v) for k, v in declared.items()})
+    env = _expand_env_refs(env)
+    env["NEXTDNS_API_KEY"] = _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
+    return env
+
+
+def _effective_api_key(env: dict[str, str], key_declared: bool) -> str:
+    """The credential the child server will authenticate with, resolved once.
+
+    ``get_api_key`` is the server's own resolver, ``NEXTDNS_API_KEY_FILE``
+    fallback included. A declared-but-empty override is the one case where its
+    precedence is overridden: the config said "no key", and that has to suppress
+    the file fallback for the child too, or the child writes under
+    ``NEXTDNS_WRITABLE_PROFILES=ALL`` on an account the probe never protected and
+    the measurement never read.
+    """
+    if key_declared and not env.get("NEXTDNS_API_KEY", "").strip():
+        return ""
+    return get_api_key(env) or ""
 
 
 def step_range(start: str | None, end: str | None, total: int) -> str:
@@ -207,6 +235,15 @@ class HarnessConfig:
     # reads only this delta: it must be able to find a data-bearing profile to
     # read, and must not pick one the operator protected on purpose.
     auto_protected: frozenset[str] = frozenset()
+    # The baseline denylist as the OPERATOR wrote it, captured in ``load`` before
+    # this process's own defaults and its own plot-profile protection are folded
+    # into ``server.env``. ``auto_protected`` is measured against this, not
+    # against whatever ``server.env`` happens to hold when the probe finishes:
+    # by then the run's own writes are in the map, and a run-written id would be
+    # counted as operator intent and stay out of the probe's delta. ``None``
+    # means no baseline was captured (a directly constructed config), in which
+    # case the probe reads the effective child environment.
+    operator_protected: frozenset[str] | None = None
 
     def _range_part(self, total: int) -> str:
         """The start_step/end_step shorthand as a range, or "" when unused."""
@@ -225,6 +262,11 @@ class HarnessConfig:
         cfg = cls()
         if path:
             _apply_config_file(cfg, json.loads(Path(path).read_text(encoding="utf-8")))
+        # The operator's denylist, before this process adds anything of its own:
+        # the config file's server.env plus the environment variable the ACL
+        # passthrough will copy in. Everything after this line is run-written,
+        # and run-written ids must land in the probe's delta, not in this set.
+        cfg.operator_protected = _operator_protected_baseline(cfg)
         _apply_harness_env_overrides(cfg)
         _apply_server_env_overrides(cfg)
         _apply_server_env_defaults(cfg)
@@ -527,7 +569,10 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     if not api_key:
         return
     rows = _probe_listing(_probe_httpx(), get_api_base(env), api_key)
-    _record_protected_rows(cfg, rows)
+    baseline = cfg.operator_protected
+    if baseline is None:
+        baseline = frozenset(_normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
+    _record_protected_rows(cfg, rows, baseline)
 
 
 def _probe_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, Any]]:
@@ -544,20 +589,26 @@ def _probe_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, A
         ) from exc
 
 
-def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]]) -> None:
+def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]], operator_ids: frozenset[str]) -> None:
     """Write the account's pre-existing profiles into the config and remember what the probe added.
 
-    ``auto_protected`` is the probe's delta ONLY: ids already in
-    ``NEXTDNS_PROTECTED_PROFILES`` before this walk are the operator's own
-    denylist (``_protect_server_profiles`` dedupes them into the config, but
-    they were never written by the probe), so they must stay in the exclusion
-    set the plot fallback reads — an operator-protected id is never an
-    auto-selected read target either.
+    ``auto_protected`` is the probe's delta ONLY: ``operator_ids`` — the denylist
+    as the operator wrote it, taken before this run's own defaults and its own
+    plot-profile protection reached ``server.env`` — is subtracted, because those
+    ids were never probe-written and must stay in the exclusion set the plot
+    fallback reads. An operator-protected id is never an auto-selected read
+    target; a run-written id is a write guard only.
     """
-    operator_ids = _normalized_profile_ids(cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", ""))
     listed_ids = _normalized_profile_ids(",".join(str(row["id"]) for row in rows))
     cfg.auto_protected = frozenset(listed_ids - operator_ids)
     _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
+
+
+def _operator_protected_baseline(cfg: HarnessConfig) -> frozenset[str]:
+    """The denylist as the operator stated it: config file plus the ACL environment."""
+    from_config = cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", "")
+    from_env = os.environ.get("NEXTDNS_PROTECTED_PROFILES", "")
+    return frozenset(_normalized_profile_ids(f"{from_config},{from_env}"))
 
 
 def _profile_page_data(payload: object) -> tuple[dict[str, Any], list[Any]]:

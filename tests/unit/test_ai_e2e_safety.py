@@ -142,6 +142,27 @@ class TestSecretHandling:
         asyncio.run(go())
 
 
+def _paging_pages(monkeypatch, pages: list[dict]) -> list[dict]:
+    """Serve ``pages`` from httpx.get in order, recording the params of each call."""
+    calls: list[dict] = []
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return pages[len(calls) - 1]
+
+    def _get(url, **kw):
+        calls.append(kw.get("params") or {})
+        if len(calls) > len(pages):
+            raise AssertionError("the probe requested more pages than were served")
+        return _Resp()
+
+    monkeypatch.setattr("httpx.get", _get)
+    return calls
+
+
 class TestEffectiveChildEnvironment:
     """The child server's env drives the probe, the catalog, and the measuring client."""
 
@@ -329,6 +350,125 @@ class TestEffectiveChildEnvironment:
                 os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
             else:
                 os.environ.pop("TMPDIR", None)
+
+    def test_a_key_file_reaches_the_probe_and_the_child_alike(self, h, monkeypatch, tmp_path):
+        """The child resolves its credential through get_api_key; so must the probe.
+
+        A key file is a real credential. A probe that reads only the
+        NEXTDNS_API_KEY variable sees no key, protects nothing, and measures
+        nothing, while the child server — which does read the file — writes
+        under NEXTDNS_WRITABLE_PROFILES=ALL. The effective child environment
+        materializes the key the server itself would use, so all three paths
+        name one account.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-file\n", encoding="utf-8")
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+
+        class _Resp:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"data": [{"id": "fileprofile"}]}
+
+        seen: list[str] = []
+        monkeypatch.setattr("httpx.get", lambda url, **kw: seen.append(kw["headers"]["X-Api-Key"]) or _Resp())
+        cfg = h.HarnessConfig.load(None)
+        cfg_mod._profile_protection_probe(cfg)
+        assert seen == ["sk-from-file"], "the probe must authenticate with the key file's key"
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "fileprofile"
+        assert cfg.effective_env()["NEXTDNS_API_KEY"] == "sk-from-file"
+
+    def test_an_empty_key_override_disables_the_key_file_for_the_child(self, h, monkeypatch, tmp_path):
+        """An explicit empty key means no credential — for the child too, not just the probe.
+
+        The probe and the measuring client honored the empty override, but the
+        child server fell through to NEXTDNS_API_KEY_FILE and wrote under ALL
+        with a key nothing had protected against. The actor child carries the
+        key file only when the effective key came from it.
+        """
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-file", encoding="utf-8")
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_API_KEY": ""}
+        marker = tmp_path / "child"
+        cfg.command = [
+            "sh",
+            "-c",
+            f'printf "key=%s file=%s" "${{#NEXTDNS_API_KEY}}" "${{NEXTDNS_API_KEY_FILE:-none}}" > {marker}; exit 0',
+        ]
+        h.write_mcp_config(cfg, tmp_path)
+        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        assert run.exit_code == 0
+        assert marker.read_text(encoding="utf-8") == "key=0 file=none"
+
+    def test_a_key_file_account_is_measured_by_the_same_key_it_is_guarded_by(self, h, monkeypatch, tmp_path):
+        """MeasureClient gets the key-file credential, not an empty string."""
+        key_file = tmp_path / "key"
+        key_file.write_text("sk-from-file", encoding="utf-8")
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+        seen: dict[str, object] = {}
+
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
+
+        class _StubClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                seen["client"] = api_key
+
+            async def __aenter__(self):
+                raise _Stop
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class _Stop(Exception):
+            pass
+
+        monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
+        cfg = h.HarnessConfig()
+        with pytest.raises(_Stop):
+            asyncio.run(h.run_harness("", cfg))
+        assert seen["client"] == "sk-from-file"
+
+    def test_operator_protected_ids_stay_out_of_the_probe_s_delta(self, h, monkeypatch, tmp_path):
+        """The baseline is the operator's denylist, taken before the run writes anything.
+
+        ``load`` copies the environment's denylist into ``server.env`` and
+        protects the configured plot profile before the probe runs. Splitting
+        the probe's additions against whatever ``server.env`` holds at that
+        point counts run-written ids as operator intent, and the plot fallback
+        is left excluding nothing — or everything — depending on the order.
+        """
+        key_file = tmp_path / "unused"
+        assert not key_file.exists()
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "envprot")
+        monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
+        cfg_path = tmp_path / "cfg.json"
+        cfg_path.write_text('{"server": {"env": {"NEXTDNS_PROTECTED_PROFILES": "cfgprot"}}}', encoding="utf-8")
+        _paging_pages(monkeypatch, [{"data": [{"id": "cfgprot"}, {"id": "envprot"}, {"id": "acct1"}]}])
+        cfg = h.HarnessConfig.load(str(cfg_path))
+        assert cfg.operator_protected == frozenset({"cfgprot", "envprot"})
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"acct1"}), "the delta is what the probe added, nothing else"
+        protected = {p.strip().lower() for p in cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",")}
+        assert protected == {"cfgprot", "envprot", "acct1"}
+
+    def test_an_ambient_denylist_is_operator_intent_for_a_direct_config(self, h, monkeypatch):
+        """A directly constructed HarnessConfig has no captured baseline; the effective env is."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "envprot")
+        _paging_pages(monkeypatch, [{"data": [{"id": "envprot"}, {"id": "acct1"}]}])
+        cfg = h.HarnessConfig()
+        assert cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES") is None
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"acct1"}), "the ambient denylist is not probe-written"
 
     def test_allowed_tools_is_not_cached_across_environment_changes(self, h, monkeypatch):
         monkeypatch.delenv("NEXTDNS_GENERATIVE_UI", raising=False)

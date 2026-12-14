@@ -425,9 +425,20 @@ def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     # holds for an override to an empty value too: the child then has no
     # credential and fails loudly, which is what the probe and the measuring
     # client already report for that config.
+    #
+    # NEXTDNS_API_KEY_FILE travels with the answer, not on its own. The child
+    # resolves a credential through get_api_key(), which falls back to that file;
+    # leaving it set while the effective key is empty would let the child write
+    # under NEXTDNS_WRITABLE_PROFILES=ALL on an account the probe never protected
+    # and the measurement never read. One credential source, one account.
     effective = config.effective_env()
-    if "NEXTDNS_API_KEY" in effective:
-        env["NEXTDNS_API_KEY"] = effective["NEXTDNS_API_KEY"]
+    key = effective.get("NEXTDNS_API_KEY", "")
+    if key:
+        env["NEXTDNS_API_KEY"] = key
+        env.pop("NEXTDNS_API_KEY_FILE", None)
+    else:
+        env.pop("NEXTDNS_API_KEY", None)
+        env.pop("NEXTDNS_API_KEY_FILE", None)
     # asyncio's cwd= sets the child's working directory but NOT the $PWD env
     # var; opencode resolves its project config from $PWD. Without this it
     # reads the harness's directory, finds no opencode.json, and never mounts
