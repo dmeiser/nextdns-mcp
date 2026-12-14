@@ -420,6 +420,21 @@ class TestByteAccountingAndPartialCodepoints:
         assert Path(payload["file_path"]).read_bytes() == b"row\n\xc3"
         assert payload["preview"]["text"].startswith("row")
 
+    async def test_the_text_path_decodes_bytes_chunks_as_httpx_does(self):
+        """The double's ``aiter_text`` matches the client it stands in for.
+
+        httpx runs one incremental UTF-8 decoder over the whole body with
+        ``errors="replace"``, so a codepoint split across two chunks still arrives
+        whole and a truncated one becomes U+FFFD instead of raising. Decoding
+        chunk-by-chunk breaks both cases, and the fake is scripted with bytes
+        chunks exactly where those cases matter.
+        """
+        split = _FakeResponse("https://x/f.csv", chunks=[b"\xc3", b"\xa9\n"])
+        assert "".join([chunk async for chunk in split.aiter_text()]) == "é\n"
+
+        truncated = _FakeResponse("https://x/f.csv", chunks=[b"row\n", b"\xc3"])
+        assert "".join([chunk async for chunk in truncated.aiter_text()]) == "row\n\ufffd"
+
     async def test_the_cap_measures_raw_bytes_not_reencoded_text(self, tmp_path, monkeypatch):
         """The limit applies to the bytes read, so accounting cannot drift from the file."""
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "6")

@@ -22,6 +22,7 @@ definitions unseen, ready to break them the day someone deletes a duplicate
 SPDX-License-Identifier: MIT
 """
 
+import codecs
 import ipaddress
 import socket
 from collections.abc import AsyncIterator
@@ -54,7 +55,7 @@ class FakeResponse:
         self,
         url: str,
         *,
-        chunks: list[str] | None = None,
+        chunks: list[str | bytes] | None = None,
         location: str | None = None,
         status_code: int = 200,
         content_type: str = "text/csv",
@@ -110,8 +111,16 @@ class FakeResponse:
         self._consumed = True
 
     async def aiter_text(self) -> AsyncIterator[str]:
+        # One incremental UTF-8 decoder over the whole body, errors="replace":
+        # that is what httpx's aiter_text does, so a codepoint split across chunks
+        # still decodes and a truncated one yields U+FFFD instead of raising. A
+        # chunk already scripted as text is handed through untouched.
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         for chunk in self._chunks:
-            yield chunk
+            yield chunk if isinstance(chunk, str) else decoder.decode(chunk, False)
+        tail = decoder.decode(b"", True)
+        if tail:
+            yield tail
         self._consumed = True
 
     async def __aenter__(self) -> Self:
@@ -240,6 +249,15 @@ def public_dns(monkeypatch: pytest.MonkeyPatch):
     def fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any) -> list[Any]:
         address = host if is_ip_literal(host) else PUBLIC_IP
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
-        return [(family, socket.SOCK_STREAM, 6, "", (address, 0))]
+        # Faithful to the real resolver: the caller's port comes back in every
+        # sockaddr (_resolve_public_addresses passes it through and says so), and
+        # an AF_INET6 sockaddr is the 4-tuple (host, port, flowinfo, scopeid).
+        resolved_port = 0 if port is None else port
+        sockaddr: Any
+        if family == socket.AF_INET6:
+            sockaddr = (address, resolved_port, 0, 0)
+        else:
+            sockaddr = (address, resolved_port)
+        return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)

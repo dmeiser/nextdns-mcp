@@ -51,6 +51,23 @@ class TestAddressVetting:
     def test_a_globally_routable_address_is_public(self, address):
         assert logs_module._is_public_address(address) is True
 
+    def test_the_shared_resolver_answers_with_the_real_sockaddr_shape(self):
+        """The shared fake-DNS fixture keeps the caller's port and the family's shape.
+
+        ``_resolve_public_addresses`` passes the caller's port to the resolver and
+        documents that it survives in every returned ``sockaddr``, and pinned
+        dialing consumes those entries. A real ``getaddrinfo`` answers an IPv6
+        address with a 4-tuple. A fixture that answered ``(address, 0)`` for both
+        families would let a test pass on a shape no resolver ever returns.
+        """
+        (v4,) = socket.getaddrinfo("pin.example", 8443, type=socket.SOCK_STREAM)
+        assert v4[0] == socket.AF_INET
+        assert v4[4] == (PUBLIC_IP, 8443)
+
+        (v6,) = socket.getaddrinfo("2606:4700:4700::1111", 8443, type=socket.SOCK_STREAM)
+        assert v6[0] == socket.AF_INET6
+        assert v6[4] == ("2606:4700:4700::1111", 8443, 0, 0)
+
     async def test_a_host_with_one_private_address_is_refused(self, monkeypatch):
         """A name that resolves to both a public and an internal address is refused.
 
