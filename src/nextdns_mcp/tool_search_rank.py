@@ -16,8 +16,8 @@ SPDX-License-Identifier: MIT
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastmcp.tools.base import Tool
@@ -25,6 +25,10 @@ from fastmcp.tools.base import Tool
 from .utils import tool_properties
 
 _WORD_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_\W]+")
+
+# Explicit separators only: the boundaries a caller put between words. CamelCase
+# transitions are inside one identifier, so they are not boundaries here.
+_EXPLICIT_SPLIT = re.compile(r"[_\W]+")
 
 
 def _fold_word(word: str) -> str:
@@ -360,13 +364,16 @@ class CatalogWords:
     raw_names: set[str]
     name_shared: set[str]
     vocab_shared: set[str]
-    flat_names: dict[str, str]
+    flat_names: dict[str, str] = field(default_factory=dict)
+    flat_lookup: dict[str, str] = field(default_factory=dict)
+    max_name_words: int = 0
 
 
 def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
     names = _name_words(tools)
     vocabulary = _vocabulary_words(tools)
     name_shared, vocab_shared = _shared_word_sets(names, vocabulary)
+    flat_names = {tool.name: _flat_key(tool.name) for tool in tools}
     return CatalogWords(
         names=names,
         vocabulary=vocabulary,
@@ -376,7 +383,9 @@ def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
         raw_names=_catalog_name_words(tools),
         name_shared=name_shared,
         vocab_shared=vocab_shared,
-        flat_names={tool.name: _flat_key(tool.name) for tool in tools},
+        flat_names=flat_names,
+        flat_lookup={flat: name for name, flat in flat_names.items()},
+        max_name_words=max((len(_WORD_SPLIT.split(name)) for name in flat_names), default=0),
     )
 
 
@@ -454,6 +463,52 @@ def _tool_named_by(
         return True
     verb_match = leading_word in query_words and leading_word in name_words
     return verb_match and _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
+
+
+def _query_segments(query: str) -> list[str]:
+    """Casefolded runs of the query broken only on EXPLICIT separators.
+
+    Whitespace, ``_`` and punctuation end a word; a camelCase transition does
+    not. The difference is the whole of the exact-name rule: ``clearLogs`` and
+    ``clear logs`` are spellings of a name, while ``clearLogsBackup`` is one
+    identifier that happens to contain one, and granting it the exemption let
+    a fragment outrank the tool the caller actually named.
+    """
+    return [raw.casefold() for raw in _EXPLICIT_SPLIT.split(query) if raw]
+
+
+def _exact_name_at(
+    segments: Sequence[str], start: int, max_span: int, flat_lookup: Mapping[str, str]
+) -> tuple[str | None, int]:
+    """The longest full tool name spelled by whole segments at ``segments[start]``."""
+    for end in range(min(len(segments), start + max_span), start, -1):
+        name = flat_lookup.get("".join(segments[start:end]))
+        if name is not None:
+            return name, end
+    return None, start + 1
+
+
+def exact_named_tools(query: str, flat_lookup: Mapping[str, str], max_span: int) -> set[str]:
+    """Tools whose own full name the caller spelled in the query.
+
+    A match is a complete identifier or a complete run of explicitly separated
+    name words: case and explicit separators do not distinguish a name from
+    its spelling (camelCase, snake_case and space-separated forms all match),
+    but a name buried inside a longer identifier does not. The longest match at
+    each position consumes its segments so ``getAnalyticsIPsSeries`` does not
+    also claim ``getAnalyticsIPs``. Matching runs on the caller's raw query so
+    a trailing scope identifier (``getProfile 87c444``) cannot strip the name.
+    Word-overlap and embedded matches stay with ``named_tools``, which is
+    ranked and budgeted normally.
+    """
+    segments = _query_segments(query)
+    found: set[str] = set()
+    index = 0
+    while index < len(segments):
+        name, index = _exact_name_at(segments, index, max_span, flat_lookup)
+        if name is not None:
+            found.add(name)
+    return found
 
 
 def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:

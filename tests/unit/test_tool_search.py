@@ -145,6 +145,166 @@ class TestNameAwareRanking:
         assert "dohLookup" in [tool.get("name") for tool in found.data]
 
 
+SEVEN_NAMED_TOOLS = (
+    "deleteRewrite",
+    "clearLogs",
+    "plotAnalytics",
+    "dohLookup",
+    "overviewDashboard",
+    "addToDenylist",
+    "addToAllowlist",
+)
+
+
+class TestExactNamedToolPrecedence:
+    """A query spelling full tool names never loses them to the top-6 / 8 KB slice (ADR 0003)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "deleteRewrite clearLogs plotAnalytics dohLookup overviewDashboard addToDenylist addToAllowlist",
+            "delete_rewrite clear_logs plot_analytics doh_lookup overview_dashboard add_to_denylist add_to_allowlist",
+            "DELETEREWRITE CLEARLOGS PLOTANALYTICS DOHLOOKUP OVERVIEWDASHBOARD ADDTODENYLIST ADDTOALLOWLIST",
+        ],
+    )
+    async def test_naming_more_than_six_tools_keeps_every_one_first(self, monkeypatch, query):
+        from fastmcp import Client
+
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": query}, raise_on_error=False)
+
+        names = [tool.get("name") for tool in found.data]
+        assert len(names) >= len(SEVEN_NAMED_TOOLS)
+        assert set(names[: len(SEVEN_NAMED_TOOLS)]) == set(SEVEN_NAMED_TOOLS)
+        answer_bytes = len(json.dumps(found.data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        assert ts.SEARCH_ANSWER_MAX_BYTES < answer_bytes <= ts.SEARCH_FALLBACK_MAX_BYTES
+
+    @pytest.mark.asyncio
+    async def test_an_exact_name_followed_by_a_scope_identifier_survives(self, monkeypatch):
+        from fastmcp import Client
+
+        query = (
+            "deleteRewrite clearLogs plotAnalytics dohLookup overviewDashboard "
+            "addToDenylist addToAllowlist getProfile 87c444"
+        )
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": query}, raise_on_error=False)
+
+        names = [tool.get("name") for tool in found.data]
+        assert set(names[:8]) == {*SEVEN_NAMED_TOOLS, "getProfile"}
+
+    def test_exact_name_matching_reads_whole_tokens_and_longest_names(self):
+        from nextdns_mcp.tool_search_rank import exact_named_tools
+
+        flat_lookup = {
+            "clearlogs": "clearLogs",
+            "deleterewrite": "deleteRewrite",
+            "getanalyticsips": "getAnalyticsIPs",
+            "getanalyticsipsseries": "getAnalyticsIPsSeries",
+        }
+        assert exact_named_tools("please call delete_rewrite now", flat_lookup, 5) == {"deleteRewrite"}
+        assert exact_named_tools("delete rewrite", flat_lookup, 5) == {"deleteRewrite"}
+        assert exact_named_tools("_deleteRewrite,", flat_lookup, 5) == {"deleteRewrite"}
+        assert exact_named_tools("getAnalyticsIPsSeries", flat_lookup, 5) == {"getAnalyticsIPsSeries"}
+        assert exact_named_tools("getAnalyticsIPs getAnalyticsIPsSeries", flat_lookup, 5) == {
+            "getAnalyticsIPs",
+            "getAnalyticsIPsSeries",
+        }
+        assert exact_named_tools("delete", flat_lookup, 5) == set()
+        assert exact_named_tools("rewrite delete", flat_lookup, 5) == set()
+        assert exact_named_tools("deleteRewrite", {}, 0) == set()
+        assert exact_named_tools("... ---", flat_lookup, 5) == set()
+
+    def test_exact_name_matching_ignores_fragments_of_longer_identifiers(self):
+        from nextdns_mcp.tool_search_rank import exact_named_tools
+
+        flat_lookup = {
+            "clearlogs": "clearLogs",
+            "deleterewrite": "deleteRewrite",
+            "getanalyticsips": "getAnalyticsIPs",
+        }
+        # A name spelled only as a prefix or suffix inside one longer camelCase
+        # identifier is not spelled at all: the boundary falls inside the word,
+        # so the fragment must not earn the exact-name exemption.
+        assert exact_named_tools("clearLogsBackup", flat_lookup, 5) == set()
+        assert exact_named_tools("previewClearLogs", flat_lookup, 5) == set()
+        assert exact_named_tools("deleteRewriteBackup", flat_lookup, 5) == set()
+        assert exact_named_tools("getAnalyticsIPsBackup", flat_lookup, 5) == set()
+        assert exact_named_tools("call deleteRewriteBackup now", flat_lookup, 5) == set()
+        assert exact_named_tools("preview clearLogs", flat_lookup, 5) == {"clearLogs"}
+        assert exact_named_tools("clearLogs backup", flat_lookup, 5) == {"clearLogs"}
+        assert exact_named_tools("delete rewrite backup", flat_lookup, 5) == {"deleteRewrite"}
+
+    @pytest.mark.asyncio
+    async def test_embedded_names_get_ordinary_ranked_treatment(self, monkeypatch):
+        from fastmcp import Client
+
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        query = " ".join(f"{name}Backup" for name in SEVEN_NAMED_TOOLS)
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": query}, raise_on_error=False)
+
+        names = [tool.get("name") for tool in found.data]
+        assert len(names) <= ts.CATALOG_MAX_RESULTS
+        answer_bytes = len(json.dumps(found.data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        assert answer_bytes <= ts.SEARCH_ANSWER_MAX_BYTES
+
+    def test_exact_named_entries_keep_only_the_remaining_ranked_byte_budget(self):
+        from nextdns_mcp.tool_search_answer import _fit_with_exact_names
+
+        entries = [
+            ({"name": "named_a"}, 6000),
+            ({"name": "other_huge"}, 1500),
+            ({"name": "named_b"}, 6000),
+            ({"name": "other_small"}, 500),
+        ]
+        both = frozenset({"named_a", "named_b"})
+
+        over_ranked = _fit_with_exact_names(entries, budget=8000, ceiling=131072, exact_names=both)
+        assert [entry["name"] for entry in over_ranked] == ["named_a", "named_b"]
+
+        partial = _fit_with_exact_names(entries, budget=8000, ceiling=131072, exact_names=frozenset({"named_a"}))
+        assert [entry["name"] for entry in partial] == ["named_a", "other_huge"]
+
+        capped = _fit_with_exact_names(entries, budget=20000, ceiling=12501, exact_names=both)
+        assert [entry["name"] for entry in capped] == ["named_a", "named_b"]
+
+        ceiling_skips = _fit_with_exact_names(entries, budget=8000, ceiling=6500, exact_names=both)
+        assert [entry["name"] for entry in ceiling_skips] == ["named_a"]
+
+        unnamed = _fit_with_exact_names(entries, budget=8000, ceiling=131072, exact_names=frozenset({"missing"}))
+        assert [entry["name"] for entry in unnamed] == ["named_a", "other_huge"]
+
+    def test_the_comma_between_exact_and_tail_entries_counts_against_the_budget(self):
+        from nextdns_mcp.tool_search_answer import _fit_with_exact_names
+
+        exact = frozenset({"named_a"})
+        exact_fit = [({"name": "named_a"}, 6500), ({"name": "other_exact"}, 1499)]
+        kept = _fit_with_exact_names(exact_fit, budget=8000, ceiling=131072, exact_names=exact)
+        assert [entry["name"] for entry in kept] == ["named_a", "other_exact"]
+
+        one_over = [({"name": "named_a"}, 6500), ({"name": "other_over"}, 1500)]
+        kept_over = _fit_with_exact_names(one_over, budget=8000, ceiling=131072, exact_names=exact)
+        assert [entry["name"] for entry in kept_over] == ["named_a"]
+
+    @pytest.mark.asyncio
+    async def test_exact_name_context_resets_after_render(self):
+        from fastmcp.tools.base import Tool
+
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        tools = [
+            Tool.from_function(lambda: None, name="dohLookup"),
+            Tool.from_function(lambda: None, name="listProfiles"),
+        ]
+        ranked = await transform._search(tools, "dohLookup")
+        assert ts.exact_named_answer.get() == frozenset({"dohLookup"})
+        await transform._render_results(ranked)
+        assert ts.exact_named_answer.get() == frozenset()
+
+
 class TestWarmRankReusesTheCatalogsLeadingWords:
     """A warm search must not recompute the catalog's per-name leading words.
 
