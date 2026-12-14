@@ -392,15 +392,17 @@ async def _restore_security_key(
     await _patch_security_key(runner, session, profile_id, key, restore_val)
 
 
-def _key_needs_restore(key_was_present: bool, patched: bool) -> bool:
-    """Whether the restore PATCH may run: a landed True-patch, or a key that was there before.
+def _key_needs_restore(key_was_present: bool, patch_landed: bool) -> bool:
+    """Whether the restore PATCH may run: the patch landed or may have, or the key was there before.
 
-    A toggle patch that was rejected — or silently dropped, per the post-patch
-    re-GET — changed nothing, so restoring would create a key the profile
-    never carried; only a patch that actually landed — as seen by the
-    round-trip verdict — or a key that existed before may be written back.
+    Only ``REJECTED-SILENT`` — a 200 patch whose post-patch re-GET still shows
+    the key absent or unchanged — proves the round trip changed nothing, and
+    restoring then would create a key the profile never carried. An
+    indeterminate verdict (the re-GET itself failed) is treated as landed: the
+    patch may have stuck, and leaving it on in the operator's profile is the
+    outcome the restore exists to prevent.
     """
-    return patched or key_was_present
+    return patch_landed or key_was_present
 
 
 async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, key: str) -> str:
@@ -412,16 +414,16 @@ async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession,
     original_value = sec_before.get(key)
     key_was_present = key in sec_before
 
-    accepted = False
+    patch_landed = False
     try:
         ok_patch, error_detail = await _patch_security_key(runner, session, profile_id, key, True)
         if not ok_patch:
             return f"REJECTED ({error_detail})"
         verdict = await _verdict_after_patch(runner, session, profile_id, key)
-        accepted = verdict == "ACCEPTED"
+        patch_landed = not verdict.startswith("REJECTED-SILENT")
         return verdict
     finally:
-        if _key_needs_restore(key_was_present, accepted):
+        if _key_needs_restore(key_was_present, patch_landed):
             await _restore_security_key(runner, session, profile_id, key, key_was_present, original_value)
 
 
