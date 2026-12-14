@@ -392,14 +392,15 @@ async def _restore_security_key(
     await _patch_security_key(runner, session, profile_id, key, restore_val)
 
 
-def _key_needs_restore(key_was_present: bool, original_value: Any, patched: bool) -> bool:
+def _key_needs_restore(key_was_present: bool, patched: bool) -> bool:
     """Whether the restore PATCH may run: a landed True-patch, or a key that was there before.
 
-    A rejected toggle patch changed nothing, so restoring would create a key
-    the profile never carried; only a patch that actually landed — or a key
-    that existed before — may be written back.
+    A toggle patch that was rejected — or silently dropped, per the post-patch
+    re-GET — changed nothing, so restoring would create a key the profile
+    never carried; only a patch that actually landed — as seen by the
+    round-trip verdict — or a key that existed before may be written back.
     """
-    return patched or key_was_present or original_value is not None
+    return patched or key_was_present
 
 
 async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, key: str) -> str:
@@ -411,15 +412,16 @@ async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession,
     original_value = sec_before.get(key)
     key_was_present = key in sec_before
 
-    patched_to_true = False
+    accepted = False
     try:
         ok_patch, error_detail = await _patch_security_key(runner, session, profile_id, key, True)
         if not ok_patch:
             return f"REJECTED ({error_detail})"
-        patched_to_true = True
-        return await _verdict_after_patch(runner, session, profile_id, key)
+        verdict = await _verdict_after_patch(runner, session, profile_id, key)
+        accepted = verdict == "ACCEPTED"
+        return verdict
     finally:
-        if _key_needs_restore(key_was_present, original_value, patched_to_true):
+        if _key_needs_restore(key_was_present, accepted):
             await _restore_security_key(runner, session, profile_id, key, key_was_present, original_value)
 
 
