@@ -243,7 +243,7 @@ class TestDashboardHelpers:
         assert ui.build_devices_card(data, items, view_type="pie") is not None
 
     def test_batch_row_helpers_reuse_shaped_labels(self):
-        reasons = data_mod.reason_rows([("List A", 2), ("list-b", 8)])
+        reasons = data_mod.reason_rows([("List A", 2), ("list-b", 8)], 10)
         assert [row["name"] for row in reasons] == ["List A", "list-b"]
         assert [row["share"] for row in reasons] == [0.2, 0.8]
 
@@ -520,6 +520,56 @@ class TestDashboardRenderCaps:
         assert len(table.rows) == ui.MAX_TABLE_ROWS
         assert len(formatted) == ui.MAX_TABLE_ROWS
         assert table.rows[-1]["country"] == f"Country {ui.MAX_TABLE_ROWS - 1}"
+
+    def test_a_large_domains_table_formats_only_the_rendered_rows(self, monkeypatch):
+        """A domain row is a dict built per fetched item, and only the window renders.
+
+        ``_data_table`` already capped the render at ``MAX_TABLE_ROWS``, but the card
+        handed it 500 formatted rows to cap (issue #1042). Counting the rows that
+        reach ``_data_table`` is counting the rows that were built.
+        """
+        built: list[int] = []
+        real_table = ui._data_table
+
+        def counting_table(columns, rows):
+            built.append(len(rows))
+            return real_table(columns, rows)
+
+        monkeypatch.setattr(ui, "_data_table", counting_table)
+        items = [(f"d{i:03d}.example.com", 500 - i) for i in range(500)]
+        table = _find_component(
+            ui.build_domains_card("Resolved Domains", "desc", items, view_type="table"), "DataTable"
+        )
+        assert table is not None
+        assert len(table.rows) == ui.MAX_TABLE_ROWS
+        assert built == [ui.MAX_TABLE_ROWS]
+        assert table.rows[-1]["queries"] == 500 - (ui.MAX_TABLE_ROWS - 1)
+
+    def test_a_large_reasons_table_formats_only_the_rendered_rows(self, monkeypatch):
+        """The reasons table formats 100 rows out of 500 and still shares over all 500.
+
+        The share is the aggregate that must keep covering the whole section, so the
+        total is taken before the window is cut (issue #1042).
+        """
+        formatted: list[str] = []
+        real_row = data_mod.reason_row
+
+        def counting_row(name: str, queries: int, total: int):
+            formatted.append(name)
+            return real_row(name, queries, total)
+
+        monkeypatch.setattr(data_mod, "reason_row", counting_row)
+        items = [(f"Filter {i}", 500 - i) for i in range(500)]
+        table = _find_component(ui.build_reasons_card(items, view_type="table"), "DataTable")
+        assert table is not None
+        assert len(table.rows) == ui.MAX_TABLE_ROWS
+        assert len(formatted) == ui.MAX_TABLE_ROWS
+
+        total = sum(queries for _, queries in items)
+        assert total == 125_250
+        assert table.rows[0]["share"] == pytest.approx(500 / total)
+        assert table.rows[-1]["queries"] == 500 - (ui.MAX_TABLE_ROWS - 1)
+        assert table.rows[-1]["share"] == pytest.approx((500 - (ui.MAX_TABLE_ROWS - 1)) / total)
 
     def test_bar_and_pie_charts_roll_up_their_categories(self):
         data = [{"domain": f"d{i:03d}.example.com", "queries": 500 - i} for i in range(500)]

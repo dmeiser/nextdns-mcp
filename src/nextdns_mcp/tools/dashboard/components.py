@@ -171,8 +171,12 @@ def _pie_chart(chart_data: list[dict[str, Any]]) -> PieChart:
 
 
 def _domain_table(items: list[tuple[str, int]]) -> DataTable:
-    """Build a domain table from the labels already shaped for the summary."""
-    rows: _TableRows = [{"domain": label, "queries": queries} for label, queries in items]
+    """Build a domain table from the labels already shaped for the summary.
+
+    The window is cut before any row is built: a 500-row section only ever
+    renders ``MAX_TABLE_ROWS`` of them (issue #1042).
+    """
+    rows: _TableRows = [{"domain": label, "queries": queries} for label, queries in items[:MAX_TABLE_ROWS]]
     return _data_table(
         [
             DataTableColumn(key="domain", header="Domain", sortable=True),
@@ -256,8 +260,14 @@ def build_domains_card(
 
 
 def _reasons_table(items: list[tuple[str, int]]) -> DataTable:
-    """Build a reasons table from labels already shaped for the summary."""
-    rows: _TableRows = cast(_TableRows, reason_rows(items))
+    """Build a reasons table from labels already shaped for the summary.
+
+    The aggregate is taken over the whole section before the window is cut, so the
+    share each rendered row reports still covers every fetched reason while only
+    ``MAX_TABLE_ROWS`` of them are formatted (issue #1042).
+    """
+    total = sum(queries for _, queries in items)
+    rows: _TableRows = cast(_TableRows, reason_rows(items[:MAX_TABLE_ROWS], total))
     return _data_table(
         [
             DataTableColumn(key="name", header="Reason / Filter", sortable=True),

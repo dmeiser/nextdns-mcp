@@ -135,9 +135,13 @@ def reason_row(name: str, queries: int, total: int) -> dict[str, Any]:
     }
 
 
-def reason_rows(items: list[tuple[str, int]]) -> list[dict[str, Any]]:
-    """Format the reasons table rows from already-shaped labels and counts."""
-    total = sum(queries for _, queries in items)
+def reason_rows(items: list[tuple[str, int]], total: int) -> list[dict[str, Any]]:
+    """Format the reason rows the table renders, against the total of every fetched reason.
+
+    ``total`` arrives from the caller rather than from ``items``: the share each row
+    reports covers every reason in the section, while only the window the table can
+    render is handed here to be formatted (issue #1042).
+    """
     return [reason_row(name, queries, total) for name, queries in items]
 
 
