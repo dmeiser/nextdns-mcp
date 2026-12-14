@@ -22,6 +22,8 @@ from typing import Any
 
 from fastmcp.tools.base import Tool
 
+from .utils import tool_properties
+
 _WORD_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_\W]+")
 
 
@@ -139,7 +141,7 @@ _SCOPE_MENTION = re.compile(
 def _parameter_words(tool: Tool) -> set[str]:
     """The words of one tool's parameter names."""
     words: set[str] = set()
-    for parameter in _tool_properties(tool):
+    for parameter in tool_properties(tool):
         words.update(comparable_words(parameter))
     return words
 
@@ -264,7 +266,7 @@ def _vocabulary_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for tool in tools:
         words: set[str] = set()
-        for parameter, schema in _tool_properties(tool).items():
+        for parameter, schema in tool_properties(tool).items():
             words.update(comparable_words(parameter))
             words.update(_accepted_value_words(schema))
         out[tool.name] = words
@@ -588,8 +590,3 @@ _words = comparable_words
 _catalog_words_memo = catalog_words_memo
 _CatalogWords = CatalogWords
 _CatalogWordMemos = CatalogWordMemos
-
-
-def _tool_properties(tool: Tool) -> dict[str, Any]:
-    """The parameters a tool declares, as a name -> schema mapping (empty if none)."""
-    return (tool.parameters or {}).get("properties") or {}

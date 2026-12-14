@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from nextdns_mcp import utils as utils_module
 
 
@@ -59,3 +61,21 @@ def test_truncate_at_boundary_sentence_boundary_keeps_the_period():
 def test_truncate_at_boundary_no_boundary_hard_cuts_at_the_budget():
     out = utils_module._truncate_at_boundary("a" * 2000, 100)
     assert len(out) == 100
+
+
+def test_tool_properties_reads_the_declared_parameters():
+    tool = SimpleNamespace(parameters={"properties": {"first_field": {"type": "string"}}})
+    assert utils_module.tool_properties(tool) == {"first_field": {"type": "string"}}
+
+
+def test_tool_properties_answers_empty_for_a_tool_without_a_schema():
+    assert utils_module.tool_properties(SimpleNamespace(parameters=None)) == {}
+    assert utils_module.tool_properties(SimpleNamespace(parameters={})) == {}
+    assert utils_module.tool_properties(object()) == {}
+
+
+def test_parameters_properties_reads_an_already_fetched_schema():
+    assert utils_module.parameters_properties({"properties": {"x": {}}}) == {"x": {}}
+    assert utils_module.parameters_properties({}) == {}
+    assert utils_module.parameters_properties({"properties": None}) == {}
+    assert utils_module.parameters_properties(None) == {}
