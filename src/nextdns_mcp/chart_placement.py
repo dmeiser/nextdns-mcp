@@ -281,7 +281,3 @@ def validate_chart_placement(code: str) -> None:
             f"inside {tab_names} components because tab panels initialize with 0px width, causing charts to "
             "render completely invisible. Place the chart outside of Tabs in a Column, Row, Card, or Grid."
         )
-
-
-# Keep this alias for callers of the pre-promotion private name (WORK-349).
-_validate_chart_placement = validate_chart_placement

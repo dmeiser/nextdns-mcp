@@ -12,9 +12,9 @@ import re
 import pytest
 
 from nextdns_mcp import tool_search as ts
-from nextdns_mcp import tool_search_answer as search_answer
 from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.server import build_mcp_server
+from tests.unit.conftest import compact_search_results
 
 
 def _call_tool_context(name, arguments=None):
@@ -817,7 +817,7 @@ class TestAnswerByteBudget:
         cost_two = ts.compact_entry(small_two)[1]
         assert cost_huge > cost_one and cost_huge > cost_two
         monkeypatch.setattr(nextdns_mcp.tool_search_answer, "SEARCH_ANSWER_MAX_BYTES", cost_one + len(",") + cost_two)
-        names = [result["name"] for result in search_answer._compact_search_results([small_one, huge, small_two])]
+        names = [result["name"] for result in compact_search_results([small_one, huge, small_two])]
         assert names == ["smallOne", "smallTwo"]
 
     def test_the_first_result_is_kept_even_when_it_alone_overflows(self, monkeypatch):
@@ -829,7 +829,7 @@ class TestAnswerByteBudget:
         monkeypatch.setattr(nextdns_mcp.tool_search_answer, "SEARCH_ANSWER_MAX_BYTES", 1)
         huge = Tool.from_function(lambda: None, name="hugeOne", description="x" * 5000)
         small = Tool.from_function(lambda: None, name="smallOne", description="b")
-        assert [result["name"] for result in search_answer._compact_search_results([huge, small])] == ["hugeOne"]
+        assert [result["name"] for result in compact_search_results([huge, small])] == ["hugeOne"]
 
     async def test_the_cached_render_encodes_what_the_uncached_reference_encodes(self):
         """The memoized serializer must not drift from the uncached one, in either mode.
@@ -848,7 +848,7 @@ class TestAnswerByteBudget:
             Tool.from_function(lambda: None, name="listProfiles", description="List the profiles on the account."),
             Tool.from_function(lambda: None, name="getDenylist", description="Read the denylist entries of a profile."),
         ]
-        expected = encoded(search_answer._compact_search_results(tools))
+        expected = encoded(compact_search_results(tools))
         assert encoded(await transform._render_results(tools)) == expected
         assert encoded(await transform._render_results(await transform._search(tools, "profile"))) == expected
         assert encoded(await transform._render_results(await transform._search(tools, "zzz unmatchable"))) == expected

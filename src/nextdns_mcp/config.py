@@ -22,14 +22,12 @@ import os
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
 
 from httpx import URL, InvalidURL
 
 from .constants import DNS_STATUS_CODES, SAFE_PROFILE_ID_PATTERN, VALID_DNS_RECORD_TYPES
 from .errors import ConfigurationError, MissingApiKeyError
 from .logging_config import configure_logging
-from .profile_access import _BOOL_FALSE_TOKENS as _BOOL_FALSE_TOKENS  # noqa: PLC0414
 from .profile_access import (
     _BOOL_TOKENS,
     ALLOW_ALL_PROFILES,
@@ -47,22 +45,14 @@ from .profile_access import (
     load_profile_access_control,
     parse_profile_list,
 )
-from .profile_access import _BOOL_TRUE_TOKENS as _BOOL_TRUE_TOKENS  # noqa: PLC0414
 from .profile_access import BOOL_FALSE_TOKENS as BOOL_FALSE_TOKENS  # noqa: PLC0414
 from .profile_access import BOOL_TRUE_TOKENS as BOOL_TRUE_TOKENS  # noqa: PLC0414
-from .profile_access import _combine_readable as _combine_readable  # noqa: PLC0414
-from .profile_access import _combine_set_readable as _combine_set_readable  # noqa: PLC0414
-from .profile_access import _is_allow_all as _is_allow_all  # noqa: PLC0414
-from .profile_access import _is_empty_profile_list as _is_empty_profile_list  # noqa: PLC0414
-from .profile_access import _mutable_profile_set as _mutable_profile_set  # noqa: PLC0414
-from .profile_access import _normalized_profile_ids as _normalized_profile_ids  # noqa: PLC0414
-from .profile_access import _profile_ids_env as _profile_ids_env  # noqa: PLC0414
-from .profile_access import _profile_list_env as _profile_list_env  # noqa: PLC0414
-from .profile_access import _read_only_from_env as _read_only_from_env  # noqa: PLC0414
 
-# Incidental public re-exports are compatibility surface; removing one breaks existing star imports.
+# The names this module owns, plus the profile-access names it re-exports so existing imports keep resolving.
 __all__ = [
     "ALLOW_ALL_PROFILES",
+    "BOOL_FALSE_TOKENS",
+    "BOOL_TRUE_TOKENS",
     "DEFAULT_API_BASE",
     "DEFAULT_DOWNLOAD_MAX_BYTES",
     "DEFAULT_HTTP_TIMEOUT",
@@ -72,8 +62,6 @@ __all__ = [
     "SAFE_PROFILE_ID_PATTERN",
     "TOOL_SEARCH_MODES",
     "VALID_DNS_RECORD_TYPES",
-    "Any",
-    "Collection",
     "ConfigurationError",
     "MissingApiKeyError",
     "ProfileAccessControl",
@@ -81,7 +69,7 @@ __all__ = [
     "can_read_profile",
     "can_write_profile",
     "configure_logging",
-    "dataclass",
+    "get_api_base",
     "get_api_key",
     "get_default_profile",
     "get_download_max_bytes",
@@ -96,10 +84,6 @@ __all__ = [
     "is_generative_ui_enabled",
     "is_read_only",
     "load_profile_access_control",
-    "logger",
-    "logging",
-    "math",
-    "os",
     "parse_profile_list",
     "validate_configuration",
 ]
