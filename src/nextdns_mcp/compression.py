@@ -6,10 +6,12 @@ as RFC 9110 §12.5.3 weights nor as case-insensitive tokens: a client that lists
 ``gzip`` with ``q=0`` — an explicit refusal — still receives a gzip body it
 declared it cannot decode, while ``GZIP`` or the refused ``x-gzip`` alias is
 misread the other way. This middleware rewrites the request's ``accept-encoding``
-header before that responder sees it: declined entries are dropped and kept
-coding tokens are lower-cased, so Starlette's own identity path answers a
-refusal and its gzip path answers an acceptance, with its ``Vary:
-Accept-Encoding`` bookkeeping left to Starlette.
+header before that responder sees it: declined entries are dropped, kept coding
+tokens are lower-cased, and a coding whose name merely contains ``gzip`` is
+dropped too, so the header the responder reads contains that substring exactly
+when the client named gzip with a positive weight. Starlette's own identity path
+then answers a refusal and its gzip path answers an acceptance, with its
+``Vary: Accept-Encoding`` bookkeeping left to Starlette.
 
 SPDX-License-Identifier: MIT
 """
@@ -18,7 +20,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 __all__ = ["GzipNegotiationMiddleware", "scrubbed_accept_encoding"]
 
-_REFUSABLE = frozenset({"gzip", "x-gzip", "*"})
+_GZIP_TOKENS = frozenset({"gzip", "x-gzip"})
+_REFUSABLE = _GZIP_TOKENS | {"*"}
 
 
 def _quality(parameters: str) -> float:
@@ -40,10 +43,13 @@ def scrubbed_accept_encoding(accept_encoding: str) -> str | None:
     the ``x-gzip`` alias at ``q=0``, and a declined ``*`` are dropped. A kept
     entry's coding token is lower-cased and trimmed, because Starlette matches
     ``"gzip"`` case-sensitively and would otherwise miss a client that wrote
-    ``GZIP``; parameters are forwarded as written.
+    ``GZIP``; parameters are forwarded as written. A coding whose name merely
+    contains ``gzip`` is dropped as well, so the result holds that substring
+    exactly when the client named gzip or its alias with a positive weight — the
+    only thing Starlette's responder choice looks at.
     """
     kept = [
-        _normalized_entry(entry) for entry in accept_encoding.split(",") if entry.strip() and not _entry_refused(entry)
+        _normalized_entry(entry) for entry in accept_encoding.split(",") if entry.strip() and not _entry_dropped(entry)
     ]
     return ", ".join(kept) if kept else None
 
@@ -54,10 +60,19 @@ def _normalized_entry(entry: str) -> str:
     return f"{token.strip().lower()}{separator}{parameters.strip()}"
 
 
-def _entry_refused(entry: str) -> bool:
-    """Tell whether one Accept-Encoding entry is gzip (or ``*``) at ``q=0``."""
+def _entry_dropped(entry: str) -> bool:
+    """Tell whether one Accept-Encoding entry must be kept away from the gzip responder.
+
+    Two reasons: the client declined it (``gzip``, its ``x-gzip`` alias, or the
+    ``*`` wildcard at ``q=0``), or its name merely *contains* ``gzip`` — an
+    extension coding such as ``x-gzip-frame`` names a different coding, yet
+    Starlette's substring test would read it as an offer of gzip.
+    """
     token, _, parameters = entry.partition(";")
-    return token.strip().lower() in _REFUSABLE and _quality(parameters) <= 0.0
+    token = token.strip().lower()
+    if token in _REFUSABLE:
+        return _quality(parameters) <= 0.0
+    return "gzip" in token
 
 
 class GzipNegotiationMiddleware:
