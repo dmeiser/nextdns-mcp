@@ -110,6 +110,37 @@ class TestLazyApiClient:
         assert built.is_closed, "the owner stored a client its close had already passed"
         assert owner._client is None
 
+    async def test_get_returns_a_warm_client_while_a_getter_is_alive(self, monkeypatch) -> None:
+        """The sync fence refuses a competing build, never a read of a client already held.
+
+        Every async getter registers a task for at least a couple of loop turns, so a
+        fence that reads only that set would refuse a sync caller on an owner that
+        already has a client - a call that cannot race anything and needs no build.
+        """
+        builds = 0
+        warm = _FakeBuildClient()
+
+        def factory(*args):
+            nonlocal builds
+            builds += 1
+            return warm
+
+        monkeypatch.setattr(client_module, "create_nextdns_client", factory)
+        owner = client_module.ApiClientOwner()
+
+        assert owner.get() is warm
+        assert builds == 1
+
+        getter = asyncio.create_task(owner.get_async())
+        await asyncio.sleep(0)  # the getter has registered its build task and yielded
+        assert owner._pending_builds, "the getter never registered, so the window is not exercised"
+
+        assert owner.get() is warm, "a sync caller was refused although the owner already held a client"
+        assert builds == 1, "the warm owner rebuilt for a getter that needed no client"
+
+        await getter
+        assert owner._client is warm
+
     async def test_a_close_scheduled_in_the_same_turn_waits_for_the_build(self, monkeypatch) -> None:
         """A getter and a close queued in one turn cannot leave a client outliving shutdown.
 

@@ -189,15 +189,18 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
     def get(self) -> ClientT:
         """Return this owner's client, creating it on first use (synchronously).
 
+        A warm slot is always returned: a pending build cannot race a read, only
+        a competing build, so this refuses nothing once the owner holds a client.
+
         Raises:
-            StateOwnershipError: When an async build is in flight on this owner.
-                A synchronous build then would put the factory's blocking
-                ``NEXTDNS_API_KEY_FILE`` read back on the calling thread, and the
-                async build would later overwrite the slot and orphan this
-                client, so no :meth:`aclose` could ever close it. Async code
-                calls :meth:`get_async` instead.
+            StateOwnershipError: When the slot is empty and an async build is
+                pending on this owner. A synchronous build then would put the
+                factory's blocking ``NEXTDNS_API_KEY_FILE`` read back on the
+                calling thread, and the pending build would later overwrite the
+                slot and orphan this client, so no :meth:`aclose` could ever close
+                it. Async code calls :meth:`get_async` instead.
         """
-        if self._pending_builds:
+        if self._client is None and self._pending_builds:
             raise StateOwnershipError(
                 "An async client build is in flight on this owner; call get_async() instead of get()."
             )
