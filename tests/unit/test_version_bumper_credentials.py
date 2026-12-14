@@ -100,6 +100,9 @@ def test_write_leg_applies_a_patch_and_runs_no_pr_code() -> None:
     assert 'python3 -I -S "$RUNNER_TEMP/lockcheck.py"' in runs, f"{name} must run the checker in isolated mode"
     assert "tomllib.load(handle)" in runs, f"{name} must use trusted stdlib TOML parsing"
     assert "expected exactly one" in runs, f"{name} must require exactly one local project entry"
+    assert 're.sub(r"[-_.]+", "-", str(name).lower())' in runs, (
+        f"{name} must normalise package names per PEP 503, collapsing runs of -_."
+    )
     assert "http.https://github.com/.extraheader" in runs, f"{name} must authenticate only the push call"
 
     push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
@@ -167,6 +170,12 @@ class _BumpHarness:
             lock = lock.replace('version = "0.0.2"', 'version = "9.9.9"', 1)
         elif lock_variant == "duplicate":
             lock += '\n[[package]]\nname = "nextdns_mcp"\nversion = "0.0.2"\nsource = { editable = "." }\n'
+        elif lock_variant == "duplicate_variant":
+            lock += '\n[[package]]\nname = "nextdns--mcp"\nversion = "0.0.2"\nsource = { editable = "." }\n'
+        elif lock_variant == "renamed_variant":
+            lock = lock.replace('name = "nextdns-mcp"', 'name = "nextdns_.MCP"').replace(
+                'version = "0.0.2"', 'version = "9.9.9"', 1
+            )
         (self.repo / "uv.lock").write_text(lock, encoding="utf-8")
         self.git("add", "-A")
         patch = subprocess.run(
@@ -218,6 +227,17 @@ def test_apply_step_accepts_a_bump_and_refuses_a_bad_lockfile(tmp_path: Path) ->
     duplicate = harness.run_apply("duplicate")
     assert duplicate.returncode != 0, duplicate.stdout + duplicate.stderr
     assert "holds 2 nextdns-mcp entries" in duplicate.stderr
+
+    # PEP 503 normalisation also collapses runs of -_. , so nextdns--mcp counts too.
+    duplicate_variant = harness.run_apply("duplicate_variant")
+    assert duplicate_variant.returncode != 0, duplicate_variant.stdout + duplicate_variant.stderr
+    assert "holds 2 nextdns-mcp entries" in duplicate_variant.stderr
+
+    # A sole entry renamed to a variant spelling is still the local project: its version
+    # stays bound to next_version instead of passing through unseen.
+    renamed = harness.run_apply("renamed_variant")
+    assert renamed.returncode != 0, renamed.stdout + renamed.stderr
+    assert "disagrees with computed version (0.0.2)" in renamed.stderr
 
 
 def test_apply_step_runs_no_module_from_the_pr_tree(tmp_path: Path) -> None:

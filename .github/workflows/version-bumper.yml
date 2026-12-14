@@ -219,7 +219,7 @@ jobs:
           # contents: write leg, after the allowlist check.
           git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"
           cat > "$RUNNER_TEMP/lockcheck.py" <<'LOCKCHECK'
-          import sys, tomllib
+          import re, sys, tomllib
 
           lock_path, want = sys.argv[1], sys.argv[2]
           try:
@@ -232,7 +232,8 @@ jobs:
 
 
           def canonical(name):
-              return "-".join(part.lower() for part in str(name).replace("_", "-").split("-"))
+              # PEP 503 normalisation: casefold and collapse every run of -_. to one '-'.
+              return re.sub(r"[-_.]+", "-", str(name).lower())
 
 
           local = []
