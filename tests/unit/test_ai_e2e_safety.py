@@ -393,6 +393,53 @@ class TestProtectionProbeFollowsPagination:
             h.HarnessConfig.load(None)
 
 
+class TestSharedPaginationTracker:
+    """The one cursor-cycle bookkeeping both listing walks drive (WORK-506).
+
+    Both the startup probe and the measuring half follow the listing through
+    ``_ProfilePagination``; these tests pin the helper itself — accumulation,
+    the repeated-cursor cycle, and the exact page-cap boundary — so a change
+    to either walk cannot quietly re-decide what counts as a cycle.
+    """
+
+    def test_advance_accumulates_rows_and_ends_on_none(self):
+        from scripts.ai_e2e_config import _ProfilePagination
+
+        pagination = _ProfilePagination()
+        assert pagination.cursor is None
+        assert pagination.advance([{"id": "a1"}], "c2") == "c2"
+        assert pagination.cursor == "c2"
+        assert pagination.advance([{"id": "b2"}], None) is None
+        assert pagination.rows == [{"id": "a1"}, {"id": "b2"}]
+
+    def test_advance_raises_on_a_repeated_cursor(self):
+        from scripts.ai_e2e_config import _PaginationLoopedError, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        pagination.advance([{"id": "a1"}], "c2")
+        with pytest.raises(_PaginationLoopedError) as raised:
+            pagination.advance([{"id": "b2"}], "c2")
+        assert raised.value.cursor == "c2"
+
+    def test_advance_allows_a_listing_ending_on_the_cap_page(self):
+        from scripts.ai_e2e_config import _MAX_PROFILE_PAGES, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        for page in range(_MAX_PROFILE_PAGES - 1):
+            pagination.advance([{"id": f"p{page}"}], f"c{page}")
+        assert pagination.advance([{"id": "last"}], None) is None
+        assert len(pagination.rows) == _MAX_PROFILE_PAGES
+
+    def test_advance_raises_when_the_cap_page_still_asks_for_more(self):
+        from scripts.ai_e2e_config import _MAX_PROFILE_PAGES, _PaginationExhaustedError, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        for page in range(_MAX_PROFILE_PAGES - 1):
+            pagination.advance([{"id": f"p{page}"}], f"c{page}")
+        with pytest.raises(_PaginationExhaustedError):
+            pagination.advance([{"id": "last"}], f"c{_MAX_PROFILE_PAGES - 1}")
+
+
 class TestAbnormalExitKillsTheProcessGroup:
     """No abnormal path leaves the actor or its MCP server alive."""
 
