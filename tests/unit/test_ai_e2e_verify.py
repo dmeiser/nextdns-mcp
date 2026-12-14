@@ -24,10 +24,14 @@ class _FakeClient:
         profiles: list[dict[str, Any]] | None = None,
         by_path: dict[str, Any] | None = None,
         delete_ok: bool = True,
+        plot_profile: str = "",
     ):
         self._profiles = profiles or []
         self._by_path = by_path or {}
         self._delete_ok = delete_ok
+        # The resolved plot profile: carried by the measuring client, not an
+        # ambient env var. A setenv(NEXTDNS_PLOT_PROFILE) must not steer it.
+        self.plot_profile = plot_profile
         self.got: list[tuple[str, dict[str, Any] | None]] = []
         self.deleted: list[str] = []
 
@@ -322,9 +326,10 @@ def test_plot_verifiers_pass_when_query_history_exists(h: Any, monkeypatch: Any,
 
 
 def test_plot_verifier_reads_the_configured_plot_profile(h: Any, monkeypatch: Any):
-    monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "plotpid")
+    monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "ambient-must-not-read")
     client = _FakeClient(
-        by_path={"/profiles/plotpid/analytics/status": {"status": 200, "ok": True, "body": {"queries": 2}}}
+        by_path={"/profiles/plotpid/analytics/status": {"status": 200, "ok": True, "body": {"queries": 2}}},
+        plot_profile="plotpid",
     )
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "plots"), _run(h)))
     assert status == "passed" and rest["endpoint"] == "GET /profiles/plotpid/analytics/status"
