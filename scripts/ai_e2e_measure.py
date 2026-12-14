@@ -249,16 +249,16 @@ def _never_delete_ids() -> set[str]:
     """Profile ids the stray sweep must never remove (protected + plot).
 
     Normalized exactly the way the server's ACL layer normalizes its
-    ``NEXTDNS_PROTECTED_PROFILES`` (``profile_access.normalized_profile_ids``:
+    ``NEXTDNS_PROTECTED_PROFILES`` (``config._normalized_profile_ids``:
     strip, lowercase, drop blanks) so an env var written with upper-case
     characters still matches the lower-case ids the profile listing and the
     sweep compare against - two normalizations would drift.
     """
-    from nextdns_mcp.profile_access import normalized_profile_ids
+    from nextdns_mcp.config import _normalized_profile_ids
 
     ids: set[str] = set()
     for var in ("NEXTDNS_PROTECTED_PROFILES", "NEXTDNS_PLOT_PROFILE"):
-        ids |= normalized_profile_ids(os.environ.get(var, ""))
+        ids |= _normalized_profile_ids(os.environ.get(var, ""))
     return ids
 
 
