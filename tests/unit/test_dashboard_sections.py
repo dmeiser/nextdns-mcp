@@ -199,6 +199,41 @@ class TestFanoutShortCircuit:
         assert err == latched
         assert extra is None
 
+    @pytest.mark.asyncio
+    async def test_a_peer_that_answered_at_the_latch_still_reports_the_latched_error(self, monkeypatch):
+        """A wave ``_FanoutStop`` never recalled is still bound to the latched error.
+
+        ``status`` is held at a gate and ``status;series`` opens that gate on its way to
+        failing, so the ``status`` fetch answers at the same loop tick the latch lands:
+        its task is finished by then and is never recalled, and its wrapper hands back
+        the answer it already has. That answer must still be the error that stopped the
+        fan-out - unpacking reads ``status`` before ``status;series``, so a peer naming its
+        own failure would replace the latched one on read order alone (issue #1042).
+        """
+        latched = {"code": "response_too_large", "error": "series crossed the byte budget"}
+        peer = {"code": "http_error", "error": "status 502", "status_code": 502}
+        gate = asyncio.Event()
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            if endpoint == "status":
+                await gate.wait()
+                return None, peer
+            if endpoint == "status;series":
+                await asyncio.sleep(0)
+                gate.set()
+                return None, latched
+            await asyncio.sleep(0)
+            return {"data": []}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+
+        _, _, _, _, extra, err = await asyncio.wait_for(
+            data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=False), timeout=1
+        )
+
+        assert err == latched
+        assert extra is None
+
     def test_stop_signal_latches_the_first_error_and_only_errors(self):
         """A success never latches; the first error is the one reported."""
         stop = data_mod._FanoutStop()
