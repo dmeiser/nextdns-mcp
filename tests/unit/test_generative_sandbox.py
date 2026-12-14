@@ -1143,6 +1143,26 @@ async def test_dispatch_never_restarts_a_published_worker(monkeypatch):
     assert proc.terminated
 
 
+@pytest.mark.asyncio
+async def test_dispatch_refuses_a_worker_the_shutdown_already_closed() -> None:
+    """A concurrent stop() cannot leave a published-but-closed worker dispatched.
+
+    ``_execute`` snapshots the worker slot and the closed flag under
+    ``_state_lock`` together; the third state QA probed directly — live child,
+    closed flag raised, worker slot still published — is refused with the
+    shut-down error before any exchange starts.
+    """
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    proc = _StubProcess()
+    _attach_worker(sandbox, proc)
+    sandbox._closed = True  # the transient state a racing stop() presents
+
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await sandbox.run("pass")
+
+    assert proc.requests == [], "the closed sandbox must not dispatch a frame"
+
+
 def test_start_on_a_live_worker_spawns_nothing(monkeypatch):
     """A live pooled worker's start() is a no-op that never spawns Deno (issue #996).
 

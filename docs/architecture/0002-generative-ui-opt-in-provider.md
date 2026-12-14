@@ -107,8 +107,15 @@ obligations down instead of assuming them.**
   warm-up keeps ownership of its subprocess through the spawn's completion and its
   reap. When the render's reap and the teardown sweep overlap on the same worker,
   the second `stop()` waits for that reap (signalled via `_stopped_reap_done`) rather
-  than returning over a live subprocess, and a worker being reaped stays tracked
-  until it ends, so teardown never returns over a child still starting or stopping; a pooled worker that
+  than returning over a live subprocess, and a worker being reaped through
+  `stop()` stays tracked until it ends — teardown never returns over a child
+  whose reap it owns (`_discard_worker`, `_stop_workers`, `stop()`). Children
+  started by async-owned paths whose reap is not tracked by
+  `_stopped_reap_done` (`_spawn_and_ready`'s ready-failure reap,
+  `_reap_cancelled_startup`, the bootstrap reap) can still outlive a lifespan
+  exit racing a render's cold start — pre-existing behaviour measured on
+  `main` (~8 s of post-shutdown lingering); tracking those reaps belongs with
+  that pre-existing gap, not with the pool. A pooled worker that
   died while idle is detected before the render and re-started on the cold-start
   budget, not the execution one; dispatch takes the published worker once and
   never re-polls it, so a death in that window is answered by the exchange's

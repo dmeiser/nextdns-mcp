@@ -735,8 +735,15 @@ class DenoPyodideSandbox:
 
     async def _execute(self, code: str, data: dict[str, Any] | None) -> dict[str, Any]:
         request_id = uuid4().hex
-        published = self._worker
+        # Snapshot the slot and the closed flag together under ``_state_lock``
+        # (every writer holds it): a concurrent stop() swaps both, so reading
+        # them apart could dispatch a worker the shutdown already closed.
+        with self._state_lock:
+            closed = self._closed
+            published = self._worker
         if published is not None:
+            if closed:
+                raise _WorkerGone("Sandbox is shut down")
             # Dispatch the worker the provider already started, taken once.
             # Re-polling it here (or calling _ensure_worker again) leaves a
             # window in which a death is discovered inside EXECUTION_TIMEOUT and
