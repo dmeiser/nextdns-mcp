@@ -383,26 +383,28 @@ async def _restore_security_key(
 ) -> None:
     """Put a toggled key back as found; a key absent from the settings goes back to False.
 
-    The caller runs this only after a True-patch actually landed (or when the
-    key was present): a landed True-patch made an absent key exist, so leaving
-    it alone would leave the toggle on in the operator's profile. If no patch
-    landed, the restore would create a key the toggle never touched.
+    The caller runs this whenever the toggle may have moved: a patch that
+    landed made an absent key exist, and a patch whose call failed may still
+    have been applied with its response lost, so leaving either alone can
+    leave the toggle on in the operator's profile. Only a round trip the
+    post-patch re-GET proves unchanged skips the cleanup.
     """
     restore_val = original_value if key_was_present and original_value is not None else False
     await _patch_security_key(runner, session, profile_id, key, restore_val)
 
 
-def _key_needs_restore(key_was_present: bool, patch_landed: bool) -> bool:
-    """Whether the restore PATCH may run: the patch landed or may have, or the key was there before.
+def _key_needs_restore(key_was_present: bool, write_may_have_landed: bool) -> bool:
+    """Whether the restore PATCH may run: the toggle may have moved, or the key was there before.
 
     Only ``REJECTED-SILENT`` — a 200 patch whose post-patch re-GET still shows
     the key absent or unchanged — proves the round trip changed nothing, and
-    restoring then would create a key the profile never carried. An
-    indeterminate verdict (the re-GET itself failed) is treated as landed: the
-    patch may have stuck, and leaving it on in the operator's profile is the
-    outcome the restore exists to prevent.
+    restoring then would create a key the profile never carried. Every other
+    outcome keeps the cleanup: a PATCH call that reported failure may still
+    have been applied by the service with its response lost, and an
+    indeterminate verdict (the re-GET itself failed) says nothing at all, so
+    in both the toggle could be left switched on in the operator's profile.
     """
-    return patch_landed or key_was_present
+    return write_may_have_landed or key_was_present
 
 
 async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, key: str) -> str:
@@ -414,16 +416,18 @@ async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession,
     original_value = sec_before.get(key)
     key_was_present = key in sec_before
 
-    patch_landed = False
+    write_may_have_landed = True
     try:
         ok_patch, error_detail = await _patch_security_key(runner, session, profile_id, key, True)
         if not ok_patch:
+            # A failed call is not proof the write was refused: the service can
+            # apply it and lose the response, so cleanup still runs.
             return f"REJECTED ({error_detail})"
         verdict = await _verdict_after_patch(runner, session, profile_id, key)
-        patch_landed = not verdict.startswith("REJECTED-SILENT")
+        write_may_have_landed = not verdict.startswith("REJECTED-SILENT")
         return verdict
     finally:
-        if _key_needs_restore(key_was_present, patch_landed):
+        if _key_needs_restore(key_was_present, write_may_have_landed):
             await _restore_security_key(runner, session, profile_id, key, key_was_present, original_value)
 
 
