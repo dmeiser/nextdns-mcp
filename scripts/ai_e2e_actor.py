@@ -319,9 +319,9 @@ async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list
     """Cancel and gather pending pipe drains, then reap the actor process."""
     for drain in drains:
         drain.cancel()
-    with _suppress():
+    with contextlib.suppress(Exception):
         await asyncio.gather(*drains, return_exceptions=True)
-    with _suppress():
+    with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=5)
 
 

@@ -10,7 +10,6 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
-import contextlib
 import json
 import os
 import tempfile
@@ -63,6 +62,22 @@ class TestSecretHandling:
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://late.example")
         cfg = h.HarnessConfig.load(None)
         assert cfg.server["env"]["NEXTDNS_API_BASE"] == "https://late.example"
+
+    def test_each_config_owns_its_own_server_tree(self, h):
+        """The default server description is deep-copied, not shared.
+
+        A shallow copy would hand every HarnessConfig the same nested ``env``
+        and ``args`` objects, so one run's server env or launch-argument edit
+        would leak into the next run and into the module default.
+        """
+        first = h.HarnessConfig()
+        second = h.HarnessConfig()
+        assert first.server["env"] is not second.server["env"]
+        assert first.server["args"] is not second.server["args"]
+        first.server["env"]["NEXTDNS_API_KEY"] = "sk-one-run-only"
+        first.server["args"].append("--one-run-only")
+        assert "NEXTDNS_API_KEY" not in second.server["env"]
+        assert "--one-run-only" not in second.server["args"]
 
     def test_redacted_server_env_masks_an_inlined_key(self, h):
         srv = {"env": {"NEXTDNS_API_KEY": "sk-inline-9f3a", "NEXTDNS_TOOL_SEARCH": "off"}}
@@ -546,8 +561,9 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         monkeypatch.setattr("os.killpg", lambda *args: _raise(PermissionError("not ours")))
         proc = SimpleNamespace(pid=1, kill=lambda: _raise(RuntimeError("already reaped")))
-        with contextlib.suppress(Exception):
-            actor_mod._kill_process_group(proc)
+        # No guard here on purpose: the suppression under test lives in
+        # _kill_process_group, so an escaping cleanup error fails this test.
+        actor_mod._kill_process_group(proc)
 
         for exc in (asyncio.CancelledError, KeyboardInterrupt):
             proc = SimpleNamespace(pid=1, kill=lambda exc=exc: _raise(exc))
@@ -557,7 +573,8 @@ class TestAbnormalExitKillsTheProcessGroup:
     def test_cancellation_during_the_drain_is_not_swallowed(self, h, monkeypatch):
         """Cancel arriving while the drain gather runs must reap the group AND propagate.
 
-        The drain gather used to run inside ``_suppress``, so a cancellation
+        The drain gather used to run inside a guard that swallowed every
+        exception, so a cancellation
         in that window vanished: ``_collect_streams`` returned normally and
         the actor's process group leaked. The same repro at the KeyboardInterrupt
         shape stayed loud; this pins the cancel shape.
