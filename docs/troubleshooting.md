@@ -39,7 +39,7 @@ The middleware only filters top-level tool arguments; fields nested inside an ar
 - If the message is `Blocked request to non-NextDNS host: <host>`, the request targeted a host outside the client's destination allow-list and was refused before any request was sent. See [safety.md](safety.md).
 
 ## Only `search_tools` and `call_tool` are listed
-That is the default, not a broken server. `NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so `tools/list` advertises the synthetic discovery pair and every operation tool is found by searching: call `search_tools` with what you want to do, then `call_tool` with the name the search returned. The hidden tools are still callable — disclosure hides the listing, it does not restrict access. Set `NEXTDNS_TOOL_SEARCH=off` to advertise all 80 tools in the listing instead (see [configuration.md](configuration.md)).
+That is the default, not a broken server. `NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so `tools/list` advertises the synthetic discovery pair and every operation tool is found by searching: call `search_tools` with what you want to do, then `call_tool` with the name the search returned. The hidden tools are still callable — disclosure hides the listing, it does not restrict access. Set `NEXTDNS_TOOL_SEARCH=off` to advertise all 81 tools in the listing instead (see [configuration.md](configuration.md)).
 
 ## Log download refused
 - If `downloadLogs` returns `Refusing log download redirect to a non-public or non-https destination`, the download endpoint pointed its redirect at a destination that is not https on a globally routable host, and the redirect was refused before that target was contacted. See [safety.md](safety.md).

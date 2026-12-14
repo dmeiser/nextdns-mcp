@@ -1,6 +1,6 @@
 """Server lifespan and the per-server state it owns.
 
-``create_mcp_server`` (``nextdns_mcp.openapi``) registers one
+``create_mcp_server`` (``nextdns_mcp.server_factory``) registers one
 ``ServerResources`` — the API client owner, probe transport owner, DoH
 client owner, download registry, and redirect client owner — to each
 ``FastMCP`` instance (in :data:`_server_resources`, a weak-key registry, so

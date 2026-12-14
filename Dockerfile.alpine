@@ -22,7 +22,7 @@ COPY pyproject.toml uv.lock ./
 
 # /install avoids coupling the runtime COPY to the builder's Python minor version.
 RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirements.txt && \
-    uv pip install --target /install --requirement /tmp/requirements.txt
+    uv pip install --target /install --requirement /tmp/requirements.txt --require-hashes
 
 FROM ${ALPINE_BASE}
 
@@ -33,14 +33,17 @@ COPY --from=builder /install /install
 COPY src/ /app/src/
 
 # Use Alpine's musl Deno build; the GNU release is incompatible with its libc.
+# Bind-mount the build-only Deno metadata so it never lands in a runtime layer.
 ARG FLOATING_CHANNEL
-COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
-RUN if [ "$FLOATING_CHANNEL" = "true" ]; then \
+RUN --mount=type=bind,source=.dvmrc,target=/tmp/deno-build/.dvmrc \
+    --mount=type=bind,source=.deno-release.json,target=/tmp/deno-build/.deno-release.json \
+    --mount=type=bind,source=scripts/deno_release_metadata.py,target=/tmp/deno-build/scripts/deno_release_metadata.py \
+    if [ "$FLOATING_CHANNEL" = "true" ]; then \
         apk upgrade --no-cache \
         && apk add --no-cache deno; \
     else \
-        DENO_VERSION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc version)" \
-        && DENO_APK_REVISION="$(python3 deno_release_metadata.py .deno-release.json .dvmrc alpine_revision)" \
+        DENO_VERSION="$(python3 /tmp/deno-build/scripts/deno_release_metadata.py /tmp/deno-build/.deno-release.json /tmp/deno-build/.dvmrc version)" \
+        && DENO_APK_REVISION="$(python3 /tmp/deno-build/scripts/deno_release_metadata.py /tmp/deno-build/.deno-release.json /tmp/deno-build/.dvmrc alpine_revision)" \
         && apk add --no-cache "deno=${DENO_VERSION}-${DENO_APK_REVISION}"; \
     fi
 

@@ -2,7 +2,7 @@
 
 Status: accepted (4.0.0, and the default since). Applies to `src/nextdns_mcp/tool_search.py`,
 `src/nextdns_mcp/tool_search_rank.py`, `src/nextdns_mcp/tool_search_answer.py`,
-`src/nextdns_mcp/tool_search_shape.py`, the transform mount in `src/nextdns_mcp/openapi.py`,
+`src/nextdns_mcp/tool_search_shape.py`, the transform mount in `src/nextdns_mcp/server_factory.py`,
 the `NEXTDNS_TOOL_SEARCH` flag in `src/nextdns_mcp/config.py`, and the `initialize`
 instructions in `src/nextdns_mcp/usage.py`. It sits **on top of** ADR 0001: the catalog is
 generated there, disclosed here.
@@ -45,7 +45,7 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   the explicit opt-out.
 - The transform is mounted when the `FastMCP` instance is constructed, because the
   middleware that repairs `call_tool` shape has to exist on the instance before any call
-  is served (`src/nextdns_mcp/openapi.py`). A mode that config accepts and this
+  is served (`src/nextdns_mcp/server_factory.py`). A mode that config accepts and this
   module has not implemented raises at startup rather than silently meaning "no
   disclosure" (`src/nextdns_mcp/tool_search.py`).
 - The synthetic names stay FastMCP's: `search_tools` plural, `call_tool` singular. That
@@ -64,7 +64,15 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
      re-rank runs over the full merged list and the slice comes last — slicing first cut
      tools out before the name scorer ever saw them
      (`src/nextdns_mcp/tool_search.py`, ranking machinery in
-     `src/nextdns_mcp/tool_search_rank.py`).
+     `src/nextdns_mcp/tool_search_rank.py`). "Named" has two tiers: a caller who spells a
+     tool's **full name** (case-insensitively, in camelCase or its snake_case /
+     space-separated spelling) puts that tool ahead of every non-exact result in its
+     existing relative order, exempt from the top-6 count slice and the 8 KB ranked byte
+     budget up to the 128 KB fallback ceiling. The spelling must stand at identifier
+     boundaries — a complete identifier, or a complete run of words the caller separated
+     — so a name that only appears inside a longer identifier (`clearLogsBackup`,
+     `previewClearLogs`) earns no exemption. Word-overlap matches, embedded names included,
+     fill the remaining 6-entry / 8 KB ranked budget.
 - Read/write ordering in the fallback is a fact, not a name shape. Classification comes
   from the endpoint map built from the shipped document's routes; a name the map does not
   carry — the three composites and the generative-UI pair — is classified from its own
@@ -73,6 +81,10 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   that executes code (`src/nextdns_mcp/tool_search_shape.py`).
 - Byte budgets are part of the contract: 1,400 characters of description per result, 8 KB
   for a ranked answer, 128 KB for the fallback, top 6 ranked entries
+  (`src/nextdns_mcp/tool_search_answer.py`, `src/nextdns_mcp/tool_search.py`).
+  Exact full-name matches are the one exception to the top-6 / 8 KB ranked limits: they
+  are kept ahead of every other result, non-exact results fill only the capacity left
+  under 6 entries / 8 KB, and the whole answer stays under the 128 KB ceiling
   (`src/nextdns_mcp/tool_search_answer.py`, `src/nextdns_mcp/tool_search.py`).
   The fallback gets its own larger ceiling because it *is* the catalog: an answer that
   silently drops entries teaches the caller the catalog is smaller than it is
@@ -88,7 +100,7 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   fewer. Above that they point at `search_tools`: exact names and schemas come back in a
   search answer, while `tools/list` publishes the catalog only when
   `NEXTDNS_TOOL_SEARCH=off` (`src/nextdns_mcp/usage.py`,
-  `src/nextdns_mcp/openapi.py`).
+  `src/nextdns_mcp/server_factory.py`).
 - Disclosure hides names; it does not grant or withhold permission. The ACL, the
   destination allow-list, redaction, and the typed error contract live on the client every
   call path goes through, so a hidden tool is still callable and a visible tool is still

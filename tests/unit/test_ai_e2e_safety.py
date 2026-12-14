@@ -247,6 +247,47 @@ class TestProtectionProbeFollowsPagination:
         protected = cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
         assert "pre1" in protected and "pre2" in protected
 
+    def test_the_protected_list_is_serialized_once_per_listing(self, h, monkeypatch):
+        """The probe accumulates ids and joins once, not once per row.
+
+        A per-row `_protect_server_profile` re-split, re-normalized and
+        re-joined the whole protected string for every profile on the account
+        (quadratic in the profile count). One batched write per listing is the
+        contract this pins.
+        """
+        from scripts import ai_e2e_config as config_mod
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "pre0")
+        self._paging_get(
+            monkeypatch,
+            [
+                {"data": [{"id": "pre1"}, {"id": "PRE2"}], "cursor": "c2"},
+                {"data": [{"id": "pre2"}, {"id": "pre3"}]},
+            ],
+        )
+        calls: list[list[str]] = []
+        monkeypatch.setattr(config_mod, "_protect_server_profiles", lambda cfg, ids: calls.append(list(ids)))
+        monkeypatch.setattr(
+            config_mod,
+            "_protect_server_profile",
+            lambda cfg, pid: pytest.fail("the probe must protect the listing in one batch, not per row"),
+        )
+        h.HarnessConfig.load(None)
+        assert calls == [["pre1", "PRE2", "pre2", "pre3"]]
+
+    def test_batched_protection_deduplicates_and_keeps_order(self, h):
+        """Case-insensitive dedupe against existing entries and within the batch."""
+        cfg = h.HarnessConfig()
+        cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "AAAAAA , bbbbbb,"}
+        h._protect_server_profiles(cfg, ["bbbbbb", "CCCCCC", "cccccc", "dddddd"])
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",") == [
+            "AAAAAA ",
+            " bbbbbb",
+            "CCCCCC",
+            "dddddd",
+        ]
+
     def test_a_repeated_cursor_aborts_the_run(self, h, monkeypatch):
         """A cursor that never exhausts is a broken API, not an empty list.
 
@@ -350,6 +391,53 @@ class TestProtectionProbeFollowsPagination:
         monkeypatch.setattr("httpx.get", _get)
         with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
             h.HarnessConfig.load(None)
+
+
+class TestSharedPaginationTracker:
+    """The one cursor-cycle bookkeeping both listing walks drive (WORK-506).
+
+    Both the startup probe and the measuring half follow the listing through
+    ``_ProfilePagination``; these tests pin the helper itself — accumulation,
+    the repeated-cursor cycle, and the exact page-cap boundary — so a change
+    to either walk cannot quietly re-decide what counts as a cycle.
+    """
+
+    def test_advance_accumulates_rows_and_ends_on_none(self):
+        from scripts.ai_e2e_config import _ProfilePagination
+
+        pagination = _ProfilePagination()
+        assert pagination.cursor is None
+        assert pagination.advance([{"id": "a1"}], "c2") == "c2"
+        assert pagination.cursor == "c2"
+        assert pagination.advance([{"id": "b2"}], None) is None
+        assert pagination.rows == [{"id": "a1"}, {"id": "b2"}]
+
+    def test_advance_raises_on_a_repeated_cursor(self):
+        from scripts.ai_e2e_config import _PaginationLoopedError, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        pagination.advance([{"id": "a1"}], "c2")
+        with pytest.raises(_PaginationLoopedError) as raised:
+            pagination.advance([{"id": "b2"}], "c2")
+        assert raised.value.cursor == "c2"
+
+    def test_advance_allows_a_listing_ending_on_the_cap_page(self):
+        from scripts.ai_e2e_config import _MAX_PROFILE_PAGES, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        for page in range(_MAX_PROFILE_PAGES - 1):
+            pagination.advance([{"id": f"p{page}"}], f"c{page}")
+        assert pagination.advance([{"id": "last"}], None) is None
+        assert len(pagination.rows) == _MAX_PROFILE_PAGES
+
+    def test_advance_raises_when_the_cap_page_still_asks_for_more(self):
+        from scripts.ai_e2e_config import _MAX_PROFILE_PAGES, _PaginationExhaustedError, _ProfilePagination
+
+        pagination = _ProfilePagination()
+        for page in range(_MAX_PROFILE_PAGES - 1):
+            pagination.advance([{"id": f"p{page}"}], f"c{page}")
+        with pytest.raises(_PaginationExhaustedError):
+            pagination.advance([{"id": "last"}], f"c{_MAX_PROFILE_PAGES - 1}")
 
 
 class TestAbnormalExitKillsTheProcessGroup:
@@ -484,6 +572,75 @@ class TestAbnormalExitKillsTheProcessGroup:
             with pytest.raises(asyncio.CancelledError):
                 await h._collect_streams(proc, 60)
             await real_wait_for(proc.wait(), 5)
+            self._assert_group_reaped(proc.pid)
+
+        asyncio.run(go())
+
+    @staticmethod
+    async def _spawn_stream():
+        return await asyncio.create_subprocess_exec(
+            "sh",
+            "-c",
+            "while :; do echo tick; sleep 0.02; done",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+
+    @staticmethod
+    def _assert_no_drain_tasks_left() -> None:
+        leaked = [task for task in asyncio.all_tasks() if getattr(task.get_coro(), "__name__", None) == "_drain"]
+        assert not leaked, f"leaked drain tasks: {leaked}"
+
+    def test_cancellation_cancels_the_drain_tasks(self, h):
+        """A cancelled stream collection must not leave pipe-drain tasks pending."""
+
+        async def go():
+            proc = await self._spawn_stream()
+            task = asyncio.ensure_future(h._collect_streams(proc, 60))
+            await asyncio.sleep(0.5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            self._assert_no_drain_tasks_left()
+            assert proc.returncode is not None
+            self._assert_group_reaped(proc.pid)
+
+        asyncio.run(go())
+
+    def test_timeout_reaps_the_killed_actor(self, h):
+        """After a timeout the killed actor must already be reaped."""
+
+        async def go():
+            proc = await asyncio.create_subprocess_exec("sleep", "30", start_new_session=True)
+            _out, _err, timed_out = await h._collect_streams(proc, 0.3)
+            assert timed_out
+            assert proc.returncode is not None
+            self._assert_group_reaped(proc.pid)
+
+        asyncio.run(go())
+
+    def test_cancellation_during_the_reap_propagates(self, h, monkeypatch):
+        """Cancellation arriving during timeout reap is a cancellation, not a timeout return."""
+        from scripts import ai_e2e_actor
+
+        started = asyncio.Event()
+
+        async def _parked_reap(_proc):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(ai_e2e_actor, "_reap_killed_process", _parked_reap)
+
+        async def go():
+            proc = await self._spawn()
+            task = asyncio.ensure_future(h._collect_streams(proc, 0.1))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            self._assert_no_drain_tasks_left()
+            assert proc.returncode is not None
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())

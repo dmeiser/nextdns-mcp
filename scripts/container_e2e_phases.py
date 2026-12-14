@@ -10,7 +10,9 @@ runner's tool executor and records skips and failures on it.
 from __future__ import annotations
 
 import json
+import os
 import time
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from mcp import ClientSession
@@ -99,11 +101,23 @@ async def preflight(runner: ContainerE2ERunner, session: ClientSession) -> bool:
     return True
 
 
+def _profile_name(variant: str) -> str:
+    """Build a test-profile name that is unique per run + job + variant.
+
+    Wall-clock seconds are not entropy: CI runs many suites in the same second
+    and two that call ``createProfile`` with the same name collide upstream
+    (``duplicate``). Use the run id, attempt, variant and a per-process uuid
+    suffix instead, so concurrent suites can never regenerate a name.
+    """
+    run_id = os.environ.get("GITHUB_RUN_ID") or "local"
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    return f"E2E Test Profile {run_id}-{attempt}-{variant}-{uuid.uuid4().hex}"
+
+
 async def _create_profile(runner: ContainerE2ERunner, session: ClientSession) -> str:
     """Create a test profile for live writes; empty when creation failed."""
     log_info("Step 1: Creating test profile for live writes...")
-    ts = int(time.time())
-    p_name = f"E2E Test Profile {ts}"
+    p_name = _profile_name(runner.variant)
     ok, res = await runner.execute_call(session, "createProfile", {"name": p_name})
     created_profile_id = _unwrap_id(res) if ok else ""
     if created_profile_id:
@@ -111,7 +125,7 @@ async def _create_profile(runner: ContainerE2ERunner, session: ClientSession) ->
             f.write(created_profile_id)
         log_success(f"Created test profile: {created_profile_id}")
     else:
-        log_error("Failed to create test profile")
+        log_error(f"Failed to create test profile {p_name!r}")
     return created_profile_id
 
 
@@ -372,10 +386,14 @@ async def _restore_security_key(
     key_was_present: bool,
     original_value: Any,
 ) -> None:
-    """Put a toggled key back as found; a key absent from the settings goes back to False."""
-    if key_was_present or original_value is not None:
-        restore_val = original_value if original_value is not None else False
-        await _patch_security_key(runner, session, profile_id, key, restore_val)
+    """Put a toggled key back as found; a key absent from the settings goes back to False.
+
+    An absent key is still patched, back to ``False``: the True-patch it is
+    restoring from made the key exist, so leaving it alone leaves the toggle on
+    in the operator's profile.
+    """
+    restore_val = original_value if key_was_present and original_value is not None else False
+    await _patch_security_key(runner, session, profile_id, key, restore_val)
 
 
 async def _verify_one_toggle(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, key: str) -> str:

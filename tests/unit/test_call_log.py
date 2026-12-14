@@ -304,7 +304,7 @@ class TestCallLogMiddleware:
 
     @pytest.mark.asyncio
     async def test_server_logs_only_when_the_env_var_is_set(self, monkeypatch, tmp_path):
-        from nextdns_mcp.openapi import create_mcp_server
+        from nextdns_mcp.server_factory import create_mcp_server
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv(CALL_LOG_ENV, raising=False)
@@ -763,6 +763,52 @@ def test_an_over_cap_result_is_a_valid_truncation_envelope():
     parsed = json.loads(text)
     assert parsed["truncated"] is True
     assert parsed["head"]
+
+
+def test_a_content_only_result_keeps_its_block_kinds():
+    """Under cap, the content-only fallback still records every block type."""
+    from types import SimpleNamespace
+
+    from nextdns_mcp.call_log.projection import result_text
+
+    result = SimpleNamespace(
+        structured_content=None, content=[SimpleNamespace(type="text"), SimpleNamespace(type="image")]
+    )
+    assert json.loads(result_text(result)) == {"content": ["text", "image"]}
+
+
+def test_an_over_cap_content_only_result_is_a_valid_truncation_envelope():
+    """The fallback is bounded through the envelope, not by slicing the column.
+
+    Three hundred ``text`` blocks dump to far more than the cap; slicing that
+    dump cut inside a string and left the row column unparseable, which is
+    what the harness ``json.loads`` trips over.
+    """
+    from types import SimpleNamespace
+
+    from nextdns_mcp.call_log.projection import RESULT_CHARS, result_text
+
+    result = SimpleNamespace(structured_content=None, content=[SimpleNamespace(type="text") for _ in range(300)])
+    text = result_text(result)
+    assert len(text) <= RESULT_CHARS
+    parsed = json.loads(text)
+    assert parsed["truncated"] is True
+    assert parsed["head"].startswith('{"content": ["text"')
+    assert not text.endswith(",")
+
+
+def test_a_cap_below_the_envelope_overhead_keeps_no_head():
+    """A tiny cap must not slice from the end and keep almost the whole dump."""
+    from nextdns_mcp.call_log.projection import result_text
+
+    class _Wide:
+        structured_content: ClassVar[dict[str, str]] = {f"key{i}": "x" * 200 for i in range(50)}
+
+    text = result_text(_Wide(), cap=50)
+    assert len(text) <= 50
+    parsed = json.loads(text)
+    assert parsed["truncated"] is True
+    assert parsed["head"] == ""
 
 
 class TestEvidenceColumn:

@@ -24,7 +24,7 @@ from .config import (
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
 from .errors import ErrorCode, StateOwnershipError, error_payload
-from .state import publish_owner, resolve_owner
+from .state import LazyAsyncClientOwner, publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 
@@ -129,8 +129,24 @@ _PROFILE_PREFIX = re.compile(r"^/profiles/([^/]+)(?:/|$)", re.IGNORECASE)
 _PROFILE_ROOT = re.compile(r"^/profiles/", re.IGNORECASE)
 
 
-def _relative_request_path(url: str) -> str | None:
+def _parse_request_url(url: Any) -> httpx.URL | None:
+    """Parse a request URL once, or None when httpx cannot parse it.
+
+    The parse failure is the fail-closed shape of _authorize() (issue #747):
+    an unparseable URL has no classifiable path and no destination host, so
+    both halves of the authorization deny it without raising.
+    """
+    try:
+        return httpx.URL(str(url))
+    except httpx.InvalidURL:
+        return None
+
+
+def _relative_request_path(parsed: httpx.URL | None) -> str | None:
     """Return the path of a relative, parseable request URL, or None.
+
+    ``parsed`` is the request URL already parsed by :func:`_parse_request_url`
+    (None when httpx could not parse it at all).
 
     None means the request cannot be classified against the profile ACL: an
     absolute or authority-bearing URL ("https://host/...", "//host/...") targets
@@ -143,16 +159,14 @@ def _relative_request_path(url: str) -> str | None:
     what the ACL must judge: "/profiles/abc123%0a/settings" arrives here as
     "/profiles/abc123\\n/settings".
     """
-    try:
-        parsed = httpx.URL(str(url))
-    except httpx.InvalidURL:
+    if parsed is None:
         return None
     if parsed.is_absolute_url or parsed.scheme or parsed.host:
         return None
     return parsed.path
 
 
-def _normalized_request_path(url: str) -> str | None:
+def _normalized_request_path(parsed: httpx.URL | None) -> str | None:
     """Return the canonical request path with a guaranteed leading slash.
 
     Relative paths are resolved the same way httpx joins them against the API
@@ -166,7 +180,7 @@ def _normalized_request_path(url: str) -> str | None:
     forwarding them would let the ACL judge a different target than the one
     sent upstream.
     """
-    path = _relative_request_path(url)
+    path = _relative_request_path(parsed)
     if path is None:
         return None
     if not path.startswith("/"):
@@ -200,7 +214,7 @@ def extract_profile_id_from_url(url: str) -> str | None:
         and absolute URLs are rejected (returns None) so callers can fail
         closed instead of silently skipping the access check.
     """
-    return _extract_profile_id_from_path(_normalized_request_path(url))
+    return _extract_profile_id_from_path(_normalized_request_path(_parse_request_url(url)))
 
 
 class AccessDeniedError(Exception):
@@ -273,27 +287,34 @@ def _unmatchable_profile_url(request_path: str | None) -> bool:
     return not _is_profiles_collection_path(request_path)
 
 
-def _destination_host(base_url: Any, url: Any) -> str:
+def _base_host(base_url: Any) -> str:
+    """The host of the client's base URL, read directly when already parsed."""
+    return base_url.host if isinstance(base_url, httpx.URL) else httpx.URL(str(base_url)).host
+
+
+def _destination_host(base_url: Any, parsed: httpx.URL | None) -> str:
     """Return the host a request would actually be sent to.
 
-    Relative URLs resolve against the client's ``base_url``, exactly as
-    httpx merges them, so a client built on a non-NextDNS base is caught
-    here too. A relative URL on a client with no base URL yields "", and so
-    does a URL httpx cannot parse: there is no destination to allow, and the
-    access-controlled client still denies the unclassifiable request (issue
-    #747). The ACL-free probe client hands such a URL to httpx, which rejects
-    it before any I/O.
+    ``parsed`` is the request URL already parsed by :func:`_parse_request_url`
+    (None when httpx could not parse it at all). Relative URLs resolve
+    against the client's ``base_url``, exactly as httpx merges them, so a
+    client built on a non-NextDNS base is caught here too; a base that is
+    already an ``httpx.URL`` (the wrapped client's own) contributes its
+    ``host`` directly instead of being re-parsed. A relative URL on a
+    client with no base URL yields "", and so does a URL httpx cannot
+    parse: there is no destination to allow, and the access-controlled
+    client still denies the unclassifiable request (issue #747). The
+    ACL-free probe client hands such a URL to httpx, which rejects it
+    before any I/O.
     """
-    try:
-        parsed = httpx.URL(str(url))
-    except httpx.InvalidURL:
+    if parsed is None:
         return ""
     if parsed.is_absolute_url or parsed.scheme or parsed.host:
         return _normalized_host(parsed.host)
-    return _normalized_host(httpx.URL(str(base_url)).host)
+    return _normalized_host(_base_host(base_url))
 
 
-def _check_destination(base_url: Any, method: str, url: Any, configured_base: str = "") -> None:
+def _check_destination(base_url: Any, method: str, parsed: httpx.URL | None, configured_base: str = "") -> None:
     """Refuse a request whose destination host is not an approved NextDNS host.
 
     Runs before the request is handed to httpx, so nothing is sent and the
@@ -303,7 +324,7 @@ def _check_destination(base_url: Any, method: str, url: Any, configured_base: st
     it was created; see :func:`_allowed_destination_hosts` for why it is passed
     in rather than re-read here.
     """
-    host = _destination_host(base_url, url)
+    host = _destination_host(base_url, parsed)
     if not host:
         return
     if host in _allowed_destination_hosts(configured_base):
@@ -490,10 +511,11 @@ class AccessControlledClient(_WrappedHttpxClient):
         no request leaves the process without both an approved destination host
         and an access-control decision.
         """
-        _check_destination(self._client.base_url, method, url, self._configured_base)
+        parsed = _parse_request_url(url)
+        _check_destination(self._client.base_url, method, parsed, self._configured_base)
 
         url_str = str(url)
-        request_path = _normalized_request_path(url_str)
+        request_path = _normalized_request_path(parsed)
         profile_id = _extract_profile_id_from_path(request_path)
 
         access = load_profile_access_control()
@@ -673,7 +695,7 @@ class RawProbeTransport(_WrappedHttpxClient):
             AccessDeniedError: If the destination host is not an approved
                 NextDNS host. No network request is made.
         """
-        _check_destination(self._client.base_url, method, url, self._configured_base)
+        _check_destination(self._client.base_url, method, _parse_request_url(url), self._configured_base)
         return await self._client.request(method, url, **kwargs)
 
 
@@ -691,7 +713,29 @@ def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTrans
     return RawProbeTransport(**_authenticated_client_kwargs(config))
 
 
-class ApiClientOwner:
+def _create_owned_api_client(config: ServerConfig | None) -> AccessControlledClient:
+    """Build an API client from an owner's snapshot, or from the process environment when it has none.
+
+    A server-owned owner rebuilds from its unchanged creation-time snapshot
+    (including the key file path it names, which is re-read at rebuild); a
+    standalone owner picks up any updated process configuration.
+    """
+    return create_nextdns_client() if config is None else create_nextdns_client(config)
+
+
+def _create_owned_probe_client(config: ServerConfig | None) -> RawProbeTransport:
+    """Build an ACL-free probe transport from an owner's snapshot, or the process environment when it has none.
+
+    The /health readiness check uses this instead of the API client owner so
+    the class that enforces the profile ACL exposes no bypass at all, while
+    the probe still observes the true upstream state; a rebuild re-reads a
+    key file at the frozen snapshot path, or the process environment for a
+    standalone owner.
+    """
+    return create_raw_probe_client() if config is None else create_raw_probe_client(config)
+
+
+class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
     """Owns one authenticated NextDNS API client for one explicit lifetime.
 
     Explicit owner for the client state that used to live in the module-global
@@ -705,32 +749,7 @@ class ApiClientOwner:
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
-        self.config = config
-        self._client: AccessControlledClient | None = None
-
-    def get(self) -> AccessControlledClient:
-        """Return this owner's client, creating it on first use.
-
-        The client is built lazily so that importing this module has no side
-        effects. A server-owned client is built from that server's config
-        snapshot; a standalone owner keeps reading the environment at creation.
-        """
-        if self._client is None:
-            self._client = create_nextdns_client() if self.config is None else create_nextdns_client(self.config)
-        return self._client
-
-    async def aclose(self) -> None:
-        """Close this owner's client if one exists and reset it.
-
-        The next :meth:`get` constructs a fresh client. A server-owned owner
-        rebuilds from its unchanged creation-time snapshot (including the key
-        file path it names, which is re-read at rebuild); a standalone owner
-        picks up any updated process configuration.
-        """
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            await client.aclose()
+        super().__init__(_create_owned_api_client, config)
 
 
 api_client_owner: ContextVar[ApiClientOwner | None] = ContextVar("nextdns_api_client_owner", default=None)
@@ -766,7 +785,7 @@ def api_client_owned(owner: ApiClientOwner) -> Iterator[ApiClientOwner]:
         yield published
 
 
-class ProbeClientOwner:
+class ProbeClientOwner(LazyAsyncClientOwner[RawProbeTransport]):
     """Owns one ACL-free probe transport for one explicit lifetime.
 
     Explicit owner for the transport state that used to live in the
@@ -780,33 +799,7 @@ class ProbeClientOwner:
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
-        self.config = config
-        self._client: RawProbeTransport | None = None
-
-    def get(self) -> RawProbeTransport:
-        """Return this owner's ACL-free probe transport, creating it on first use.
-
-        The /health readiness check uses this instead of the API client owner
-        so the class that enforces the profile ACL exposes no bypass at all,
-        while the probe still observes the true upstream state. A server-owned
-        owner builds from that server's config snapshot; a standalone owner
-        keeps reading the environment at creation.
-        """
-        if self._client is None:
-            self._client = create_raw_probe_client() if self.config is None else create_raw_probe_client(self.config)
-        return self._client
-
-    async def aclose(self) -> None:
-        """Close this owner's probe transport if one exists and reset it.
-
-        The next :meth:`get` constructs a fresh transport from this owner's
-        snapshot (including re-reading a key file at the frozen path), or from
-        the process environment for a standalone owner.
-        """
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            await client.aclose()
+        super().__init__(_create_owned_probe_client, config)
 
 
 def get_api_client() -> AccessControlledClient:
