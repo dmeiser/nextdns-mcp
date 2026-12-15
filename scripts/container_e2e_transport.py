@@ -90,7 +90,7 @@ async def _poll_endpoint(client: httpx.AsyncClient, endpoint: str, max_attempts:
             if resp.status_code in (200, 400, 405):
                 log_success(f"MCP endpoint ready (HTTP {resp.status_code} on attempt {attempt})")
                 return True
-        except Exception:  # noqa: BLE001, S110
+        except Exception:
             pass
 
         if attempt < max_attempts:
@@ -338,7 +338,7 @@ class ToolExecutor:
             try:
                 result = await session.call_tool(tool_name, arguments=args)
                 last_error = ""
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 last_error = str(e)
                 if attempt < max_retries:
                     log_warn(f"  Error on attempt {attempt}/{max_retries}: {e}; retrying in {retry_delay}s...")

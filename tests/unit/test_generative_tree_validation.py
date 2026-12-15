@@ -81,7 +81,8 @@ def test_sandbox_prelude_is_a_passive_allowlist():
     """The prelude names every import and never exposes an active primitive to generated code."""
     assert "import *" not in SANDBOX_PRELUDE
     namespace: dict[str, Any] = {}
-    exec(SANDBOX_PRELUDE, namespace)  # noqa: S102 - the prelude is a module constant
+    # The prelude is a module constant.
+    exec(SANDBOX_PRELUDE, namespace)
     for active in sorted(_ACTIVE_COMPONENT_TYPES):
         assert active not in namespace, f"the prelude exposes the active primitive {active}"
     for name in ("PrefabApp", "Column", "Text", "DataTable", "BarChart", "ChartSeries", "ForEach", "If"):
@@ -104,7 +105,8 @@ _NOT_A_WIRE_TYPE = frozenset({"If", "Elif", "Else", "Component", "ContainerCompo
 def _prelude_wire_types() -> set[str]:
     """Every component wire type the prelude makes importable."""
     namespace: dict[str, Any] = {}
-    exec(SANDBOX_PRELUDE, namespace)  # noqa: S102 - the prelude is a module constant
+    # The prelude is a module constant.
+    exec(SANDBOX_PRELUDE, namespace)
     types = set()
     for name, value in namespace.items():
         if not isinstance(value, type) or not issubclass(value, Component) or name in _NOT_A_WIRE_TYPE:
@@ -483,7 +485,8 @@ with PrefabApp(state={"threshold": threshold}) as app:
         Link("console", href="https://nextdns.io")
 """
     namespace: dict[str, Any] = {}
-    exec(f"{SANDBOX_PRELUDE}\n{code}", namespace)  # noqa: S102 - the prelude and snippet are constants
+    # The prelude and snippet are constants.
+    exec(f"{SANDBOX_PRELUDE}\n{code}", namespace)
     _validate_generated_tree(namespace["app"])
 
 

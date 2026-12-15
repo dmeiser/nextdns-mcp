@@ -184,9 +184,7 @@ def _decode_ui_json(data: str) -> Any:
 def _require_ui_object(value: Any, source: str) -> dict[str, Any]:
     """Ensure a decoded/passed value is a dict or None-compatible object."""
     if not isinstance(value, dict):
-        raise ValueError(  # noqa: TRY004
-            f"{source} must be a JSON object, got {type(value).__name__}"
-        )
+        raise ValueError(f"{source} must be a JSON object, got {type(value).__name__}")
     return value
 
 
@@ -925,9 +923,7 @@ def _wire_dict(result: Any) -> dict[str, Any]:
     wire = to_json() if callable(to_json) else None
     if not isinstance(wire, dict):
         logger.warning("Generated UI tree refused: non-app result")
-        raise ValueError(  # noqa: TRY004
-            "generate_prefab_ui expected the sandbox to return a Prefab app"
-        )
+        raise ValueError("generate_prefab_ui expected the sandbox to return a Prefab app")
     return wire
 
 

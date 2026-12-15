@@ -470,7 +470,7 @@ async def cleanup_profile(runner: ContainerE2ERunner, created_profile_id: str) -
                 {"profile_id": created_profile_id},
                 max_retries=DEFAULT_MAX_RETRIES + 1,
             )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log_warn(f"Failed to delete test profile {created_profile_id}: {e}")
     finally:
         (runner.artifacts_dir / "test_profile_id.txt").unlink(missing_ok=True)
@@ -527,7 +527,7 @@ async def _call_search_components(session: ClientSession) -> tuple[bool, Any]:
         return True, await session.call_tool(
             SEARCH_COMPONENTS_TOOL, arguments={"query": SEARCH_COMPONENTS_QUERY, "detail": False}
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         return False, str(e)
 
 

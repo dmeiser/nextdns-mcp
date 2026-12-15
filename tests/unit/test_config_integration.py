@@ -21,7 +21,7 @@ def test_validate_configuration_raises_on_missing_api_key(clean_env):
     if "nextdns_mcp.config" in sys.modules:
         del sys.modules["nextdns_mcp.config"]
 
-    import nextdns_mcp.config as config  # noqa: PLR0402
+    import nextdns_mcp.config as config
 
     with pytest.raises(config.MissingApiKeyError):
         config.validate_configuration()
@@ -35,7 +35,7 @@ def test_log_api_key_error_calls_logger(clean_env):
     import logging
     from unittest.mock import Mock
 
-    import nextdns_mcp.config as config  # noqa: PLR0402
+    import nextdns_mcp.config as config
 
     mock_logger = Mock(spec=logging.Logger)
 
@@ -56,7 +56,7 @@ def test_validate_configuration_logs_access_control(clean_env):
     import logging
     from unittest.mock import Mock
 
-    import nextdns_mcp.config as config  # noqa: PLR0402
+    import nextdns_mcp.config as config
 
     mock_logger = Mock(spec=logging.Logger)
 
