@@ -3,10 +3,16 @@
 SPDX-License-Identifier: MIT
 
 The instructions field is the spec's own server-to-client channel: clients put it in
-the model's context, so this is where the server describes itself — what it exposes
-and what its responses look like. It stays client-agnostic and it does not instruct
-a model how to behave; that is not a DNS server's business, and a line like "do not
-undo your own writes" would be a test harness's failure mode speaking through the
+the model's context, so this is where the server describes itself — what it exposes,
+what its responses look like, and under progressive disclosure one directive: search
+for a tool's exact name and schema before calling it. The directive is instruction,
+not enforcement — a well-formed ``call_tool`` call that already names a registered
+tool is executed without a prior search (``CallToolShapeMiddleware``). PR #919 added
+that directive and raised ``ADVERTISE_CATALOG_MAX_TOOLS`` from 12 to 1000 among a
+broader set of search-relevance changes, and the two live-model sweeps reached
+100/100 with that set in place. It stays client-agnostic — no client names or
+harness rules; a line like "do not undo
+your own writes" would be a test harness's failure mode speaking through the
 product.
 
 The detailed guide this module used to publish (as a prompt and a ``nextdns://usage``
@@ -25,8 +31,12 @@ ADVERTISE_CATALOG_MAX_TOOLS = 1000
 def _catalog_advertisement(tool_names: Sequence[str]) -> list[str]:
     """Instruction lines telling a disclosing client where tool names live.
 
-    A catalog of ``ADVERTISE_CATALOG_MAX_TOOLS`` or fewer gets its names stated
-    outright; above that the instructions point at ``search_tools``.
+    Reached only under disclosure (``NEXTDNS_TOOL_SEARCH`` not ``off``). A
+    non-empty catalog of ``ADVERTISE_CATALOG_MAX_TOOLS`` or fewer gets its names
+    stated outright. Above that — and for an empty catalog, where there is
+    nothing to list — the names are omitted and both discovery tools are
+    described: ``search_tools`` and ``call_tool``. Either branch is followed by
+    the search-first directive in ``server_instructions``.
     """
     if tool_names and len(tool_names) <= ADVERTISE_CATALOG_MAX_TOOLS:
         listed = textwrap.fill(
@@ -51,14 +61,19 @@ def _catalog_advertisement(tool_names: Sequence[str]) -> list[str]:
 def server_instructions(tool_search_mode: str, tool_names: Sequence[str] = ()) -> str:
     """Short instructions sent in the MCP ``initialize`` handshake.
 
-    Whether the instructions name their tools is a size question, not a secret.
-    Progressive disclosure exists so a large catalog does not eat context; with a
-    catalog of ``ADVERTISE_CATALOG_MAX_TOOLS`` or fewer, the names are cheaper to
-    state than the search every caller would otherwise have to make to find them,
-    so they are stated. Above that, the instructions point at ``search_tools``,
-    whose answers carry the exact names and schemas; ``tools/list`` publishes the
-    catalog only when discovery is off (``NEXTDNS_TOOL_SEARCH=off``). Either way
-    this is the server choosing what it advertises about itself.
+    The catalog block is emitted only under disclosure; ``NEXTDNS_TOOL_SEARCH=off``
+    omits it and the closing directive together. Whether the disclosure block
+    names the tools is a size question, not a secret: progressive disclosure
+    exists so a large catalog does not eat context, so a non-empty catalog of
+    ``ADVERTISE_CATALOG_MAX_TOOLS`` or fewer states its names outright, while a
+    larger one — and an empty one, where there is nothing to state — omits the
+    list and describes both ``search_tools`` and ``call_tool`` instead. In either
+    branch the search answer carries the exact names and schemas, and the block
+    closes with the same directive to search before calling, which #919 added
+    together with raising the threshold from 12 to 1000. The directive is
+    instruction, not enforcement: a well-formed ``call_tool`` call naming a
+    registered tool is executed without a prior search. Either way this is the
+    server choosing what it advertises about itself.
 
     ``tool_search_mode`` is the resolved NEXTDNS_TOOL_SEARCH value, so the
     discovery mechanism is only described when discovery is actually required.
