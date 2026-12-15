@@ -20,7 +20,6 @@ from mcp.types import TextContent, Tool
 
 from scripts import ai_e2e_common, validate_schema
 from scripts.run_container_e2e import (
-    EXPECTED_TOOLS,
     SPEC_PATH,
     WRITE_CASES,
     ContainerE2ERunner,
@@ -28,6 +27,7 @@ from scripts.run_container_e2e import (
     PacingConfig,
     RunMode,
     RunnerConfig,
+    expected_tools,
     parse_args,
 )
 
@@ -73,9 +73,25 @@ def test_expected_tools_match_registered_and_schema_tools():
 
     spec = load_openapi_spec(str(SPEC_PATH))
 
-    assert set(EXPECTED_TOOLS) == set(published_tool_names())
+    expected = expected_tools(spec)
+    assert set(expected) == set(published_tool_names())
     assert_operation_coverage(spec, published_tool_names())
-    assert set(spec_operations(spec)) - set(EXPECTED_TOOLS) == {"streamLogs"}
+    assert set(spec_operations(spec)) - set(expected) == {"streamLogs"}
+
+
+def test_expected_tools_are_derived_at_runner_construction_not_import(tmp_path: Path, monkeypatch):
+    """The expected catalog is computed from the spec the runner actually loads."""
+    spec_file = tmp_path / "one-read.yaml"
+    spec_file.write_text(
+        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n"
+        "      responses:\n        '200':\n          content:\n            application/json:\n"
+        "              schema:\n                type: object\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", spec_file)
+    monkeypatch.setattr("scripts.run_container_e2e.expected_tools", lambda _spec: ["getLogs"])
+    runner = ContainerE2ERunner(_make_config(tmp_path))
+    assert runner.expected_tools == ["getLogs"]
 
 
 def test_operation_coverage_fails_when_the_container_lacks_an_operation():
@@ -83,7 +99,7 @@ def test_operation_coverage_fails_when_the_container_lacks_an_operation():
     from scripts.validate_schema import assert_operation_coverage, load_openapi_spec
 
     spec = load_openapi_spec(str(SPEC_PATH))
-    stale = [tool for tool in EXPECTED_TOOLS if tool != "getLogsSettings"]
+    stale = [tool for tool in expected_tools(spec) if tool != "getLogsSettings"]
 
     with pytest.raises(ValueError, match="spec operations published as no tool.*getLogsSettings"):
         assert_operation_coverage(spec, stale)
@@ -100,7 +116,7 @@ def test_operation_coverage_fails_on_a_tool_the_spec_does_not_describe():
     spec = load_openapi_spec(str(SPEC_PATH))
 
     with pytest.raises(ValueError, match="published tools that name no operation.*manageLists"):
-        assert_operation_coverage(spec, [*EXPECTED_TOOLS, "manageLists"])
+        assert_operation_coverage(spec, [*expected_tools(spec), "manageLists"])
 
 
 def test_read_arguments_come_from_the_served_schema(runner: ContainerE2ERunner):
@@ -604,7 +620,7 @@ async def test_run_success_read_only(runner: ContainerE2ERunner):
     that never executed certifies nothing), so this run gets one.
     """
     runner.plot_profile = "analytics-profile"
-    tools_list = [Tool(name=t, description="", input_schema={}) for t in EXPECTED_TOOLS]
+    tools_list = [Tool(name=t, description="", input_schema={}) for t in runner.expected_tools]
     mock_tools_res = MagicMock()
     mock_tools_res.tools = tools_list
 

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -174,6 +173,11 @@ def _apply_cli_overrides(config: Any, args: Any) -> None:
         value = getattr(args, arg_name)
         if _overrides_config(value, kind):
             setattr(config, config_attr, _as_argv(value) if kind == "argv" else value)
+    if args.tool_search:
+        # The flag reaches the child server through its own env, never by
+        # mutating this process's environment: an in-process run that used
+        # --tool-search left the value behind for every later run.
+        config.server["env"]["NEXTDNS_TOOL_SEARCH"] = args.tool_search
 
 
 def _config_from_args(args: Any) -> tuple[Any, int | None]:
@@ -230,12 +234,10 @@ def _verdict_exit_code(report: Any) -> int:
 
 
 def _early_exit(args: Any) -> int | None:
-    """The stages that answer before any live run: summarize, and tool-search setup."""
+    """The stages that answer before any live run: report summarization."""
     if args.summarize:
         print(summarize_reports(list(args.summarize)))
         return 0
-    if args.tool_search:
-        os.environ["NEXTDNS_TOOL_SEARCH"] = args.tool_search
     return None
 
 
@@ -246,8 +248,8 @@ def _build_cli_steps(args: Any) -> list[Any]:
 
 
 def _report_skip(args: Any) -> int:
-    """No API key: say so, write the skip report, and call the run done."""
-    print("SKIP: NEXTDNS_API_KEY is not set — no live E2E performed.")
+    """No credential anywhere: say so, write the skip report, and call the run done."""
+    print("SKIP: no NextDNS API key resolved — no live E2E performed.")
     print("The harness requires a real NextDNS API key to run the actor against the live server.")
     if args.report != "-":
         write_skip_report(args.report, "NEXTDNS_API_KEY not set")
@@ -255,10 +257,7 @@ def _report_skip(args: Any) -> int:
     return 0
 
 
-def _run_and_finalize(args: Any, cli_steps: list[Any], api_key: str) -> int:
-    config, error_code = _config_from_args(args)
-    if error_code is not None:
-        return error_code
+def _run_and_finalize(args: Any, cli_steps: list[Any], api_key: str, config: Any) -> int:
     selection = config.step_selection(len(cli_steps))
     if selection != _selection_from_args(args, len(cli_steps)) and (
         error_code := _report_selection(cli_steps, selection)
@@ -267,7 +266,9 @@ def _run_and_finalize(args: Any, cli_steps: list[Any], api_key: str) -> int:
 
     try:
         report = asyncio.run(_run.run_harness(api_key, config))
-    except ValueError as exc:
+    except (ValueError, HarnessAbortError) as exc:
+        # The fail-closed regime: a bad base and a probe abort both surface
+        # here as a clean error and exit 2, not a traceback.
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -289,8 +290,16 @@ def main(argv: list[str] | None = None) -> int:
 
     _load_dotenv_file(args)
 
-    api_key = os.environ.get("NEXTDNS_API_KEY")
+    # Resolve the credential the way the child will: after the config is
+    # loaded, from its effective environment. Gating on the ambient variable
+    # alone skipped runs whose only credential is a key file or a key the
+    # config file declares, even though the probe, the actor child and the
+    # measuring client all resolve those correctly.
+    config, error_code = _config_from_args(args)
+    if error_code is not None:
+        return error_code
+    api_key = config.effective_env().get("NEXTDNS_API_KEY", "")
     if not api_key:
         return _report_skip(args)
 
-    return _run_and_finalize(args, cli_steps, api_key)
+    return _run_and_finalize(args, cli_steps, api_key, config)

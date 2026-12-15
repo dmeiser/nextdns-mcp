@@ -409,13 +409,60 @@ def _argv_values(config: HarnessConfig, prompt: str, workdir: Path) -> dict[str,
         # Redacted, like the config file: a template that places {server_env}
         # into the actor's argv must never render the real key into it (SEC-4) —
         # the reference expands inside the child, from the child's environment.
-        PLACEHOLDER_SERVER_ENV: json.dumps(_redacted_server_env(config.server)),
+        # The config travels too: a run the probe answered "no credential" for
+        # must not hand NEXTDNS_API_KEY_FILE to opencode either, or a file
+        # mounted after the probe authenticates the actor's server as an account
+        # nothing protected.
+        PLACEHOLDER_SERVER_ENV: json.dumps(_redacted_server_env(config.server, config)),
     }
 
 
-def _child_env(workdir: Path) -> dict[str, str]:
+def _child_env(workdir: Path, config: HarnessConfig) -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("NO_COLOR", "1")
+    # The generated opencode.json carries the API key only as the
+    # {env:NEXTDNS_API_KEY} reference, which the client expands from THIS
+    # process's environment (SEC-4). When the config overrides the key —
+    # directly or through another {env:...} name — the actor must carry the
+    # same effective value, or the child server authenticates as the ambient
+    # account while the protection probe and MeasureClient guard another. That
+    # holds for an override to an empty value too: the child then has no
+    # credential and fails loudly, which is what the probe and the measuring
+    # client already report for that config.
+    #
+    # NEXTDNS_API_KEY_FILE travels with the answer, not on its own. The child
+    # resolves a credential through get_api_key(), which falls back to that file;
+    # leaving it set while the effective key is empty would let the child write
+    # under NEXTDNS_WRITABLE_PROFILES=ALL on an account the probe never protected
+    # and the measurement never read. One credential source, one account.
+    # NEXTDNS_API_BASE travels with it. opencode.json declares server.env's
+    # base as a literal, but a literal entry does not override this process's
+    # environment for the child server, so an ambient base would keep winning
+    # there while the probe and MeasureClient talk to the config's base — the
+    # same wrong-account split, one variable over.
+    effective = config.effective_env()
+    # The run's answer, not a fresh resolution. effective_env overlays the
+    # credential and base the probe pinned (run_probe_api_*, see _pin_run_account),
+    # so the child reads the account that was listed instead of rereading a
+    # possibly rotated key file. Before any probe (a direct run_actor caller)
+    # the config's own resolution stands.
+    # Presence, not truthiness. get_api_base falls back to the documented
+    # default only when the variable is ABSENT; an explicitly empty value fails
+    # its https check and the server refuses to start. Collapsing absent and
+    # explicitly-empty into one falsy bucket would let the child fall back to
+    # the default base while the probe aborts on the same value — two answers
+    # for one run. Omit only what was never set anywhere.
+    if "NEXTDNS_API_BASE" in effective:
+        env["NEXTDNS_API_BASE"] = effective["NEXTDNS_API_BASE"]
+    else:
+        env.pop("NEXTDNS_API_BASE", None)
+    key = effective.get("NEXTDNS_API_KEY", "")
+    if key:
+        env["NEXTDNS_API_KEY"] = key
+        env.pop("NEXTDNS_API_KEY_FILE", None)
+    else:
+        env.pop("NEXTDNS_API_KEY", None)
+        env.pop("NEXTDNS_API_KEY_FILE", None)
     # asyncio's cwd= sets the child's working directory but NOT the $PWD env
     # var; opencode resolves its project config from $PWD. Without this it
     # reads the harness's directory, finds no opencode.json, and never mounts
@@ -433,7 +480,7 @@ async def run_actor(config: HarnessConfig, prompt: str, workdir: Path, retries: 
     connection does not doom the whole run.
     """
     argv = config.render_argv(_argv_values(config, prompt, workdir))
-    env = _child_env(workdir)
+    env = _child_env(workdir, config)
     for attempt in range(retries + 1):
         run, retryable = await _actor_attempt(argv, env, workdir, config.timeout_s)
         if not retryable or attempt >= retries:

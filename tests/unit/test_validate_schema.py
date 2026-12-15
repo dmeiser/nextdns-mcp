@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.run_container_e2e import EXPECTED_TOOLS
+from scripts.run_container_e2e import expected_tools
 from scripts.validate_schema import validate_tool_response
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -630,7 +630,7 @@ def test_assert_operation_coverage_accepts_the_shipped_document_and_catalog():
     from scripts.validate_schema import assert_operation_coverage, load_openapi_spec
 
     spec = load_openapi_spec(str(REAL_SPEC_PATH))
-    assert_operation_coverage(spec, EXPECTED_TOOLS)
+    assert_operation_coverage(spec, expected_tools(spec))
 
 
 def test_operation_coverage_rejects_a_catalog_the_document_does_not_describe():
@@ -638,10 +638,11 @@ def test_operation_coverage_rejects_a_catalog_the_document_does_not_describe():
     from scripts.validate_schema import assert_operation_coverage, load_openapi_spec
 
     spec = load_openapi_spec(str(REAL_SPEC_PATH))
+    expected = expected_tools(spec)
     with pytest.raises(ValueError, match="published tools that name no operation.*brandNewTool"):
-        assert_operation_coverage(spec, [*EXPECTED_TOOLS, "brandNewTool"])
+        assert_operation_coverage(spec, [*expected, "brandNewTool"])
     with pytest.raises(ValueError, match="published tools that name no operation.*manageLists"):
-        assert_operation_coverage(spec, [*EXPECTED_TOOLS, "manageLists"])
+        assert_operation_coverage(spec, [*expected, "manageLists"])
 
 
 def test_operation_coverage_rejects_an_operation_the_server_does_not_publish():
@@ -649,7 +650,7 @@ def test_operation_coverage_rejects_an_operation_the_server_does_not_publish():
     from scripts.validate_schema import assert_operation_coverage, load_openapi_spec
 
     spec = load_openapi_spec(str(REAL_SPEC_PATH))
-    stale = [tool for tool in EXPECTED_TOOLS if tool != "getLogs"]
+    stale = [tool for tool in expected_tools(spec) if tool != "getLogs"]
     with pytest.raises(ValueError, match="spec operations published as no tool.*getLogs"):
         assert_operation_coverage(spec, stale)
 
@@ -674,7 +675,7 @@ def test_operation_coverage_rejects_a_local_answer_that_is_neither_pinned_nor_co
     spec = validate_schema.load_openapi_spec(str(REAL_SPEC_PATH))
     monkeypatch.setattr(validate_schema, "CONTENT_TOOLS", frozenset())
     with pytest.raises(ValueError, match=r"neither pinned nor content:"):
-        validate_schema.assert_operation_coverage(spec, EXPECTED_TOOLS)
+        validate_schema.assert_operation_coverage(spec, expected_tools(spec))
 
 
 def test_a_type_union_accepts_any_member():

@@ -37,7 +37,6 @@ from scripts.validate_schema import (
 
 __all__ = [
     "DENO_SANDBOX_ERROR",
-    "EXPECTED_TOOLS",
     "GENERATIVE_UI_CONTENT_TOOLS",
     "GENERATIVE_UI_DATA_TOOLS",
     "GENERATIVE_UI_TOOLS",
@@ -317,9 +316,6 @@ def uncovered_write_operations() -> list[str]:
     return sorted(_spec_write_operations(_load_spec_once(SPEC_PATH)) - exercised - set(UNEXERCISED_WRITE_OPERATIONS))
 
 
-EXPECTED_TOOLS = expected_tools(_load_spec_once(SPEC_PATH)) if SPEC_PATH.exists() else []
-
-
 def _parse_json_text(text: str) -> Any:
     """The decoded JSON payload, the raw text when it is not JSON, None when empty."""
     if not text:
@@ -531,10 +527,15 @@ def validate_against_schema(spec: dict[str, Any], tool_name: str, parsed_json: A
     return status, ""
 
 
-def _catalog_drift(served: set[str]) -> list[str]:
-    """Error lines for tools the container failed to serve, and tools it should not."""
-    missing = sorted(set(EXPECTED_TOOLS) - served)
-    extra = sorted(served - set(EXPECTED_TOOLS))
+def _catalog_drift(served: set[str], expected: list[str]) -> list[str]:
+    """Error lines for tools the container failed to serve, and tools it should not.
+
+    ``expected`` is the catalog derived from the document this run loaded, not
+    an import-time snapshot: a caller pointing the run at another document
+    (a test fixture, a checked-out release) must compare against that one.
+    """
+    missing = sorted(set(expected) - served)
+    extra = sorted(served - set(expected))
     drift = [f"Missing expected tools: {missing}"] if missing else []
     drift += [f"Tools the shipped spec does not describe: {extra}"] if extra else []
     return drift

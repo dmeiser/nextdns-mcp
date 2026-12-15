@@ -276,9 +276,10 @@ class TestVerifyStepVerdicts:
     def test_skipped_plot_and_log_steps_report_the_path_they_read(self, h, monkeypatch):
         """MAINT-17: the evidence said `GET {test profile}/...` for a read of the plot profile."""
 
-        monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "plotpid")
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         targets = h.TaskTargets(profile_name="P", tag="tg")
         no_data = _FakeClient(by_path={"/profiles/plotpid/analytics/status": {"ok": True, "body": {"data": []}}})
+        no_data.plot_profile = "plotpid"
         status, _, _, rest = asyncio.run(
             h._verify_step(no_data, targets, "pid1", self._step(h, "plots", {"metric": "status"}), self._run(h))
         )
@@ -286,11 +287,41 @@ class TestVerifyStepVerdicts:
         assert rest["endpoint"] == "GET /profiles/plotpid/analytics/status"
 
         no_logs = _FakeClient(by_path={"/profiles/plotpid/logs": {"ok": True, "body": {"data": []}}})
+        no_logs.plot_profile = "plotpid"
         status, _, _, rest = asyncio.run(
             h._verify_step(no_logs, targets, "pid1", self._step(h, "logs_download"), self._run(h))
         )
         assert status == "skipped"
         assert rest["endpoint"] == "GET /profiles/plotpid/logs"
+
+    def test_plot_verifiers_ignore_an_ambient_plot_profile(self, h, monkeypatch):
+        """The run state is the only source for the plot/log target id.
+
+        A config that leaves NEXTDNS_PLOT_PROFILE unset must not be routed to a
+        plot profile this process happens to carry from an earlier run — the
+        ambient read this ticket removes everywhere else.
+        """
+        monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "ambient-stale")
+        targets = h.TaskTargets(profile_name="P", tag="tg")
+        plots = _FakeClient(
+            by_path={"/profiles/pid1/analytics/status": {"ok": True, "body": {"data": [{"queries": 3}]}}}
+        )
+        status, _, _, rest = asyncio.run(
+            h._verify_step(plots, targets, "pid1", self._step(h, "plots", {"metric": "status"}), self._run(h))
+        )
+        assert status == "passed"
+        assert rest["endpoint"] == "GET /profiles/pid1/analytics/status"
+
+        logs = _FakeClient(by_path={"/profiles/pid1/logs": {"ok": True, "body": {"data": [{"domain": "x"}]}}})
+        status, _, _, rest = asyncio.run(
+            h._verify_step(logs, targets, "pid1", self._step(h, "logs_download"), self._run(h))
+        )
+        assert status == "passed"
+        assert rest["endpoint"] == "GET /profiles/pid1/logs"
+        assert [path for path, _ in plots.got + logs.got] == [
+            "/profiles/pid1/analytics/status",
+            "/profiles/pid1/logs",
+        ]
 
     @pytest.mark.parametrize(
         "verify",

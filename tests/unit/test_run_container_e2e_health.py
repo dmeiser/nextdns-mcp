@@ -369,9 +369,7 @@ def test_runner_startup_fails_when_the_document_and_the_catalog_disagree(tmp_pat
     to stop the run at startup rather than degrade to SKIPPED, which the workflow counts
     as neither pass nor fail.
     """
-    empty_spec = tmp_path / "empty-spec.yaml"
-    empty_spec.write_text("{}\n", encoding="utf-8")
-    monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", empty_spec)
+    monkeypatch.setattr("scripts.run_container_e2e.expected_tools", lambda _spec: ["manageLists"])
 
     with pytest.raises(ValueError, match="published tools that name no operation"):
         ContainerE2ERunner(_make_config(tmp_path))
@@ -389,7 +387,7 @@ def test_runner_startup_fails_when_a_published_read_has_no_response_schema(tmp_p
         encoding="utf-8",
     )
     monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", spec)
-    monkeypatch.setattr("scripts.run_container_e2e.EXPECTED_TOOLS", ["getLogs"])
+    monkeypatch.setattr("scripts.run_container_e2e.expected_tools", lambda _spec: ["getLogs"])
 
     with pytest.raises(ValueError, match="published reads that resolve to no response schema"):
         ContainerE2ERunner(_make_config(tmp_path))
