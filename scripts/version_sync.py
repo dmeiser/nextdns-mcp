@@ -75,10 +75,10 @@ def _load_pyproject(path: Path) -> dict[str, object]:
 def _extract_project_version(data: object, path: Path) -> str:
     """Pull ``project.version`` out of a parsed pyproject dict."""
     if not isinstance(data, dict):
-        raise VersionError(f"'project.version' not found in {path}")
+        raise VersionError("'project.version' not found in pyproject.toml")
     project = data.get("project")
     if not isinstance(project, dict):
-        raise VersionError(f"'project.version' not found in {path}")
+        raise VersionError("'project.version' not found in pyproject.toml")
     version = project.get("version")
     if not isinstance(version, str) or not version.strip():
         raise VersionError("'project.version' is empty or not a string")

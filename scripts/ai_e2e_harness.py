@@ -258,10 +258,10 @@ def build_steps(targets: TaskTargets) -> list[Step]:
 
 
 async def _verify_step(
-    m: MeasureClient, targets: TaskTargets, pid: str, step: Step
+    m: MeasureClient, targets: TaskTargets, pid: str, step: Step, run: ActorRun
 ) -> tuple[str, str, str, dict[str, Any]]:
     """Thin delegator: the REST verifiers live in ``ai_e2e_verify``."""
-    return await _verify.verify_step(m, targets, pid, step)
+    return await _verify.verify_step(m, targets, pid, step, run)
 
 
 async def run_harness(api_key: str, config: HarnessConfig) -> Report:

@@ -132,7 +132,7 @@ def _sort_events(bindings: dict[str, list[_BindingEvent]]) -> dict[str, list[_Bi
     return bindings
 
 
-def _scope_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+def _scope_map(tree: ast.AST, parents: dict[ast.AST, ast.AST]) -> dict[ast.AST, ast.AST]:
     """Associate every node with the innermost Python scope that owns it."""
     scopes: dict[ast.AST, ast.AST] = {tree: tree}
     stack: list[ast.AST] = [tree]
@@ -169,7 +169,7 @@ def _collect_bindings(tree: ast.AST, parents: dict[ast.AST, ast.AST], scopes: di
 def _build_context(tree: ast.AST) -> _PlacementContext:
     """Index the module's scopes and their name bindings in one pass."""
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    scopes = _scope_map(tree)
+    scopes = _scope_map(tree, parents)
     return _PlacementContext(scopes, _enclosing_scopes(scopes, parents), _collect_bindings(tree, parents, scopes))
 
 

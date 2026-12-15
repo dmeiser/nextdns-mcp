@@ -95,7 +95,7 @@ def _profile_steps(targets: TaskTargets) -> list[Step]:
     return steps
 
 
-def _settings_steps() -> list[Step]:
+def _settings_steps(targets: TaskTargets) -> list[Step]:
     """settings: read + update per category."""
     steps: list[Step] = []
     for cat, spec in SETTINGS_CATEGORIES.items():
@@ -579,7 +579,7 @@ def build_steps(targets: TaskTargets) -> list[Step]:
     """
     steps: list[Step] = []
     steps += _profile_steps(targets)
-    steps += _settings_steps()
+    steps += _settings_steps(targets)
     steps += _list_steps(targets)
     steps += _rewrite_steps(targets)
     steps += _analytics_steps()
