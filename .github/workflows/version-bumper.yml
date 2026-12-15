@@ -4,11 +4,26 @@ on:
   pull_request:
     types: [labeled]
 
+concurrency:
+  # Serialise bump runs per PR; do not cancel, the write leg pushes a commit.
+  group: version-bumper-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+# Least privilege for the whole workflow: only `apply-bump` asks for write, and
+# that job runs no PR-controlled code (#964).
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Keep in sync with VERSION_FILES in scripts/version_sync.py plus uv.lock.
+  VERSION_BUMP_FILES: pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock
 
 jobs:
-  bump-version:
+  # Unprivileged leg: everything that touches PR-supplied files, including
+  # `uv lock`, which resolves metadata through a PR-supplied PEP 517 build
+  # backend. It keeps no Git credential and no write token, so a backend that
+  # reads `.git/config` finds nothing usable.
+  compute-bump:
     if: |
       (github.event.label.name == 'bump-patch' || 
        github.event.label.name == 'bump-minor' || 
@@ -17,18 +32,27 @@ jobs:
       !github.event.pull_request.head.repo.fork &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      head_sha: ${{ steps.make_patch.outputs.head_sha }}
+      has_changes: ${{ steps.make_patch.outputs.has_changes }}
+      next_version: ${{ steps.update_version.outputs.next_version }}
     steps:
       - name: Checkout PR Branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.head_ref }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Checkout Main (Baseline)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: main-ref
+          persist-credentials: false
 
       # Load the action from main, not PR code running with contents:write.
       - name: Set up Python and uv
@@ -54,21 +78,237 @@ jobs:
       - name: Refresh Lockfile
         run: uv lock
 
-      - name: Commit and Push
-        env:
-          HEAD_REF: ${{ github.head_ref }}
-          NEXT_VERSION: ${{ steps.update_version.outputs.next_version }}
-          BUMP_LABEL: ${{ github.event.label.name }}
+      - name: Build Bump Patch
+        id: make_patch
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pyproject.toml src/nextdns_mcp/__init__.py Dockerfile Dockerfile.alpine uv.lock
-          
-          # Check if there are any staged changes before committing
+          set -euo pipefail
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          read -r -a BUMP_FILES <<< "$VERSION_BUMP_FILES"
+          git add -- "${BUMP_FILES[@]}"
+
+          # Check if there are any staged changes before handing a patch over.
           if git diff --cached --quiet; then
-            echo "No changes to commit; skipping commit and push."
+            echo "No changes to commit; skipping patch, commit and push."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          
+
+          git diff --cached --binary > "$RUNNER_TEMP/version-bump.patch"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Bump Patch
+        if: steps.make_patch.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: version-bump-patch
+          path: ${{ runner.temp }}/version-bump.patch
+          if-no-files-found: error
+
+  # Trusted leg: the only job with contents: write. It applies the patch the
+  # unprivileged leg produced, regenerates the four version files from the
+  # trusted baseline script, and pushes it; it installs nothing from the tree,
+  # so no PR-supplied build backend runs while a write token exists.
+  apply-bump:
+    needs: compute-bump
+    if: needs.compute-bump.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The baseline script is the trusted owner of the four version files;
+      # only its output (and the PR's own uv.lock) may enter the bump commit.
+      - name: Checkout Main (Baseline)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: main-ref
+          persist-credentials: false
+
+      - name: Download Bump Patch
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: version-bump-patch
+          path: ${{ runner.temp }}
+
+      - name: Apply Patch
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.compute-bump.outputs.head_sha }}
+          NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}
+          BUMP_LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing malformed head_sha output: '$EXPECTED_HEAD_SHA'" >&2
+            exit 1
+          fi
+          if [ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "PR head moved since the patch was generated ($EXPECTED_HEAD_SHA -> $HEAD_SHA); refusing to push." >&2
+            exit 1
+          fi
+          if [[ ! "$NEXT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([A-Za-z0-9.+-]*)$ ]]; then
+            echo "Refusing malformed version output: $NEXT_VERSION" >&2
+            exit 1
+          fi
+
+          git apply --index --binary "$RUNNER_TEMP/version-bump.patch"
+
+          # Trust is not transitive: re-assert the allowlist in the privileged leg.
+          # --no-renames lists both sides of a rename so a rename source outside the allowlist cannot hide.
+          read -r -a BUMP_FILES <<< "$VERSION_BUMP_FILES"
+          ALLOW_ARGS=()
+          for file in "${BUMP_FILES[@]}"; do ALLOW_ARGS+=(-e "$file"); done
+          STAGED=$(git diff --cached --no-renames --name-only)
+          STATUS=0
+          UNEXPECTED=$(printf '%s\n' "$STAGED" | grep -vxF "${ALLOW_ARGS[@]}" | grep -v '^$') || STATUS=$?
+          if [ "$STATUS" -gt 1 ]; then
+            echo "Allowlist check could not run (exit $STATUS); refusing to push." >&2
+            exit 1
+          fi
+          if [ -n "$UNEXPECTED" ]; then
+            echo "Patch touches files outside the version-bump allowlist:" >&2
+            echo "$UNEXPECTED" >&2
+            exit 1
+          fi
+
+          # Mode and binary hunks carry no version lines to inspect; reject them
+          # before regenerating the four version files from trusted code.
+          MODE_CHANGES=$(git diff --cached --summary)
+          if [ -n "$MODE_CHANGES" ]; then
+            echo "Patch contains file mode changes:" >&2
+            echo "$MODE_CHANGES" >&2
+            exit 1
+          fi
+          LOCK_NUMSTAT=$(git diff --cached --numstat -- uv.lock)
+          if [[ "$LOCK_NUMSTAT" == -*$'\t'-* ]]; then
+            echo "Patch contains a binary hunk on uv.lock; refusing to push." >&2
+            exit 1
+          fi
+
+          # A bump file that is a symlink or another non-regular object would let the
+          # regeneration write somewhere other than the tracked path, so the step could
+          # report success while staging no version change at all. Require the staged
+          # objects themselves to be regular, non-executable files.
+          BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}" | awk '$1 != "100644" { print $1, $4 }')
+          if [ -n "$BAD_TYPES" ]; then
+            echo "Staged bump files must be regular non-executable files (mode 100644):" >&2
+            echo "$BAD_TYPES" >&2
+            exit 1
+          fi
+
+          # Do not trust the four version files' content from the untrusted patch:
+          # reset them to the PR head and let the trusted baseline script rewrite
+          # only their version lines for NEXT_VERSION (closes injected lines,
+          # binary/mode hunks, wrong-version edits and unnormalised old lines).
+          VERSION_FILES=("${BUMP_FILES[@]:0:${#BUMP_FILES[@]}-1}")
+          git checkout HEAD -- "${VERSION_FILES[@]}"
+          python3 -I -S main-ref/scripts/version_sync.py bump --root . --label "$BUMP_LABEL" --baseline main-ref
+          git add -- "${VERSION_FILES[@]}"
+
+          # Re-assert the object types after staging the regenerated files, and read
+          # the version from the staged bytes: the worktree is not what gets committed.
+          BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}" | awk '$1 != "100644" { print $1, $4 }')
+          if [ -n "$BAD_TYPES" ]; then
+            echo "Staged bump files must be regular non-executable files (mode 100644):" >&2
+            echo "$BAD_TYPES" >&2
+            exit 1
+          fi
+          git show :pyproject.toml > "$RUNNER_TEMP/staged-pyproject.toml"
+          git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"
+
+          # uv.lock is the only bump input kept from the untrusted patch. Parse the
+          # staged artifacts as TOML with trusted stdlib code and require exactly one
+          # entry for the repository root project, at the computed version, in both the
+          # staged pyproject.toml and the staged lockfile, so a duplicated, malformed,
+          # relocated or ambiguous lockfile cannot be committed as a successful bump.
+          # The checker lives outside the checkout and runs in isolated mode (-I -S):
+          # a stdin or cwd-relative interpreter would put the PR tree on sys.path and
+          # let a PR-supplied tomllib.py / sitecustomize.py execute inside this
+          # contents: write leg, after the allowlist check.
+          cat > "$RUNNER_TEMP/lockcheck.py" <<'LOCKCHECK'
+          import re, sys, tomllib
+
+          pyproject_path, lock_path, want = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+          def load(path, label):
+              try:
+                  with open(path, "rb") as handle:
+                      return tomllib.load(handle)
+              except Exception as exc:  # malformed TOML (duplicate keys, bad syntax)
+                  sys.exit(f"Staged {label} is not valid TOML ({exc}); refusing to push.")
+
+
+          project_doc = load(pyproject_path, "pyproject.toml")
+          project = project_doc.get("project") if isinstance(project_doc, dict) else None
+          if not isinstance(project, dict):
+              sys.exit("Staged pyproject.toml has no [project] table; refusing to push.")
+          if project.get("version") != want:
+              sys.exit(
+                  f"Staged pyproject.toml version ({project.get('version')}) "
+                  f"disagrees with computed version ({want}); refusing to push."
+              )
+
+          lock_doc = load(lock_path, "uv.lock")
+          if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("package"), list):
+              sys.exit("Staged uv.lock has no [[package]] table list; refusing to push.")
+
+
+          def canonical(name):
+              # PEP 503 normalisation: casefold and collapse every run of -_. to one '-'.
+              return re.sub(r"[-_.]+", "-", str(name).lower())
+
+
+          local = []
+          for entry in lock_doc["package"]:
+              if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not isinstance(
+                  entry.get("version"), str
+              ):
+                  sys.exit("Staged uv.lock holds a package entry without a string name and version; refusing to push.")
+              if canonical(entry["name"]) == "nextdns-mcp":
+                  local.append(entry)
+          if len(local) != 1:
+              sys.exit(f"Staged uv.lock holds {len(local)} nextdns-mcp entries; expected exactly one. Refusing to push.")
+          source = local[0].get("source")
+          keys = set(source) if isinstance(source, dict) else set()
+          # The tracked lock identifies this project as source = { editable = "." }:
+          # the value must name the repository root, not some other path in the tree.
+          if len(keys) != 1 or not (keys & {"editable", "virtual", "directory"}) or list(source.values())[0] != ".":
+              sys.exit(
+                  f"Staged uv.lock nextdns-mcp entry is not the repository root project ({source}); refusing to push."
+              )
+          if local[0]["version"] != want:
+              sys.exit(f"Staged uv.lock version ({local[0]['version']}) disagrees with computed version ({want}); refusing to push.")
+          LOCKCHECK
+          python3 -I -S "$RUNNER_TEMP/lockcheck.py" "$RUNNER_TEMP/staged-pyproject.toml" "$RUNNER_TEMP/staged-uv.lock" "$NEXT_VERSION"
+
+      - name: Commit Bump
+        env:
+          NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}
+          BUMP_LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: bump version to $NEXT_VERSION ($BUMP_LABEL)"
+
+      - name: Push Bump
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Authenticate only the push; keep the write token out of .git/config.
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_HEADER" \
           git push origin "$HEAD_REF"
