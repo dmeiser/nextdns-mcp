@@ -9,7 +9,7 @@ on:
         description: "Overall coverage percentage (statements and branches)"
         value: ${{ jobs.unit-tests.outputs.coverage }}
       failed_files:
-        description: "List of files below threshold"
+        description: "Base64-encoded list of files below threshold (sanitized filenames, one per line)"
         value: ${{ jobs.unit-tests.outputs.failed_files }}
   push:
     branches: 
@@ -337,9 +337,15 @@ jobs:
           # [tool.coverage.run] branch = true is missing from
           # pyproject.toml — exactly what the old branch-column grep caught.
           uv run python <<'CHECK_COVERAGE'
+          import base64
           import json
           import os
           import sys
+
+          def _safe(name: str) -> str:
+              # A filename can carry CR/LF: escaping it on the way in keeps it
+              # from injecting lines into the step log or the job summary.
+              return name.replace("\r", "\\r").replace("\n", "\\n")
 
           # Every summary field this gate reads, with its type. Validating them
           # once, before any verdict is printed, turns a report whose schema
@@ -447,13 +453,13 @@ jobs:
               file_coverage = summary["percent_covered_display"]
               if file_missed or file_untaken:
                   print(
-                      f"❌ File {name} has coverage {file_coverage}% "
+                      f"❌ File {_safe(name)} has coverage {file_coverage}% "
                       f"({file_missed} missed statement(s), "
                       f"{file_untaken} untaken branch(es), below 100% threshold)"
                   )
-                  failed_lines.append(f"- {name}: {file_coverage}%")
+                  failed_lines.append(f"- {_safe(name)}: {file_coverage}%")
               else:
-                  print(f"✅ File {name}: {file_coverage}%")
+                  print(f"✅ File {_safe(name)}: {file_coverage}%")
 
           if failed_lines or overall_missed or overall_untaken:
               if failed_lines:
@@ -461,10 +467,13 @@ jobs:
                   print("❌ The following files have coverage below 100%:")
                   for line in failed_lines:
                       print(line)
-                  # failed_files keeps its existing $GITHUB_OUTPUT format:
-                  # literal \n separators, leading separator first.
-                  failed_value = "".join(f"\\n{line}" for line in failed_lines)
-                  emit(f"failed_files={failed_value}")
+                  # Base64 keeps filenames with spaces, newlines and shell
+                  # metacharacters on one safe $GITHUB_OUTPUT line.
+                  payload = "\n".join(failed_lines)
+                  emit(
+                      "failed_files="
+                      + base64.b64encode(payload.encode("utf-8")).decode("ascii")
+                  )
               sys.exit(1)
 
           print("")
@@ -519,23 +528,39 @@ jobs:
 
       - name: Display test summary
         if: always()
+        env:
+          COVERAGE: ${{ steps.tests.outputs.coverage }}
+          FAILED_FILES_B64: ${{ steps.tests.outputs.failed_files }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
         run: |
-          echo "## Unit Test Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
-          if [ -f test_output.txt ]; then
-            TOTAL_TESTS=$(grep -E "^[0-9]+ passed" test_output.txt | awk '{print $1}' || echo "0")
-            COVERAGE="${{ steps.tests.outputs.coverage }}"
-            
-            echo "- **Tests**: ✅ $TOTAL_TESTS passed" >> $GITHUB_STEP_SUMMARY
-            echo "- **Overall Coverage**: $COVERAGE% (100% of statements and branches required)" >> $GITHUB_STEP_SUMMARY
-            echo "- **Per-File Coverage**: All files 100% statement and branch coverage" >> $GITHUB_STEP_SUMMARY
-            
-            if [ -n "${{ steps.tests.outputs.failed_files }}" ]; then
-              echo "" >> $GITHUB_STEP_SUMMARY
-              echo "### Files Below Coverage Threshold" >> $GITHUB_STEP_SUMMARY
-              echo "${{ steps.tests.outputs.failed_files }}" >> $GITHUB_STEP_SUMMARY
+          {
+            printf '%s\n\n' "## Unit Test Results"
+            if [ -f test_output.txt ]; then
+              TOTAL_TESTS=$(grep -oE '[0-9]+ passed' test_output.txt | awk '{print $1}' | head -1 || true)
+              [ -n "$TOTAL_TESTS" ] || TOTAL_TESTS=0
+              if [ "$TEST_OUTCOME" = "success" ]; then
+                printf '%s\n' "- **Tests**: ✅ $TOTAL_TESTS passed"
+              else
+                printf '%s\n' "- **Tests**: ❌ $TOTAL_TESTS passed (run failed)"
+              fi
+              if [ -n "$COVERAGE" ]; then
+                printf '%s\n' "- **Overall Coverage**: $COVERAGE% (100% of statements and branches required)"
+              else
+                printf '%s\n' "- **Overall Coverage**: not measured (no coverage report was produced)"
+              fi
+              if [ -n "$FAILED_FILES_B64" ]; then
+                printf '\n### Files Below Coverage Threshold\n\n'
+                if ! printf '%s' "$FAILED_FILES_B64" | base64 -d; then
+                  printf '\n- (could not decode the failed-file list from the test step)\n'
+                else
+                  printf '\n'
+                fi
+              elif [ "$TEST_OUTCOME" = "success" ]; then
+                printf '%s\n' "- **Per-File Coverage**: All files 100% statement and branch coverage"
+              else
+                printf '%s\n' "- **Per-File Coverage**: not evaluated (the coverage gate did not produce a per-file result)"
+              fi
+            else
+              printf '%s\n' "❌ No test output generated"
             fi
-          else
-            echo "❌ No test output generated" >> $GITHUB_STEP_SUMMARY
-          fi
+          } >> "$GITHUB_STEP_SUMMARY"
