@@ -90,6 +90,9 @@ obligations down instead of assuming them.**
   budgeted — 32 KiB of code, 128 KiB of data, 256 KiB of result, 10 s of execution, and a
   separate 60 s cold-start budget so a Pyodide boot never eats the user-code timeout — and
   the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py`).
+  The data budget is charged on the JSON the worker is handed, not on the argument as it
+  arrived: the request frame escapes non-ASCII text, so charging the text let one document
+  pass as JSON text and fail as a dict (`src/nextdns_mcp/generative_validation.py`).
   The shared Deno/Pyodide dependency cache is populated once on first boot by a
   throwaway worker and then sealed read-only, each execution gets its own writable scratch directory removed
   in `finally`, and worker file writes are capped at 64 MiB (`RLIMIT_FSIZE`). Hosts without POSIX

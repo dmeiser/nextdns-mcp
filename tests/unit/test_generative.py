@@ -1692,6 +1692,51 @@ async def test_generate_ui_data_size_limit():
 
 
 @pytest.mark.asyncio
+async def test_generate_ui_data_size_limit_is_charged_on_the_wire_form():
+    """JSON text is charged what the worker is handed, not what the argument cost.
+
+    The text is parsed and re-serialized for the request frame, and that
+    serialization escapes non-ASCII to ``\\uXXXX``: 60,000 accented characters arrive
+    as ~120 KB of UTF-8 and leave as ~360 KB of frame. Charging the input text let
+    that payload through the 128 KiB cap; the worker received a document three times
+    the cap, and the same document handed over as a dict was refused.
+    """
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    text = '{"k": "' + "é" * 60_000 + '"}'
+    assert len(text.encode("utf-8")) < MAX_DATA_BYTES
+    assert len(json.dumps(json.loads(text), allow_nan=False).encode("utf-8")) > MAX_DATA_BYTES
+    result = await gen_tool.fn(code="print(1)", data=text)
+    _assert_typed_generation_error(result, "invalid_argument", "data exceeds maximum size")
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_charges_the_two_data_forms_the_same_bytes():
+    """One document costs one answer, whether the host sent it as text or as a dict."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    document = {"k": "é" * 60_000}
+    from_text = await gen_tool.fn(code="print(1)", data='{"k": "' + "é" * 60_000 + '"}')
+    from_dict = await gen_tool.fn(code="print(1)", data=document)
+    assert from_text.structured_content == from_dict.structured_content
+    _assert_typed_generation_error(from_text, "invalid_argument", "data exceeds maximum size")
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_oversized_json_text_never_reaches_the_parser():
+    """The pre-check on the text as it arrived still refuses before parsing it."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    oversize_text = '{"k": "' + "y" * (MAX_DATA_BYTES + 1) + '"}'
+    with patch("nextdns_mcp.generative_validation.json") as mock_json:
+        mock_json.loads.side_effect = json.loads
+        mock_json.dumps.side_effect = json.dumps
+        result = await gen_tool.fn(code="print(1)", data=oversize_text)
+    _assert_typed_generation_error(result, "invalid_argument", "data exceeds maximum size")
+    mock_json.loads.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_generate_ui_rejects_non_finite_data_before_the_sandbox():
     """A NaN in either data form is a typed validation error, and no worker starts (issue #764)."""
     gen_ui = PrefabGenerativeUI()

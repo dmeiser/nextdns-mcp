@@ -53,6 +53,30 @@ def test_guard_object_data_hands_on_the_buffer_it_measured():
     assert guarded.json_text == json.dumps(payload, allow_nan=False)
 
 
+def test_guard_string_data_hands_on_the_buffer_it_measured():
+    """The JSON-text form is charged on the same text the frame carries, and hands it on.
+
+    Parsing and re-serializing is what the text form costs, so the guard measures
+    that serialization instead of the argument's UTF-8 length: charging the input
+    text hid the ``ensure_ascii`` expansion and let the frame carry a payload past
+    the cap the dict form is refused at.
+    """
+    document = {"k": "é", "nested": {"n": [1, 2]}}
+    guarded = validated_payload("print(1)", json.dumps(document))
+    assert isinstance(guarded, WirePayload)
+    assert guarded == document, "the payload must stay equal to the parsed document"
+    assert guarded.json_text == json.dumps(document, allow_nan=False)
+
+
+def test_string_data_frame_bytes_are_the_legacy_whole_frame_bytes():
+    """Splicing the text form's buffer changes the passes over it, not the wire bytes."""
+    payload = validated_payload("print(1)", '{"k": "é"}')
+    request_id = "0" * 32
+    code = "print('hi')"
+    legacy = (json.dumps({"id": request_id, "code": code, "data": {"k": "é"}}, allow_nan=False) + "\n").encode()
+    assert sandbox_module._request_frame(request_id, code, payload) == legacy
+
+
 def test_guard_object_data_still_enforces_the_byte_cap():
     oversize = {"k": "b" * (MAX_DATA_BYTES + 1)}
     with pytest.raises(ValueError, match="data exceeds maximum size"):

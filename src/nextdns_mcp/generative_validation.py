@@ -277,10 +277,34 @@ def _require_byte_limit(text: str, limit: int, source: str) -> None:
         raise ValueError(message)
 
 
+def _guarded_wire_payload(parsed_data: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Charge ``MAX_DATA_BYTES`` against the JSON text the request frame will carry.
+
+    One serialization both measures and is sent: the guard hands it on as a
+    :class:`WirePayload` instead of measuring a document and throwing the text
+    away. That is also what makes the two shapes of one document cost the same —
+    the frame writes the payload with ``ensure_ascii`` on, so measuring the
+    payload by any other serialization charges a different number of bytes for
+    the same data.
+    """
+    if parsed_data is None:
+        return None
+    data_json = json.dumps(parsed_data, allow_nan=False)
+    _require_byte_limit(data_json, MAX_DATA_BYTES, "data")
+    return WirePayload(parsed_data, data_json)
+
+
 def _guard_string_data(data: str) -> dict[str, Any] | None:
-    """Measure the JSON string as sent, then parse it."""
+    """Refuse an oversized JSON string before parsing it, then charge what is sent.
+
+    The pre-check on the text as it arrived is what keeps a runaway argument out
+    of the parser; it is not the limit that decides. A JSON string is parsed and
+    re-serialized for the frame, so the document's cost is its serialization, and
+    charging the input text instead let non-ASCII data inside the cap reach the
+    worker past it — every non-ASCII character costs six bytes on the wire.
+    """
     _require_byte_limit(data, MAX_DATA_BYTES, "data")
-    return _parse_ui_data(data)
+    return _guarded_wire_payload(_parse_ui_data(data))
 
 
 def _guard_object_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -290,12 +314,7 @@ def _guard_object_data(data: dict[str, Any] | None) -> dict[str, Any] | None:
     frame needs, so it is handed on instead of measured and thrown away; see
     :class:`WirePayload`.
     """
-    parsed_data = _parse_ui_data(data)
-    if parsed_data is None:
-        return None
-    data_json = json.dumps(parsed_data, allow_nan=False)
-    _require_byte_limit(data_json, MAX_DATA_BYTES, "data")
-    return WirePayload(parsed_data, data_json)
+    return _guarded_wire_payload(_parse_ui_data(data))
 
 
 def validated_payload(code: str, data: str | dict[str, Any] | None) -> dict[str, Any] | None:
