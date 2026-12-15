@@ -11,6 +11,7 @@ request instead.
 import asyncio
 import dataclasses
 import os
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -315,9 +316,10 @@ class _RecordingDohClient:
     def __init__(self) -> None:
         self.queries: list[str] = []
 
-    async def get(self, doh_url, params=None, headers=None):
+    @asynccontextmanager
+    async def stream(self, method, doh_url, params=None, headers=None, json=None):
         self.queries.append(doh_url)
-        return _StubResponse({"Status": 0})
+        yield httpx.Response(200, request=httpx.Request(method, doh_url), json={"Status": 0})
 
 
 class _StubResponse:

@@ -58,6 +58,11 @@ class _FakeResponse:
             yield chunk
         self._consumed = True
 
+    async def aiter_raw(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+        self._consumed = True
+
     async def __aenter__(self) -> Self:
         return self
 

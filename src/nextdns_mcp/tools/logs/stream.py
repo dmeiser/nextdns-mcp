@@ -27,10 +27,11 @@ from typing import Any
 
 import httpx
 
+from ...client import _log_safe_error
 from ...config import get_download_max_bytes
 from ...errors import BODY_SLICE_BYTES
 from ...state import current_server_config
-from ...transport import buffered_response, read_body_capped
+from ...transport import buffered_response, iter_decoded_body_capped, read_body_capped
 from . import preview as _preview
 
 logger = logging.getLogger(__name__)
@@ -109,27 +110,42 @@ async def _raise_for_streamed_status(response: httpx.Response) -> None:
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
         if not e.response.is_stream_consumed:
-            body = await read_body_capped(e.response, _ERROR_BODY_READ_BYTES)
-            e.response = buffered_response(e.response.status_code, e.response.headers, body, e.response.request)
+            try:
+                body = await read_body_capped(e.response, _ERROR_BODY_READ_BYTES)
+            except (httpx.HTTPError, RuntimeError) as read_error:
+                logger.warning(
+                    "Could not read upstream error body (%s); keeping HTTP status %d",
+                    _log_safe_error(read_error),
+                    e.response.status_code,
+                )
+                e.response = buffered_response(e.response.status_code, e.response.headers, b"", e.response.request)
+            else:
+                e.response = buffered_response(e.response.status_code, e.response.headers, body, e.response.request)
         raise
 
 
 async def _stream_pieces(
-    response: httpx.Response, decoder: codecs.IncrementalDecoder, needs_text: Callable[[], bool]
+    response: httpx.Response, decoder: codecs.IncrementalDecoder, needs_text: Callable[[], bool], max_total: int
 ) -> AsyncIterator[tuple[bytes, str]]:
     """Yield ``(raw_bytes, decoded_text)`` per chunk, then the final decoded tail.
 
     One loop over this keeps the size cap, the disk write and the
-    row/preview tally in one place. Raw bytes are counted and written
-    verbatim - no re-encode of every chunk just to account for its size -
-    and the text comes from an incremental decoder, so a codepoint split
-    across chunk boundaries still decodes whole. Once the preview is full no
-    later chunk needs text: row counting reads its raw newline bytes and the
-    decoder is left alone. The final piece carries no bytes: it is whatever
-    the decoder was holding at end-of-stream, already on disk as part of the
-    raw chunks, and is only requested while the preview can still use it.
+    row/preview tally in one place. Both download paths request
+    ``Accept-Encoding: identity``, so body bytes arrive through
+    ``iter_decoded_body_capped(..., require_identity=True)``: an unexpected
+    compressed encoding is refused up front rather than using the disk quota
+    as its decompression budget. Each raw piece is therefore network-sized,
+    not inflated under a gigabyte-sized allowance. Raw bytes are counted and
+    written verbatim - no re-encode of every chunk
+    just to account for its size - and the text comes from an incremental
+    decoder, so a codepoint split across chunk boundaries still decodes
+    whole. Once the preview is full no later chunk needs text: row counting
+    reads its raw newline bytes and the decoder is left alone. The final
+    piece carries no bytes: it is whatever the decoder was holding at
+    end-of-stream, already on disk as part of the raw chunks, and is only
+    requested while the preview can still use it.
     """
-    async for raw in response.aiter_bytes():
+    async for raw in iter_decoded_body_capped(response, max_total, require_identity=True):
         if raw:
             yield raw, _decode_piece(decoder, raw, needs_text)
     if needs_text():
@@ -279,7 +295,7 @@ async def _write_stream_to_tempfile(
     out = await _open_private_on_pool(path)
     body_chunks = bytearray()
     try:
-        async for raw, text in _stream_pieces(response, decoder, preview_needs_text):
+        async for raw, text in _stream_pieces(response, decoder, preview_needs_text, max_total):
             wants_text = preview_needs_text()
             _check_chunk_budget(written_bytes, len(raw), max_total, account_bytes)
             written_bytes += len(raw)

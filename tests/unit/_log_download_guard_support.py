@@ -111,6 +111,10 @@ class FakeResponse:
             yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
         self._consumed = True
 
+    async def aiter_raw(self) -> AsyncIterator[bytes]:
+        async for chunk in self.aiter_bytes():
+            yield chunk
+
     async def aiter_text(self) -> AsyncIterator[str]:
         # One incremental UTF-8 decoder over the whole body, errors="replace":
         # that is what httpx's aiter_text does, so a codepoint split across chunks

@@ -24,6 +24,8 @@ from nextdns_mcp.tools.dashboard import data as data_mod
 class _StreamedResponse:
     """Async-CM stand-in for a streaming httpx response (the capped path)."""
 
+    is_stream_consumed = False
+
     def __init__(self, status_code: int, body: bytes, request: httpx.Request) -> None:
         self.status_code = status_code
         self.headers = httpx.Headers()
@@ -37,6 +39,9 @@ class _StreamedResponse:
         return None
 
     async def aiter_bytes(self):
+        yield self._body
+
+    async def aiter_raw(self):
         yield self._body
 
 

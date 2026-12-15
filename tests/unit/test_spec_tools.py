@@ -223,6 +223,7 @@ class TestToolCall:
                 "url": "/profiles/abc123/analytics/domains",
                 "params": {"from": "1700000000"},
                 "body": None,
+                "max_response_bytes": 32 * 1024 * 1024,
             }
         ]
         assert result.structured_content == {"data": []}

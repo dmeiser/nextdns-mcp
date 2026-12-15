@@ -1,7 +1,10 @@
 """Unit tests for the custom dohLookup tool."""
 
+import json
 import logging
-from unittest.mock import AsyncMock, Mock
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -18,22 +21,58 @@ def allow_doh_read_access(monkeypatch):
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
 
 
+class _BytesStream(httpx.AsyncByteStream):
+    """An unconsumed async byte stream so ``aiter_raw`` reads like a live response."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+
+
+def doh_stream_response(payload: dict | bytes, status_code: int = 200, **headers: str) -> httpx.Response:
+    """Build a streaming httpx response for the mocked DoH client's ``stream`` call."""
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    return httpx.Response(
+        status_code,
+        headers={"content-type": "application/dns-json", **headers},
+        stream=_BytesStream([body]),
+        request=httpx.Request("GET", "https://dns.nextdns.io/abc123/dns-query"),
+    )
+
+
+def _default_doh_payload() -> dict:
+    return {
+        "Status": 0,
+        "Question": [{"name": "google.com.", "type": 1}],
+        "Answer": [{"name": "google.com.", "type": 1, "TTL": 300, "data": "142.250.190.46"}],
+    }
+
+
 @pytest.fixture(autouse=True)
 async def mock_doh_client(monkeypatch):
     """Install a mock persistent DoH client so no test hits the network.
 
     doh.py holds its persistent AsyncClient behind an explicit owner for
     connection reuse (issues #149, #642), so the fixture adopts the mock into
-    one owner and publishes it for the test's context.
+    one owner and publishes it for the test's context. The client streams
+    through ``client.stream``, matching the bounded DoH read path.
     """
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-    mock_response = Mock()
-    mock_response.json.return_value = {
-        "Status": 0,
-        "Question": [{"name": "google.com.", "type": 1}],
-        "Answer": [{"name": "google.com.", "type": 1, "TTL": 300, "data": "142.250.190.46"}],
-    }
-    mock_client.get.return_value = mock_response
+
+    @asynccontextmanager
+    async def _stream(*args, **kwargs):
+        side_effect = mock_client.stream_side_effect
+        if side_effect is not None:
+            raise side_effect
+        yield doh_stream_response(mock_client.stream_response, status_code=mock_client.stream_status)
+
+    mock_client.stream_response = _default_doh_payload()
+    mock_client.stream_status = 200
+    mock_client.stream_side_effect = None
+    mock_client.stream = MagicMock(side_effect=_stream)
     with doh_module.doh_client_owned(doh_module.DohClientOwner(client=mock_client)):
         yield mock_client
 
@@ -66,7 +105,7 @@ class TestDohLookup:
 
         assert result["code"] == "read_access_denied"
         assert "Read access denied" in result["error"]
-        assert mock_doh_client.get.await_count == 0
+        mock_doh_client.stream.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_doh_lookup_rejects_invalid_profile_id(self, monkeypatch):
@@ -96,9 +135,7 @@ class TestDohLookup:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", test_profile)
         monkeypatch.setenv("NEXTDNS_API_KEY", "dummy_key")
 
-        mock_response = Mock()
-        mock_response.json.return_value = {"Status": 0, "Answer": []}
-        mock_doh_client.get.return_value = mock_response
+        mock_doh_client.stream_response = {"Status": 0, "Answer": []}
 
         result = await dohLookup("example.com")
 
@@ -161,9 +198,7 @@ class TestDohLookup:
         ]
 
         for status_code, expected_desc in status_tests:
-            mock_response = Mock()
-            mock_response.json.return_value = {"Status": status_code, "Answer": []}
-            mock_doh_client.get.return_value = mock_response
+            mock_doh_client.stream_response = {"Status": status_code, "Answer": []}
 
             result = await dohLookup("example.com", mock_profile_id, "A")
 
@@ -177,9 +212,7 @@ class TestDohLookup:
         ``Status`` is optional in practice, so a response without it must not
         raise and must not carry a status description.
         """
-        mock_response = Mock()
-        mock_response.json.return_value = {"Answer": [{"name": "example.com.", "type": 1}]}
-        mock_doh_client.get.return_value = mock_response
+        mock_doh_client.stream_response = {"Answer": [{"name": "example.com.", "type": 1}]}
 
         result = await dohLookup("example.com", mock_profile_id, "A")
 
@@ -193,8 +226,8 @@ class TestDohLookup:
         http_exc = httpx.HTTPError("Connection failed")
         # ``content`` is bytes on a real httpx.Response (the bounded body read
         # slices it), so the mock stays faithful to that shape.
-        http_exc.response = Mock(status_code=500, text="", content=b"")
-        mock_doh_client.get.side_effect = http_exc
+        http_exc.response = httpx.Response(500, content=b"")
+        mock_doh_client.stream_side_effect = http_exc
 
         result = await dohLookup("example.com", mock_profile_id, "A")
 
@@ -217,7 +250,8 @@ class TestDohLookup:
             httpx.Response(429, request=request).raise_for_status()
         assert f"?name={domain}" in str(exc_info.value)
 
-        mock_doh_client.get.return_value.raise_for_status.side_effect = exc_info.value
+        mock_doh_client.stream_response = b'{"error": "rate limited"}'
+        mock_doh_client.stream_status = 429
 
         with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.tools.doh"):
             result = await dohLookup(domain, mock_profile_id, "A")
@@ -234,7 +268,7 @@ class TestDohLookup:
     @pytest.mark.asyncio
     async def test_doh_lookup_generic_exception(self, mock_profile_id, mock_doh_client):
         """Test error handling for unexpected exceptions."""
-        mock_doh_client.get.side_effect = Exception("Unexpected error")
+        mock_doh_client.stream_side_effect = Exception("Unexpected error")
 
         result = await dohLookup("example.com", mock_profile_id, "A")
 
@@ -269,13 +303,11 @@ class TestMetadataKeyCollision:
     @pytest.mark.asyncio
     async def test_doh_response_with_metadata_record_does_not_collide(self, mock_profile_id, mock_doh_client):
         """A DoH answer literally named ``_metadata`` must not be overwritten by injected metadata."""
-        mock_response = Mock()
-        mock_response.json.return_value = {
+        mock_doh_client.stream_response = {
             "Status": 0,
             "Answer": [{"name": "_metadata.example.com.", "type": 16, "TTL": 60, "data": "opaque"}],
             "_metadata": "attacker-supplied-value",
         }
-        mock_doh_client.get.return_value = mock_response
 
         result = await dohLookup("example.com", mock_profile_id, "A")
 
@@ -297,7 +329,7 @@ class TestDohClientReuse:
 
         assert "error" not in first
         assert "error" not in second
-        assert mock_doh_client.get.await_count == 2
+        assert mock_doh_client.stream.call_count == 2
 
     @pytest.mark.asyncio
     async def test_owner_get_creates_client_once(self, monkeypatch):

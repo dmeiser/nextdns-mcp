@@ -54,9 +54,11 @@ __all__ = [
     "BOOL_FALSE_TOKENS",
     "BOOL_TRUE_TOKENS",
     "DEFAULT_API_BASE",
+    "DEFAULT_DOH_MAX_RESPONSE_BYTES",
     "DEFAULT_DOWNLOAD_MAX_BYTES",
     "DEFAULT_HTTP_TIMEOUT",
     "DEFAULT_REQUEST_MAX_BYTES",
+    "DEFAULT_REST_MAX_RESPONSE_BYTES",
     "DEFAULT_TOOL_SEARCH_MODE",
     "DNS_STATUS_CODES",
     "SAFE_PROFILE_ID_PATTERN",
@@ -72,12 +74,14 @@ __all__ = [
     "get_api_base",
     "get_api_key",
     "get_default_profile",
+    "get_doh_max_response_bytes",
     "get_download_max_bytes",
     "get_http_timeout",
     "get_protected_profiles",
     "get_readable_profiles",
     "get_readable_profiles_set",
     "get_request_max_bytes",
+    "get_rest_max_response_bytes",
     "get_tool_search_mode",
     "get_writable_profiles",
     "get_writable_profiles_set",
@@ -141,6 +145,23 @@ DEFAULT_HTTP_TIMEOUT: float = 30.0
 DEFAULT_DOWNLOAD_MAX_BYTES: int = 1024 * 1024 * 1024
 
 DEFAULT_REQUEST_MAX_BYTES: int = 32 * 1024 * 1024
+DEFAULT_REST_MAX_RESPONSE_BYTES: int = 32 * 1024 * 1024
+
+DEFAULT_DOH_MAX_RESPONSE_BYTES: int = 1024 * 1024
+
+
+def _positive_int_env(env: Mapping[str, str], name: str, default: int) -> int:
+    """Parse a positive integer byte cap from ``env``, or return ``default`` when unset."""
+    raw = env.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(raw)
+        if val <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ConfigurationError(f"Invalid {name}: {raw!r}. Expected a positive integer of bytes.") from None
+    return val
 
 
 def _effective_environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -236,21 +257,21 @@ def get_download_max_bytes(environ: Mapping[str, str] | None = None) -> int:
     Raises:
         ConfigurationError: If NEXTDNS_DOWNLOAD_MAX_BYTES is not a positive integer.
     """
-    env = _effective_environ(environ)
-    raw = env.get("NEXTDNS_DOWNLOAD_MAX_BYTES")
-    if raw is None:
-        return DEFAULT_DOWNLOAD_MAX_BYTES
+    return _positive_int_env(_effective_environ(environ), "NEXTDNS_DOWNLOAD_MAX_BYTES", DEFAULT_DOWNLOAD_MAX_BYTES)
 
-    try:
-        val = int(raw)
-        if val <= 0:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise ConfigurationError(
-            f"Invalid NEXTDNS_DOWNLOAD_MAX_BYTES: {raw!r}. Expected a positive integer of bytes."
-        ) from None
 
-    return val
+def get_rest_max_response_bytes(environ: Mapping[str, str] | None = None) -> int:
+    """Get the non-series REST response ceiling from ``NEXTDNS_REST_MAX_RESPONSE_BYTES`` (default 32 MiB)."""
+    return _positive_int_env(
+        _effective_environ(environ), "NEXTDNS_REST_MAX_RESPONSE_BYTES", DEFAULT_REST_MAX_RESPONSE_BYTES
+    )
+
+
+def get_doh_max_response_bytes(environ: Mapping[str, str] | None = None) -> int:
+    """Get the DoH response ceiling from ``NEXTDNS_DOH_MAX_RESPONSE_BYTES`` (default 1 MiB)."""
+    return _positive_int_env(
+        _effective_environ(environ), "NEXTDNS_DOH_MAX_RESPONSE_BYTES", DEFAULT_DOH_MAX_RESPONSE_BYTES
+    )
 
 
 def get_request_max_bytes(environ: Mapping[str, str] | None = None) -> int:
@@ -346,6 +367,8 @@ _SERVER_CONFIG_ENV_KEYS = (
     "NEXTDNS_HTTP_TIMEOUT",
     "NEXTDNS_DOWNLOAD_MAX_BYTES",
     "NEXTDNS_REQUEST_MAX_BYTES",
+    "NEXTDNS_REST_MAX_RESPONSE_BYTES",
+    "NEXTDNS_DOH_MAX_RESPONSE_BYTES",
     "NEXTDNS_DEFAULT_PROFILE",
     "NEXTDNS_GENERATIVE_UI",
     "NEXTDNS_TOOL_SEARCH",
@@ -409,6 +432,14 @@ class ServerConfig:
     @property
     def request_max_bytes(self) -> int:
         return get_request_max_bytes(self._environ)
+
+    @property
+    def rest_max_response_bytes(self) -> int:
+        return get_rest_max_response_bytes(self._environ)
+
+    @property
+    def doh_max_response_bytes(self) -> int:
+        return get_doh_max_response_bytes(self._environ)
 
     @property
     def default_profile(self) -> str | None:
@@ -507,6 +538,8 @@ def validate_configuration() -> None:
     get_http_timeout()
     get_download_max_bytes()
     get_request_max_bytes()
+    get_rest_max_response_bytes()
+    get_doh_max_response_bytes()
     get_api_base()
     get_tool_search_mode()
     _strict_bool_env("NEXTDNS_READ_ONLY", "")

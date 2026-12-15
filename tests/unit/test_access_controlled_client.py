@@ -693,7 +693,7 @@ class TestAccessControlledClientRequestLogging:
         the redaction contract of the log record is what this asserts.
         """
         clean_env("NEXTDNS_READABLE_PROFILES", "ALL")
-        monkeypatch.setattr(AccessControlledClient, "request", AsyncMock(side_effect=raised))
+        monkeypatch.setattr(AccessControlledClient, "stream", MagicMock(side_effect=raised))
 
         expected = AccessDeniedError if isinstance(raised, AccessDeniedError) else transport.NextDNSError
         with (
@@ -740,7 +740,7 @@ class TestAccessControlledClientRequestLogging:
         clean_env("NEXTDNS_READABLE_PROFILES", "ALL")
         message = "Read access denied for profile: abc123"
         denial = AccessDeniedError(message, code="read_access_denied", profile_id="abc123")
-        monkeypatch.setattr(AccessControlledClient, "request", AsyncMock(side_effect=denial))
+        monkeypatch.setattr(AccessControlledClient, "stream", MagicMock(side_effect=denial))
 
         with pytest.raises(AccessDeniedError) as exc_info:
             await transport._api_request("GET", "/profiles/abc123/logs")
@@ -778,7 +778,7 @@ class TestAccessControlledClientRequestLogging:
             httpx.Response(status_code, request=request).raise_for_status()
         except httpx.HTTPStatusError as status_error:
             assert "secret-search-term" in str(status_error)
-            monkeypatch.setattr(AccessControlledClient, "request", AsyncMock(side_effect=status_error))
+            monkeypatch.setattr(AccessControlledClient, "stream", MagicMock(side_effect=status_error))
         else:
             pytest.fail(f"{status_code} did not raise")
 

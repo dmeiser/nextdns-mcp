@@ -95,6 +95,10 @@ class _Response:
             async for chunk in self._body():
                 yield chunk
 
+    async def aiter_raw(self) -> AsyncIterator[bytes]:
+        async for chunk in self.aiter_bytes():
+            yield chunk
+
     async def _body(self) -> AsyncIterator[bytes]:
         if self._gate is not None:
             await self._gate.wait()
