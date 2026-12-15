@@ -130,6 +130,18 @@ jobs:
       - name: Upgrade dependencies
         run: uv lock --upgrade
 
+      - name: Audit the upgraded lock
+        # This workflow merges its own PR through a branch-protection bypass, so
+        # an upgrade carrying a known advisory has to fail here, before a branch
+        # or PR exists to merge. Same scanner pin and export flags as the
+        # `pip-audit (uv.lock)` job in dependency-audit.yml, so the two audits
+        # describe the same graph rather than two different ones.
+        run: |
+          uv export --frozen --all-extras --no-emit-project --no-hashes \
+            --output-file "$RUNNER_TEMP/requirements-audit.txt"
+          uvx --from 'pip-audit==2.10.1' pip-audit \
+            --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
+
       - name: Install all extras
         run: uv sync --all-extras
 
@@ -184,7 +196,7 @@ jobs:
           fi
 
           # Build PR body using printf (avoids heredoc/multi-line-string YAML issues)
-          printf '## Weekly Automated Maintenance\n\n**Trigger:** %s\n**Version bump:** `%s` \u2192 `%s`\n\n### What was done\n- Ran `uv lock --upgrade` to update dependencies\n- Bumped patch version to `%s`\n- Applied formatter (ruff)\n- All unit tests passed locally\n\n---\n*Auto-created by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml). Will auto-merge once CI is green and no critical review issues are detected.*\n' \
+          printf '## Weekly Automated Maintenance\n\n**Trigger:** %s\n**Version bump:** `%s` \u2192 `%s`\n\n### What was done\n- Ran `uv lock --upgrade` to update dependencies\n- Ran `pip-audit` against the upgraded lock (pinned `pip-audit==2.10.1`)\n- Bumped patch version to `%s`\n- Applied formatter (ruff)\n- All unit tests passed locally\n\n---\n*Auto-created by the [weekly maintenance workflow](../actions/workflows/weekly-maintenance.yml). Will auto-merge once CI is green and no critical review issues are detected.*\n' \
             "${CHANGES}" "${CURRENT_VERSION}" "${NEW_VERSION}" "${NEW_VERSION}" \
             > /tmp/pr_body.md
 
@@ -211,6 +223,9 @@ jobs:
       checks: read
     outputs:
       checks_passed: ${{ steps.poll.outputs.checks_passed }}
+      # The exact commit whose checks passed. `merge` binds the merge to it, so a
+      # push landing after this poll cannot be merged on this run's evidence.
+      head_sha: ${{ steps.poll.outputs.head_sha }}
 
     steps:
       - name: Poll checks (max 90 min)
@@ -225,7 +240,34 @@ jobs:
           START_SECONDS=$(date +%s)
           DEADLINE_SECONDS=$((START_SECONDS + POLL_TIMEOUT_SECONDS))
 
+          # Every check this merge depends on, spelled out as the check-run name
+          # GitHub reports for the PR head — workflow display names are not
+          # check-run names. A required entry must be present, completed, and
+          # conclude 'success': 'skipped' is the absence of evidence, not evidence.
+          REQUIRED_CHECKS=(
+            "mypy"
+            "ruff"
+            "complexity"
+            "unit-tests"
+            "pip-audit (uv.lock)"
+            "Analyze (actions)"
+            "Analyze (python)"
+            "Container build (arm64 slim)"
+            "Container build (arm64 alpine)"
+            "E2E Container (slim)"
+            "E2E Container (alpine)"
+            # Results check-run reported by github-advanced-security after the
+            # two Analyze jobs finish (confirmed via the Checks API on PR #1093).
+            "CodeQL"
+            "Verify Release Labels"
+            "Verify Version Sync"
+            "openapi-lint"
+            "npm-audit (package-lock.json)"
+          )
+          REQUIRED_CHECKS_JSON=$(printf '%s\n' "${REQUIRED_CHECKS[@]}" | jq -R . | jq -s .)
+
           echo "Polling checks for PR #$PR_NUMBER (max ${POLL_TIMEOUT_SECONDS}s)..."
+          echo "Required: $(printf '%s ' "${REQUIRED_CHECKS[@]}")"
 
           # Give GitHub Actions a moment to queue the triggered workflows
           sleep 60
@@ -240,10 +282,20 @@ jobs:
               continue
             fi
 
-            # Fetch all check runs for the head commit (up to 100)
-            CHECKS_JSON=$(gh api \
-              "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" \
-              --jq '[.check_runs[] | {name, status, conclusion}]' 2>/dev/null || echo "[]")
+            # Fetch all check runs for the head commit, paging past the first 100
+            # so a required check can never sit on a page this gate never reads.
+            # The default shell is bash -e without pipefail: if a later page fails,
+            # a downstream jq would succeed on the earlier pages and mask the error.
+            # Check the fetch's own exit status and discard any partial output.
+            CHECK_RUNS_FETCHED=0
+            if CHECK_RUN_PAGES=$(gh api --paginate \
+              "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" 2>/dev/null); then
+              CHECK_RUNS_FETCHED=1
+              CHECKS_JSON=$(printf '%s\n' "$CHECK_RUN_PAGES" | jq -s '[.[].check_runs[] | {name, status, conclusion}]')
+            else
+              echo "⚠️ Could not fetch all check runs for $HEAD_SHA — discarding partial pages and retrying"
+              CHECKS_JSON="[]"
+            fi
 
             TOTAL=$(   echo "$CHECKS_JSON" | jq 'length')
             COMPLETE=$(echo "$CHECKS_JSON" | jq '[.[] | select(.status == "completed")] | length')
@@ -251,27 +303,83 @@ jobs:
             SUCCESS=$( echo "$CHECKS_JSON" | jq '[.[] | select(.conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral")] | length')
             FAILED=$(  echo "$CHECKS_JSON" | jq '[.[] | select(.conclusion | . == "failure" or . == "cancelled" or . == "timed_out" or . == "action_required")] | length')
 
+            # Required checks outstanding for THIS head: not started, still
+            # running, or completed without a genuine success.
+            MISSING=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" '
+              [ $required[] as $name
+                | select([ .[]
+                           | select(.name == $name and .status == "completed" and .conclusion == "success")
+                         ] | length == 0)
+                | $name ] | join(", ")')
+
+            # A required check that already completed without 'success' (e.g.
+            # skipped for a missing secret, or neutral) cannot turn green on
+            # this head. Fail immediately rather than polling for 90 minutes.
+            NON_SUCCESS=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" '
+              [ $required[] as $name
+                | select([ .[]
+                           | select(.name == $name and .status == "completed" and .conclusion == "success")
+                         ] | length == 0)
+                | select([ .[]
+                           | select(.name == $name and .status == "completed")
+                         ] | length > 0)
+                # Do not fast-fail while a queued or in-progress instance of the
+                # same required name is still running: GitHub re-runs Version
+                # Guard (and others) on label edits without changing the commit,
+                # so a completed skipped instance can coexist with an active
+                # replacement that may still report success.
+                | select([ .[]
+                           | select(.name == $name and .status != "completed")
+                         ] | length == 0)
+                | "\($name): \([.[] | select(.name == $name and .status == "completed") | .conclusion] | unique | join("/"))"
+              ] | join(", ")')
+
             echo "Attempt $ATTEMPT — $COMPLETE/$TOTAL complete | $SUCCESS success | $FAILED failed"
+
+            if [ -n "$NON_SUCCESS" ]; then
+              echo "❌ Required check(s) concluded without validating the head: $NON_SUCCESS"
+              echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            # An empty check-run set is not evidence that CI will never start:
+            # a GITHUB_TOKEN-opened PR can sit in "awaiting workflow approval"
+            # for hours before its runs register (weekly PR #932's Unit Tests run
+            # was created 07:12 UTC and started at 20:00 UTC; #663's CodeQL run
+            # began 7+ minutes after creation). Keep empty results in the normal
+            # bounded polling path with a diagnostic; the 90-minute deadline
+            # still fails closed if nothing ever validates the head.
+            if [ "$CHECK_RUNS_FETCHED" -eq 1 ] && [ "$TOTAL" -eq 0 ]; then
+              echo "⚠️ No check runs for $HEAD_SHA yet — CI may still be registering (a GITHUB_TOKEN-opened PR can await workflow approval)"
+            fi
 
             if [ "$FAILED" -gt 0 ]; then
               echo "❌ $FAILED check(s) failed:"
               echo "$CHECKS_JSON" | jq -r '.[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "  • \(.name): \(.conclusion)"'
               echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+
+            if [ "$TOTAL" -gt 0 ] && [ "$COMPLETE" -eq "$TOTAL" ] && [ "$SUCCESS" -eq "$TOTAL" ] && [ -z "$MISSING" ]; then
+              echo "✅ All $TOTAL check(s) passed, including every required check at $HEAD_SHA"
+              echo "checks_passed=true" >> "$GITHUB_OUTPUT"
+              echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
               exit 0
             fi
 
-            if [ "$TOTAL" -gt 0 ] && [ "$COMPLETE" -eq "$TOTAL" ] && [ "$SUCCESS" -eq "$TOTAL" ]; then
-              echo "✅ All $TOTAL check(s) passed"
-              echo "checks_passed=true" >> "$GITHUB_OUTPUT"
-              exit 0
+            if [ -n "$MISSING" ]; then
+              echo "⏳ Required check(s) not yet passed at $HEAD_SHA: $MISSING"
             fi
 
             sleep 60
           done
 
           ELAPSED_SECONDS=$(( $(date +%s) - START_SECONDS ))
-          echo "⏰ Timed out after ${ELAPSED_SECONDS}s waiting for checks"
+          echo "⏰ Timed out after ${ELAPSED_SECONDS}s waiting for required checks: ${MISSING:-unresolved}"
           echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+          # Exit non-zero so an unsatisfiable or never-completing required gate
+          # is a red workflow run, not a green run whose merge jobs were skipped.
+          exit 1
 
 
   review:
@@ -371,13 +479,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.wait-checks.outputs.head_sha }}
           REPO: ${{ github.repository }}
         run: |
-          echo "Enabling auto-merge on PR #$PR_NUMBER..."
+          echo "Merging PR #$PR_NUMBER at the verified head ${HEAD_SHA:-<none>}..."
+
+          # No verified head means no evidence to merge on. Fail rather than fall
+          # back to "merge whatever the head is right now".
+          if [ -z "$HEAD_SHA" ]; then
+            echo "❌ wait-checks exported no verified head SHA — refusing to merge PR #$PR_NUMBER"
+            exit 1
+          fi
 
           # Direct merge — no --auto needed because wait-checks already confirmed CI is green,
           # and github-actions[bot] is configured as a branch-protection bypass actor.
-          gh pr merge "$PR_NUMBER" --repo "$REPO" --merge
+          # --match-head-commit makes GitHub reject the merge itself if the head moved
+          # after wait-checks read its checks, which closes the window between the
+          # poll, the Copilot review scan, and this call (#968).
+          gh pr merge "$PR_NUMBER" --repo "$REPO" --merge --match-head-commit "$HEAD_SHA"
 
           echo "Waiting for merge to complete (max 10 min)..."
           for i in $(seq 1 20); do
