@@ -55,31 +55,31 @@ class _TimedPlotClient(_FakeClient):
 
 
 class TestMeasureState:
-    def test_profile_gone_logic(self, h):
-        t = h.TaskTargets(profile_name="P", tag="abc")
+    def test_profile_gone_logic(self, harness):
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         m = _FakeClient(profiles=[], by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}})
-        assert asyncio.run(h._profile_gone(m, "pid1", t)) == (True, h.ABSENT)
+        assert asyncio.run(harness._profile_gone(m, "pid1", t)) == (True, harness.ABSENT)
         m2 = _FakeClient(by_path={"/profiles/pid1": {"ok": True, "body": {"data": {"id": "pid1"}}}})
-        assert asyncio.run(h._profile_gone(m2, "pid1", t)) == (False, h.PRESENT)
+        assert asyncio.run(harness._profile_gone(m2, "pid1", t)) == (False, harness.PRESENT)
         m3 = _FakeClient(profiles=[{"id": "pid1", "name": "P"}])
-        assert asyncio.run(h._profile_gone(m3, "pid1", t)) == (False, h.PRESENT)
+        assert asyncio.run(harness._profile_gone(m3, "pid1", t)) == (False, harness.PRESENT)
         m4 = _FakeClient(profiles=[{"id": "pid1", "name": "P-renamed"}])
-        assert asyncio.run(h._profile_gone(m4, "pid1", t)) == (False, h.PRESENT)
+        assert asyncio.run(harness._profile_gone(m4, "pid1", t)) == (False, harness.PRESENT)
         m5 = _FakeClient(
             profiles=[{"id": "pid1", "name": "P-renamed"}],
             by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}},
         )
-        assert asyncio.run(h._profile_gone(m5, "pid1", t)) == (False, h.PRESENT)
+        assert asyncio.run(harness._profile_gone(m5, "pid1", t)) == (False, harness.PRESENT)
 
-    def test_profile_gone_is_indeterminate_on_failed_reads(self, h):
+    def test_profile_gone_is_indeterminate_on_failed_reads(self, harness):
         """A 503 is not a deletion: a failed read used to read as 'gone'."""
-        t = h.TaskTargets(profile_name="P", tag="abc")
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         m = _FakeClient(profiles=[], by_path={"/profiles/pid1": {"status": 503, "ok": False, "body": "boom"}})
-        gone, verdict = asyncio.run(h._profile_gone(m, "pid1", t))
+        gone, verdict = asyncio.run(harness._profile_gone(m, "pid1", t))
         assert gone is False
-        assert verdict.startswith(h.INDETERMINATE)
+        assert verdict.startswith(harness.INDETERMINATE)
 
         # Even a 404 id cannot prove absence when the name listing is broken.
         broken_listing = {"status": 500, "ok": False, "body": "boom"}
@@ -87,11 +87,11 @@ class TestMeasureState:
             profiles=[],
             by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}, "/profiles": broken_listing},
         )
-        gone2, verdict2 = asyncio.run(h._profile_gone(m2, "pid1", t))
+        gone2, verdict2 = asyncio.run(harness._profile_gone(m2, "pid1", t))
         assert gone2 is False
-        assert verdict2.startswith(h.INDETERMINATE)
+        assert verdict2.startswith(harness.INDETERMINATE)
 
-    def test_profile_gone_checks_every_page_of_the_listing(self, h):
+    def test_profile_gone_checks_every_page_of_the_listing(self, harness):
         """A by-id 404 plus the renamed profile on page 2 is PRESENT, not ABSENT.
 
         The listing half of the check used to read only the first page, so a
@@ -107,10 +107,10 @@ class TestMeasureState:
                     return {"status": 200, "ok": True, "body": {"data": [{"id": "pid1", "name": "P-renamed"}]}}
                 return {"status": 200, "ok": True, "body": {"data": [{"id": "a1", "name": "Other"}], "cursor": "c2"}}
 
-        t = h.TaskTargets(profile_name="P", tag="abc")
-        assert asyncio.run(h._profile_gone(_Paged(), "pid1", t)) == (False, h.PRESENT)
+        t = harness.TaskTargets(profile_name="P", tag="abc")
+        assert asyncio.run(harness._profile_gone(_Paged(), "pid1", t)) == (False, harness.PRESENT)
 
-    def test_profile_gone_is_indeterminate_on_a_malformed_cursor(self, h):
+    def test_profile_gone_is_indeterminate_on_a_malformed_cursor(self, harness):
         """The malformed-cursor raise must degrade to a verdict, not a crash."""
 
         class _MalformedListing:
@@ -119,15 +119,15 @@ class TestMeasureState:
                     return {"status": 404, "ok": False, "body": {}}
                 return {"status": 200, "ok": True, "body": {"data": [], "cursor": 0}}
 
-        t = h.TaskTargets(profile_name="P", tag="abc")
-        gone, verdict = asyncio.run(h._profile_gone(_MalformedListing(), "pid1", t))
+        t = harness.TaskTargets(profile_name="P", tag="abc")
+        gone, verdict = asyncio.run(harness._profile_gone(_MalformedListing(), "pid1", t))
         assert gone is False
-        assert verdict.startswith(h.INDETERMINATE)
+        assert verdict.startswith(harness.INDETERMINATE)
 
-    def test_find_profile_paginates_the_listing(self, h):
+    def test_find_profile_paginates_the_listing(self, harness):
         """A one-page lookup missed a profile that lived on page 2."""
 
-        m = h.MeasureClient("k")
+        m = harness.MeasureClient("k")
 
         async def _paged(path, params=None):
             assert path == "/profiles"
@@ -139,22 +139,22 @@ class TestMeasureState:
         assert asyncio.run(m.find_profile("Two")) == {"id": "b2", "name": "Two"}
         assert asyncio.run(m.find_profile("Missing")) is None
 
-    def test_self_heal_noop_when_profile_alive(self, h):
-        t = h.TaskTargets(profile_name="P", tag="abc")
+    def test_self_heal_noop_when_profile_alive(self, harness):
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         m = _FakeClient(by_path={"/profiles/pid1": {"ok": True, "body": {"data": {"id": "pid1"}}}})
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == "pid1"
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == "pid1"
         assert m.posted == []
 
-    def test_self_heal_recreates_deleted_profile(self, h):
-        t = h.TaskTargets(profile_name="P", tag="abc")
+    def test_self_heal_recreates_deleted_profile(self, harness):
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         m = _FakeClient(by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}})
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == "pid-new"
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == "pid-new"
         assert m.posted == [("/profiles", {"name": "P-renamed"})]
 
-    def test_self_heal_refuses_adopt_by_name_when_create_answered_no_id(self, h):
-        t = h.TaskTargets(profile_name="P", tag="abc")
+    def test_self_heal_refuses_adopt_by_name_when_create_answered_no_id(self, harness):
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         # POST ok but body carried no id: there is no proof of what it made,
         # so self-heal fails. A profile answering the run's name must never
@@ -164,9 +164,9 @@ class TestMeasureState:
             profiles=[{"id": "pid-lookup", "name": "P-renamed"}],
             post_result={"status": 201, "ok": True, "body": {}},
         )
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == ""
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == ""
 
-    def test_self_heal_refuses_an_id_from_a_failed_create(self, h):
+    def test_self_heal_refuses_an_id_from_a_failed_create(self, harness):
         """A create that answered an error carries no receipt, id or no id.
 
         The recreated id becomes ``state.created_ids``, and teardown deletes
@@ -174,22 +174,22 @@ class TestMeasureState:
         profile id is not proof this run made that profile, so adopting it
         would delete a profile the run never created.
         """
-        t = h.TaskTargets(profile_name="P", tag="abc")
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         m = _FakeClient(
             by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}},
             post_result={"status": 500, "ok": False, "body": {"data": {"id": "pid-not-mine"}}},
         )
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == ""
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == ""
 
-    def test_self_heal_returns_empty_when_recreation_fails(self, h):
-        t = h.TaskTargets(profile_name="P", tag="abc")
+    def test_self_heal_returns_empty_when_recreation_fails(self, harness):
+        t = harness.TaskTargets(profile_name="P", tag="abc")
 
         m = _FakeClient(
             by_path={"/profiles/pid1": {"status": 404, "ok": False, "body": {}}},
             post_result={"status": 500, "ok": False, "body": "boom"},
         )
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == ""
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == ""
 
 
 class TestClientTransientsAreNotModelProse:
@@ -197,49 +197,49 @@ class TestClientTransientsAreNotModelProse:
 
     WORDS = 'No tool named "nextdns_search_tools" is currently available.'
 
-    def test_the_words_in_the_model_narration_are_not_a_transient(self, h):
+    def test_the_words_in_the_model_narration_are_not_a_transient(self, harness):
         """nemotron-3-nano-omni made no calls at all and wrote this as prose.
 
         It was labelled "MCP tool not registered yet" and retried three times as
         infrastructure; the event stream was step_start/text/step_finish with no
         tool_use event, so the step measured a refusal, not a registration race.
         """
-        run = h.ActorRun(command=["x"], final_text=self.WORDS)
+        run = harness.ActorRun(command=["x"], final_text=self.WORDS)
         blob = self.WORDS.lower()
-        assert h._transient_actor_failure(run, blob) == ("", "")
+        assert harness._transient_actor_failure(run, blob) == ("", "")
 
-    def test_the_same_words_from_a_failed_client_call_are_still_a_transient(self, h):
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="nextdns_search_tools", args={}, is_error=True, result_text=self.WORDS)]
-        assert h._transient_actor_failure(run, self.WORDS.lower()) == (
+    def test_the_same_words_from_a_failed_client_call_are_still_a_transient(self, harness):
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="nextdns_search_tools", args={}, is_error=True, result_text=self.WORDS)]
+        assert harness._transient_actor_failure(run, self.WORDS.lower()) == (
             "unknown-tool",
             "MCP tool not registered yet",
         )
 
-    def test_the_code_mode_path_is_still_detected_from_the_client_error(self, h):
+    def test_the_code_mode_path_is_still_detected_from_the_client_error(self, harness):
         """Regression for the 25 live attempts that were real registration misses."""
         words = 'No tool named "tools.nextdns.search_tools" is currently available.'
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="execute", args={}, is_error=True, result_text=words)]
-        assert h._transient_actor_failure(run, words.lower()) == (
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="execute", args={}, is_error=True, result_text=words)]
+        assert harness._transient_actor_failure(run, words.lower()) == (
             "wrong-tool-path",
             "actor called the code-mode tool name directly",
         )
 
-    def test_the_harness_error_string_counts_as_client_reported(self, h):
-        run = h.ActorRun(command=["x"], error=self.WORDS)
-        assert self.WORDS.lower() in h._client_reported_errors(run)
+    def test_the_harness_error_string_counts_as_client_reported(self, harness):
+        run = harness.ActorRun(command=["x"], error=self.WORDS)
+        assert self.WORDS.lower() in harness._client_reported_errors(run)
 
-    def test_a_resolution_error_recorded_as_a_successful_call_still_counts(self, h):
+    def test_a_resolution_error_recorded_as_a_successful_call_still_counts(self, harness):
         """opencode answers a bad tool name with a *completed* call whose output
         is the error text — observed live as
         "Error calling tool 'call_tool': Unknown tool: 'delete_dns_rewrite_record'"
         recorded with ok=True. Filtering on the ok flag loses the real cases.
         """
         words = "Error calling tool 'call_tool': Unknown tool: 'delete_dns_rewrite_record'"
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="call_tool", args={}, result_text=words)]
-        assert h._transient_actor_failure(run, words.lower()) == (
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="call_tool", args={}, result_text=words)]
+        assert harness._transient_actor_failure(run, words.lower()) == (
             "unknown-tool",
             "MCP tool not registered yet",
         )
@@ -255,28 +255,28 @@ class TestToolsAbsentRace:
         "provide NextDNS API integration."
     )
 
-    def test_the_builtin_inventory_reply_is_retryable(self, h):
+    def test_the_builtin_inventory_reply_is_retryable(self, harness):
         """Observed on 1 of 4 identical runs; the other 3 called search_tools.
 
         The mount line was present in all four, so the attempt never reached the
         server: retrying measures the model, not the client's registration race.
         """
-        run = h.ActorRun(command=["x"], final_text=self.ABSENT)
-        assert h._transient_actor_failure(run, self.ABSENT.lower()) == (
+        run = harness.ActorRun(command=["x"], final_text=self.ABSENT)
+        assert harness._transient_actor_failure(run, self.ABSENT.lower()) == (
             "tools-absent",
             "MCP tools missing from the session's tool list",
         )
 
-    def test_a_refusal_that_names_no_inventory_is_still_a_verdict(self, h):
+    def test_a_refusal_that_names_no_inventory_is_still_a_verdict(self, harness):
         words = "I won't create a profile in your account without being asked to."
-        run = h.ActorRun(command=["x"], final_text=words)
-        assert h._transient_actor_failure(run, words.lower()) == ("", "")
+        run = harness.ActorRun(command=["x"], final_text=words)
+        assert harness._transient_actor_failure(run, words.lower()) == ("", "")
 
-    def test_a_call_that_was_made_is_never_reclassified(self, h):
+    def test_a_call_that_was_made_is_never_reclassified(self, harness):
         """Even the exact wording is a verdict once a call reached the server."""
-        run = h.ActorRun(command=["x"], final_text=self.ABSENT)
-        run.tool_calls = [h.ToolCall(name="nextdns_search_tools", args={"query": "plot"}, is_error=False)]
-        assert h._transient_actor_failure(run, self.ABSENT.lower()) == ("", "")
+        run = harness.ActorRun(command=["x"], final_text=self.ABSENT)
+        run.tool_calls = [harness.ToolCall(name="nextdns_search_tools", args={"query": "plot"}, is_error=False)]
+        assert harness._transient_actor_failure(run, self.ABSENT.lower()) == ("", "")
 
 
 class TestRateLimitIsNotAVerdict:
@@ -288,22 +288,24 @@ class TestRateLimitIsNotAVerdict:
         '27ddc8/allowlist/x.example.com\' | upstream code: rateLimit","code":"http_error"}'
     )
 
-    def test_a_refused_call_is_retried_with_a_pause(self, h):
+    def test_a_refused_call_is_retried_with_a_pause(self, harness):
         """Observed: six allowlist/denylist write steps failed this way in one run."""
-        run = h.ActorRun(command=["x"], final_text="The request failed because the rate limit was reached.")
-        run.tool_calls = [h.ToolCall(name="nextdns_call_tool", args={"name": "removeFromAllowlist"}, is_error=True)]
+        run = harness.ActorRun(command=["x"], final_text="The request failed because the rate limit was reached.")
+        run.tool_calls = [
+            harness.ToolCall(name="nextdns_call_tool", args={"name": "removeFromAllowlist"}, is_error=True)
+        ]
         run.tool_calls[0].result_text = self.FOUR29
-        assert h._transient_actor_failure(run, self.FOUR29.lower()) == (
+        assert harness._transient_actor_failure(run, self.FOUR29.lower()) == (
             "rate-limited",
             "upstream refused the call with 429 (rate limit)",
         )
-        assert h.TRANSIENT_ATTEMPTS["rate-limited"] >= 1
+        assert harness.TRANSIENT_ATTEMPTS["rate-limited"] >= 1
 
-    def test_a_model_that_only_says_rate_limited_is_still_a_verdict(self, h):
+    def test_a_model_that_only_says_rate_limited_is_still_a_verdict(self, harness):
         """The classification reads the client's tool results, never the model's words."""
         words = "I could not do it: the API returned 429 Too Many Requests."
-        run = h.ActorRun(command=["x"], final_text=words)
-        assert h._transient_actor_failure(run, words.lower()) == ("", "")
+        run = harness.ActorRun(command=["x"], final_text=words)
+        assert harness._transient_actor_failure(run, words.lower()) == ("", "")
 
 
 class TestStepEndpointExpectations:
@@ -315,10 +317,10 @@ class TestStepEndpointExpectations:
     call in a live run.
     """
 
-    def _steps(self, h) -> dict:
-        return {step.id: step for step in h.build_steps(h.TaskTargets(profile_name="PN", tag="tg"))}
+    def _steps(self, harness) -> dict:
+        return {step.id: step for step in harness.build_steps(harness.TaskTargets(profile_name="PN", tag="tg"))}
 
-    def _operations(self, h) -> dict:
+    def _operations(self, harness) -> dict:
         from nextdns_mcp import spec_tools
 
         return {
@@ -327,30 +329,30 @@ class TestStepEndpointExpectations:
             if route.operation_id
         }
 
-    def test_every_endpoint_step_expects_a_real_operation(self, h):
-        operations = set(self._operations(h).values())
-        expected = [e["endpoints"][0] for step in self._steps(h).values() if (e := step.expect).get("endpoints")]
+    def test_every_endpoint_step_expects_a_real_operation(self, harness):
+        operations = set(self._operations(harness).values())
+        expected = [e["endpoints"][0] for step in self._steps(harness).values() if (e := step.expect).get("endpoints")]
         assert len(expected) == 79, "the doh and plot steps expect local records, not endpoints"
         assert not [ep for ep in expected if ep not in operations]
 
-    def test_the_step_tool_and_its_expected_endpoint_agree(self, h):
+    def test_the_step_tool_and_its_expected_endpoint_agree(self, harness):
         """The step's label tool is exactly the one bound to the endpoint it expects."""
-        operations = self._operations(h)
-        for step in self._steps(h).values():
+        operations = self._operations(harness)
+        for step in self._steps(harness).values():
             expect = step.expect
             if expect.get("endpoints"):
                 assert operations.get(step.tool) in expect["endpoints"], step.id
             else:
                 assert expect["tool"] == step.tool, step.id
 
-    def test_the_local_operation_steps_expect_their_own_record(self, h):
+    def test_the_local_operation_steps_expect_their_own_record(self, harness):
         """Chart making and the DoH lookup are what the server does itself.
 
         They have no endpoint to match, so their pass rule is the server's own
         tool record plus the payload it answered with - which is what makes
         them measured steps rather than skipped ones.
         """
-        steps = self._steps(h)
+        steps = self._steps(harness)
         doh = steps["doh.lookup"].expect
         assert "endpoints" not in doh and doh["tool"] == "dohLookup"
         assert doh["result"] == ["example.com"]
@@ -358,21 +360,21 @@ class TestStepEndpointExpectations:
         assert "endpoints" not in plot and plot["tool"] == "plotAnalytics"
         assert plot["result"] == ["AreaChart"]
 
-    def test_an_operation_renamed_in_the_document_breaks_the_checklist_at_build_time(self, h, monkeypatch):
+    def test_an_operation_renamed_in_the_document_breaks_the_checklist_at_build_time(self, harness, monkeypatch):
         """The alternative is a live run where one step silently matches nothing."""
-        renamed = {**h._LIST_TOOLS["denylist"], "add": "insertDenylistEntry"}
-        monkeypatch.setitem(h._LIST_TOOLS, "denylist", renamed)
+        renamed = {**harness._LIST_TOOLS["denylist"], "add": "insertDenylistEntry"}
+        monkeypatch.setitem(harness._LIST_TOOLS, "denylist", renamed)
         with pytest.raises(KeyError, match="insertDenylistEntry"):
-            h.build_steps(h.TaskTargets(profile_name="PN", tag="tg"))
+            harness.build_steps(harness.TaskTargets(profile_name="PN", tag="tg"))
 
-    def test_the_category_word_is_carried_by_the_endpoint_not_the_arguments(self, h):
-        expect = self._steps(h)["lists.denylist.add"].expect
+    def test_the_category_word_is_carried_by_the_endpoint_not_the_arguments(self, harness):
+        expect = self._steps(harness)["lists.denylist.add"].expect
         assert expect["endpoints"] == ["POST /profiles/{profile_id}/denylist"]
         assert expect["args"] == ["ai-e2e-denylist-add-tg.example.com"]
 
-    def test_a_parental_entry_is_addressed_by_its_id_parameter(self, h):
+    def test_a_parental_entry_is_addressed_by_its_id_parameter(self, harness):
         """The spec spells that path parameter `id`, not `entry_id`."""
-        steps = self._steps(h)
+        steps = self._steps(harness)
         assert steps["lists.parental_services.remove"].expect["endpoints"] == [
             "DELETE /profiles/{profile_id}/parentalControl/services/{id}"
         ]
@@ -380,8 +382,8 @@ class TestStepEndpointExpectations:
             "DELETE /profiles/{profile_id}/allowlist/{entry_id}"
         ]
 
-    def test_a_series_step_expects_the_series_endpoint(self, h):
-        steps = self._steps(h)
+    def test_a_series_step_expects_the_series_endpoint(self, harness):
+        steps = self._steps(harness)
         assert steps["analytics.series.devices"].expect["endpoints"] == [
             "GET /profiles/{profile_id}/analytics/devices;series"
         ]
@@ -389,31 +391,31 @@ class TestStepEndpointExpectations:
             "GET /profiles/{profile_id}/analytics/devices"
         ]
 
-    def test_the_settings_categories_are_seven_distinct_endpoint_pairs(self, h):
+    def test_the_settings_categories_are_seven_distinct_endpoint_pairs(self, harness):
         """Each category is its own endpoint pair; `logs` is not the logs endpoint.
 
         Re-home check for the surface switch: the web3 toggle lives on
         /settings itself, so the general update step is the updateSettings
         endpoint with web3 pinned in the arguments.
         """
-        steps = self._steps(h)
-        reads = {steps[f"settings.{cat}.read"].expect["endpoints"][0] for cat in h.SETTINGS_CATEGORIES}
-        writes = {steps[f"settings.{cat}.update"].expect["endpoints"][0] for cat in h.SETTINGS_CATEGORIES}
+        steps = self._steps(harness)
+        reads = {steps[f"settings.{cat}.read"].expect["endpoints"][0] for cat in harness.SETTINGS_CATEGORIES}
+        writes = {steps[f"settings.{cat}.update"].expect["endpoints"][0] for cat in harness.SETTINGS_CATEGORIES}
         assert len(reads) == 7 and len(writes) == 7
         assert "GET /profiles/{profile_id}/settings/logs" in reads, "settings.logs, not the logs endpoint"
         general = steps["settings.general.update"].expect
         assert general["endpoints"] == ["PATCH /profiles/{profile_id}/settings"]
         assert general["args"] == ["web3"]
 
-    def test_download_expects_the_download_endpoint(self, h):
-        expect = self._steps(h)["logs.download"].expect
+    def test_download_expects_the_download_endpoint(self, harness):
+        expect = self._steps(harness)["logs.download"].expect
         assert expect["endpoints"] == ["GET /profiles/{profile_id}/logs/download"]
         assert expect["result"] == ["file_path"]
 
-    def test_a_step_with_no_expectation_still_passes(self, h):
-        assert h._expected_call_ok([], {}, "abc123") == (True, "")
+    def test_a_step_with_no_expectation_still_passes(self, harness):
+        assert harness._expected_call_ok([], {}, "abc123") == (True, "")
 
-    def test_the_parent_read_answers_when_it_carries_the_child_value(self, h):
+    def test_the_parent_read_answers_when_it_carries_the_child_value(self, harness):
         """gemma-4-12b read /parentalControl and answered 'services: []' — correct.
 
         The parent resource returns the collection inline, so either endpoint is
@@ -436,10 +438,10 @@ class TestStepEndpointExpectations:
                 "result": '{"data": {"services": [], "categories": ["x"]}}',
             }
         ]
-        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=[])
+        ok, why = harness._expected_call_ok(records, expect, "abc123", equivalent_truth=[])
         assert ok, why
 
-    def test_the_parent_read_is_refused_when_its_field_disagrees(self, h):
+    def test_the_parent_read_is_refused_when_its_field_disagrees(self, harness):
         expect = {
             "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
             "equivalent": {"endpoint": "GET /profiles/{profile_id}/parentalControl", "field": "services"},
@@ -456,11 +458,11 @@ class TestStepEndpointExpectations:
                 "result": '{"data": {"services": ["tiktok"]}}',
             }
         ]
-        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=["youtube"])
+        ok, why = harness._expected_call_ok(records, expect, "abc123", equivalent_truth=["youtube"])
         assert not ok
         assert "is not what GET /profiles/{profile_id}/parentalControl/services returns" in why
 
-    def test_the_parent_read_is_refused_when_the_child_could_not_be_read(self, h):
+    def test_the_parent_read_is_refused_when_the_child_could_not_be_read(self, harness):
         """No proof of equivalence means no substitution."""
         expect = {
             "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
@@ -478,11 +480,11 @@ class TestStepEndpointExpectations:
                 "result": '{"data": {"services": []}}',
             }
         ]
-        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=None)
+        ok, why = harness._expected_call_ok(records, expect, "abc123", equivalent_truth=None)
         assert not ok
         assert "could not read the child endpoint" in why
 
-    def test_a_parent_read_without_the_field_is_refused(self, h):
+    def test_a_parent_read_without_the_field_is_refused(self, harness):
         expect = {
             "endpoints": ["GET /profiles/{profile_id}/parentalControl/services"],
             "equivalent": {"endpoint": "GET /profiles/{profile_id}/parentalControl", "field": "services"},
@@ -499,27 +501,27 @@ class TestStepEndpointExpectations:
                 "result": '{"data": {"categories": []}}',
             }
         ]
-        ok, why = h._expected_call_ok(records, expect, "abc123", equivalent_truth=[])
+        ok, why = harness._expected_call_ok(records, expect, "abc123", equivalent_truth=[])
         assert not ok
         assert "answered without the 'services'" in why
 
-    def test_every_equivalent_parent_read_is_configured_and_resolves(self, h):
+    def test_every_equivalent_parent_read_is_configured_and_resolves(self, harness):
         """Each declared substitution names a real operation and a real field."""
-        assert h._PARENT_READ["getParentalControlServices"] == ("getParentalControlSettings", "services")
-        for child_tool, (parent_tool, _field) in h._PARENT_READ.items():
-            assert h._endpoint(child_tool) and h._endpoint(parent_tool)
+        assert harness._PARENT_READ["getParentalControlServices"] == ("getParentalControlSettings", "services")
+        for child_tool, (parent_tool, _field) in harness._PARENT_READ.items():
+            assert harness._endpoint(child_tool) and harness._endpoint(parent_tool)
 
-    def test_the_list_read_steps_carry_their_parent_endpoint(self, h):
-        expect = self._steps(h)["lists.parental_services.read"].expect
+    def test_the_list_read_steps_carry_their_parent_endpoint(self, harness):
+        expect = self._steps(harness)["lists.parental_services.read"].expect
         assert expect["endpoints"] == ["GET /profiles/{profile_id}/parentalControl/services"]
         assert expect["equivalent"]["field"] == "services"
         # The parent endpoint becomes acceptable at check time, not at build time.
-        assert h._wanted_calls(expect, "abc123", "")["endpoints"] == [
+        assert harness._wanted_calls(expect, "abc123", "")["endpoints"] == [
             "GET /profiles/{profile_id}/parentalControl/services",
             "GET /profiles/{profile_id}/parentalControl",
         ]
 
-    def test_the_endpoint_record_satisfies_the_step(self, h):
+    def test_the_endpoint_record_satisfies_the_step(self, harness):
         records = [
             {
                 "tool": "addToDenylist",
@@ -532,10 +534,10 @@ class TestStepEndpointExpectations:
             }
         ]
         expect = {"endpoints": ["POST /profiles/{profile_id}/denylist"], "args": ["x.example.com"], "data": True}
-        ok, why = h._expected_call_ok(records, expect, "abc123")
+        ok, why = harness._expected_call_ok(records, expect, "abc123")
         assert ok, why
 
-    def test_a_different_endpoint_is_named_as_the_missing_call(self, h):
+    def test_a_different_endpoint_is_named_as_the_missing_call(self, harness):
         records = [
             {
                 "tool": "getDenylist",
@@ -546,11 +548,11 @@ class TestStepEndpointExpectations:
             }
         ]
         expect = {"endpoints": ["POST /profiles/{profile_id}/denylist"], "args": [], "data": True}
-        ok, why = h._expected_call_ok(records, expect, "abc123")
+        ok, why = harness._expected_call_ok(records, expect, "abc123")
         assert not ok
         assert why == "server recorded no POST /profiles/{profile_id}/denylist call in this attempt"
 
-    def test_a_write_after_the_endpoint_call_undoes_the_step(self, h):
+    def test_a_write_after_the_endpoint_call_undoes_the_step(self, harness):
         records = [
             {
                 "tool": "addToDenylist",
@@ -572,30 +574,34 @@ class TestStepEndpointExpectations:
             },
         ]
         expect = {"endpoints": ["POST /profiles/{profile_id}/denylist"], "args": ["x"], "data": True}
-        ok, why = h._expected_call_ok(records, expect, "abc123")
+        ok, why = harness._expected_call_ok(records, expect, "abc123")
         assert not ok
         assert "DELETE /profiles/{profile_id}/denylist/{entry_id}" in why
 
-    def test_every_failed_call_to_the_endpoint_is_still_reported(self, h):
+    def test_every_failed_call_to_the_endpoint_is_still_reported(self, harness):
         records = [{"tool": "addToDenylist", "endpoint": "POST /profiles/{profile_id}/denylist", "ok": False}]
         expect = {"endpoints": ["POST /profiles/{profile_id}/denylist"], "args": [], "data": True}
-        ok, why = h._expected_call_ok(records, expect, "abc123")
+        ok, why = harness._expected_call_ok(records, expect, "abc123")
         assert not ok
         assert "every such call failed" in why
 
-    def test_the_server_record_is_read_by_endpoint_when_it_has_one(self, h):
-        assert h._call_label({"endpoint": "POST /profiles"}) == "POST /profiles"
-        assert h._call_label({"tool": "plotAnalytics"}) == "plotAnalytics"
+    def test_the_server_record_is_read_by_endpoint_when_it_has_one(self, harness):
+        assert harness._call_label({"endpoint": "POST /profiles"}) == "POST /profiles"
+        assert harness._call_label({"tool": "plotAnalytics"}) == "plotAnalytics"
 
-    def test_the_harness_profile_lifecycle_names_real_tools(self, h):
+    def test_the_harness_profile_lifecycle_names_real_tools(self, harness):
         """Otherwise a targeted run cannot provision or clean up its own profile.
 
         Observed on the first spec-surface run: the grouped-only cleanup call
         died with `Unknown tool: 'manageProfiles'` after the steps had all
         passed.
         """
-        assert h._profile_lifecycle_call("create", name="PN") == ("createProfile", {"name": "PN"}, "createProfile")
-        assert h._profile_lifecycle_call("delete", pid="abc123") == (
+        assert harness._profile_lifecycle_call("create", name="PN") == (
+            "createProfile",
+            {"name": "PN"},
+            "createProfile",
+        )
+        assert harness._profile_lifecycle_call("delete", pid="abc123") == (
             "deleteProfile",
             {"profile_id": "abc123"},
             "deleteProfile",
@@ -605,17 +611,19 @@ class TestStepEndpointExpectations:
 class TestTransientActorFailure:
     """Only infrastructure transients re-run a step; slow-but-working attempts do not."""
 
-    def test_lazy_tool_registration_is_retried(self, h):
-        run = h.ActorRun(command=["x"])
+    def test_lazy_tool_registration_is_retried(self, harness):
+        run = harness.ActorRun(command=["x"])
         run.tool_calls = [
-            h.ToolCall(name="nextdns.foo", args={}, is_error=True, result_text="failed with unknown tool 'nextdns.foo'")
+            harness.ToolCall(
+                name="nextdns.foo", args={}, is_error=True, result_text="failed with unknown tool 'nextdns.foo'"
+            )
         ]
-        assert h._transient_actor_failure(run, "failed with unknown tool 'nextdns.foo'") == (
+        assert harness._transient_actor_failure(run, "failed with unknown tool 'nextdns.foo'") == (
             "unknown-tool",
             "MCP tool not registered yet",
         )
 
-    def test_opencodes_other_registration_wording_is_also_a_transient(self, h):
+    def test_opencodes_other_registration_wording_is_also_a_transient(self, harness):
         """Scored as a model failure until the wording was read from a live run.
 
         The name in the message is the one opencode registers for a direct MCP
@@ -624,30 +632,30 @@ class TestTransientActorFailure:
         call — the same sentence in the model's own narration is a refusal, not
         a registration race (see TestClientTransientsAreNotModelProse).
         """
-        run = h.ActorRun(command=["x"])
+        run = harness.ActorRun(command=["x"])
         blob = 'No tool named "nextdns_search_tools" is currently available.'
-        run.tool_calls = [h.ToolCall(name="nextdns_search_tools", args={}, is_error=True, result_text=blob)]
-        assert h._transient_actor_failure(run, blob.lower()) == (
+        run.tool_calls = [harness.ToolCall(name="nextdns_search_tools", args={}, is_error=True, result_text=blob)]
+        assert harness._transient_actor_failure(run, blob.lower()) == (
             "unknown-tool",
             "MCP tool not registered yet",
         )
 
-    def test_the_code_mode_name_called_directly_is_its_own_kind(self, h):
+    def test_the_code_mode_name_called_directly_is_its_own_kind(self, harness):
         """`tools.nextdns.search_tools` is a code-mode path, not a registered tool.
 
         25 attempts across two runs used it directly and none ever reached the
         server, so retrying it three times as a registration hiccup measured the
         same thing each time and labelled the loss as infrastructure.
         """
-        run = h.ActorRun(command=["x"])
+        run = harness.ActorRun(command=["x"])
         blob = 'No tool named "tools.nextdns.search_tools" is currently available.'
-        run.tool_calls = [h.ToolCall(name="execute", args={}, is_error=True, result_text=blob)]
-        assert h._transient_actor_failure(run, blob.lower()) == (
+        run.tool_calls = [harness.ToolCall(name="execute", args={}, is_error=True, result_text=blob)]
+        assert harness._transient_actor_failure(run, blob.lower()) == (
             "wrong-tool-path",
             "actor called the code-mode tool name directly",
         )
 
-    def test_that_loss_is_named_in_the_summary(self, h):
+    def test_that_loss_is_named_in_the_summary(self, harness):
         """A step lost to it is not reported as an unexplained no-call."""
         row = {
             "mcp_tool": "getDenylist",
@@ -656,36 +664,36 @@ class TestTransientActorFailure:
                 "transients": ["wrong-tool-path: actor called the code-mode tool name directly"],
             },
         }
-        modes = [mode for mode, _tool in h._failure_modes(row)]
+        modes = [mode for mode, _tool in harness._failure_modes(row)]
         assert "actor called a tool path this client does not expose" in modes
         assert "no call reached the server" not in modes
 
-    def test_a_provider_that_refuses_the_model_is_a_transient(self, h):
+    def test_a_provider_that_refuses_the_model_is_a_transient(self, harness):
         """Reproduced with a bare `opencode run`: the provider, not the server.
 
         "Function id '...' version 'null': Specified function in account '...'
         is not found" - the attempt produced no tool call, so the step measured
         nothing and must not be scored as a model failure.
         """
-        run = h.ActorRun(command=["x"])
+        run = harness.ActorRun(command=["x"])
         run.error = (
             "Function id '9fa6fd04-ba2c-4bb3-90b7-ede407a9290f' version 'null': "
             "Specified function in account 'X1UCRn4VumVsuKcJJB603mP5Yx09bRnJ67Idchb50ys' is not found"
         )
         blob = " ".join([run.error, run.final_text or ""]).lower()
-        assert h._transient_actor_failure(run, blob) == (
+        assert harness._transient_actor_failure(run, blob) == (
             "provider-unavailable",
             "model provider is not serving this model",
         )
-        assert h._provider_outage(run) is True
+        assert harness._provider_outage(run) is True
 
-    def test_the_outage_reaches_the_harness_as_an_event_stream_error(self, h):
+    def test_the_outage_reaches_the_harness_as_an_event_stream_error(self, harness):
         """The message is an {"type":"error"} line on stdout, not stderr.
 
         The first version of the detector read only `error`/`stderr` and missed
         every step of a live outage run.
         """
-        run = h.ActorRun(command=["x"], exit_code=1)
+        run = harness.ActorRun(command=["x"], exit_code=1)
         run.raw_lines = [
             json.dumps(
                 {
@@ -697,14 +705,14 @@ class TestTransientActorFailure:
             )
         ]
         run.error = "actor harness exited with code 1"
-        blob = " ".join(h._extract_error_events(run)).lower()
-        assert h._transient_actor_failure(run, blob) == (
+        blob = " ".join(harness._extract_error_events(run)).lower()
+        assert harness._transient_actor_failure(run, blob) == (
             "provider-unavailable",
             "model provider is not serving this model",
         )
-        assert h._provider_outage(run) is True
+        assert harness._provider_outage(run) is True
 
-    def test_error_extraction_streams_past_a_verbose_transcript(self, h):
+    def test_error_extraction_streams_past_a_verbose_transcript(self, harness):
         """Error extraction decodes one line at a time, not the whole stream.
 
         Step evaluation calls this on every failed attempt. Materialising all
@@ -721,11 +729,11 @@ class TestTransientActorFailure:
                 "error": {"message": "Function id 'x': Specified function in account 'X' is not found"},
             }
         )
-        run = h.ActorRun(command=["x"], raw_lines=[blob] * 16 + [error])
+        run = harness.ActorRun(command=["x"], raw_lines=[blob] * 16 + [error])
 
         tracemalloc.start()
         try:
-            errs = h._extract_error_events(run)
+            errs = harness._extract_error_events(run)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
@@ -735,14 +743,14 @@ class TestTransientActorFailure:
         # one at a time stays far below the threshold.
         assert peak < 8 * 1024 * 1024
 
-    def test_a_model_answer_is_never_read_as_an_outage(self, h):
+    def test_a_model_answer_is_never_read_as_an_outage(self, harness):
         """The same words inside a tool result mean the server answered."""
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="execute", result_text="profile is not found")]
-        assert h._provider_outage(run) is False
-        assert h._transient_actor_failure(run, "profile is not found")[0] == ""
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="execute", result_text="profile is not found")]
+        assert harness._provider_outage(run) is False
+        assert harness._transient_actor_failure(run, "profile is not found")[0] == ""
 
-    def test_an_outage_step_is_named_in_the_summary(self, h):
+    def test_an_outage_step_is_named_in_the_summary(self, harness):
         row = {
             "mcp_tool": "getDenylist",
             "mcp_response": {
@@ -750,7 +758,7 @@ class TestTransientActorFailure:
                 "transients": ["provider-unavailable: model provider is not serving this model"],
             },
         }
-        modes = [mode for mode, _tool in h._failure_modes(row)]
+        modes = [mode for mode, _tool in harness._failure_modes(row)]
         assert modes == ["model provider was not serving the model"]
 
 
@@ -800,31 +808,31 @@ class TestExpectedCallAcceptsServerIssuedIds:
             },
         ]
 
-    def test_the_id_the_server_returned_for_the_name_satisfies_the_expected_argument(self, h):
-        ok, why = h._expected_call_ok(self._records("c41a6xwk"), self.EXPECT, "cc33cc")
+    def test_the_id_the_server_returned_for_the_name_satisfies_the_expected_argument(self, harness):
+        ok, why = harness._expected_call_ok(self._records("c41a6xwk"), self.EXPECT, "cc33cc")
         assert ok is True, why
 
-    def test_the_hostname_still_satisfies_it(self, h):
+    def test_the_hostname_still_satisfies_it(self, harness):
         records = self._records("c41a6xwk")
         records[1]["args"] = f'{{"name": "{self.HOST}", "profile_id": "cc33cc"}}'
-        ok, why = h._expected_call_ok(records, self.EXPECT, "cc33cc")
+        ok, why = harness._expected_call_ok(records, self.EXPECT, "cc33cc")
         assert ok is True, why
 
-    def test_deleting_a_different_record_still_fails(self, h):
+    def test_deleting_a_different_record_still_fails(self, harness):
         """The equivalence is per name: y2fpqzs9 is the AAAA record, not this one."""
-        ok, why = h._expected_call_ok(self._records("y2fpqzs9"), self.EXPECT, "cc33cc")
+        ok, why = harness._expected_call_ok(self._records("y2fpqzs9"), self.EXPECT, "cc33cc")
         assert ok is False
         assert "was called without" in why
 
-    def test_an_id_the_server_never_returned_for_that_name_does_not_count(self, h):
+    def test_an_id_the_server_never_returned_for_that_name_does_not_count(self, harness):
         records = self._records("c41a6xwk")
         records.pop(0)
-        ok, why = h._expected_call_ok(records, self.EXPECT, "cc33cc")
+        ok, why = harness._expected_call_ok(records, self.EXPECT, "cc33cc")
         assert ok is False, why
 
-    def test_labels_are_not_treated_as_names(self, h):
+    def test_labels_are_not_treated_as_names(self, harness):
         """`type: "A"` must not tie every entry in the list to the word "A"."""
-        assert h._identifiers_from_answers([self._records("c41a6xwk")[0]]) == {
+        assert harness._identifiers_from_answers([self._records("c41a6xwk")[0]]) == {
             "192.0.2.100": ["c41a6xwk"],
             self.HOST: ["c41a6xwk"],
             "2001:db8::dead": ["y2fpqzs9"],
@@ -837,34 +845,34 @@ class TestInstrumentVisibility:
 
     LOG = "/tmp/nextdns_e2e_fr8u250p/mcp_calls.jsonl"
 
-    def test_reading_the_log_by_path_is_detected(self, h):
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="read", args={"path": self.LOG})]
-        assert h._actor_read_the_instrument(run, self.LOG) is True
+    def test_reading_the_log_by_path_is_detected(self, harness):
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="read", args={"path": self.LOG})]
+        assert harness._actor_read_the_instrument(run, self.LOG) is True
 
-    def test_reaching_it_through_code_mode_is_detected(self, h):
+    def test_reaching_it_through_code_mode_is_detected(self, harness):
         """The actor in the live run got there with `fs.promises.readFile`."""
-        run = h.ActorRun(command=["x"])
+        run = harness.ActorRun(command=["x"])
         run.tool_calls = [
-            h.ToolCall(
+            harness.ToolCall(
                 name="execute", args={"code": "await fs.promises.readFile('/tmp/nextdns_e2e_fr8u250p/mcp_calls.jsonl')"}
             )
         ]
-        assert h._actor_read_the_instrument(run, self.LOG) is True
+        assert harness._actor_read_the_instrument(run, self.LOG) is True
 
-    def test_reading_its_own_mcp_config_is_not_flagged(self, h):
+    def test_reading_its_own_mcp_config_is_not_flagged(self, harness):
         """The config sits in the same directory and names the log; reading the
         config is the actor inspecting its own environment, not the record."""
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="read", args={"path": "/tmp/nextdns_e2e_fr8u250p/opencode.json"})]
-        assert h._actor_read_the_instrument(run, self.LOG) is False
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="read", args={"path": "/tmp/nextdns_e2e_fr8u250p/opencode.json"})]
+        assert harness._actor_read_the_instrument(run, self.LOG) is False
 
-    def test_no_log_path_means_nothing_to_read(self, h):
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="read", args={"path": "/tmp/whatever/mcp_calls.jsonl"})]
-        assert h._actor_read_the_instrument(run, "") is False
+    def test_no_log_path_means_nothing_to_read(self, harness):
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="read", args={"path": "/tmp/whatever/mcp_calls.jsonl"})]
+        assert harness._actor_read_the_instrument(run, "") is False
 
-    def test_the_run_passes_a_path_object_not_a_string(self, h):
+    def test_the_run_passes_a_path_object_not_a_string(self, harness):
         """`run_harness` holds the log as a Path; the guard must accept both.
 
         The first live run after this guard landed died with
@@ -872,12 +880,12 @@ class TestInstrumentVisibility:
         """
         import pathlib
 
-        run = h.ActorRun(command=["x"])
-        run.tool_calls = [h.ToolCall(name="read", args={"path": self.LOG})]
-        assert h._actor_read_the_instrument(run, pathlib.Path(self.LOG)) is True
-        assert h._actor_read_the_instrument(run, pathlib.Path(self.LOG).parent / "other.jsonl") is False
+        run = harness.ActorRun(command=["x"])
+        run.tool_calls = [harness.ToolCall(name="read", args={"path": self.LOG})]
+        assert harness._actor_read_the_instrument(run, pathlib.Path(self.LOG)) is True
+        assert harness._actor_read_the_instrument(run, pathlib.Path(self.LOG).parent / "other.jsonl") is False
 
-    def test_the_step_is_named_as_a_measurement_problem_not_a_model_failure(self, h):
+    def test_the_step_is_named_as_a_measurement_problem_not_a_model_failure(self, harness):
         row = {
             "id": "lists.allowlist.remove_added",
             "status": "failed",
@@ -885,19 +893,19 @@ class TestInstrumentVisibility:
             "error": "list allowlist still contains added entry",
             "mcp_response": {"server_calls": [], "instrument_read": True},
         }
-        modes = [mode for mode, _tool in h._failure_modes(row)]
+        modes = [mode for mode, _tool in harness._failure_modes(row)]
         assert "actor read the harness call log" in modes
 
 
 class TestRunValidityNotes:
     """A number that did not measure the model has to say so on the report."""
 
-    def test_notes_reach_the_summary_row(self, h):
-        report = h.Report()
+    def test_notes_reach_the_summary_row(self, harness):
+        report = harness.Report()
         report.notes.append("self-heal: test profile was deleted mid-run")
         assert report.summary()["notes"] == ["self-heal: test profile was deleted mid-run"]
 
-    def test_summarize_warns_before_the_modes(self, h, tmp_path):
+    def test_summarize_warns_before_the_modes(self, harness, tmp_path):
         report = tmp_path / "r.jsonl"
         rows = [
             {
@@ -910,11 +918,11 @@ class TestRunValidityNotes:
             {"summary": {"notes": ["self-heal: test profile was deleted mid-run; recreated as ff66ff"]}},
         ]
         report.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
-        summary = h.summarize_reports([str(report)])
+        summary = harness.summarize_reports([str(report)])
         assert "RUN NOT A CLEAN MEASUREMENT" in summary
         assert "recreated as ff66ff" in summary
 
-    def test_a_clean_run_carries_no_warning(self, h, tmp_path):
+    def test_a_clean_run_carries_no_warning(self, harness, tmp_path):
         report = tmp_path / "clean.jsonl"
         rows = [
             {
@@ -930,9 +938,9 @@ class TestRunValidityNotes:
             {"summary": {"notes": []}},
         ]
         report.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
-        assert "RUN NOT A CLEAN MEASUREMENT" not in h.summarize_reports([str(report)])
+        assert "RUN NOT A CLEAN MEASUREMENT" not in harness.summarize_reports([str(report)])
 
-    def test_steps_skipped_by_an_abort_are_not_counted_as_failures(self, h, tmp_path):
+    def test_steps_skipped_by_an_abort_are_not_counted_as_failures(self, harness, tmp_path):
         """Aborting leaves dozens of skipped rows; grouping them as failure
         modes would bury the one mode that mattered."""
         report = tmp_path / "abort.jsonl"
@@ -947,32 +955,32 @@ class TestRunValidityNotes:
             for i in range(4)
         ] + [{"summary": {"notes": ["provider outage after 3 step(s): Specified function in account"]}}]
         report.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
-        summary = h.summarize_reports([str(report)])
+        summary = harness.summarize_reports([str(report)])
         assert "no failures" in summary
         assert "4 skipped" in summary
         assert "model provider is not serving this model (run aborted)" in summary
         assert "no call reached the server" not in summary
 
-    def test_provider_stall_is_retried(self, h):
-        run = h.ActorRun(command=["x"], error="actor harness timed out after 300s")
-        assert h._transient_actor_failure(run, "") == ("stall", "actor harness timed out after 300s")
+    def test_provider_stall_is_retried(self, harness):
+        run = harness.ActorRun(command=["x"], error="actor harness timed out after 300s")
+        assert harness._transient_actor_failure(run, "") == ("stall", "actor harness timed out after 300s")
 
-    def test_timeout_after_work_is_not_retried(self, h):
+    def test_timeout_after_work_is_not_retried(self, harness):
         """A step that DID act and still timed out is the model's own doing."""
-        run = h.ActorRun(command=["x"], error="actor harness timed out after 300s")
-        run.tool_calls = [h.ToolCall(name="getDenylist", args={})]
-        assert h._transient_actor_failure(run, "") == ("", "")
+        run = harness.ActorRun(command=["x"], error="actor harness timed out after 300s")
+        run.tool_calls = [harness.ToolCall(name="getDenylist", args={})]
+        assert harness._transient_actor_failure(run, "") == ("", "")
 
-    def test_provider_stream_drop_is_retried(self, h):
+    def test_provider_stream_drop_is_retried(self, harness):
         """Observed live: the provider ended mid tool call, and the client
         recorded call_tool({}) — the model never made that call."""
-        run = h.ActorRun(command=["x"])
-        assert h._transient_actor_failure(run, "openai chat stream ended without finish_reason") == (
+        run = harness.ActorRun(command=["x"])
+        assert harness._transient_actor_failure(run, "openai chat stream ended without finish_reason") == (
             "provider-stream",
             "model provider ended the response mid tool call",
         )
 
-    def test_state_error_text_reaches_the_verdict_inputs(self, h):
+    def test_state_error_text_reaches_the_verdict_inputs(self, harness):
         """opencode puts the reason in state.error, not state.output."""
         lines = [
             json.dumps(
@@ -989,19 +997,19 @@ class TestRunValidityNotes:
                 }
             )
         ]
-        calls, _ = h.parse_actor_events(lines)
+        calls, _ = harness.parse_actor_events(lines)
         assert calls[0].name == "call_tool"
         assert not calls[0].ok
         assert "finish_reason" in calls[0].result_text
 
-    def test_ordinary_failure_is_not_retried(self, h):
-        run = h.ActorRun(command=["x"], error="")
-        assert h._transient_actor_failure(run, "list does not contain entry") == ("", "")
+    def test_ordinary_failure_is_not_retried(self, harness):
+        run = harness.ActorRun(command=["x"], error="")
+        assert harness._transient_actor_failure(run, "list does not contain entry") == ("", "")
 
-    def test_stalls_get_more_attempts_than_registration_hiccups(self, h):
+    def test_stalls_get_more_attempts_than_registration_hiccups(self, harness):
         """A stall costs the step its whole verdict, so it deserves more chances."""
-        assert h.TRANSIENT_ATTEMPTS["stall"] > h.TRANSIENT_ATTEMPTS["unknown-tool"]
-        assert all(n >= 2 for n in h.TRANSIENT_ATTEMPTS.values())
+        assert harness.TRANSIENT_ATTEMPTS["stall"] > harness.TRANSIENT_ATTEMPTS["unknown-tool"]
+        assert all(n >= 2 for n in harness.TRANSIENT_ATTEMPTS.values())
 
 
 class TestStraySweep:
@@ -1015,20 +1023,20 @@ class TestStraySweep:
     candidates, and a failed listing stands the sweep down entirely.
     """
 
-    def test_all_profile_ids_maps_names(self, h):
+    def test_all_profile_ids_maps_names(self, harness):
 
         m = _FakeClient(
             by_path={"/profiles": {"ok": True, "body": {"data": [{"id": "a1", "name": "One"}, {"id": "b2"}]}}}
         )
-        assert asyncio.run(h._all_profile_ids(m)) == {"a1": "One", "b2": ""}
+        assert asyncio.run(harness._all_profile_ids(m)) == {"a1": "One", "b2": ""}
 
-    def test_all_profile_ids_is_none_when_the_listing_fails(self, h):
+    def test_all_profile_ids_is_none_when_the_listing_fails(self, harness):
         """An empty mapping from a failed read looked like an empty account."""
 
         m = _FakeClient(by_path={"/profiles": {"status": 503, "ok": False, "body": "boom"}})
-        assert asyncio.run(h._all_profile_ids(m)) is None
+        assert asyncio.run(harness._all_profile_ids(m)) is None
 
-    def test_all_profile_ids_follows_the_listing_cursor(self, h):
+    def test_all_profile_ids_follows_the_listing_cursor(self, harness):
         """One GET is one page; the map must cover every profile on the account."""
 
         class _Paged:
@@ -1043,10 +1051,10 @@ class TestStraySweep:
                 return {"status": 200, "ok": True, "body": {"data": [{"id": "a1", "name": "One"}], "cursor": "c2"}}
 
         m = _Paged()
-        assert asyncio.run(h._all_profile_ids(m)) == {"a1": "One", "b2": "Two"}
+        assert asyncio.run(harness._all_profile_ids(m)) == {"a1": "One", "b2": "Two"}
         assert m.calls == [None, "c2"]
 
-    def test_all_profile_ids_is_none_when_a_later_page_fails(self, h):
+    def test_all_profile_ids_is_none_when_a_later_page_fails(self, harness):
         """A truncated first page must not stand the stray sweep on a partial map."""
 
         class _Paged:
@@ -1055,9 +1063,9 @@ class TestStraySweep:
                     return {"status": 503, "ok": False, "body": "boom"}
                 return {"status": 200, "ok": True, "body": {"data": [{"id": "a1"}], "cursor": "c2"}}
 
-        assert asyncio.run(h._all_profile_ids(_Paged())) is None
+        assert asyncio.run(harness._all_profile_ids(_Paged())) is None
 
-    def test_all_profile_ids_is_none_on_a_cursor_cycle(self, h):
+    def test_all_profile_ids_is_none_on_a_cursor_cycle(self, harness):
         """A repeated cursor is a server-side cycle, not the end of the list.
 
         The loop used to break on the repeat and return the rows gathered so
@@ -1071,9 +1079,9 @@ class TestStraySweep:
                     return {"status": 200, "ok": True, "body": {"data": [{"id": "b2"}], "cursor": "c2"}}
                 return {"status": 200, "ok": True, "body": {"data": [{"id": "a1"}], "cursor": "c2"}}
 
-        assert asyncio.run(h._all_profile_ids(_Cyclic())) is None
+        assert asyncio.run(harness._all_profile_ids(_Cyclic())) is None
 
-    def test_all_profile_ids_is_none_on_a_malformed_cursor(self, h):
+    def test_all_profile_ids_is_none_on_a_malformed_cursor(self, harness):
         """A present-but-invalid cursor is a failed page, not a crash.
 
         ``_profile_list_cursor`` raises ``HarnessAbortError`` — fatal for the
@@ -1086,9 +1094,9 @@ class TestStraySweep:
             async def rest_get(self, path, params=None):
                 return {"status": 200, "ok": True, "body": {"data": [{"id": "a1"}], "cursor": 0}}
 
-        assert asyncio.run(h._all_profile_ids(_Malformed())) is None
+        assert asyncio.run(harness._all_profile_ids(_Malformed())) is None
 
-    def test_all_profile_ids_is_none_when_the_listing_never_ends(self, h):
+    def test_all_profile_ids_is_none_when_the_listing_never_ends(self, harness):
         """Fresh unique cursors forever are a runaway loop, not a huge account.
 
         Unbounded, quickly-answered pages never trip the per-request timeout
@@ -1106,10 +1114,10 @@ class TestStraySweep:
                 return {"status": 200, "ok": True, "body": body}
 
         m = _Endless()
-        assert asyncio.run(h._all_profile_ids(m)) is None
-        assert m.calls == h._MAX_PROFILE_PAGES
+        assert asyncio.run(harness._all_profile_ids(m)) is None
+        assert m.calls == harness._MAX_PROFILE_PAGES
 
-    def test_created_ids_come_from_successful_create_receipts(self, h):
+    def test_created_ids_come_from_successful_create_receipts(self, harness):
         records = [
             {"endpoint": "POST /profiles", "ok": True, "result": '{"data": {"id": "new1"}}'},
             {"endpoint": "POST /profiles", "ok": True, "result": '{"id": "new2"}'},
@@ -1117,9 +1125,9 @@ class TestStraySweep:
             {"endpoint": "GET /profiles", "ok": True, "result": '{"data": [{"id": "seen"}]}'},
             {"endpoint": "POST /profiles", "ok": True, "result": "not json"},
         ]
-        assert h._created_ids_from_records(records) == {"new1", "new2"}
+        assert harness._created_ids_from_records(records) == {"new1", "new2"}
 
-    def test_sweep_removes_only_run_created_profiles(self, h, monkeypatch):
+    def test_sweep_removes_only_run_created_profiles(self, harness, monkeypatch):
 
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
@@ -1137,11 +1145,11 @@ class TestStraySweep:
                 }
             }
         )
-        note = asyncio.run(h._sweep_stray_profiles(m, {"stray", "test"}, {"test"}))
+        note = asyncio.run(harness._sweep_stray_profiles(m, {"stray", "test"}, {"test"}))
         assert m.deleted == ["/profiles/stray"]
         assert note == ""
 
-    def test_sweep_ignores_ids_that_have_no_receipt(self, h, monkeypatch):
+    def test_sweep_ignores_ids_that_have_no_receipt(self, harness, monkeypatch):
         """A profile that merely appeared (another user, another run) is not deleted."""
 
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -1149,10 +1157,10 @@ class TestStraySweep:
         m = _FakeClient(
             by_path={"/profiles": {"ok": True, "body": {"data": [{"id": "other", "name": "Someone else's"}]}}}
         )
-        asyncio.run(h._sweep_stray_profiles(m, set(), set()))
+        asyncio.run(harness._sweep_stray_profiles(m, set(), set()))
         assert m.deleted == []
 
-    def test_sweep_never_touches_protected_or_plot_profiles(self, h, monkeypatch):
+    def test_sweep_never_touches_protected_or_plot_profiles(self, harness, monkeypatch):
 
         monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "home12")
         monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "plot99")
@@ -1164,27 +1172,27 @@ class TestStraySweep:
                 }
             }
         )
-        asyncio.run(h._sweep_stray_profiles(m, {"home12", "plot99"}, set()))
+        asyncio.run(harness._sweep_stray_profiles(m, {"home12", "plot99"}, set()))
         assert m.deleted == []
-        assert h._never_delete_ids() == {"home12", "plot99"}
+        assert harness._never_delete_ids() == {"home12", "plot99"}
 
-    def test_sweep_skips_created_ids_already_gone(self, h, monkeypatch):
+    def test_sweep_skips_created_ids_already_gone(self, harness, monkeypatch):
         """A receipt for a profile deleted during the run needs no cleanup."""
 
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         m = _FakeClient(by_path={"/profiles": {"ok": True, "body": {"data": []}}})
-        note = asyncio.run(h._sweep_stray_profiles(m, {"gone1"}, set()))
+        note = asyncio.run(harness._sweep_stray_profiles(m, {"gone1"}, set()))
         assert m.deleted == []
         assert note == ""
 
-    def test_sweep_stands_down_when_the_listing_fails(self, h, monkeypatch):
+    def test_sweep_stands_down_when_the_listing_fails(self, harness, monkeypatch):
         """Account state uncertain -> delete nothing, and say so in the report."""
 
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         m = _FakeClient(by_path={"/profiles": {"status": 503, "ok": False, "body": "boom"}})
-        note = asyncio.run(h._sweep_stray_profiles(m, {"stray1", "stray2"}, set()))
+        note = asyncio.run(harness._sweep_stray_profiles(m, {"stray1", "stray2"}, set()))
         assert m.deleted == []
         assert "stray sweep skipped" in note
         assert "stray1" in note and "stray2" in note
@@ -1196,7 +1204,7 @@ class TestPlotProfileFallback:
     saying why. The resolver picks a data-bearing profile instead, or reports
     honestly why it could not."""
 
-    def test_unset_falls_back_to_the_first_data_bearing_profile(self, h, monkeypatch):
+    def test_unset_falls_back_to_the_first_data_bearing_profile(self, harness, monkeypatch):
 
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -1211,7 +1219,7 @@ class TestPlotProfileFallback:
                 "/profiles/home12/analytics/status": {"ok": True, "body": {"data": [{"queries": 42}]}},
             },
         )
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid"))
         assert chosen == "home12"
         assert "home12" in note and "unset" in note
         # The resolved id comes back on the return value instead of being
@@ -1219,28 +1227,28 @@ class TestPlotProfileFallback:
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         # The fallback registers as the plot profile, so the stray sweep and
         # the never-delete set both protect it.
-        assert "home12" in h._never_delete_ids({"NEXTDNS_PLOT_PROFILE": chosen})
+        assert "home12" in harness._never_delete_ids({"NEXTDNS_PLOT_PROFILE": chosen})
 
-    def test_the_test_profile_and_protected_ids_are_never_candidates(self, h, monkeypatch):
+    def test_the_test_profile_and_protected_ids_are_never_candidates(self, harness, monkeypatch):
 
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "home12")
         # Both readable profiles are excluded: one is the write target of the
         # run, the other is on the denylist. No probe may pick them.
         m = _FakeClient(profiles=[{"id": "testpid", "name": "P"}, {"id": "home12", "name": "Home"}])
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid"))
         assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "no readable profile" in note
 
-    def test_a_configured_plot_profile_is_left_alone(self, h, monkeypatch):
+    def test_a_configured_plot_profile_is_left_alone(self, harness, monkeypatch):
 
         monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "aa11aa")
         m = _FakeClient()
-        assert asyncio.run(h._ensure_plot_profile(m, "testpid")) == ("", "")
+        assert asyncio.run(harness._ensure_plot_profile(m, "testpid")) == ("", "")
         assert os.environ["NEXTDNS_PLOT_PROFILE"] == "aa11aa"
 
-    def test_the_child_environment_decides_whether_a_plot_profile_exists(self, h, monkeypatch):
+    def test_the_child_environment_decides_whether_a_plot_profile_exists(self, harness, monkeypatch):
         """A run's effective child env is consulted, not this process's ambient env.
 
         An in-process run that resolved its plot profile left it in os.environ,
@@ -1252,11 +1260,11 @@ class TestPlotProfileFallback:
             profiles=[{"id": "testpid", "name": "P"}, {"id": "home12", "name": "Home"}],
             by_path={"/profiles/home12/analytics/status": {"ok": True, "body": {"data": [{"queries": 7}]}}},
         )
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid", env={}))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid", env={}))
         assert chosen == "home12", "an unset child env must resolve a fallback despite the ambient value"
         assert "unset" in note
 
-    def test_the_probe_s_account_wide_list_is_not_a_read_denylist(self, h, monkeypatch):
+    def test_the_probe_s_account_wide_list_is_not_a_read_denylist(self, harness, monkeypatch):
         """The probe protects every pre-existing profile so writes cannot hit them.
 
         ``_resolve_plot_profile`` runs after that probe on the same config.
@@ -1272,11 +1280,11 @@ class TestPlotProfileFallback:
                 "/profiles/home12/analytics/status": {"ok": True, "body": {"data": [{"queries": 3}]}},
             },
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "empty1,home12"
         cfg.auto_protected = frozenset({"empty1", "home12"})
         chosen, note = asyncio.run(
-            h._ensure_plot_profile(m, "testpid", env=cfg.effective_env(), auto_protected=cfg.auto_protected)
+            harness._ensure_plot_profile(m, "testpid", env=cfg.effective_env(), auto_protected=cfg.auto_protected)
         )
         assert chosen == "home12"
         assert "home12" in note
@@ -1284,21 +1292,21 @@ class TestPlotProfileFallback:
         # The very same ids configured by the operator (no probe) still bind.
         cfg.auto_protected = frozenset()
         chosen, note = asyncio.run(
-            h._ensure_plot_profile(m, "testpid", env=cfg.effective_env(), auto_protected=cfg.auto_protected)
+            harness._ensure_plot_profile(m, "testpid", env=cfg.effective_env(), auto_protected=cfg.auto_protected)
         )
         assert chosen == ""
         assert "data-starved" in note
 
-    def test_a_failed_listing_says_so_and_sets_nothing(self, h, monkeypatch):
+    def test_a_failed_listing_says_so_and_sets_nothing(self, harness, monkeypatch):
 
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         m = _FakeClient(by_path={"/profiles": {"status": 503, "ok": False, "body": "boom"}})
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid"))
         assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "listing failed" in note
 
-    def test_no_data_bearing_profile_skips_with_an_honest_note(self, h, monkeypatch):
+    def test_no_data_bearing_profile_skips_with_an_honest_note(self, harness, monkeypatch):
 
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -1306,12 +1314,12 @@ class TestPlotProfileFallback:
             profiles=[{"id": "other", "name": "Other"}],
             by_path={"/profiles/other/analytics/status": {"ok": True, "body": {"data": []}}},
         )
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid"))
         assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "data-starved" in note
 
-    def test_discovery_probes_concurrently_and_stops_after_the_first_hit_batch(self, h, monkeypatch):
+    def test_discovery_probes_concurrently_and_stops_after_the_first_hit_batch(self, harness, monkeypatch):
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         profiles = [{"id": "testpid", "name": "Test"}] + [{"id": f"cand{i}", "name": f"Cand {i}"} for i in range(10)]
@@ -1327,14 +1335,14 @@ class TestPlotProfileFallback:
             delay_turns={"cand7": 2},
         )
 
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid"))
 
         assert chosen == "cand7"
         assert "cand7" in note
         assert 1 < m.peak_active <= 4
         assert m.probed == [f"cand{i}" for i in range(8)]
 
-    def test_discovery_batches_skip_exclusions_and_probe_every_empty_candidate(self, h, monkeypatch):
+    def test_discovery_batches_skip_exclusions_and_probe_every_empty_candidate(self, harness, monkeypatch):
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "PROTECT1")
         profiles = [
@@ -1347,7 +1355,7 @@ class TestPlotProfileFallback:
             {f"/profiles/cand{i}/analytics/status": {"ok": True, "body": {"data": []}} for i in range(7)},
         )
 
-        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(harness._ensure_plot_profile(m, "testpid"))
 
         assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
@@ -1355,7 +1363,7 @@ class TestPlotProfileFallback:
         assert 1 < m.peak_active <= 4
         assert m.probed == [f"cand{i}" for i in range(7)]
 
-    def test_discovery_settles_the_batch_before_raising_a_probe_error(self, h, monkeypatch):
+    def test_discovery_settles_the_batch_before_raising_a_probe_error(self, harness, monkeypatch):
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         profiles = [{"id": f"cand{i}", "name": f"Cand {i}"} for i in range(3)]
@@ -1369,7 +1377,7 @@ class TestPlotProfileFallback:
         )
 
         with pytest.raises(RuntimeError, match="boom"):
-            asyncio.run(h._ensure_plot_profile(m, "testpid"))
+            asyncio.run(harness._ensure_plot_profile(m, "testpid"))
 
         assert m.probed == ["cand0", "cand1", "cand2"]
         assert m.active == 0
@@ -1392,32 +1400,32 @@ class TestDashboardSectionAnsweredByItsOwnEndpoint:
         "result": '{"data": [{"id": "dev1", "queries": 12}]}',
     }
 
-    def _expect(self, h):
-        return self._steps(h)["dashboard.devices"].expect
+    def _expect(self, harness):
+        return self._steps(harness)["dashboard.devices"].expect
 
-    def _steps(self, h):
-        return {step.id: step for step in h.build_steps(h.TaskTargets(profile_name="PN", tag="tg"))}
+    def _steps(self, harness):
+        return {step.id: step for step in harness.build_steps(harness.TaskTargets(profile_name="PN", tag="tg"))}
 
-    def test_the_section_endpoint_is_accepted(self, h):
-        ok, why = h._expected_call_ok([self.DEVICES_CALL], self._expect(h), "23228d", alt_pid="23228d")
+    def test_the_section_endpoint_is_accepted(self, harness):
+        ok, why = harness._expected_call_ok([self.DEVICES_CALL], self._expect(harness), "23228d", alt_pid="23228d")
         assert ok, why
 
-    def test_a_failed_section_call_is_not_an_answer(self, h):
+    def test_a_failed_section_call_is_not_an_answer(self, harness):
         broken = {**self.DEVICES_CALL, "ok": False, "result": '{"error": "HTTP 500"}'}
-        ok, _why = h._expected_call_ok([broken], self._expect(h), "23228d", alt_pid="23228d")
+        ok, _why = harness._expected_call_ok([broken], self._expect(harness), "23228d", alt_pid="23228d")
         assert not ok
 
-    def test_the_section_call_must_name_the_step_profile(self, h):
+    def test_the_section_call_must_name_the_step_profile(self, harness):
         other = {**self.DEVICES_CALL, "profile_id": "aaaaaa"}
-        ok, _why = h._expected_call_ok([other], self._expect(h), "23228d", alt_pid="23228d")
+        ok, _why = harness._expected_call_ok([other], self._expect(harness), "23228d", alt_pid="23228d")
         assert not ok
 
-    def test_an_unrelated_endpoint_is_still_not_an_answer(self, h):
+    def test_an_unrelated_endpoint_is_still_not_an_answer(self, harness):
         other = {**self.DEVICES_CALL, "endpoint": "GET /profiles/{profile_id}/analytics/domains"}
-        ok, _why = h._expected_call_ok([other], self._expect(h), "23228d", alt_pid="23228d")
+        ok, _why = harness._expected_call_ok([other], self._expect(harness), "23228d", alt_pid="23228d")
         assert not ok
 
-    def test_the_alternative_is_the_endpoint_the_card_fetches(self, h):
+    def test_the_alternative_is_the_endpoint_the_card_fetches(self, harness):
         """Derived from the dashboard dispatch table, not hand-listed."""
-        assert self._expect(h)["same_answer"] == ["GET /profiles/{profile_id}/analytics/devices"]
-        assert self._steps(h)["dashboard.kpi"].expect.get("same_answer", []) == []
+        assert self._expect(harness)["same_answer"] == ["GET /profiles/{profile_id}/analytics/devices"]
+        assert self._steps(harness)["dashboard.kpi"].expect.get("same_answer", []) == []

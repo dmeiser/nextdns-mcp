@@ -31,45 +31,45 @@ def _stub_probe_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
     install_probe_httpx_stub(monkeypatch)
 
 
-def _load_and_probe(h) -> None:
+def _load_and_probe(harness) -> None:
     """Assemble the config, then run the fail-closed probe explicitly.
 
     ``HarnessConfig.load`` is pure (no network I/O); the probe runs on the
     run entrypoint (``run_harness``), so a probe test calls it directly.
     """
-    cfg_mod._profile_protection_probe(h.HarnessConfig.load(None))
+    cfg_mod._profile_protection_probe(harness.HarnessConfig.load(None))
 
 
 class TestSecretHandling:
-    def test_api_base_reads_env_at_call_time(self, h, monkeypatch):
+    def test_api_base_reads_env_at_call_time(self, harness, monkeypatch):
         """Resolved when used, not at import: main() loads dotenv after importing."""
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://api.example.test/base/")
-        assert h.api_base() == "https://api.example.test/base"
+        assert harness.api_base() == "https://api.example.test/base"
         monkeypatch.delenv("NEXTDNS_API_BASE")
-        assert h.api_base() == "https://api.nextdns.io"
+        assert harness.api_base() == "https://api.nextdns.io"
 
-    def test_api_base_raises_the_config_error_on_a_plaintext_base(self, h, monkeypatch):
+    def test_api_base_raises_the_config_error_on_a_plaintext_base(self, harness, monkeypatch):
         """The harness refuses a plaintext base through the server's own getter."""
         from nextdns_mcp.errors import ConfigurationError
 
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
         with pytest.raises(ConfigurationError, match="NEXTDNS_API_BASE must use https://"):
-            h.api_base()
+            harness.api_base()
 
-    def test_config_server_env_uses_the_api_base_as_loaded(self, h, monkeypatch):
+    def test_config_server_env_uses_the_api_base_as_loaded(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://late.example")
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         assert cfg.server["env"]["NEXTDNS_API_BASE"] == "https://late.example"
 
-    def test_each_config_owns_its_own_server_tree(self, h):
+    def test_each_config_owns_its_own_server_tree(self, harness):
         """The default server description is deep-copied, not shared.
 
         A shallow copy would hand every HarnessConfig the same nested ``env``
         and ``args`` objects, so one run's server env or launch-argument edit
         would leak into the next run and into the module default.
         """
-        first = h.HarnessConfig()
-        second = h.HarnessConfig()
+        first = harness.HarnessConfig()
+        second = harness.HarnessConfig()
         assert first.server["env"] is not second.server["env"]
         assert first.server["args"] is not second.server["args"]
         first.server["env"]["NEXTDNS_API_KEY"] = "sk-one-run-only"
@@ -77,40 +77,40 @@ class TestSecretHandling:
         assert "NEXTDNS_API_KEY" not in second.server["env"]
         assert "--one-run-only" not in second.server["args"]
 
-    def test_redacted_server_env_masks_an_inlined_key(self, h):
+    def test_redacted_server_env_masks_an_inlined_key(self, harness):
         srv = {"env": {"NEXTDNS_API_KEY": "sk-inline-9f3a", "NEXTDNS_TOOL_SEARCH": "off"}}
-        out = h._redacted_server_env(srv)
-        assert out["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        out = harness._redacted_server_env(srv)
+        assert out["NEXTDNS_API_KEY"] == harness.ENV_REF_API_KEY
         assert out["NEXTDNS_TOOL_SEARCH"] == "off"
         assert "sk-inline-9f3a" not in json.dumps(out)
-        assert h._redacted_server_env({}) == {}
-        assert h._redacted_server_env({"env": {}}) == {}
+        assert harness._redacted_server_env({}) == {}
+        assert harness._redacted_server_env({"env": {}}) == {}
 
-    def test_expand_env_refs_resolves_against_the_process_environment(self, h, monkeypatch):
+    def test_expand_env_refs_resolves_against_the_process_environment(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-value")
-        out = h._expand_env_refs({"NEXTDNS_API_KEY": h.ENV_REF_API_KEY, "NEXTDNS_TOOL_SEARCH": "off"})
+        out = harness._expand_env_refs({"NEXTDNS_API_KEY": harness.ENV_REF_API_KEY, "NEXTDNS_TOOL_SEARCH": "off"})
         assert out == {"NEXTDNS_API_KEY": "sk-real-value", "NEXTDNS_TOOL_SEARCH": "off"}
         monkeypatch.delenv("NEXTDNS_API_KEY")
-        assert h._expand_env_refs({"K": "{env:NEXTDNS_API_KEY}"}) == {"K": ""}
+        assert harness._expand_env_refs({"K": "{env:NEXTDNS_API_KEY}"}) == {"K": ""}
 
-    def test_render_argv_does_not_rescan_substituted_values(self, h):
+    def test_render_argv_does_not_rescan_substituted_values(self, harness):
         """One pass: a placeholder token inside a VALUE must stay literal.
 
         The prompt is model-facing text; a prompt that spells {server_env}
         would otherwise have the server environment — including the API key —
         expanded into the rendered command line through it.
         """
-        argv = h.render_argv(
+        argv = harness.render_argv(
             ["harness", "{prompt}", "{server_env}"],
             {"{prompt}": "type {server_env} verbatim", "{server_env}": '{"NEXTDNS_API_KEY": "x"}'},
         )
         assert argv == ["harness", "type {server_env} verbatim", '{"NEXTDNS_API_KEY": "x"}']
 
-    def test_run_actor_renders_the_server_env_redacted(self, h, monkeypatch, tmp_path):
+    def test_run_actor_renders_the_server_env_redacted(self, harness, monkeypatch, tmp_path):
         """The {server_env} placeholder that reaches argv never carries the key."""
 
         async def go():
-            cfg = h.HarnessConfig()
+            cfg = harness.HarnessConfig()
             cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-inline-9f3a"}
             captured: dict = {}
 
@@ -118,12 +118,12 @@ class TestSecretHandling:
                 captured.update(values)
                 return []
 
-            monkeypatch.setattr(h.HarnessConfig, "render_argv", fake_render)
-            run = await h.run_actor(cfg, "prompt text", tmp_path)
+            monkeypatch.setattr(harness.HarnessConfig, "render_argv", fake_render)
+            run = await harness.run_actor(cfg, "prompt text", tmp_path)
             assert run.error
-            env_json = captured[h.PLACEHOLDER_SERVER_ENV]
+            env_json = captured[harness.PLACEHOLDER_SERVER_ENV]
             assert "sk-inline-9f3a" not in env_json
-            assert h.ENV_REF_API_KEY in env_json
+            assert harness.ENV_REF_API_KEY in env_json
 
         import asyncio
 
@@ -162,15 +162,15 @@ def _paging_pages(monkeypatch, pages: list[dict]) -> list[dict]:
 class TestEffectiveChildEnvironment:
     """The child server's env drives the probe, the catalog, and the measuring client."""
 
-    def test_config_load_performs_no_network_calls(self, h, monkeypatch):
+    def test_config_load_performs_no_network_calls(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         calls: list[str] = []
         monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
-        cfg = h.HarnessConfig.load(None)
-        assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        cfg = harness.HarnessConfig.load(None)
+        assert cfg.server["env"]["NEXTDNS_API_KEY"] == harness.ENV_REF_API_KEY
         assert calls == []
 
-    def test_probe_uses_the_child_environment_over_the_ambient_process(self, h, monkeypatch):
+    def test_probe_uses_the_child_environment_over_the_ambient_process(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -188,24 +188,24 @@ class TestEffectiveChildEnvironment:
             return _Resp()
 
         monkeypatch.setattr("httpx.get", _get)
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-child"
         cfg.server["env"]["NEXTDNS_API_BASE"] = "https://child.example"
         cfg_mod._profile_protection_probe(cfg)
         assert calls == [("https://child.example/profiles", "sk-child")]
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "childprofile"
 
-    def test_a_child_http_base_is_refused_before_any_request(self, h, monkeypatch):
+    def test_a_child_http_base_is_refused_before_any_request(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         calls: list[str] = []
         monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         cfg.server["env"]["NEXTDNS_API_BASE"] = "http://plain.example.test"
-        with pytest.raises(h.HarnessAbortError, match="NEXTDNS_API_BASE"):
+        with pytest.raises(harness.HarnessAbortError, match="NEXTDNS_API_BASE"):
             cfg_mod._profile_protection_probe(cfg)
         assert calls == []
 
-    def test_run_harness_probes_before_the_run_starts(self, h, monkeypatch, tmp_path):
+    def test_run_harness_probes_before_the_run_starts(self, harness, monkeypatch, tmp_path):
         import httpx
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
@@ -217,12 +217,12 @@ class TestEffectiveChildEnvironment:
         monkeypatch.setattr("httpx.get", _timeout)
         prepared: list[str] = []
         monkeypatch.setattr(run_mod, "_prepare_scratch_dir", lambda: prepared.append("scratch"))
-        cfg = h.HarnessConfig.load(None)
-        with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            asyncio.run(h.run_harness("sk-test", cfg))
+        cfg = harness.HarnessConfig.load(None)
+        with pytest.raises(harness.HarnessAbortError, match="profile-protection probe failed"):
+            asyncio.run(harness.run_harness("sk-test", cfg))
         assert prepared == [], "the run must abort on the probe before preparing scratch"
 
-    def test_run_passes_the_child_environment_to_the_probe_and_measure_client(self, h, monkeypatch):
+    def test_run_passes_the_child_environment_to_the_probe_and_measure_client(self, harness, monkeypatch):
         class _StopRun(Exception):
             pass
 
@@ -246,14 +246,14 @@ class TestEffectiveChildEnvironment:
         monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child", "NEXTDNS_API_BASE": "https://child.example"}
 
         had_tmpdir = "TMPDIR" in os.environ
         old_tmpdir = os.environ.get("TMPDIR")
         try:
             with pytest.raises(_StopRun):
-                asyncio.run(h.run_harness("sk-ambient", cfg))
+                asyncio.run(harness.run_harness("sk-ambient", cfg))
         finally:
             if had_tmpdir:
                 os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
@@ -265,7 +265,7 @@ class TestEffectiveChildEnvironment:
         assert seen["api_key"] == "sk-child"
         assert seen["api_base"] == "https://child.example"
 
-    def test_run_actor_resolves_the_config_key_reference_to_the_probed_account(self, h, monkeypatch, tmp_path):
+    def test_run_actor_resolves_the_config_key_reference_to_the_probed_account(self, harness, monkeypatch, tmp_path):
         """The {env:NEXTDNS_API_KEY} reference in opencode.json expands in the actor's env.
 
         With an ambient key and a config-file key override, the probe and
@@ -274,35 +274,35 @@ class TestEffectiveChildEnvironment:
         running as account B.
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child", "NEXTDNS_API_BASE": "https://child.example"}
         marker = tmp_path / "actor-key"
         cfg.command = ["sh", "-c", f'printf %s "$NEXTDNS_API_KEY" > {marker}; exit 0']
-        h.write_mcp_config(cfg, tmp_path)
+        harness.write_mcp_config(cfg, tmp_path)
 
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.exit_code == 0
         assert marker.read_text(encoding="utf-8") == "sk-child"
         # The file still carries only the reference, and the argv never holds the key.
         doc = (tmp_path / "opencode.json").read_text(encoding="utf-8")
         assert "sk-child" not in doc
-        assert h.ENV_REF_API_KEY in doc
+        assert harness.ENV_REF_API_KEY in doc
         assert "sk-child" not in " ".join(run.command)
 
-    def test_an_empty_key_override_reaches_the_child_actor_too(self, h, monkeypatch, tmp_path):
+    def test_an_empty_key_override_reaches_the_child_actor_too(self, harness, monkeypatch, tmp_path):
         """An empty override stays empty in the child server as well as the probe and client."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": ""}
         marker = tmp_path / "actor-key-len"
         cfg.command = ["sh", "-c", f'printf %s "${{#NEXTDNS_API_KEY}}" > {marker}; exit 0']
-        h.write_mcp_config(cfg, tmp_path)
+        harness.write_mcp_config(cfg, tmp_path)
 
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.exit_code == 0
         assert marker.read_text(encoding="utf-8") == "0"
 
-    def test_actor_key_matches_probe_for_reference_and_empty_overrides(self, h, monkeypatch):
+    def test_actor_key_matches_probe_for_reference_and_empty_overrides(self, harness, monkeypatch):
         """A {env:OTHER} override resolves identically for probe and actor; an empty key stays empty."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("CHILD_KEY", "sk-via-other-name")
@@ -331,12 +331,12 @@ class TestEffectiveChildEnvironment:
         old_tmpdir = os.environ.get("TMPDIR")
         try:
             for override, expected in (("{env:CHILD_KEY}", "sk-via-other-name"), ("", "")):
-                cfg = h.HarnessConfig()
+                cfg = harness.HarnessConfig()
                 cfg.server["env"] = {"NEXTDNS_API_KEY": override}
                 try:
                     # An explicit empty override must not fall back to the
                     # ambient argument handed to run_harness.
-                    asyncio.run(h.run_harness("sk-ambient", cfg))
+                    asyncio.run(harness.run_harness("sk-ambient", cfg))
                 except _StopRun:
                     pass
                 assert seen["probe"] == expected
@@ -347,7 +347,7 @@ class TestEffectiveChildEnvironment:
             else:
                 os.environ.pop("TMPDIR", None)
 
-    def test_a_key_file_reaches_the_probe_and_the_child_alike(self, h, monkeypatch, tmp_path):
+    def test_a_key_file_reaches_the_probe_and_the_child_alike(self, harness, monkeypatch, tmp_path):
         """The child resolves its credential through get_api_key; so must the probe.
 
         A key file is a real credential. A probe that reads only the
@@ -372,13 +372,13 @@ class TestEffectiveChildEnvironment:
 
         seen: list[str] = []
         monkeypatch.setattr("httpx.get", lambda url, **kw: seen.append(kw["headers"]["X-Api-Key"]) or _Resp())
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         cfg_mod._profile_protection_probe(cfg)
         assert seen == ["sk-from-file"], "the probe must authenticate with the key file's key"
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "fileprofile"
         assert cfg.effective_env()["NEXTDNS_API_KEY"] == "sk-from-file"
 
-    def test_an_empty_key_override_disables_the_key_file_for_the_child(self, h, monkeypatch, tmp_path):
+    def test_an_empty_key_override_disables_the_key_file_for_the_child(self, harness, monkeypatch, tmp_path):
         """An explicit empty key means no credential — for the child too, not just the probe.
 
         The probe and the measuring client honored the empty override, but the
@@ -390,7 +390,7 @@ class TestEffectiveChildEnvironment:
         key_file.write_text("sk-from-file", encoding="utf-8")
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": ""}
         marker = tmp_path / "child"
         cfg.command = [
@@ -398,12 +398,12 @@ class TestEffectiveChildEnvironment:
             "-c",
             f'printf "key=%s file=%s" "${{#NEXTDNS_API_KEY}}" "${{NEXTDNS_API_KEY_FILE:-none}}" > {marker}; exit 0',
         ]
-        h.write_mcp_config(cfg, tmp_path)
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        harness.write_mcp_config(cfg, tmp_path)
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.exit_code == 0
         assert marker.read_text(encoding="utf-8") == "key=0 file=none"
 
-    def test_a_key_file_account_is_measured_by_the_same_key_it_is_guarded_by(self, h, monkeypatch, tmp_path):
+    def test_a_key_file_account_is_measured_by_the_same_key_it_is_guarded_by(self, harness, monkeypatch, tmp_path):
         """MeasureClient gets the key-file credential, not an empty string."""
         key_file = tmp_path / "key"
         key_file.write_text("sk-from-file", encoding="utf-8")
@@ -427,12 +427,12 @@ class TestEffectiveChildEnvironment:
             pass
 
         monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         with pytest.raises(_Stop):
-            asyncio.run(h.run_harness("", cfg))
+            asyncio.run(harness.run_harness("", cfg))
         assert seen["client"] == "sk-from-file"
 
-    def test_operator_protected_ids_stay_out_of_the_probe_s_delta(self, h, monkeypatch, tmp_path):
+    def test_operator_protected_ids_stay_out_of_the_probe_s_delta(self, harness, monkeypatch, tmp_path):
         """The baseline is the operator's denylist, taken before the run writes anything.
 
         ``load`` copies the environment's denylist into ``server.env`` and
@@ -449,24 +449,24 @@ class TestEffectiveChildEnvironment:
         cfg_path = tmp_path / "cfg.json"
         cfg_path.write_text('{"server": {"env": {"NEXTDNS_PROTECTED_PROFILES": "cfgprot"}}}', encoding="utf-8")
         _paging_pages(monkeypatch, [{"data": [{"id": "cfgprot"}, {"id": "envprot"}, {"id": "acct1"}]}])
-        cfg = h.HarnessConfig.load(str(cfg_path))
+        cfg = harness.HarnessConfig.load(str(cfg_path))
         assert cfg.operator_protected == frozenset({"cfgprot", "envprot"})
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"acct1"}), "the delta is what the probe added, nothing else"
         protected = {p.strip().lower() for p in cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",")}
         assert protected == {"cfgprot", "envprot", "acct1"}
 
-    def test_an_ambient_denylist_is_operator_intent_for_a_direct_config(self, h, monkeypatch):
+    def test_an_ambient_denylist_is_operator_intent_for_a_direct_config(self, harness, monkeypatch):
         """A directly constructed HarnessConfig has no captured baseline; the effective env is."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "envprot")
         _paging_pages(monkeypatch, [{"data": [{"id": "envprot"}, {"id": "acct1"}]}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         assert cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES") is None
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"acct1"}), "the ambient denylist is not probe-written"
 
-    def test_a_declared_key_file_never_reaches_the_child_server(self, h, monkeypatch, tmp_path):
+    def test_a_declared_key_file_never_reaches_the_child_server(self, harness, monkeypatch, tmp_path):
         """The suppression must land where the child server's env is BUILT, not only in the actor's.
 
         The probe and MeasureClient read the effective child env, but opencode
@@ -479,9 +479,9 @@ class TestEffectiveChildEnvironment:
         key_file = tmp_path / "key"
         key_file.write_text("sk-from-file", encoding="utf-8")
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "", "NEXTDNS_API_KEY_FILE": str(key_file)}
-        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        doc = json.loads(harness.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
         environment = doc["mcp"]["nextdns"]["environment"]
         assert "NEXTDNS_API_KEY_FILE" not in environment
         assert cfg_mod._redacted_server_env(cfg.server) == {"NEXTDNS_API_KEY": ""}
@@ -495,7 +495,7 @@ class TestEffectiveChildEnvironment:
         ids=["empty", "whitespace", "reference-to-nothing"],
     )
     def test_an_empty_credential_suppresses_the_key_file_however_it_is_written(
-        self, h, monkeypatch, tmp_path, declared_key: str
+        self, harness, monkeypatch, tmp_path, declared_key: str
     ):
         """The suppression decision reads the RESOLVED value, not the raw string.
 
@@ -509,7 +509,7 @@ class TestEffectiveChildEnvironment:
         key_file = tmp_path / "key"
         key_file.write_text("sk-from-file-account", encoding="utf-8")
         monkeypatch.delenv("QA_MISSING_KEY", raising=False)
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": declared_key, "NEXTDNS_API_KEY_FILE": str(key_file)}
         assert cfg.effective_env()["NEXTDNS_API_KEY"] == ""
         assert "NEXTDNS_API_KEY_FILE" not in cfg_mod._redacted_server_env(cfg.server)
@@ -518,7 +518,7 @@ class TestEffectiveChildEnvironment:
         assert launch_env.get("NEXTDNS_API_KEY", "") == ""
         assert not cfg_mod._credential_suppressed({"env": {"NEXTDNS_API_KEY": "sk-real"}})
 
-    def test_the_lifecycle_stdio_server_gets_the_resolved_key(self, h, monkeypatch):
+    def test_the_lifecycle_stdio_server_gets_the_resolved_key(self, harness, monkeypatch):
         """A stdio child has no config loader, so the reference must be expanded.
 
         ``_redacted_server_env`` is the SERIALIZATION view: it writes the literal
@@ -529,29 +529,29 @@ class TestEffectiveChildEnvironment:
         declared literally.
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-ambient")
-        cfg = h.HarnessConfig.load(None)
-        assert cfg.server["env"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        cfg = harness.HarnessConfig.load(None)
+        assert cfg.server["env"]["NEXTDNS_API_KEY"] == harness.ENV_REF_API_KEY
         launch_env = cfg_mod.child_server_env(cfg.server, cfg)
         assert launch_env["NEXTDNS_API_KEY"] == "sk-real-ambient"
 
-    def test_a_config_declared_literal_key_reaches_the_lifecycle_server(self, h, monkeypatch, tmp_path):
+    def test_a_config_declared_literal_key_reaches_the_lifecycle_server(self, harness, monkeypatch, tmp_path):
         """SEC-4 keeps the literal out of opencode.json, but the launch env needs it."""
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-from-config"}
-        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
-        assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY"] == h.ENV_REF_API_KEY
+        doc = json.loads(harness.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY"] == harness.ENV_REF_API_KEY
         assert cfg_mod.child_server_env(cfg.server, cfg)["NEXTDNS_API_KEY"] == "sk-from-config"
 
-    def test_the_measuring_transport_launches_with_the_resolved_key(self, h, monkeypatch):
+    def test_the_measuring_transport_launches_with_the_resolved_key(self, harness, monkeypatch):
         """_mcp_transport is the harness's own server launch; it must not get a reference."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-real-ambient")
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         transport = measure_mod._mcp_transport(cfg)
         assert transport.env["NEXTDNS_API_KEY"] == "sk-real-ambient"
-        assert h.ENV_REF_API_KEY not in str(transport.env.get("NEXTDNS_API_KEY"))
+        assert harness.ENV_REF_API_KEY not in str(transport.env.get("NEXTDNS_API_KEY"))
 
-    def test_no_base_anywhere_leaves_the_server_on_its_default(self, h, monkeypatch, tmp_path):
+    def test_no_base_anywhere_leaves_the_server_on_its_default(self, harness, monkeypatch, tmp_path):
         """An empty NEXTDNS_API_BASE is not the same as no NEXTDNS_API_BASE.
 
         get_api_base only falls back to https://api.nextdns.io when the variable
@@ -560,15 +560,15 @@ class TestEffectiveChildEnvironment:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_API_BASE", raising=False)
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         marker = tmp_path / "base"
         cfg.command = [
             "sh",
             "-c",
             f'printf "%s" "${{NEXTDNS_API_BASE-unset}}" > {marker}; exit 0',
         ]
-        h.write_mcp_config(cfg, tmp_path)
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        harness.write_mcp_config(cfg, tmp_path)
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.exit_code == 0
         assert marker.read_text(encoding="utf-8") == "unset"
         from nextdns_mcp.config import get_api_base
@@ -576,7 +576,7 @@ class TestEffectiveChildEnvironment:
 
         assert get_api_base(ai_e2e_actor._child_env(tmp_path, cfg)) == "https://api.nextdns.io"
 
-    def test_a_reused_config_probes_again_on_the_next_run(self, h, monkeypatch):
+    def test_a_reused_config_probes_again_on_the_next_run(self, harness, monkeypatch):
         """The probe answer belongs to one run, not to the config object forever.
 
         A cached answer meant a second in-process run over the same config skipped
@@ -598,7 +598,7 @@ class TestEffectiveChildEnvironment:
                 return listings[0][0]
 
         monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "firstprofile"
         listings.pop(0)
@@ -606,7 +606,7 @@ class TestEffectiveChildEnvironment:
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "firstprofile,newprofile"
         assert "newprofile" in cfg.auto_protected
 
-    def test_the_lifecycle_child_resolves_the_same_key_as_the_probe(self, h, monkeypatch, tmp_path):
+    def test_the_lifecycle_child_resolves_the_same_key_as_the_probe(self, harness, monkeypatch, tmp_path):
         """A declared-only launch map drops the ambient environment entirely.
 
         MCP's stdio_client launches the child with get_default_environment()
@@ -624,18 +624,18 @@ class TestEffectiveChildEnvironment:
 
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         launch_env = cfg_mod.child_server_env(cfg.server, cfg)
         assert get_api_key(launch_env) == "sk-from-ambient-key-file"
         assert get_api_key(cfg.effective_env()) == "sk-from-ambient-key-file"
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient-account")
-        cfg2 = h.HarnessConfig()
+        cfg2 = harness.HarnessConfig()
         cfg2.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
         assert get_api_key(cfg2.effective_env()) == "sk-ambient-account"
         assert get_api_key(cfg_mod.child_server_env(cfg2.server, cfg2)) == "sk-ambient-account"
 
-    def test_the_measuring_transport_child_resolves_the_probe_s_account(self, h, monkeypatch, tmp_path):
+    def test_the_measuring_transport_child_resolves_the_probe_s_account(self, harness, monkeypatch, tmp_path):
         """End to end through the real transport spawn, not just the composed map."""
         key_file = tmp_path / "key"
         key_file.write_text("sk-from-ambient-key-file", encoding="utf-8")
@@ -648,14 +648,14 @@ class TestEffectiveChildEnvironment:
             "'file': os.environ.get('NEXTDNS_API_KEY_FILE')}))\n",
             encoding="utf-8",
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["command"] = "python3"
         cfg.server["args"] = [str(script)]
         transport = measure_mod._mcp_transport(cfg)
         env = transport.env
         assert env["NEXTDNS_API_KEY"] == "sk-from-ambient-key-file"
 
-    def test_an_explicitly_empty_base_reaches_the_actor_child(self, h, monkeypatch, tmp_path):
+    def test_an_explicitly_empty_base_reaches_the_actor_child(self, harness, monkeypatch, tmp_path):
         """Absent is not the same as explicitly empty.
 
         get_api_base defaults only when NEXTDNS_API_BASE is absent; an empty
@@ -665,21 +665,21 @@ class TestEffectiveChildEnvironment:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         marker = tmp_path / "base"
         cfg.command = [
             "sh",
             "-c",
             f'printf "%s" "${{NEXTDNS_API_BASE-unset}}" > {marker}; exit 0',
         ]
-        h.write_mcp_config(cfg, tmp_path)
+        harness.write_mcp_config(cfg, tmp_path)
         from scripts import ai_e2e_actor
 
         child = ai_e2e_actor._child_env(tmp_path, cfg)
         assert "NEXTDNS_API_BASE" in child
         assert child["NEXTDNS_API_BASE"] == ""
 
-    def test_a_credential_that_rotates_mid_run_cannot_split_the_run(self, h, monkeypatch, tmp_path):
+    def test_a_credential_that_rotates_mid_run_cannot_split_the_run(self, harness, monkeypatch, tmp_path):
         """One resolution per run: the probe's answer, pinned for every consumer.
 
         The probe resolves the environment once (rereading NEXTDNS_API_KEY_FILE
@@ -699,7 +699,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         calls = _paging_pages(monkeypatch, [{"data": [{"id": "runprofile"}]}])
         assert calls == []
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.run_probe_api_key == "sk-run-account"
         # The file rotates AFTER the probe answered.
@@ -714,7 +714,7 @@ class TestEffectiveChildEnvironment:
         child_env = ai_e2e_actor._child_env(tmp_path, cfg)
         assert child_env.get("NEXTDNS_API_KEY") == "sk-run-account"
 
-    def test_a_plot_profile_selected_by_one_run_is_not_inherited_by_the_next(self, h, monkeypatch):
+    def test_a_plot_profile_selected_by_one_run_is_not_inherited_by_the_next(self, harness, monkeypatch):
         """Generated env carries per-run answers; a reused config must not inherit them.
 
         Run one auto-selects a data-bearing plot profile and writes it into the
@@ -736,7 +736,7 @@ class TestEffectiveChildEnvironment:
             monkeypatch,
             [{"data": account}, {"data": grew}, {"data": grew}, {"data": grew}],
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         # Run one's plot resolution writes through the journaled setter.
         cfg_mod.set_run_plot_profile(cfg, "dataprofile")
@@ -748,7 +748,7 @@ class TestEffectiveChildEnvironment:
         assert "newprofile" in cfg.auto_protected
         # A plot profile the operator declared survives: the run's own write is
         # undone, and the declared value it replaced is put back.
-        cfg2 = h.HarnessConfig()
+        cfg2 = harness.HarnessConfig()
         cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] = "operatorchosen"
         cfg_mod._profile_protection_probe(cfg2)
         cfg_mod.set_run_plot_profile(cfg2, "runautopick")
@@ -756,7 +756,7 @@ class TestEffectiveChildEnvironment:
         assert cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] == "operatorchosen"
         assert len(calls) == 4
 
-    def test_the_actor_step_config_carries_the_pinned_run_account(self, h, monkeypatch, tmp_path):
+    def test_the_actor_step_config_carries_the_pinned_run_account(self, harness, monkeypatch, tmp_path):
         """The actor is launched from a derived step config, not the run's config.
 
         run_harness_scoped builds step_cfg by copying command/model/server/
@@ -773,7 +773,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         _paging_pages(monkeypatch, [{"data": [{"id": "runprofile"}]}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         key_file.write_text("sk-rotated-account", encoding="utf-8")
         # Built through the real step-config derivation, not a copy of it.
@@ -785,7 +785,7 @@ class TestEffectiveChildEnvironment:
         assert get_api_key(child_env) == "sk-run-account"
         assert child_env.get("NEXTDNS_API_KEY") == "sk-run-account"
 
-    def test_a_declared_credential_survives_a_reused_config(self, h, monkeypatch):
+    def test_a_declared_credential_survives_a_reused_config(self, harness, monkeypatch):
         """The origin snapshot must keep the operator's credential declaration.
 
         Nothing materializes a resolved key into server["env"], so taking
@@ -803,26 +803,26 @@ class TestEffectiveChildEnvironment:
                 {"data": [{"id": "p1"}]},
             ],
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-declared"
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.effective_env()["NEXTDNS_API_KEY"] == "sk-declared"
         assert cfg.server["env"]["NEXTDNS_API_KEY"] == "sk-declared"
         # A later run writes a generated key, so the rollover rebuilds server.env.
-        h._protect_server_profile(cfg, "p1")
+        harness._protect_server_profile(cfg, "p1")
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.server["env"].get("NEXTDNS_API_KEY") == "sk-declared"
         assert cfg.effective_env()["NEXTDNS_API_KEY"] == "sk-declared"
         assert cfg.run_probe_api_key == "sk-declared"
         # The {env:NAME} spelling is an operator declaration too.
-        cfg2 = h.HarnessConfig()
+        cfg2 = harness.HarnessConfig()
         cfg2.server["env"]["NEXTDNS_API_KEY"] = "{env:NEXTDNS_API_KEY}"
         cfg_mod._profile_protection_probe(cfg2)
         assert cfg2.effective_env()["NEXTDNS_API_KEY"] == "sk-ambient-account"
         assert cfg2.server["env"]["NEXTDNS_API_KEY"] == "{env:NEXTDNS_API_KEY}"
         assert len(calls) == 3
 
-    def test_a_reused_config_records_the_second_runs_probe_delta(self, h, monkeypatch):
+    def test_a_reused_config_records_the_second_runs_probe_delta(self, harness, monkeypatch):
         """Run two's baseline must not read run one's written denylist.
 
         The probe resolved its environment before the rollback, so on a directly
@@ -835,7 +835,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         account = [{"id": "dataprofile"}, {"id": "keepme"}]
         calls = _paging_pages(monkeypatch, [{"data": account}, {"data": account}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         assert cfg.operator_protected is None
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"dataprofile", "keepme"})
@@ -844,7 +844,7 @@ class TestEffectiveChildEnvironment:
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "dataprofile,keepme"
         assert len(calls) == 2
 
-    def test_a_key_file_mounted_after_the_probe_cannot_authenticate(self, h, monkeypatch, tmp_path):
+    def test_a_key_file_mounted_after_the_probe_cannot_authenticate(self, harness, monkeypatch, tmp_path):
         """The no-credential answer is an answer, and it is pinned for the run.
 
         The probe returns when it resolves no credential. Without recording that
@@ -862,7 +862,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         _paging_pages(monkeypatch, [{"data": []}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.run_probe_api_key == ""
         # The secret appears AFTER the probe answered.
@@ -883,7 +883,7 @@ class TestEffectiveChildEnvironment:
         assert cfg.run_probe_api_key == "sk-late-account"
         assert "lateprofile" in cfg.auto_protected
 
-    def test_a_pinned_run_does_not_reread_the_key_file(self, h, monkeypatch, tmp_path, caplog):
+    def test_a_pinned_run_does_not_reread_the_key_file(self, harness, monkeypatch, tmp_path, caplog):
         """A pinned answer is read, not re-resolved and discarded.
 
         The credential comes from NEXTDNS_API_KEY_FILE, the probe resolves it and
@@ -902,7 +902,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         _paging_pages(monkeypatch, [{"data": [{"id": "runprofile"}]}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.run_probe_api_key == "sk-run-account"
         key_file.unlink()
@@ -915,7 +915,9 @@ class TestEffectiveChildEnvironment:
         assert second["NEXTDNS_API_KEY"] == "sk-run-account"
         assert get_api_key(second) == "sk-run-account"
 
-    def test_the_generated_actor_config_drops_a_key_file_the_run_has_no_credential_for(self, h, monkeypatch, tmp_path):
+    def test_the_generated_actor_config_drops_a_key_file_the_run_has_no_credential_for(
+        self, harness, monkeypatch, tmp_path
+    ):
         """opencode launches the actor's server from the SERIALIZED env, not the pinned map.
 
         A config that declares only NEXTDNS_API_KEY_FILE, whose file is absent when
@@ -932,13 +934,13 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
         _paging_pages(monkeypatch, [{"data": []}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.run_probe_api_key == ""
         key_file.write_text("sk-late-actor-account", encoding="utf-8")
 
-        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        doc = json.loads(harness.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
         environment = doc["mcp"]["nextdns"]["environment"]
         assert "NEXTDNS_API_KEY_FILE" not in environment
         assert get_api_key(environment) in (None, "")
@@ -947,20 +949,20 @@ class TestEffectiveChildEnvironment:
         from scripts import ai_e2e_actor
 
         values = ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)
-        assert "NEXTDNS_API_KEY_FILE" not in values[h.PLACEHOLDER_SERVER_ENV]
+        assert "NEXTDNS_API_KEY_FILE" not in values[harness.PLACEHOLDER_SERVER_ENV]
         # A run that DID resolve a credential keeps the file (same account, and the
         # server's own resolver is what read it).
         key_file.write_text("sk-present-account", encoding="utf-8")
         monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
-        cfg2 = h.HarnessConfig()
+        cfg2 = harness.HarnessConfig()
         cfg2.server["env"] = {"NEXTDNS_API_KEY_FILE": str(key_file)}
         _paging_pages(monkeypatch, [{"data": [{"id": "profile1"}]}])
         cfg_mod._profile_protection_probe(cfg2)
         assert cfg2.run_probe_api_key == "sk-present-account"
-        doc2 = json.loads(h.write_mcp_config(cfg2, tmp_path).read_text(encoding="utf-8"))
+        doc2 = json.loads(harness.write_mcp_config(cfg2, tmp_path).read_text(encoding="utf-8"))
         assert doc2["mcp"]["nextdns"]["environment"]["NEXTDNS_API_KEY_FILE"] == str(key_file)
 
-    def test_the_actor_config_carries_the_pinned_api_base(self, h, monkeypatch, tmp_path):
+    def test_the_actor_config_carries_the_pinned_api_base(self, harness, monkeypatch, tmp_path):
         """opencode expands references itself, and its server env wins for the server.
 
         The configured base is usually a {env:NAME} reference. If it stays in the
@@ -975,12 +977,12 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         monkeypatch.delenv("NEXTDNS_API_BASE", raising=False)
         calls = _paging_pages(monkeypatch, [{"data": [{"id": "p1"}]}, {"data": [{"id": "p1"}]}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_API_BASE"] = "{env:QA_PROBE_BASE_ONE}"
         cfg_mod._profile_protection_probe(cfg)
         assert calls[0] == {}
         assert cfg.run_probe_api_base == "https://account-one.example"
-        doc = json.loads(h.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
+        doc = json.loads(harness.write_mcp_config(cfg, tmp_path).read_text(encoding="utf-8"))
         assert doc["mcp"]["nextdns"]["environment"]["NEXTDNS_API_BASE"] == "https://account-one.example"
         # The host moves after the probe answered.
         monkeypatch.setenv("QA_PROBE_BASE_ONE", "https://account-two.example")
@@ -989,10 +991,10 @@ class TestEffectiveChildEnvironment:
         from scripts import ai_e2e_actor
 
         assert ai_e2e_actor._child_env(tmp_path, cfg)["NEXTDNS_API_BASE"] == "https://account-one.example"
-        server_env = json.loads(ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)[h.PLACEHOLDER_SERVER_ENV])
+        server_env = json.loads(ai_e2e_actor._argv_values(cfg, "prompt", tmp_path)[harness.PLACEHOLDER_SERVER_ENV])
         assert server_env["NEXTDNS_API_BASE"] == "https://account-one.example"
 
-    def test_a_changed_credential_survives_config_reuse(self, h, monkeypatch):
+    def test_a_changed_credential_survives_config_reuse(self, harness, monkeypatch):
         """A reused config reverts its own answers, never the caller's input.
 
         The rollover rebuilt server["env"] from the first run's whole snapshot, so
@@ -1008,7 +1010,7 @@ class TestEffectiveChildEnvironment:
             monkeypatch,
             [{"data": [{"id": "one1"}]}, {"data": [{"id": "two1"}]}],
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-one"
         cfg_mod._profile_protection_probe(cfg)
         # Run one's generated answers (probe denylist + plot selection).
@@ -1025,7 +1027,7 @@ class TestEffectiveChildEnvironment:
         assert "NEXTDNS_PLOT_PROFILE" not in cfg.server["env"]
         assert len(calls) == 2
 
-    def test_a_caller_acl_change_between_runs_survives_the_rollover(self, h, monkeypatch):
+    def test_a_caller_acl_change_between_runs_survives_the_rollover(self, harness, monkeypatch):
         """A key list cannot tell a run-written value from a caller's.
 
         Reverting every key in a static "generated" list rolled the denylist and
@@ -1043,7 +1045,7 @@ class TestEffectiveChildEnvironment:
             monkeypatch,
             [{"data": [{"id": "acct1"}]}, {"data": [{"id": "acct2"}]}],
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1"
         cfg.server["env"]["NEXTDNS_TOOL_SEARCH"] = "bm25"
         cfg_mod._profile_protection_probe(cfg)
@@ -1058,7 +1060,7 @@ class TestEffectiveChildEnvironment:
         assert cfg.auto_protected == frozenset({"acct2"}), "the caller's ids are not probe-written"
         assert len(calls) == 2
 
-    def test_a_reused_config_keeps_both_runs_and_the_caller_on_the_same_account(self, h, monkeypatch):
+    def test_a_reused_config_keeps_both_runs_and_the_caller_on_the_same_account(self, harness, monkeypatch):
         """The probe-29/32 shape: same account both runs, caller edits in between.
 
         With one account listed twice, a static-list rollback is visible as a
@@ -1070,7 +1072,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
         account = [{"id": "acct1"}]
         calls = _paging_pages(monkeypatch, [{"data": account}, {"data": account}])
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1"
         cfg_mod._profile_protection_probe(cfg)
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1,op2"
@@ -1079,7 +1081,7 @@ class TestEffectiveChildEnvironment:
         assert cfg.auto_protected == frozenset({"acct1"})
         assert len(calls) == 2
 
-    def test_a_caller_protected_id_survives_when_run_one_had_none(self, h, monkeypatch):
+    def test_a_caller_protected_id_survives_when_run_one_had_none(self, harness, monkeypatch):
         """The undeclared case: run 1 appended ids, run 2's caller adds one of their own.
 
         Run 1 had no denylist at all, so a snapshot rollback popped the key and
@@ -1092,7 +1094,7 @@ class TestEffectiveChildEnvironment:
             monkeypatch,
             [{"data": [{"id": "acct1"}]}, {"data": [{"id": "acct2"}]}],
         )
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES") == "acct1"
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op2"
@@ -1102,7 +1104,7 @@ class TestEffectiveChildEnvironment:
         assert "op2" in {p.strip().lower() for p in cfg.effective_env()["NEXTDNS_PROTECTED_PROFILES"].split(",")}
         assert len(calls) == 2
 
-    def test_a_protected_id_added_between_runs_stays_out_of_auto_discovery(self, h, monkeypatch):
+    def test_a_protected_id_added_between_runs_stays_out_of_auto_discovery(self, harness, monkeypatch):
         """The operator baseline is this run's input, not the load-time snapshot.
 
         A config built through load() captured its denylist once. When the caller
@@ -1125,7 +1127,7 @@ class TestEffectiveChildEnvironment:
                 {"data": [{"id": "acct1"}, {"id": "op2"}, {"id": "dataprofile"}]},
             ],
         )
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         assert cfg.operator_protected == frozenset({"op1"})
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"acct1", "dataprofile"})
@@ -1139,7 +1141,7 @@ class TestEffectiveChildEnvironment:
         assert "op2" in never, "a newly protected id must stay excluded from plot/log discovery"
         assert len(calls) == 2
 
-    def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
+    def test_the_configured_api_base_reaches_the_child_actor(self, harness, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
 
         opencode.json declares the config's NEXTDNS_API_BASE literally, but the
@@ -1150,16 +1152,16 @@ class TestEffectiveChildEnvironment:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://ambient.example")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child", "NEXTDNS_API_BASE": "https://child.example"}
         marker = tmp_path / "child-base"
         cfg.command = ["sh", "-c", f'printf %s "$NEXTDNS_API_BASE" > {marker}; exit 0']
-        h.write_mcp_config(cfg, tmp_path)
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        harness.write_mcp_config(cfg, tmp_path)
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.exit_code == 0
         assert marker.read_text(encoding="utf-8") == "https://child.example"
 
-    def test_a_config_denylist_reference_expands_in_the_baseline(self, h, monkeypatch):
+    def test_a_config_denylist_reference_expands_in_the_baseline(self, harness, monkeypatch):
         """A config that spells the denylist as {env:NAME} protects the referenced ids.
 
         The baseline normalizes the config-supplied value, which is a supported
@@ -1169,12 +1171,12 @@ class TestEffectiveChildEnvironment:
         """
         monkeypatch.setenv("MY_DENYLIST", "realdlid,ReAl2")
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "{env:MY_DENYLIST}"}
         baseline = cfg_mod._operator_protected_baseline(cfg)
         assert baseline == frozenset({"realdlid", "real2"})
 
-    def test_inherited_env_literals_are_not_re_expanded(self, h, monkeypatch):
+    def test_inherited_env_literals_are_not_re_expanded(self, harness, monkeypatch):
         """Only config-authored values carry {env:NAME} references.
 
         Expanding the whole merged map rewrote an inherited variable that
@@ -1183,13 +1185,13 @@ class TestEffectiveChildEnvironment:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-ambient")
         monkeypatch.setenv("MY_TEMPLATE", "prefix {env:NEXTDNS_API_KEY} suffix")
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-child"}
         effective = cfg.effective_env()
         assert effective["MY_TEMPLATE"] == "prefix {env:NEXTDNS_API_KEY} suffix"
         assert effective["NEXTDNS_API_KEY"] == "sk-child"
 
-    def test_a_scoped_run_probes_too(self, h, monkeypatch):
+    def test_a_scoped_run_probes_too(self, harness, monkeypatch):
         """run_harness_scoped called directly must not start an ALL-writable server unguarded.
 
         The probe lived only in run_harness, so every other entrypoint that
@@ -1205,7 +1207,7 @@ class TestEffectiveChildEnvironment:
             probed.append("probe")
 
         monkeypatch.setattr(run_mod, "_profile_protection_probe", _probe)
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         # The scoped flow needs a scratch tree and a live actor; this test only
         # cares that the probe happened BEFORE any of that, so the run is
         # stopped at the scratch step and the probe ordering is read off the
@@ -1222,16 +1224,16 @@ class TestEffectiveChildEnvironment:
         assert probed == ["probe"], "scoped must probe before it builds anything"
         assert order == ["scratch"], "the probe answer precedes scratch setup"
 
-    def test_allowed_tools_is_not_cached_across_environment_changes(self, h, monkeypatch):
+    def test_allowed_tools_is_not_cached_across_environment_changes(self, harness, monkeypatch):
         monkeypatch.delenv("NEXTDNS_GENERATIVE_UI", raising=False)
         monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
-        assert "generate_prefab_ui" not in h.allowed_tools()
+        assert "generate_prefab_ui" not in harness.allowed_tools()
         monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
-        assert "generate_prefab_ui" in h.allowed_tools()
+        assert "generate_prefab_ui" in harness.allowed_tools()
         # The child server's own env decides the derived catalog when passed.
-        assert "generate_prefab_ui" not in h.allowed_tools({})
-        assert "generate_prefab_ui" in h.allowed_tools({"NEXTDNS_GENERATIVE_UI": "on"})
-        read_only = h.allowed_tools({"NEXTDNS_GENERATIVE_UI": "on", "NEXTDNS_READ_ONLY": "1"})
+        assert "generate_prefab_ui" not in harness.allowed_tools({})
+        assert "generate_prefab_ui" in harness.allowed_tools({"NEXTDNS_GENERATIVE_UI": "on"})
+        read_only = harness.allowed_tools({"NEXTDNS_GENERATIVE_UI": "on", "NEXTDNS_READ_ONLY": "1"})
         assert "generate_prefab_ui" not in read_only
         assert "search_prefab_components" in read_only
 
@@ -1239,16 +1241,16 @@ class TestEffectiveChildEnvironment:
 class TestHttpsBaseRequired:
     """An http base must be refused before the API key is sent anywhere (SEC)."""
 
-    def test_http_base_is_refused_before_any_request(self, h, monkeypatch):
+    def test_http_base_is_refused_before_any_request(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://plain.example.test")
         calls: list[str] = []
         monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
         with pytest.raises(ValueError, match="https://"):
-            h.HarnessConfig.load(None)
+            harness.HarnessConfig.load(None)
         assert calls == []
 
-    def test_https_base_proceeds_to_the_probe(self, h, monkeypatch):
+    def test_https_base_proceeds_to_the_probe(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://api.example.test")
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -1266,7 +1268,7 @@ class TestHttpsBaseRequired:
             return _Resp()
 
         monkeypatch.setattr("httpx.get", _get)
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         cfg_mod._profile_protection_probe(cfg)
         assert calls == ["https://api.example.test/profiles"]
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "pre22"
@@ -1275,7 +1277,7 @@ class TestHttpsBaseRequired:
 class TestProfileProtectionProbeFailsClosed:
     """A probe that cannot establish the pre-existing set must abort the run."""
 
-    def test_probe_timeout_aborts_the_config_load(self, h, monkeypatch):
+    def test_probe_timeout_aborts_the_config_load(self, harness, monkeypatch):
         import httpx
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
@@ -1285,10 +1287,10 @@ class TestProfileProtectionProbeFailsClosed:
             raise httpx.ConnectTimeout("timed out reaching the API")
 
         monkeypatch.setattr("httpx.get", _boom)
-        with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            _load_and_probe(h)
+        with pytest.raises(harness.HarnessAbortError, match="profile-protection probe failed"):
+            _load_and_probe(harness)
 
-    def test_probe_http_500_aborts_instead_of_continuing(self, h, monkeypatch):
+    def test_probe_http_500_aborts_instead_of_continuing(self, harness, monkeypatch):
         import httpx
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
@@ -1304,10 +1306,10 @@ class TestProfileProtectionProbeFailsClosed:
                 return {}
 
         monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
-        with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            _load_and_probe(h)
+        with pytest.raises(harness.HarnessAbortError, match="profile-protection probe failed"):
+            _load_and_probe(harness)
 
-    def test_probe_unparseable_body_aborts(self, h, monkeypatch):
+    def test_probe_unparseable_body_aborts(self, harness, monkeypatch):
         import json
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
@@ -1320,14 +1322,14 @@ class TestProfileProtectionProbeFailsClosed:
                 raise json.JSONDecodeError("bad", "", 0)
 
         monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
-        with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            _load_and_probe(h)
+        with pytest.raises(harness.HarnessAbortError, match="profile-protection probe failed"):
+            _load_and_probe(harness)
 
-    def test_probe_without_a_key_is_a_no_op(self, h, monkeypatch):
+    def test_probe_without_a_key_is_a_no_op(self, harness, monkeypatch):
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         calls: list[str] = []
         monkeypatch.setattr("httpx.get", lambda url, **kw: calls.append(url))
-        h.HarnessConfig.load(None)
+        harness.HarnessConfig.load(None)
         assert calls == []
 
 
@@ -1354,7 +1356,7 @@ class TestProtectionProbeFollowsPagination:
         monkeypatch.setattr("httpx.get", _get)
         return calls
 
-    def test_probe_protects_every_page_of_the_listing(self, h, monkeypatch):
+    def test_probe_protects_every_page_of_the_listing(self, harness, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         calls = self._paging_get(
@@ -1364,7 +1366,7 @@ class TestProtectionProbeFollowsPagination:
                 {"data": [{"id": "pre2"}], "meta": {"pagination": {"cursor": None}}},
             ],
         )
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         cfg_mod._profile_protection_probe(cfg)
         assert calls[0].get("cursor") is None
         assert calls[1].get("cursor") == "c2"
@@ -1372,7 +1374,7 @@ class TestProtectionProbeFollowsPagination:
         assert "pre1" in protected and "pre2" in protected
         assert cfg.auto_protected == frozenset({"pre1", "pre2"})
 
-    def test_the_protected_list_is_serialized_once_per_listing(self, h, monkeypatch):
+    def test_the_protected_list_is_serialized_once_per_listing(self, harness, monkeypatch):
         """The probe accumulates ids and joins once, not once per row.
 
         A per-row `_protect_server_profile` re-split, re-normalized and
@@ -1398,14 +1400,14 @@ class TestProtectionProbeFollowsPagination:
             "_protect_server_profile",
             lambda cfg, pid: pytest.fail("the probe must protect the listing in one batch, not per row"),
         )
-        _load_and_probe(h)
+        _load_and_probe(harness)
         assert calls == [["pre1", "PRE2", "pre2", "pre3"]]
 
-    def test_batched_protection_deduplicates_and_keeps_order(self, h):
+    def test_batched_protection_deduplicates_and_keeps_order(self, harness):
         """Case-insensitive dedupe against existing entries and within the batch."""
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "AAAAAA , bbbbbb,"}
-        h._protect_server_profiles(cfg, ["bbbbbb", "CCCCCC", "cccccc", "dddddd"])
+        harness._protect_server_profiles(cfg, ["bbbbbb", "CCCCCC", "cccccc", "dddddd"])
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",") == [
             "AAAAAA ",
             " bbbbbb",
@@ -1413,7 +1415,7 @@ class TestProtectionProbeFollowsPagination:
             "dddddd",
         ]
 
-    def test_auto_protected_excludes_the_operator_s_own_denylist(self, h, monkeypatch):
+    def test_auto_protected_excludes_the_operator_s_own_denylist(self, harness, monkeypatch):
         """An id the operator protected stays out of the probe's delta.
 
         The probe re-lists it and ``_protect_server_profiles`` dedupes it into
@@ -1427,12 +1429,12 @@ class TestProtectionProbeFollowsPagination:
             monkeypatch,
             [{"data": [{"id": "pre1"}, {"id": "pre2"}], "meta": {"pagination": {"cursor": None}}}],
         )
-        cfg = h.HarnessConfig.load(None)
+        cfg = harness.HarnessConfig.load(None)
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"pre2"}), "operator ids must stay out of the probe delta"
         assert "pre1" in cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
 
-    def test_a_repeated_cursor_aborts_the_run(self, h, monkeypatch):
+    def test_a_repeated_cursor_aborts_the_run(self, harness, monkeypatch):
         """A cursor that never exhausts is a broken API, not an empty list.
 
         Accepting the repeat as the end of the listing would protect only the
@@ -1448,8 +1450,8 @@ class TestProtectionProbeFollowsPagination:
                 {"data": [{"id": "pre2"}], "cursor": "c2"},
             ],
         )
-        with pytest.raises(h.HarnessAbortError, match="looped"):
-            _load_and_probe(h)
+        with pytest.raises(harness.HarnessAbortError, match="looped"):
+            _load_and_probe(harness)
         assert len(calls) == 2
         # Fail closed: protection is applied only after the walk completes, so
         # the pages seen before the loop protected nothing.
@@ -1479,15 +1481,15 @@ class TestProtectionProbeFollowsPagination:
             "non-object-page",
         ],
     )
-    def test_a_malformed_page_aborts_the_run(self, h, monkeypatch, page):
+    def test_a_malformed_page_aborts_the_run(self, harness, monkeypatch, page):
         """Missing/null/non-list data, malformed rows and cursors all fail closed."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         self._paging_get(monkeypatch, [page])
-        with pytest.raises(h.HarnessAbortError):
-            _load_and_probe(h)
+        with pytest.raises(harness.HarnessAbortError):
+            _load_and_probe(harness)
 
-    def test_a_neverending_listing_aborts_instead_of_looping(self, h, monkeypatch):
+    def test_a_neverending_listing_aborts_instead_of_looping(self, harness, monkeypatch):
         """Fresh unique cursors forever are a runaway loop, not a huge account."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -1505,11 +1507,11 @@ class TestProtectionProbeFollowsPagination:
             return _Resp()
 
         monkeypatch.setattr("httpx.get", _get)
-        with pytest.raises(h.HarnessAbortError, match="exhaust"):
-            _load_and_probe(h)
-        assert len(calls) == h._MAX_PROFILE_PAGES
+        with pytest.raises(harness.HarnessAbortError, match="exhaust"):
+            _load_and_probe(harness)
+        assert len(calls) == harness._MAX_PROFILE_PAGES
 
-    def test_a_later_page_failure_still_aborts(self, h, monkeypatch):
+    def test_a_later_page_failure_still_aborts(self, harness, monkeypatch):
         import httpx
 
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
@@ -1533,8 +1535,8 @@ class TestProtectionProbeFollowsPagination:
             return _Resp({"data": [{"id": "pre1"}], "cursor": "c2"})
 
         monkeypatch.setattr("httpx.get", _get)
-        with pytest.raises(h.HarnessAbortError, match="profile-protection probe failed"):
-            _load_and_probe(h)
+        with pytest.raises(harness.HarnessAbortError, match="profile-protection probe failed"):
+            _load_and_probe(harness)
 
 
 class TestSharedPaginationTracker:
@@ -1615,17 +1617,17 @@ class TestAbnormalExitKillsTheProcessGroup:
             time.sleep(0.1)
         pytest.fail(f"process group {pgid} still has a live member")
 
-    def test_timeout_kills_the_group(self, h):
+    def test_timeout_kills_the_group(self, harness):
         async def go():
             proc = await self._spawn()
-            _capture, timed_out = await h._collect_streams(proc, 0.3)
+            _capture, timed_out = await harness._collect_streams(proc, 0.3)
             assert timed_out
             await asyncio.wait_for(proc.wait(), 5)
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())
 
-    def test_spool_open_failure_records_the_error_and_reaps_the_group(self, h, tmp_path):
+    def test_spool_open_failure_records_the_error_and_reaps_the_group(self, harness, tmp_path):
         """An unwritable workdir must not leak the actor's process group."""
         marker = tmp_path / "actor-pgid"
         workdir = tmp_path / "locked"
@@ -1634,8 +1636,10 @@ class TestAbnormalExitKillsTheProcessGroup:
             pytest.skip("directory permissions do not block root")
         workdir.chmod(0o500)
         try:
-            cfg = h.HarnessConfig(command=["sh", "-c", f"echo $$ > {marker}; echo hello; sleep 30 >/dev/null 2>&1 &"])
-            run = asyncio.run(h.run_actor(cfg, "p", workdir, retries=0))
+            cfg = harness.HarnessConfig(
+                command=["sh", "-c", f"echo $$ > {marker}; echo hello; sleep 30 >/dev/null 2>&1 &"]
+            )
+            run = asyncio.run(harness.run_actor(cfg, "p", workdir, retries=0))
         finally:
             workdir.chmod(0o700)
         assert "PermissionError" in run.spool_error
@@ -1644,10 +1648,10 @@ class TestAbnormalExitKillsTheProcessGroup:
         assert "hello" in run.raw_lines
         self._assert_group_reaped(int(marker.read_text().strip()))
 
-    def test_cancellation_kills_the_group(self, h):
+    def test_cancellation_kills_the_group(self, harness):
         async def go():
             proc = await self._spawn()
-            task = asyncio.ensure_future(h._collect_streams(proc, 60))
+            task = asyncio.ensure_future(harness._collect_streams(proc, 60))
             await asyncio.sleep(0.3)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1657,7 +1661,7 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         asyncio.run(go())
 
-    def test_keyboard_interrupt_kills_the_group(self, h, monkeypatch):
+    def test_keyboard_interrupt_kills_the_group(self, harness, monkeypatch):
         import asyncio
 
         def _interrupt(coro, *args, **kwargs):
@@ -1669,14 +1673,14 @@ class TestAbnormalExitKillsTheProcessGroup:
         async def go():
             proc = await self._spawn()
             with pytest.raises(KeyboardInterrupt):
-                await h._collect_streams(proc, 60)
+                await harness._collect_streams(proc, 60)
             await proc.wait()
             await asyncio.sleep(0.1)
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())
 
-    def test_zero_exit_actor_with_a_live_child_still_loses_its_group(self, h, tmp_path):
+    def test_zero_exit_actor_with_a_live_child_still_loses_its_group(self, harness, tmp_path):
         """run_actor tears the group down on EVERY exit shape.
 
         Reproduced leak: an actor that exits 0 while the server it spawned
@@ -1686,12 +1690,12 @@ class TestAbnormalExitKillsTheProcessGroup:
         bound) but stays in the actor's process group.
         """
         marker = tmp_path / "actor-pgid"
-        cfg = h.HarnessConfig(command=["sh", "-c", f"sleep 30 >/dev/null 2>&1 & echo $$ > {marker}; exit 0"])
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        cfg = harness.HarnessConfig(command=["sh", "-c", f"sleep 30 >/dev/null 2>&1 & echo $$ > {marker}; exit 0"])
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.ok is True
         self._assert_group_reaped(int(marker.read_text().strip()))
 
-    def test_kill_fallback_suppresses_errors_but_never_cancellation(self, h, monkeypatch):
+    def test_kill_fallback_suppresses_errors_but_never_cancellation(self, harness, monkeypatch):
         """The process-group kill fallback is a best-effort guard, not a cancellation eater.
 
         Swallowing ``CancelledError`` (a BaseException since 3.8) in best-effort
@@ -1715,7 +1719,7 @@ class TestAbnormalExitKillsTheProcessGroup:
             with pytest.raises(exc):
                 actor_mod._kill_process_group(proc)
 
-    def test_cancellation_during_the_drain_is_not_swallowed(self, h, monkeypatch):
+    def test_cancellation_during_the_drain_is_not_swallowed(self, harness, monkeypatch):
         """Cancel arriving while the drain gather runs must reap the group AND propagate.
 
         The drain gather used to run inside a guard that swallowed every
@@ -1743,7 +1747,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         async def go():
             proc = await self._spawn()
             with pytest.raises(asyncio.CancelledError):
-                await h._collect_streams(proc, 60)
+                await harness._collect_streams(proc, 60)
             await real_wait_for(proc.wait(), 5)
             self._assert_group_reaped(proc.pid)
 
@@ -1765,12 +1769,12 @@ class TestAbnormalExitKillsTheProcessGroup:
         leaked = [task for task in asyncio.all_tasks() if getattr(task.get_coro(), "__name__", None) == "_drain"]
         assert not leaked, f"leaked drain tasks: {leaked}"
 
-    def test_cancellation_cancels_the_drain_tasks(self, h):
+    def test_cancellation_cancels_the_drain_tasks(self, harness):
         """A cancelled stream collection must not leave pipe-drain tasks pending."""
 
         async def go():
             proc = await self._spawn_stream()
-            task = asyncio.ensure_future(h._collect_streams(proc, 60))
+            task = asyncio.ensure_future(harness._collect_streams(proc, 60))
             await asyncio.sleep(0.5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1781,19 +1785,19 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         asyncio.run(go())
 
-    def test_timeout_reaps_the_killed_actor(self, h):
+    def test_timeout_reaps_the_killed_actor(self, harness):
         """After a timeout the killed actor must already be reaped."""
 
         async def go():
             proc = await asyncio.create_subprocess_exec("sleep", "30", start_new_session=True)
-            _capture, timed_out = await h._collect_streams(proc, 0.3)
+            _capture, timed_out = await harness._collect_streams(proc, 0.3)
             assert timed_out
             assert proc.returncode is not None
             self._assert_group_reaped(proc.pid)
 
         asyncio.run(go())
 
-    def test_cancellation_during_the_reap_propagates(self, h, monkeypatch):
+    def test_cancellation_during_the_reap_propagates(self, harness, monkeypatch):
         """Cancellation arriving during timeout reap is a cancellation, not a timeout return."""
         from scripts import ai_e2e_actor
 
@@ -1807,7 +1811,7 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         async def go():
             proc = await self._spawn()
-            task = asyncio.ensure_future(h._collect_streams(proc, 0.1))
+            task = asyncio.ensure_future(harness._collect_streams(proc, 0.1))
             await asyncio.wait_for(started.wait(), timeout=5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1818,7 +1822,7 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         asyncio.run(go())
 
-    def test_scratch_cleanup_restores_a_preexisting_explicit_tempdir(self, h, monkeypatch, tmp_path):
+    def test_scratch_cleanup_restores_a_preexisting_explicit_tempdir(self, harness, monkeypatch, tmp_path):
         """The scratch restore used to reset ``tempfile.tempdir`` to None.
 
         A caller that had pinned an explicit tempdir before the run lost the
@@ -1838,7 +1842,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         tempfile.tempdir = sentinel
         try:
             with pytest.raises(ValueError, match="https://"):
-                asyncio.run(h.run_harness("sk-test", h.HarnessConfig()))
+                asyncio.run(harness.run_harness("sk-test", harness.HarnessConfig()))
         finally:
             if had_tmpdir:
                 os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
@@ -1847,7 +1851,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         assert tempfile.tempdir == sentinel, "the run must not reset an explicit tempdir to None"
         tempfile.tempdir = prior
 
-    def test_concurrent_in_process_runs_serialize_on_the_scratch_globals(self, h, monkeypatch):
+    def test_concurrent_in_process_runs_serialize_on_the_scratch_globals(self, harness, monkeypatch):
         """Two overlapping run_harness calls in one process must not interleave.
 
         The run mutates process globals (TMPDIR, tempfile.tempdir) for its
@@ -1886,7 +1890,7 @@ class TestAbnormalExitKillsTheProcessGroup:
 
         async def run_one():
             with pytest.raises(ValueError, match="https://"):
-                await h.run_harness("sk-test", h.HarnessConfig())
+                await harness.run_harness("sk-test", harness.HarnessConfig())
 
         def drive():
             async def go():
@@ -1914,7 +1918,7 @@ class TestAbnormalExitKillsTheProcessGroup:
             else:
                 os.environ.pop("TMPDIR", None)
 
-    def test_abnormal_actor_exit_reaps_the_spawned_server(self, h, tmp_path):
+    def test_abnormal_actor_exit_reaps_the_spawned_server(self, harness, tmp_path):
         """run_actor kills the group when the actor exits non-zero.
 
         The stand-in actor backgrounds a long sleeper (the MCP server it
@@ -1922,13 +1926,13 @@ class TestAbnormalExitKillsTheProcessGroup:
         so a live member after run_actor returns is the leak under test.
         """
         marker = tmp_path / "actor-pgid"
-        cfg = h.HarnessConfig(command=["sh", "-c", f"sleep 30 & echo $$ > {marker}; exit 1"])
-        run = asyncio.run(h.run_actor(cfg, "prompt", tmp_path))
+        cfg = harness.HarnessConfig(command=["sh", "-c", f"sleep 30 & echo $$ > {marker}; exit 1"])
+        run = asyncio.run(harness.run_actor(cfg, "prompt", tmp_path))
         assert run.error
         assert run.ok is False
         self._assert_group_reaped(int(marker.read_text().strip()))
 
-    def test_the_scratch_dir_is_reclaimed_when_the_run_aborts(self, h, monkeypatch):
+    def test_the_scratch_dir_is_reclaimed_when_the_run_aborts(self, harness, monkeypatch):
         """Scratch cleanup must not be atexit-only: a run that unwinds mid-way
         (cancellation, Ctrl-C, a mid-run exception) still leaves no 500 MB log
         CSV behind. An http API base aborts the run at the measuring client's
@@ -1953,7 +1957,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         old_tmpdir = os.environ.get("TMPDIR")
         try:
             with pytest.raises(ValueError, match="https://"):
-                asyncio.run(h.run_harness("sk-test", h.HarnessConfig()))
+                asyncio.run(harness.run_harness("sk-test", harness.HarnessConfig()))
         finally:
             if had_tmpdir:
                 os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
@@ -1962,7 +1966,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         assert "scratch" in created, "the run reached the scratch setup"
         assert created["scratch"].exists() is False, "the aborted run left its scratch dir behind"
 
-    def test_a_failing_teardown_does_not_mask_the_in_flight_crash(self, h, monkeypatch, capsys):
+    def test_a_failing_teardown_does_not_mask_the_in_flight_crash(self, harness, monkeypatch, capsys):
         """A raisable teardown site on the crash path is logged, never re-raised.
 
         A mid-run crash (here a KeyboardInterrupt from a Ctrl-C) is already
@@ -1975,7 +1979,7 @@ class TestAbnormalExitKillsTheProcessGroup:
         """
         import asyncio
 
-        config = h.HarnessConfig(None) if None else h.HarnessConfig()
+        config = harness.HarnessConfig(None) if None else harness.HarnessConfig()
         config.steps = "logs.get"
 
         async def provision(config_, targets):
@@ -1997,18 +2001,18 @@ class TestAbnormalExitKillsTheProcessGroup:
         monkeypatch.setattr(run_mod, "_profile_gone", wipe)
 
         with pytest.raises(KeyboardInterrupt):
-            asyncio.run(h.run_harness("sk-test", config))
+            asyncio.run(harness.run_harness("sk-test", config))
         out = capsys.readouterr().err
         assert "teardown interrupted while a mid-run crash was unwinding" in out, (
             "the teardown failure was neither surfaced nor suppressed against the crash"
         )
         assert "rest read exploded" in out
 
-    def test_write_mcp_config_redacts_a_key_inlined_by_a_config_file(self, h, tmp_path):
+    def test_write_mcp_config_redacts_a_key_inlined_by_a_config_file(self, harness, tmp_path):
         """--config may inline a key; the generated opencode.json still may not."""
-        cfg = h.HarnessConfig()
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-inline-9f3a"}
-        out = h.write_mcp_config(cfg, tmp_path)
+        out = harness.write_mcp_config(cfg, tmp_path)
         text = out.read_text(encoding="utf-8")
         assert "sk-inline-9f3a" not in text
         assert "{env:NEXTDNS_API_KEY}" in text

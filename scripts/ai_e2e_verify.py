@@ -35,11 +35,11 @@ def _unknown_verifier(verify: Any) -> tuple[str, str, str, dict[str, Any]]:
     return ("failed", f"unknown verifier {verify!r}", "", {})
 
 
-async def _get(m: Any, path: str, **kw: Any) -> Any:
+async def _get(client: Any, path: str, **kw: Any) -> Any:
     # Read-only by construction: an earlier `_req(method, ...)` helper took a
     # method and DELETEd for anything that was not GET — a future call site
     # passing a write method would have issued a destructive read-back.
-    return await m.rest_get(path, **kw)
+    return await client.rest_get(path, **kw)
 
 
 def _outcome(ok: bool, reason: str, rest: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
@@ -60,16 +60,16 @@ def _rest_endpoint(base_profile: str | None, path: str) -> str:
     return f"GET {base_profile}{path}"
 
 
-async def _find_profile_or_rename(m: Any, targets: Any) -> Any:
+async def _find_profile_or_rename(client: Any, targets: Any) -> Any:
     """The profile under its original name, or under the name it was renamed to."""
-    prof = await m.find_profile(targets.profile_name)
+    prof = await client.find_profile(targets.profile_name)
     if prof is None:
-        prof = await m.find_profile(targets.renamed_name)
+        prof = await client.find_profile(targets.renamed_name)
     return prof
 
 
-async def _profile_exists_check(m: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
-    prof = await _find_profile_or_rename(m, targets)
+async def _profile_exists_check(client: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+    prof = await _find_profile_or_rename(client, targets)
     ok = prof is not None
     return _outcome(
         ok,
@@ -78,8 +78,8 @@ async def _profile_exists_check(m: Any, targets: Any, pid: str) -> tuple[str, st
     )
 
 
-async def _profile_renamed_check(m: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
-    prof = await m.find_profile(targets.renamed_name)
+async def _profile_renamed_check(client: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+    prof = await client.find_profile(targets.renamed_name)
     ok = prof is not None and (not pid or str(prof.get("id")) == pid)
     return _outcome(
         ok,
@@ -100,10 +100,10 @@ def _profile_gone_without_id() -> tuple[str, str, str, dict[str, Any]]:
     )
 
 
-async def _profile_gone_check(m: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+async def _profile_gone_check(client: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
     if not pid:
         return _profile_gone_without_id()
-    gone, verdict = await _profile_gone(m, pid, targets)
+    gone, verdict = await _profile_gone(client, pid, targets)
     return _outcome(
         gone,
         f"profile {pid} not confirmed deleted ({verdict})",
@@ -119,39 +119,46 @@ _PROFILE_CHECKS = {
 
 
 async def _verify_profile_steps(
-    m: Any, targets: Any, pid: str, step: Any, _vd: dict[str, Any]
+    client: Any, targets: Any, pid: str, step: Any, _verify_data: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
     """profile_exists / profile_renamed / profile_gone.
 
-    ``_vd`` is unread: profile checks read the profile document itself, so the
+    ``_verify_data`` is unread: profile checks read the profile document itself, so the
     step's verification spec plays no part. The uniform family signature is what
     lets the dispatcher call every family the same way.
     """
     check = _PROFILE_CHECKS.get(step.verify)
     if check is None:
         return _unknown_verifier(step.verify)
-    return await check(m, targets, pid)
+    return await check(client, targets, pid)
 
 
-async def _settings_read_check(m: Any, pid: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _settings_read_check(
+    client: Any, pid: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     base_profile = _profile_base(pid)
-    rest = await _get(m, f"{base_profile}{vd['spec']['path']}")
+    rest = await _get(client, f"{base_profile}{verify_data['spec']['path']}")
     ok = _rest_ok(rest)
     return _outcome(
         ok,
-        f"REST GET settings/{vd['cat']} not ok",
-        {"endpoint": _rest_endpoint(base_profile, vd["spec"]["path"]), "rest_status": common._resp_status(rest)},
+        f"REST GET settings/{verify_data['cat']} not ok",
+        {
+            "endpoint": _rest_endpoint(base_profile, verify_data["spec"]["path"]),
+            "rest_status": common._resp_status(rest),
+        },
     )
 
 
-async def _settings_update_check(m: Any, pid: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _settings_update_check(
+    client: Any, pid: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     base_profile = _profile_base(pid)
-    rest = await _get(m, f"{base_profile}{vd['spec']['path']}")
-    ok = common._verify_settings_assert(rest, vd["spec"]["assert"])
+    rest = await _get(client, f"{base_profile}{verify_data['spec']['path']}")
+    ok = common._verify_settings_assert(rest, verify_data["spec"]["assert"])
     return _outcome(
         ok,
-        f"settings/{vd['cat']} read-back does not match {vd['spec']['assert']}",
-        {"endpoint": _rest_endpoint(base_profile, vd["spec"]["path"]), "verified": ok},
+        f"settings/{verify_data['cat']} read-back does not match {verify_data['spec']['assert']}",
+        {"endpoint": _rest_endpoint(base_profile, verify_data["spec"]["path"]), "verified": ok},
     )
 
 
@@ -162,54 +169,54 @@ _SETTINGS_CHECKS = {
 
 
 async def _verify_settings_steps(
-    m: Any, _targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    client: Any, _targets: Any, pid: str, step: Any, verify_data: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
     """settings_read / settings_update; ``_targets`` is unread (the path comes from vdata)."""
     check = _SETTINGS_CHECKS.get(step.verify)
     if check is None:
         return _unknown_verifier(step.verify)
-    return await check(m, pid, vd)
+    return await check(client, pid, verify_data)
 
 
-def _list_read_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
+def _list_read_check(rest: Any, verify_data: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
     ok = _rest_ok(rest)
     return _outcome(
         ok,
-        f"REST GET list {vd['name']} not ok",
+        f"REST GET list {verify_data['name']} not ok",
         {"endpoint": endpoint, "rest_status": common._resp_status(rest)},
     )
 
 
-def _list_replace_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
-    ok = common._list_contains(rest, vd["values"])
+def _list_replace_check(rest: Any, verify_data: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
+    ok = common._list_contains(rest, verify_data["values"])
     return _outcome(
         ok,
-        f"list {vd['name']} does not contain {vd['values']}",
+        f"list {verify_data['name']} does not contain {verify_data['values']}",
         {"endpoint": endpoint, "verified": ok},
     )
 
 
-def _list_add_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
+def _list_add_check(rest: Any, verify_data: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
     # Only this step's own effect: the entry it asked to add. Checking the
     # earlier step's entries as well let a failed `replace` cascade into the
     # `add` verdict and blame the wrong entry.
-    ok = common._list_contains(rest, [vd["added"]])
+    ok = common._list_contains(rest, [verify_data["added"]])
     return _outcome(
         ok,
-        f"list {vd['name']} does not contain the entry this step asked to add: {vd['added']!r}",
+        f"list {verify_data['name']} does not contain the entry this step asked to add: {verify_data['added']!r}",
         {"endpoint": endpoint, "verified": ok},
     )
 
 
-def _list_update_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
+def _list_update_check(rest: Any, verify_data: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
     # Read the exact entry this step asked to change, not just that the
     # list still holds something: an update that set active=true (or
     # touched another entry) used to pass this check.
-    flag, verdict = common._entry_active(rest, vd["values"][0])
+    flag, verdict = common._entry_active(rest, verify_data["values"][0])
     ok = verdict == common.ENTRY_FOUND and flag is False
     return _outcome(
         ok,
-        f"list {vd['name']} entry {vd['values'][0]!r} did not read back inactive ({verdict}: active={flag!r})",
+        f"list {verify_data['name']} entry {verify_data['values'][0]!r} did not read back inactive ({verdict}: active={flag!r})",
         {
             "endpoint": endpoint,
             "verified_inactive": ok,
@@ -219,11 +226,11 @@ def _list_update_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[st
     )
 
 
-def _list_remove_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
-    absent, verdict = common._list_absent(rest, vd["values"])
+def _list_remove_check(rest: Any, verify_data: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
+    absent, verdict = common._list_absent(rest, verify_data["values"])
     return _outcome(
         absent,
-        f"list {vd['name']} removal of {vd['values']} not confirmed ({verdict})",
+        f"list {verify_data['name']} removal of {verify_data['values']} not confirmed ({verdict})",
         {
             "endpoint": endpoint,
             "verified_absent": absent,
@@ -232,11 +239,13 @@ def _list_remove_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[st
     )
 
 
-def _list_remove_added_check(rest: Any, vd: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
-    absent, verdict = common._list_absent(rest, [vd["added"]])
+def _list_remove_added_check(
+    rest: Any, verify_data: dict[str, Any], endpoint: str
+) -> tuple[str, str, str, dict[str, Any]]:
+    absent, verdict = common._list_absent(rest, [verify_data["added"]])
     return _outcome(
         absent,
-        f"list {vd['name']} removal of added entry {vd['added']!r} not confirmed ({verdict})",
+        f"list {verify_data['name']} removal of added entry {verify_data['added']!r} not confirmed ({verdict})",
         {
             "endpoint": endpoint,
             "verified_absent": absent,
@@ -256,7 +265,7 @@ _LIST_CHECKS = {
 
 
 async def _verify_list_steps(
-    m: Any, _targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    client: Any, _targets: Any, pid: str, step: Any, verify_data: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
     """list_read / list_replace / list_add / list_update / list_remove / list_remove_added.
 
@@ -265,38 +274,44 @@ async def _verify_list_steps(
     check = _LIST_CHECKS.get(step.verify)
     if check is None:
         return _unknown_verifier(step.verify)
-    endpoint = _rest_endpoint(_profile_base(pid), vd["spec"]["path"])
-    rest = await _get(m, f"{_profile_base(pid)}{vd['spec']['path']}")
-    return check(rest, vd, endpoint)
+    endpoint = _rest_endpoint(_profile_base(pid), verify_data["spec"]["path"])
+    rest = await _get(client, f"{_profile_base(pid)}{verify_data['spec']['path']}")
+    return check(rest, verify_data, endpoint)
 
 
-async def _rewrite_list_check(m: Any, endpoint: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
-    rest = await _get(m, endpoint)
+async def _rewrite_list_check(
+    client: Any, endpoint: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
+    rest = await _get(client, endpoint)
     ok = _rest_ok(rest)
     return _outcome(
         ok, "REST GET rewrites not ok", {"endpoint": f"GET {endpoint}", "rest_status": common._resp_status(rest)}
     )
 
 
-async def _rewrite_add_check(m: Any, endpoint: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
-    rest = await _get(m, endpoint)
-    ok = common._rewrites_contains(rest, [vd["record"]["name"]])
+async def _rewrite_add_check(
+    client: Any, endpoint: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
+    rest = await _get(client, endpoint)
+    ok = common._rewrites_contains(rest, [verify_data["record"]["name"]])
     return _outcome(
         ok,
-        f"rewrite {vd['record']['name']!r} not found via REST",
+        f"rewrite {verify_data['record']['name']!r} not found via REST",
         {"endpoint": f"GET {endpoint}", "verified": ok},
     )
 
 
-async def _rewrite_delete_check(m: Any, endpoint: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
-    rest = await _get(m, endpoint)
+async def _rewrite_delete_check(
+    client: Any, endpoint: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
+    rest = await _get(client, endpoint)
     # `not _rewrites_contains(...)` used to make a failed or malformed read
     # of the rewrites a proof the record was gone; only a 404 or a readable
     # list without it says so.
-    absent, verdict = common._rewrites_absent(rest, [vd["record"]["name"]])
+    absent, verdict = common._rewrites_absent(rest, [verify_data["record"]["name"]])
     return _outcome(
         absent,
-        f"rewrite {vd['record']['name']!r} deletion not confirmed ({verdict})",
+        f"rewrite {verify_data['record']['name']!r} deletion not confirmed ({verdict})",
         {"endpoint": f"GET {endpoint}", "verified_absent": absent, "verdict": verdict},
     )
 
@@ -309,13 +324,13 @@ _REWRITE_CHECKS = {
 
 
 async def _verify_rewrite_steps(
-    m: Any, _targets: Any, pid: str, step: Any, vd: dict[str, Any]
+    client: Any, _targets: Any, pid: str, step: Any, verify_data: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
     """rewrite_list / rewrite_add / rewrite_delete; ``_targets`` is unread."""
     check = _REWRITE_CHECKS.get(step.verify)
     if check is None:
         return _unknown_verifier(step.verify)
-    return await check(m, f"{_profile_base(pid)}/rewrites", vd)
+    return await check(client, f"{_profile_base(pid)}/rewrites", verify_data)
 
 
 def _analytics_params(metric: str, series: bool) -> dict[str, Any]:
@@ -327,13 +342,15 @@ def _analytics_params(metric: str, series: bool) -> dict[str, Any]:
     return params
 
 
-async def _verify_analytics_step(m: Any, pid: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _verify_analytics_step(
+    client: Any, pid: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     """analytics (aggregate + series)."""
     base_profile = _profile_base(pid)
-    metric = vd["metric"]
-    suffix = ";series" if vd.get("series") else ""
-    params = _analytics_params(metric, bool(vd.get("series")))
-    rest = await _get(m, f"{base_profile}/analytics/{metric}{suffix}", params=params)
+    metric = verify_data["metric"]
+    suffix = ";series" if verify_data.get("series") else ""
+    params = _analytics_params(metric, bool(verify_data.get("series")))
+    rest = await _get(client, f"{base_profile}/analytics/{metric}{suffix}", params=params)
     ok = _rest_ok(rest)
     return _outcome(
         ok,
@@ -346,26 +363,26 @@ async def _verify_analytics_step(m: Any, pid: str, vd: dict[str, Any]) -> tuple[
     )
 
 
-def _plot_profile_id(m: Any, pid: str) -> str:
+def _plot_profile_id(client: Any, pid: str) -> str:
     """The plot/log target id: the run's resolved profile, then the test profile.
 
     The run state carries the effective ``NEXTDNS_PLOT_PROFILE``; the process
     environment is not a fallback, or a config that deliberately clears the
     plot profile gets silently overridden by the ambient value.
     """
-    return getattr(m, "plot_profile", "") or pid
+    return getattr(client, "plot_profile", "") or pid
 
 
 async def _verify_plot_step(
-    m: Any, _targets: Any, pid: str, _step: Any, _vd: dict[str, Any]
+    client: Any, _targets: Any, pid: str, _step: Any, _verify_data: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
     """plots / dashboard — the chart/widget is the payload; REST checks data.
 
     Both names run the same body, so neither the step nor its vdata is read;
     the profile whose analytics decide it is the plot profile, not the target.
     """
-    plot_pid = _plot_profile_id(m, pid)
-    rest = await _get(m, f"/profiles/{plot_pid}/analytics/status")
+    plot_pid = _plot_profile_id(client, pid)
+    rest = await _get(client, f"/profiles/{plot_pid}/analytics/status")
     has_data = common._analytics_has_data(rest)
     if not has_data:
         return (
@@ -386,18 +403,18 @@ async def _verify_plot_step(
     )
 
 
-async def _logs_get_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+async def _logs_get_check(client: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
     base_profile = _profile_base(pid)
-    rest = await _get(m, f"{base_profile}/logs", params={"limit": 10})
+    rest = await _get(client, f"{base_profile}/logs", params={"limit": 10})
     ok = _rest_ok(rest)
     return _outcome(
         ok, "REST GET logs not ok", {"endpoint": f"GET {base_profile}/logs", "rest_status": common._resp_status(rest)}
     )
 
 
-async def _logs_download_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
-    log_pid = _plot_profile_id(m, pid)
-    rest = await _get(m, f"/profiles/{log_pid}/logs", params={"limit": 10})
+async def _logs_download_check(client: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+    log_pid = _plot_profile_id(client, pid)
+    rest = await _get(client, f"/profiles/{log_pid}/logs", params={"limit": 10})
     # Log entries are mostly strings (domain, status, timestamps), so an
     # analytics-style numeric-data check would wrongly report "no logs".
     body = rest.get("body") if isinstance(rest, dict) else None
@@ -420,7 +437,7 @@ async def _logs_download_check(m: Any, pid: str) -> tuple[str, str, str, dict[st
     )
 
 
-async def _logs_clear_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
+async def _logs_clear_check(client: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:
     # Read-back only. The actor's own DELETE is proved by the server call log
     # (the step expects `_endpoint("clearLogs")`, matched by `_expected_call_ok`),
     # so the verifier's job is the cleared state. Its former live
@@ -428,7 +445,7 @@ async def _logs_clear_check(m: Any, pid: str) -> tuple[str, str, str, dict[str, 
     # when the actor never cleared anything — and a typoed verifier name in an
     # account-clearing step was indistinguishable from a real one.
     base_profile = _profile_base(pid)
-    rest = await _get(m, f"{base_profile}/logs", params={"limit": 10})
+    rest = await _get(client, f"{base_profile}/logs", params={"limit": 10})
     rows = common._readable_rows(rest)
     if rows is None:
         verdict = (
@@ -461,13 +478,13 @@ _LOG_CHECKS = {
 
 
 async def _verify_log_steps(
-    m: Any, _targets: Any, pid: str, step: Any, _vd: dict[str, Any]
+    client: Any, _targets: Any, pid: str, step: Any, _verify_data: dict[str, Any]
 ) -> tuple[str, str, str, dict[str, Any]]:
-    """logs_get / logs_download / logs_clear; ``_targets``/``_vd`` are unread."""
+    """logs_get / logs_download / logs_clear; ``_targets``/``_verify_data`` are unread."""
     check = _LOG_CHECKS.get(step.verify)
     if check is None:
         return _unknown_verifier(step.verify)
-    return await check(m, pid)
+    return await check(client, pid)
 
 
 _VERIFIER_FAMILIES = (
@@ -480,11 +497,11 @@ _VERIFIER_FAMILIES = (
 )
 
 
-async def verify_step(m: Any, targets: Any, pid: str, step: Any) -> tuple[str, str, str, dict[str, Any]]:
+async def verify_step(client: Any, targets: Any, pid: str, step: Any) -> tuple[str, str, str, dict[str, Any]]:
     """REST-verify one step. Returns (status, error, reason, rest_verification)."""
-    vd = step.vdata
+    verify_data = step.vdata
     if step.verify == "analytics":
-        return await _verify_analytics_step(m, pid, vd)
+        return await _verify_analytics_step(client, pid, verify_data)
     if step.verify == "tool_ok":
         # DoH resolution leaves no account state to read back, so REST cannot
         # decide this step at all. The server's call log does (see
@@ -492,5 +509,5 @@ async def verify_step(m: Any, targets: Any, pid: str, step: Any) -> tuple[str, s
         return ("passed", "", "", {"note": "read-only DoH lookup; verdict from the server call log"})
     for names, handler in _VERIFIER_FAMILIES:
         if step.verify in names:
-            return await handler(m, targets, pid, step, vd)
+            return await handler(client, targets, pid, step, verify_data)
     return _unknown_verifier(step.verify)

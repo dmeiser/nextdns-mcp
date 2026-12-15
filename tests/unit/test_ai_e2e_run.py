@@ -41,7 +41,7 @@ class TestHarnessProfileLifecycle:
             self.content = content or []
             self.is_error = is_error
 
-    def _fake_client(self, h, monkeypatch, result):
+    def _fake_client(self, harness, monkeypatch, result):
         """Replace fastmcp's Client so no server is spawned; return the capture."""
         captured: dict[str, object] = {}
 
@@ -63,13 +63,13 @@ class TestHarnessProfileLifecycle:
         monkeypatch.setattr("fastmcp.Client", FakeClient)
         return captured
 
-    def test_provision_creates_through_the_mcp_tool(self, h, monkeypatch):
+    def test_provision_creates_through_the_mcp_tool(self, harness, monkeypatch):
 
-        captured = self._fake_client(h, monkeypatch, self._Result(data={"data": {"id": "abc123"}}))
-        cfg = h.HarnessConfig()
+        captured = self._fake_client(harness, monkeypatch, self._Result(data={"data": {"id": "abc123"}}))
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_API_KEY": "sk-test", "NEXTDNS_WRITABLE_PROFILES": "ALL"}
-        targets = h.TaskTargets(profile_name="P", tag="t0")
-        pid, note = asyncio.run(h._harness_provision_profile(cfg, targets))
+        targets = harness.TaskTargets(profile_name="P", tag="t0")
+        pid, note = asyncio.run(harness._harness_provision_profile(cfg, targets))
         assert pid == "abc123"
         assert "createProfile" in note
         assert captured["tool"] == "createProfile"
@@ -77,43 +77,43 @@ class TestHarnessProfileLifecycle:
         assert captured["transport"].env["NEXTDNS_WRITABLE_PROFILES"] == "ALL"
         assert captured["transport"].args == ["-m", "nextdns_mcp.server"]
 
-    def test_provision_failure_is_reported_not_raised(self, h, monkeypatch):
+    def test_provision_failure_is_reported_not_raised(self, harness, monkeypatch):
 
-        self._fake_client(h, monkeypatch, self._Result(data={"error": "Write access denied"}))
+        self._fake_client(harness, monkeypatch, self._Result(data={"error": "Write access denied"}))
         pid, note = asyncio.run(
-            h._harness_provision_profile(h.HarnessConfig(), h.TaskTargets(profile_name="P", tag="t0"))
+            harness._harness_provision_profile(harness.HarnessConfig(), harness.TaskTargets(profile_name="P", tag="t0"))
         )
         assert pid == ""
         assert "Write access denied" in note
 
-    def test_teardown_reports_the_tool_error(self, h, monkeypatch):
+    def test_teardown_reports_the_tool_error(self, harness, monkeypatch):
 
-        self._fake_client(h, monkeypatch, self._Result(data={"error": "notFound"}, is_error=True))
-        err = asyncio.run(h._harness_delete_profile(h.HarnessConfig(), "abc123"))
+        self._fake_client(harness, monkeypatch, self._Result(data={"error": "notFound"}, is_error=True))
+        err = asyncio.run(harness._harness_delete_profile(harness.HarnessConfig(), "abc123"))
         assert "notFound" in err
 
-    def test_teardown_success_is_silent(self, h, monkeypatch):
+    def test_teardown_success_is_silent(self, harness, monkeypatch):
 
-        self._fake_client(h, monkeypatch, self._Result(data={"ok": True}))
-        assert asyncio.run(h._harness_delete_profile(h.HarnessConfig(), "abc123")) == ""
+        self._fake_client(harness, monkeypatch, self._Result(data={"ok": True}))
+        assert asyncio.run(harness._harness_delete_profile(harness.HarnessConfig(), "abc123")) == ""
 
 
 class TestStepRangeCli:
     """--print-steps is how a user finds the selection terms; it needs no API key."""
 
-    def test_print_steps_works_without_a_key(self, h, monkeypatch, capsys):
+    def test_print_steps_works_without_a_key(self, harness, monkeypatch, capsys):
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
-        assert h.main(["--print-steps"]) == 0
+        assert harness.main(["--print-steps"]) == 0
         out = capsys.readouterr().out
         assert "Step catalog (" in out
         assert "profiles.delete" in out
 
-    def test_bad_selection_prints_the_catalog_and_fails(self, h, monkeypatch, capsys):
+    def test_bad_selection_prints_the_catalog_and_fails(self, harness, monkeypatch, capsys):
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
-        assert h.main(["--steps", "20-21,not-a-step"]) == 2
+        assert harness.main(["--steps", "20-21,not-a-step"]) == 2
         assert "Step catalog (" in capsys.readouterr().out
 
-    def test_selection_flags_reach_the_config(self, h, monkeypatch, tmp_path):
+    def test_selection_flags_reach_the_config(self, harness, monkeypatch, tmp_path):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         seen: dict[str, object] = {}
 
@@ -121,10 +121,10 @@ class TestStepRangeCli:
             seen["steps"] = config.steps
             seen["start"] = config.start_step
             seen["end"] = config.end_step
-            return h.Report(started_at=1.0, finished_at=2.0)
+            return harness.Report(started_at=1.0, finished_at=2.0)
 
         monkeypatch.setattr(run_mod, "run_harness", fake_run)
-        h.main(
+        harness.main(
             [
                 "--steps",
                 "20-21,profiles.delete",
@@ -139,7 +139,9 @@ class TestStepRangeCli:
         )
         assert seen == {"steps": "20-21,profiles.delete", "start": "logs.get", "end": "99"}
 
-    def test_tool_search_flag_reaches_the_server_env_without_leaking_into_process_env(self, h, monkeypatch, tmp_path):
+    def test_tool_search_flag_reaches_the_server_env_without_leaking_into_process_env(
+        self, harness, monkeypatch, tmp_path
+    ):
         """--tool-search used to write os.environ without restoring it."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
@@ -147,29 +149,29 @@ class TestStepRangeCli:
 
         async def fake_run(api_key, config):
             seen["tool_search"] = config.server["env"].get("NEXTDNS_TOOL_SEARCH")
-            return h.Report(started_at=1.0, finished_at=2.0)
+            return harness.Report(started_at=1.0, finished_at=2.0)
 
         monkeypatch.setattr(run_mod, "run_harness", fake_run)
-        assert h.main(["--tool-search", "off", "--report", str(tmp_path / "r.jsonl"), "--quiet"]) == 0
+        assert harness.main(["--tool-search", "off", "--report", str(tmp_path / "r.jsonl"), "--quiet"]) == 0
         assert seen["tool_search"] == "off"
         assert "NEXTDNS_TOOL_SEARCH" not in os.environ
 
-    def test_tool_search_flag_does_not_leak_on_an_early_exit(self, h, monkeypatch, capsys):
+    def test_tool_search_flag_does_not_leak_on_an_early_exit(self, harness, monkeypatch, capsys):
         monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
-        assert h.main(["--tool-search", "off", "--print-steps"]) == 0
+        assert harness.main(["--tool-search", "off", "--print-steps"]) == 0
         assert "Step catalog (" in capsys.readouterr().out
         assert "NEXTDNS_TOOL_SEARCH" not in os.environ
 
-    def test_a_probe_abort_is_a_clean_error_exit(self, h, monkeypatch, capsys, tmp_path):
+    def test_a_probe_abort_is_a_clean_error_exit(self, harness, monkeypatch, capsys, tmp_path):
         """The probe aborts inside run_harness now; the CLI still exits 2 with 'error:'."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
 
         def _boom(config):
-            raise h.HarnessAbortError("profile-protection probe failed (boom)")
+            raise harness.HarnessAbortError("profile-protection probe failed (boom)")
 
         monkeypatch.setattr(run_mod, "_profile_protection_probe", _boom)
         report_path = tmp_path / "r.jsonl"
-        assert h.main(["--steps", "1", "--report", str(report_path), "--quiet"]) == 2
+        assert harness.main(["--steps", "1", "--report", str(report_path), "--quiet"]) == 2
         captured = capsys.readouterr()
         assert "error: profile-protection probe failed (boom)" in captured.err
         assert not report_path.exists()
@@ -178,7 +180,7 @@ class TestStepRangeCli:
 class TestInProcessEnvironmentIsolation:
     """A resolved plot profile belongs to one run, not to the next in-process run."""
 
-    def test_auto_selected_plot_profile_does_not_leak_into_later_runs(self, h, monkeypatch, tmp_path):
+    def test_auto_selected_plot_profile_does_not_leak_into_later_runs(self, harness, monkeypatch, tmp_path):
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
@@ -224,7 +226,7 @@ class TestInProcessEnvironmentIsolation:
 
         async def _actor(config, prompt, workdir, retries=0):
             prompts.append(prompt)
-            return h.ActorRun(command=["fake"])
+            return harness.ActorRun(command=["fake"])
 
         monkeypatch.setattr(run_mod, "MeasureClient", _FakeMeasureClient)
         monkeypatch.setattr(run_mod, "_harness_provision_profile", _provision)
@@ -234,8 +236,8 @@ class TestInProcessEnvironmentIsolation:
         had_tmpdir = "TMPDIR" in os.environ
         old_tmpdir = os.environ.get("TMPDIR")
         try:
-            first_cfg = h.HarnessConfig(steps="plots.status")
-            asyncio.run(h.run_harness("sk-test", first_cfg))
+            first_cfg = harness.HarnessConfig(steps="plots.status")
+            asyncio.run(harness.run_harness("sk-test", first_cfg))
             assert "home12" in prompts[-1]
             assert first_cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] == "home12"
             assert "home12" in first_cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
@@ -244,8 +246,8 @@ class TestInProcessEnvironmentIsolation:
             # A second run on the same process, against an account whose only
             # profile is the fresh test profile: it must not inherit "home12".
             active["first"] = False
-            second_cfg = h.HarnessConfig(steps="plots.status")
-            asyncio.run(h.run_harness("sk-test", second_cfg))
+            second_cfg = harness.HarnessConfig(steps="plots.status")
+            asyncio.run(harness.run_harness("sk-test", second_cfg))
             assert "testpid" in prompts[-1]
             assert "home12" not in prompts[-1]
             assert "NEXTDNS_PLOT_PROFILE" not in second_cfg.server["env"]
@@ -256,7 +258,7 @@ class TestInProcessEnvironmentIsolation:
             else:
                 os.environ.pop("TMPDIR", None)
 
-    def test_a_run_without_plot_steps_keeps_the_measuring_client_on_the_live_profile(self, h, monkeypatch):
+    def test_a_run_without_plot_steps_keeps_the_measuring_client_on_the_live_profile(self, harness, monkeypatch):
         """The verifiers read ``m.plot_profile``; the prompts read ``state.plot_profile``.
 
         ``_resolve_plot_profile`` used to return early when the selection had no
@@ -286,9 +288,9 @@ class TestInProcessEnvironmentIsolation:
             pass
 
         monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
-        cfg = h.HarnessConfig(steps="profiles.list")
+        cfg = harness.HarnessConfig(steps="profiles.list")
         with pytest.raises(_Stop):
-            asyncio.run(h.run_harness("sk-test", cfg))
+            asyncio.run(harness.run_harness("sk-test", cfg))
         client = seen["client"]
         assert client.plot_profile == "home12"
 
@@ -296,8 +298,8 @@ class TestInProcessEnvironmentIsolation:
         # than the construction-time value.
         state = run_mod._RunState(
             config=cfg,
-            targets=h.TaskTargets("name", "tag"),
-            report=h.Report(started_at=1.0),
+            targets=harness.TaskTargets("name", "tag"),
+            report=harness.Report(started_at=1.0),
             workdir=Path("."),
             call_log=Path("log"),
             step_cfg=None,
@@ -308,7 +310,7 @@ class TestInProcessEnvironmentIsolation:
         asyncio.run(run_mod._resolve_plot_profile(state, client))
         assert client.plot_profile == "", "the verifier must not read a cleared profile"
 
-    def test_the_run_still_resolves_a_plot_profile_after_the_probe_protected_the_account(self, h, monkeypatch):
+    def test_the_run_still_resolves_a_plot_profile_after_the_probe_protected_the_account(self, harness, monkeypatch):
         """The real probe protects every pre-existing profile; the plot fallback still finds one.
 
         Both act on the same config: if the fallback honoured the whole
@@ -362,20 +364,20 @@ class TestInProcessEnvironmentIsolation:
 
         async def _actor(config, prompt, workdir, retries=0):
             prompts.append(prompt)
-            return h.ActorRun(command=["fake"])
+            return harness.ActorRun(command=["fake"])
 
         monkeypatch.setattr(run_mod, "MeasureClient", _FakeMeasureClient)
         monkeypatch.setattr(run_mod, "_harness_provision_profile", _provision)
         monkeypatch.setattr(run_mod, "_harness_delete_profile", _delete)
         monkeypatch.setattr(run_mod, "run_actor", _actor)
 
-        cfg = h.HarnessConfig(steps="plots.status")
-        asyncio.run(h.run_harness("sk-test", cfg))
+        cfg = harness.HarnessConfig(steps="plots.status")
+        asyncio.run(harness.run_harness("sk-test", cfg))
         assert cfg.auto_protected == frozenset({"home12", "testpid"})
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "home12,testpid"
         assert "home12" in prompts[-1]
 
-    def test_the_probe_runs_off_the_event_loop(self, h, monkeypatch):
+    def test_the_probe_runs_off_the_event_loop(self, harness, monkeypatch):
         """A slow probe must yield the loop so other tasks keep making progress.
 
         In-process runs share one loop with actor I/O and wait_for step
@@ -389,7 +391,7 @@ class TestInProcessEnvironmentIsolation:
             state["probed"] = True
 
         async def _scoped(api_key, config):
-            return h.Report(started_at=1.0, finished_at=2.0)
+            return harness.Report(started_at=1.0, finished_at=2.0)
 
         monkeypatch.setattr(run_mod, "_profile_protection_probe", _slow_probe)
         monkeypatch.setattr(run_mod, "run_harness_scoped", _scoped)
@@ -402,7 +404,7 @@ class TestInProcessEnvironmentIsolation:
                     ticks_before_probe.append(1)
 
         async def _main():
-            await asyncio.gather(h.run_harness("sk-test", h.HarnessConfig()), _ticker())
+            await asyncio.gather(harness.run_harness("sk-test", harness.HarnessConfig()), _ticker())
 
         asyncio.run(_main())
         assert ticks_before_probe
@@ -430,7 +432,7 @@ class TestCliConfigOverrides:
         )
         return cfg_file
 
-    def _capture_config(self, h, monkeypatch) -> dict[str, object]:
+    def _capture_config(self, harness, monkeypatch) -> dict[str, object]:
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         seen: dict[str, object] = {}
 
@@ -443,17 +445,17 @@ class TestCliConfigOverrides:
             seen["command"] = config.command
             seen["model"] = config.model
             seen["profile_name"] = config.profile_name
-            return h.Report(started_at=1.0, finished_at=2.0)
+            return harness.Report(started_at=1.0, finished_at=2.0)
 
         monkeypatch.setattr(run_mod, "run_harness", fake_run)
         return seen
 
-    def test_omitted_step_flags_keep_config_filters_and_zero_timeouts_apply(self, h, monkeypatch, tmp_path):
+    def test_omitted_step_flags_keep_config_filters_and_zero_timeouts_apply(self, harness, monkeypatch, tmp_path):
         cfg_file = self._write_config(tmp_path)
-        seen = self._capture_config(h, monkeypatch)
+        seen = self._capture_config(harness, monkeypatch)
 
         assert (
-            h.main(
+            harness.main(
                 [
                     "--config",
                     str(cfg_file),
@@ -479,12 +481,12 @@ class TestCliConfigOverrides:
             "profile_name": "custom-profile",
         }
 
-    def test_partial_cli_overrides_keep_unspecified_config_fields(self, h, monkeypatch, tmp_path):
+    def test_partial_cli_overrides_keep_unspecified_config_fields(self, harness, monkeypatch, tmp_path):
         cfg_file = self._write_config(tmp_path)
-        seen = self._capture_config(h, monkeypatch)
+        seen = self._capture_config(harness, monkeypatch)
 
         assert (
-            h.main(
+            harness.main(
                 [
                     "--config",
                     str(cfg_file),
@@ -510,12 +512,12 @@ class TestCliConfigOverrides:
             "profile_name": "custom-profile",
         }
 
-    def test_empty_actor_string_flags_keep_configured_actor(self, h, monkeypatch, tmp_path):
+    def test_empty_actor_string_flags_keep_configured_actor(self, harness, monkeypatch, tmp_path):
         cfg_file = self._write_config(tmp_path)
-        seen = self._capture_config(h, monkeypatch)
+        seen = self._capture_config(harness, monkeypatch)
 
         assert (
-            h.main(
+            harness.main(
                 [
                     "--config",
                     str(cfg_file),
@@ -537,7 +539,7 @@ class TestCliConfigOverrides:
         assert seen["profile_name"] == "custom-profile"
 
         assert (
-            h.main(
+            harness.main(
                 [
                     "--config",
                     str(cfg_file),
@@ -558,12 +560,12 @@ class TestCliConfigOverrides:
         assert seen["model"] == "other/model"
         assert seen["profile_name"] == "other-profile"
 
-    def test_empty_step_string_flags_keep_configured_filters(self, h, monkeypatch, tmp_path, capsys):
+    def test_empty_step_string_flags_keep_configured_filters(self, harness, monkeypatch, tmp_path, capsys):
         cfg_file = self._write_config(tmp_path)
-        seen = self._capture_config(h, monkeypatch)
+        seen = self._capture_config(harness, monkeypatch)
 
         assert (
-            h.main(
+            harness.main(
                 [
                     "--config",
                     str(cfg_file),
@@ -587,12 +589,12 @@ class TestCliConfigOverrides:
             capsys.readouterr().err
         )
 
-    def test_merged_config_and_cli_selection_is_echoed_and_validated(self, h, monkeypatch, tmp_path, capsys):
+    def test_merged_config_and_cli_selection_is_echoed_and_validated(self, harness, monkeypatch, tmp_path, capsys):
         cfg_file = self._write_config(tmp_path)
-        seen = self._capture_config(h, monkeypatch)
+        seen = self._capture_config(harness, monkeypatch)
 
         assert (
-            h.main(
+            harness.main(
                 [
                     "--config",
                     str(cfg_file),
@@ -614,7 +616,7 @@ class TestCliConfigOverrides:
         bad_cfg = tmp_path / "bad.json"
         bad_cfg.write_text(json.dumps({"steps": "not-a-step"}), encoding="utf-8")
         seen.clear()
-        assert h.main(["--config", str(bad_cfg), "--quiet", "--report", str(tmp_path / "r2.jsonl")]) == 2
+        assert harness.main(["--config", str(bad_cfg), "--quiet", "--report", str(tmp_path / "r2.jsonl")]) == 2
         assert "is not a step id" in capsys.readouterr().err
         assert seen == {}, "an invalid merged config selection must not start the run"
 
@@ -624,7 +626,7 @@ class TestFailureModeSummary:
     which modes cost the most steps - not list 89 verdicts and leave the reader
     to group them."""
 
-    def test_a_step_that_never_reached_the_server_is_its_own_mode(self, h):
+    def test_a_step_that_never_reached_the_server_is_its_own_mode(self, harness):
         why = "server recorded no GET /profiles/{profile_id}/denylist call in this attempt"
         row = {
             "id": "lists.denylist.read",
@@ -636,13 +638,13 @@ class TestFailureModeSummary:
                 "expected_call": {"ok": False, "why": why},
             },
         }
-        modes = [mode for mode, _ in h._failure_modes(row)]
+        modes = [mode for mode, _ in harness._failure_modes(row)]
         assert modes == ["no call reached the server", "no matching call recorded"]
         # `error` repeats the transcript verdict here; counting it again would
         # overstate the mode.
         assert not [mode for mode in modes if mode.startswith("end state")]
 
-    def test_a_stalled_step_is_not_counted_as_a_contract_miss(self, h):
+    def test_a_stalled_step_is_not_counted_as_a_contract_miss(self, harness):
         """`no call reached the server` reads like the server refused the call.
 
         When the harness knows the actor stalled - it retried and timed out -
@@ -661,11 +663,11 @@ class TestFailureModeSummary:
                 "expected_call": {"ok": False, "why": why},
             },
         }
-        modes = [mode for mode, _ in h._failure_modes(row)]
+        modes = [mode for mode, _ in harness._failure_modes(row)]
         assert "actor stalled without calling" in modes
         assert "no call reached the server" not in modes
 
-    def test_repeated_rejections_in_one_step_cost_one_step(self, h):
+    def test_repeated_rejections_in_one_step_cost_one_step(self, harness):
         record = {
             "tool": "updatePrivacySettings",
             "ok": False,
@@ -681,11 +683,11 @@ class TestFailureModeSummary:
             "error": "settings/privacy read-back does not match",
             "mcp_response": {"server_calls": [dict(record) for _ in range(3)], "expected_call": {"ok": True}},
         }
-        modes = h._failure_modes(row)
+        modes = harness._failure_modes(row)
         assert modes.count(("schema rejected argument 'privacySettings'", "updatePrivacySettings")) == 1
         assert ("end state: settings/privacy read-back does not match", "updatePrivacySettings") in modes
 
-    def test_the_server_says_what_it_refused(self, h):
+    def test_the_server_says_what_it_refused(self, harness):
         rows = [
             (
                 {
@@ -715,9 +717,9 @@ class TestFailureModeSummary:
                 "error": "",
                 "mcp_response": {"server_calls": [record], "expected_call": {"ok": True}},
             }
-            assert expected in [mode for mode, _ in h._failure_modes(row)]
+            assert expected in [mode for mode, _ in harness._failure_modes(row)]
 
-    def test_the_summary_ranks_modes_and_names_the_steps(self, h, tmp_path):
+    def test_the_summary_ranks_modes_and_names_the_steps(self, harness, tmp_path):
         report = tmp_path / "r.jsonl"
         rows = [
             {
@@ -747,55 +749,55 @@ class TestFailureModeSummary:
             }
         ]
         report.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
-        summary = h.summarize_reports([str(report)])
+        summary = harness.summarize_reports([str(report)])
         assert "3 step(s) (1 passed, 2 failed" in summary
         line = next(ln for ln in summary.splitlines() if "no matching call recorded" in ln)
         assert line.startswith("  2  ")
         assert "lists.item0.read" in line and "lists.item1.read" in line
 
-    def test_a_report_with_no_steps_says_so(self, h, tmp_path):
+    def test_a_report_with_no_steps_says_so(self, harness, tmp_path):
         report = tmp_path / "empty.jsonl"
         report.write_text('{"meta": "run"}\n', encoding="utf-8")
-        assert "no step results" in h.summarize_reports([str(report)])
+        assert "no step results" in harness.summarize_reports([str(report)])
 
 
 class TestActorStreamCollection:
     """A timed-out attempt used to lose every event the actor had produced."""
 
-    def _config(self, h, script: str, timeout_s: float):
-        cfg = h.HarnessConfig()
+    def _config(self, harness, script: str, timeout_s: float):
+        cfg = harness.HarnessConfig()
         cfg.command = ["python3", "-c", script]
         cfg.timeout_s = timeout_s
         cfg.model = "test/model"
         return cfg
 
-    async def test_events_before_a_timeout_are_kept(self, h, tmp_path):
+    async def test_events_before_a_timeout_are_kept(self, harness, tmp_path):
         script = (
             "import json,sys,time;"
             "print(json.dumps({'type':'tool_use','part':{'tool':'search_tools',"
             "'state':{'status':'completed','input':{'query':'denylist'},'output':'[]'}}}));"
             "sys.stdout.flush(); time.sleep(30)"
         )
-        cfg = self._config(h, script, timeout_s=2)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=2)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert "timed out" in run.error
         assert len(run.raw_lines) == 1, run.raw_lines
         assert [call.name for call in run.tool_calls] == ["search_tools"]
 
-    async def test_a_clean_run_is_still_parsed_normally(self, h, tmp_path):
+    async def test_a_clean_run_is_still_parsed_normally(self, harness, tmp_path):
         script = (
             "import json,sys;"
             "print(json.dumps({'type':'tool_use','part':{'tool':'call_tool',"
             "'state':{'status':'completed','input':{},'output':'{}'}}}));"
             "print(json.dumps({'type':'text','part':{'text':'done'}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert [call.name for call in run.tool_calls] == ["call_tool"]
         assert run.final_text == "done"
 
-    async def test_a_long_event_line_is_captured_not_dropped(self, h, tmp_path):
+    async def test_a_long_event_line_is_captured_not_dropped(self, harness, tmp_path):
         """A >64 KiB single-line event used to abort the drain silently.
 
         readline() on the default 64 KiB StreamReader limit raised
@@ -808,20 +810,20 @@ class TestActorStreamCollection:
             "'state':{'status':'completed','input':{},'output':'x'*70000}}}));"
             "print(json.dumps({'type':'text','part':{'text':'done'}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert len(run.raw_lines) == 2, [len(ln) for ln in run.raw_lines]
         assert [call.name for call in run.tool_calls] == ["call_tool"]
         assert run.final_text == "done"
 
-    async def test_a_stalled_actor_is_still_a_stall(self, h, tmp_path):
-        cfg = self._config(h, "import time; time.sleep(30)", timeout_s=2)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+    async def test_a_stalled_actor_is_still_a_stall(self, harness, tmp_path):
+        cfg = self._config(harness, "import time; time.sleep(30)", timeout_s=2)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert "timed out" in run.error
         assert run.tool_calls == []
 
-    async def test_sustained_tool_events_are_bounded_and_flagged(self, h, tmp_path):
+    async def test_sustained_tool_events_are_bounded_and_flagged(self, harness, tmp_path):
         """Valid tool events with substantial arguments must not grow memory without bound."""
         script = (
             "import json;"
@@ -830,8 +832,8 @@ class TestActorStreamCollection:
             " for _ in range(300)];"
             "print(json.dumps({'type':'text','part':{'text':'done'}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert 0 < len(run.tool_calls) < 300
         assert sum(len(str(c.args)) for c in run.tool_calls) <= 256 * 1024
@@ -839,37 +841,37 @@ class TestActorStreamCollection:
         assert run.tool_calls[0].name == "call_tool"
         assert run.final_text == "done"
 
-    async def test_a_malformed_tool_event_fails_the_attempt_explicitly(self, h, tmp_path):
+    async def test_a_malformed_tool_event_fails_the_attempt_explicitly(self, harness, tmp_path):
         """A parser error inside the drain must not be swallowed as a clean exit."""
         script = (
             "import json;"
             "print(json.dumps({'type':'tool_use','part':{'tool':'nextdns_listProfiles','state':'partial'}}));"
             "print(json.dumps({'type':'text','part':{'text':'done'}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok is False
         assert "actor event stream failed" in run.error
         assert "AttributeError" in run.error
         assert run.final_text == ""
 
-    async def test_transient_marker_beyond_the_stderr_tail_still_retries(self, h, tmp_path):
+    async def test_transient_marker_beyond_the_stderr_tail_still_retries(self, harness, tmp_path):
         """An early ECONNRESET evicted from the stderr tail must still mark the attempt retryable."""
         script = "import sys; sys.stderr.write('ECONNRESET' + 'x'*100000); sys.exit(1)"
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok is False
         assert "ECONNRESET" not in run.stderr
         assert run.transient_stderr is True
         assert sys.modules["scripts.ai_e2e_actor"]._retry_after_attempt(run) is True
 
-    def test_transient_detection_survives_a_chunk_boundary(self, h):
+    def test_transient_detection_survives_a_chunk_boundary(self, harness):
         capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture()
         capture.feed_stderr(b"x" * 65530 + b"ECONNRE")
         capture.feed_stderr(b"SET")
         assert capture.transient_seen is True
 
-    def test_spool_write_failure_keeps_parsing_and_flags_truncation(self, h):
+    def test_spool_write_failure_keeps_parsing_and_flags_truncation(self, harness):
         class _FullDisk:
             def write(self, chunk: bytes) -> int:
                 raise OSError("disk full")
@@ -882,9 +884,9 @@ class TestActorStreamCollection:
         capture.feed_stdout(b'{"type":"text","part":{"text":"done"}}\n')
         assert capture.parser.final_text == "done"
 
-    def test_open_spool_records_an_open_error(self, h, tmp_path):
+    def test_open_spool_records_an_open_error(self, harness, tmp_path):
         actor_mod = sys.modules["scripts.ai_e2e_actor"]
-        run = h.ActorRun()
+        run = harness.ActorRun()
         blocker = tmp_path / "blocker"
         blocker.write_text("not a dir")
         spool = actor_mod._open_spool(blocker / "spool.jsonl", run)
@@ -898,53 +900,53 @@ class TestActorStreamCollection:
         assert actor_mod._close_spool(None) == ""
         assert "flush failed" in actor_mod._close_spool(_FlushError())
 
-    def test_drain_error_is_recorded_once(self, h):
+    def test_drain_error_is_recorded_once(self, harness):
         capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture()
         capture.note_stream_error(ValueError("first"))
         capture.note_stream_error(ValueError("second"))
         assert "first" in capture.error
         assert "second" not in capture.error
 
-    def test_capture_bounds_are_recorded_once_in_report_notes(self, h):
-        report = h.Report()
+    def test_capture_bounds_are_recorded_once_in_report_notes(self, harness):
+        report = harness.Report()
         state = type("_State", (), {"report": report})()
-        run = h.ActorRun(calls_truncated=True, output_truncated=True, raw_truncated=True)
+        run = harness.ActorRun(calls_truncated=True, output_truncated=True, raw_truncated=True)
         run_mod._note_capture_bounds(state, run)
         run_mod._note_capture_bounds(state, run)
         assert len(report.notes) == 2
         assert any("first parsed calls" in n for n in report.notes)
         assert any("bounded tails of raw output and stderr" in n for n in report.notes)
 
-        degraded = h.ActorRun(output_truncated=True, raw_truncated=True, spool_error="OSError: disk full")
+        degraded = harness.ActorRun(output_truncated=True, raw_truncated=True, spool_error="OSError: disk full")
         run_mod._note_capture_bounds(state, degraded)
         run_mod._note_capture_bounds(state, degraded)
         assert len(report.notes) == 3
         assert any("OSError: disk full" in n for n in report.notes)
         assert sum("bounded tails" in n for n in report.notes) == 1
 
-    def test_a_clean_attempt_spool_adds_no_report_note(self, h):
-        report = h.Report()
+    def test_a_clean_attempt_spool_adds_no_report_note(self, harness):
+        report = harness.Report()
         state = type("_State", (), {"report": report})()
-        run = h.ActorRun(raw_log_path="/tmp/actor-streams/actor-stream-1.jsonl")
+        run = harness.ActorRun(raw_log_path="/tmp/actor-streams/actor-stream-1.jsonl")
         run_mod._note_capture_bounds(state, run)
         assert report.notes == []
 
-    def test_a_stderr_only_fault_reports_one_note_not_two(self, h):
+    def test_a_stderr_only_fault_reports_one_note_not_two(self, harness):
         """A stderr read fault is a stderr-side bound, not a raw-output one.
 
         The generic "bounded tails of raw output" note described a stdout bound
         the run never hit, so a run whose only truncation was stderr carried
         both it and the stderr-specific note.
         """
-        report = h.Report()
+        report = harness.Report()
         state = type("_State", (), {"report": report})()
-        run = h.ActorRun(output_truncated=True, stderr_error="actor stderr stream failed: OSError: boom")
+        run = harness.ActorRun(output_truncated=True, stderr_error="actor stderr stream failed: OSError: boom")
         run_mod._note_capture_bounds(state, run)
         assert len(report.notes) == 1
         assert "stderr capture error" in report.notes[0]
         assert not any("bounded tails" in n for n in report.notes)
 
-    async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, h, tmp_path, monkeypatch):
+    async def test_noisy_streams_keep_bounded_tails_and_parse_every_event(self, harness, tmp_path, monkeypatch):
         """A noisy actor must not retain its whole stdout/stderr in memory.
 
         Every line stays well under the 16 MiB per-line reader limit while the
@@ -966,12 +968,12 @@ class TestActorStreamCollection:
             "sys.stderr.flush();"
             "print(json.dumps({'type':'text','part':{'text':'done'}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert [call.name for call in run.tool_calls] == ["search_tools"]
         assert run.final_text == "done"
-        assert h._extract_error_events(run) == ["Specified function in account is not found"]
+        assert harness._extract_error_events(run) == ["Specified function in account is not found"]
         assert run.output_truncated is True
         assert 32 * 1024 < os.path.getsize(run.raw_log_path) <= 64 * 1024
         assert sum(len(ln.encode()) for ln in run.raw_lines) <= 256 * 1024
@@ -979,33 +981,33 @@ class TestActorStreamCollection:
         assert 0 < len(run.stderr.encode()) <= 64 * 1024
         assert run.stderr.endswith("e" * 64)
 
-    async def test_a_single_line_above_the_tail_limit_is_kept(self, h, tmp_path):
+    async def test_a_single_line_above_the_tail_limit_is_kept(self, harness, tmp_path):
         script = (
             "import json;"
             "print(json.dumps({'type':'text','part':{'text':'first'}}));"
             "print(json.dumps({'type':'text','part':{'text':'y'*300000}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert len(run.raw_lines) == 1
         assert len(run.final_text) == 300000
         assert run.output_truncated is True
         assert os.path.getsize(run.raw_log_path) > 300000
 
-    async def test_tool_call_names_are_charged_against_the_memory_budget(self, h, tmp_path):
+    async def test_tool_call_names_are_charged_against_the_memory_budget(self, harness, tmp_path):
         """Actor-supplied tool names must count toward the parsed-call budget."""
         script = (
             "import json;"
             "[print(json.dumps({'type':'tool_use','part':{'tool':'n'*1000000,"
             "'state':{'status':'completed','input':{'q':'x'*10},'output':'{}'}}})) for _ in range(100)]"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.calls_truncated is True
         assert sum(len(c.name) + len(c.result_text) + len(str(c.args)) for c in run.tool_calls) <= 256 * 1024
 
-    async def test_stderr_fault_on_clean_exit_keeps_attempt_ok(self, h):
+    async def test_stderr_fault_on_clean_exit_keeps_attempt_ok(self, harness):
         actor_mod = sys.modules["scripts.ai_e2e_actor"]
 
         class _BrokenStderr:
@@ -1024,7 +1026,7 @@ class TestActorStreamCollection:
         proc.wait = lambda: asyncio.sleep(0)
         capture, timed_out = await actor_mod._collect_streams(proc, 5)
         assert timed_out is False
-        run = h.ActorRun()
+        run = harness.ActorRun()
         run.exit_code = 0
         actor_mod._apply_stream_flags(run, capture)
         assert run.stderr_error != ""
@@ -1036,26 +1038,26 @@ class TestActorStreamCollection:
         assert run.ok is True
         assert actor_mod._retry_after_attempt(run) is False
 
-    async def test_spool_open_failure_degrades_to_bounded_capture(self, h, tmp_path):
+    async def test_spool_open_failure_degrades_to_bounded_capture(self, harness, tmp_path):
         """A spool parent that cannot be a directory must not abort the attempt."""
         (tmp_path / "actor-streams").write_text("not a dir")
         script = "import json; print(json.dumps({'type':'text','part':{'text':'hi'}}))"
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.raw_log_path == ""
         assert run.spool_error != ""
         assert run.output_truncated is True
         assert run.final_text == "hi"
 
-    async def test_a_run_with_no_output_leaves_no_empty_spool(self, h, tmp_path):
-        cfg = self._config(h, "pass", timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+    async def test_a_run_with_no_output_leaves_no_empty_spool(self, harness, tmp_path):
+        cfg = self._config(harness, "pass", timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert run.raw_log_path == ""
         assert run.output_truncated is False
         assert list(tmp_path.glob("actor-stream-*.jsonl")) == []
 
-    async def test_collect_streams_without_a_spool_keeps_bounded_capture(self, h):
+    async def test_collect_streams_without_a_spool_keeps_bounded_capture(self, harness):
         proc = await asyncio.create_subprocess_exec(
             "python3",
             "-c",
@@ -1063,14 +1065,14 @@ class TestActorStreamCollection:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        capture, timed_out = await h._collect_streams(proc, 5)
+        capture, timed_out = await harness._collect_streams(proc, 5)
         assert timed_out is False
         assert capture.spool is None
         assert capture.spool_bytes == 0
         assert capture.truncated is False
         assert [line for _, line in capture.lines] == ["hello"]
 
-    def test_byte_tail_drops_oldest_bytes_and_handles_oversized_chunks(self, h):
+    def test_byte_tail_drops_oldest_bytes_and_handles_oversized_chunks(self, harness):
         tail_mod = sys.modules["scripts.ai_e2e_actor"]._ByteTail
         tail = tail_mod(10)
         assert tail.append(b"0123456789") is False
@@ -1088,7 +1090,7 @@ class TestActorStreamCollection:
         assert whole_chunks.append(b"ijklmn") is True
         assert bytes(whole_chunks) == b"efghijklmn"
 
-    def test_incremental_parser_bounds_error_events_and_accepts_iterables(self, h):
+    def test_incremental_parser_bounds_error_events_and_accepts_iterables(self, harness):
         parser = sys.modules["scripts.ai_e2e_actor"]._EventParser()
         parser.feed(json.dumps({"type": "error", "error": {"message": ""}}))
         parser.feed(json.dumps({"type": "error", "error": {"message": "x" * 9000}}))
@@ -1099,18 +1101,18 @@ class TestActorStreamCollection:
         assert parser.error_events[0] == "err-0"
 
         lines = iter(["", "not json", "[1,2]", json.dumps({"type": "text", "part": {"text": "ok"}})])
-        calls, final = h.parse_actor_events(lines)
+        calls, final = harness.parse_actor_events(lines)
         assert calls == []
         assert final == "ok"
 
-    def test_transient_token_split_across_three_chunks_is_detected(self, h):
+    def test_transient_token_split_across_three_chunks_is_detected(self, harness):
         capture = sys.modules["scripts.ai_e2e_actor"]._StreamCapture()
         capture.feed_stderr(b"ECON")
         capture.feed_stderr(b"NR")
         capture.feed_stderr(b"ESET")
         assert capture.transient_seen is True
 
-    def test_tool_call_retention_stops_at_first_refused_call(self, h, monkeypatch):
+    def test_tool_call_retention_stops_at_first_refused_call(self, harness, monkeypatch):
         actor_mod = sys.modules["scripts.ai_e2e_actor"]
         monkeypatch.setattr(actor_mod, "_MAX_CALL_CHARS", 2000)
         parser = actor_mod._EventParser()
@@ -1126,7 +1128,7 @@ class TestActorStreamCollection:
         assert parser.calls_truncated is True
         assert [c.name for c in parser.tool_calls] == ["first"]
 
-    async def test_an_oversized_event_line_is_skipped_without_losing_later_events(self, h, tmp_path):
+    async def test_an_oversized_event_line_is_skipped_without_losing_later_events(self, harness, tmp_path):
         script = (
             "import json;"
             "print('x' * (17 * 1024 * 1024));"
@@ -1134,14 +1136,14 @@ class TestActorStreamCollection:
             "'state':{'status':'completed','input':{},'output':'[]'}}}));"
             "print(json.dumps({'type':'text','part':{'text':'done'}}))"
         )
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         assert [call.name for call in run.tool_calls] == ["search_tools"]
         assert run.final_text == "done"
         assert run.output_truncated is True
 
-    async def test_stderr_drain_error_is_recorded_and_pipe_kept_drained(self, h):
+    async def test_stderr_drain_error_is_recorded_and_pipe_kept_drained(self, harness):
         actor_mod = sys.modules["scripts.ai_e2e_actor"]
 
         class _BrokenStderr:
@@ -1166,10 +1168,10 @@ class TestActorStreamCollection:
         assert capture.stderr_truncated is True
         assert capture.truncated is False
 
-    async def test_spool_is_private_and_lives_outside_the_project_root(self, h, tmp_path):
+    async def test_spool_is_private_and_lives_outside_the_project_root(self, harness, tmp_path):
         script = "import json; print(json.dumps({'type':'text','part':{'text':'hi'}}))"
-        cfg = self._config(h, script, timeout_s=30)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=30)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert run.ok, run.error
         spool_path = Path(run.raw_log_path)
         assert spool_path.parent == tmp_path / "actor-streams"
@@ -1179,19 +1181,19 @@ class TestActorStreamCollection:
         target = tmp_path / "target.jsonl"
         link = tmp_path / "link.jsonl"
         link.symlink_to(target)
-        err_run = h.ActorRun()
+        err_run = harness.ActorRun()
         assert actor_mod._open_spool(link, err_run) is None
         assert "link.jsonl" in err_run.spool_error
         assert not target.exists()
 
-    async def test_timeout_appends_to_a_specific_stream_error(self, h, tmp_path):
+    async def test_timeout_appends_to_a_specific_stream_error(self, harness, tmp_path):
         script = (
             "import json,sys,time;"
             "print(json.dumps({'type':'tool_use','part':{'tool':'t','state':'partial'}}), flush=True);"
             "time.sleep(30)"
         )
-        cfg = self._config(h, script, timeout_s=2)
-        run = await h.run_actor(cfg, "do the thing", tmp_path, retries=0)
+        cfg = self._config(harness, script, timeout_s=2)
+        run = await harness.run_actor(cfg, "do the thing", tmp_path, retries=0)
         assert "actor event stream failed" in run.error
         assert "timed out" in run.error
 
@@ -1209,7 +1211,7 @@ class TestScratchIsolation:
     run itself creates, and removes it at exit.
     """
 
-    def test_prepare_scratch_moves_tmpdir_to_home(self, h, tmp_path, monkeypatch):
+    def test_prepare_scratch_moves_tmpdir_to_home(self, harness, tmp_path, monkeypatch):
         home = tmp_path / "home"
         monkeypatch.setattr(run_mod.Path, "home", classmethod(lambda cls: home))
         monkeypatch.setenv("TMPDIR", "preset")
@@ -1225,7 +1227,7 @@ class TestScratchIsolation:
             tempfile.tempdir = old_cached
             run_mod.shutil.rmtree(scratch, ignore_errors=True)
 
-    def test_prepare_scratch_leaves_other_instances_downloads_alone(self, h, tmp_path, monkeypatch):
+    def test_prepare_scratch_leaves_other_instances_downloads_alone(self, harness, tmp_path, monkeypatch):
         """A download from another server instance is not this run's to delete."""
         old_tmp = tmp_path / "oldtmp"
         in_flight = old_tmp / "nextdns_logs_abc123"
@@ -1243,13 +1245,13 @@ class TestScratchIsolation:
             tempfile.tempdir = old_cached
             run_mod.shutil.rmtree(scratch, ignore_errors=True)
 
-    def test_no_startup_sweep_touches_other_runs_files(self, h, tmp_path, monkeypatch):
+    def test_no_startup_sweep_touches_other_runs_files(self, harness, tmp_path, monkeypatch):
         """No global temp sweep may come back: it deletes other processes' files.
 
         Pinned as behaviour, not structure: another server instance's in-flight
         download sits beside this run's scratch; after the run prepares its
         scratch and the run's finally removes it again, the foreign file must
-        still be there. (This used to be ``not hasattr(h, '_sweep_stale_download_dirs')``,
+        still be there. (This used to be ``not hasattr(harness, '_sweep_stale_download_dirs')``,
         which only proved a name was gone, not that no sweep ran.)
         """
         old_tmp = tmp_path / "oldtmp"
@@ -1274,56 +1276,56 @@ class TestScratchIsolation:
 class TestRunScopedSafetyHelpers:
     """The cleanup/permissions helpers the re-review asked for, pinned directly."""
 
-    def test_protect_server_profile_is_additive_and_idempotent(self, h):
-        cfg = h.HarnessConfig()
+    def test_protect_server_profile_is_additive_and_idempotent(self, harness):
+        cfg = harness.HarnessConfig()
         cfg.server["env"] = {"NEXTDNS_PROTECTED_PROFILES": "AAAAAA"}
-        h._protect_server_profile(cfg, "bbbbbb")
-        h._protect_server_profile(cfg, "BBBBBB")
+        harness._protect_server_profile(cfg, "bbbbbb")
+        harness._protect_server_profile(cfg, "BBBBBB")
         ids = set(cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].lower().split(","))
         assert ids == {"aaaaaa", "bbbbbb"}
 
-    def test_harness_artifacts_are_written_private(self, h, tmp_path):
+    def test_harness_artifacts_are_written_private(self, harness, tmp_path):
         import os
         import stat
 
         path = tmp_path / "report.jsonl"
-        h.common.write_private_text(path, '{"x": 1}\n')
+        harness.common.write_private_text(path, '{"x": 1}\n')
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         os.chmod(path, 0o644)
-        h.common.write_private_text(path, '{"x": 2}\n')
+        harness.common.write_private_text(path, '{"x": 2}\n')
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
-    def test_read_new_calls_reuses_the_server_offset_reader(self, h, tmp_path):
+    def test_read_new_calls_reuses_the_server_offset_reader(self, harness, tmp_path):
         path = tmp_path / "calls.jsonl"
         path.write_text('{"tool": "one"}\n{"tool": "two"}\n', encoding="utf-8")
-        first = h._read_new_calls(path, 0)
+        first = harness._read_new_calls(path, 0)
         assert [r["tool"] for r in first] == ["one", "two"]
         offset = len(b'{"tool": "one"}\n')
-        assert [r["tool"] for r in h._read_new_calls(path, offset)] == ["two"]
-        assert h._read_new_calls(tmp_path / "missing.jsonl", 0) == []
+        assert [r["tool"] for r in harness._read_new_calls(path, offset)] == ["two"]
+        assert harness._read_new_calls(tmp_path / "missing.jsonl", 0) == []
 
 
 class TestCreationReceiptGate:
     """Adoption and teardown require a create receipt; a name is never proof."""
 
-    def test_name_lookup_without_receipt_is_refused(self, h):
+    def test_name_lookup_without_receipt_is_refused(self, harness):
         # A profile answering the run's exact name, created by nobody in this
         # run (operator-pinned name, a concurrent run, or the actor's own
         # createProfile under a different step): never adopted.
-        assert h._proven_created_id({"id": "pid-foreign", "name": "TEST_PROFILE_20261102_ab12"}, set()) == ""
-        assert h._proven_created_id({"id": "pid-foreign"}, {"pid-someone-else"}) == ""
+        assert harness._proven_created_id({"id": "pid-foreign", "name": "TEST_PROFILE_20261102_ab12"}, set()) == ""
+        assert harness._proven_created_id({"id": "pid-foreign"}, {"pid-someone-else"}) == ""
 
-    def test_name_lookup_backed_by_a_receipt_is_adopted(self, h):
-        assert h._proven_created_id({"id": "pid-ours"}, {"pid-ours"}) == "pid-ours"
-        assert h._proven_created_id(None, {"pid-ours"}) == ""
+    def test_name_lookup_backed_by_a_receipt_is_adopted(self, harness):
+        assert harness._proven_created_id({"id": "pid-ours"}, {"pid-ours"}) == "pid-ours"
+        assert harness._proven_created_id(None, {"pid-ours"}) == ""
 
-    def test_teardown_delete_requires_membership(self, h):
-        assert h._deletable_by_this_run("pid-ours", {"pid-ours"})
-        assert not h._deletable_by_this_run("pid-foreign", {"pid-ours"})
-        assert not h._deletable_by_this_run("", {"pid-ours"})
+    def test_teardown_delete_requires_membership(self, harness):
+        assert harness._deletable_by_this_run("pid-ours", {"pid-ours"})
+        assert not harness._deletable_by_this_run("pid-foreign", {"pid-ours"})
+        assert not harness._deletable_by_this_run("", {"pid-ours"})
 
 
-def test_write_private_text_refuses_when_the_mode_cannot_be_established(h, tmp_path, monkeypatch):
+def test_write_private_text_refuses_when_the_mode_cannot_be_established(harness, tmp_path, monkeypatch):
     """No 0600, no artifact (fail closed, and no double-close on the way out)."""
     import os
 
@@ -1333,27 +1335,27 @@ def test_write_private_text_refuses_when_the_mode_cannot_be_established(h, tmp_p
     monkeypatch.setattr(os, "fchmod", boom)
     path = tmp_path / "report.jsonl"
     with pytest.raises(PermissionError):
-        h.common.write_private_text(path, "secret\n")
+        harness.common.write_private_text(path, "secret\n")
     assert not path.exists() or path.stat().st_size == 0
 
 
 class TestEvidenceBackedExtraction:
     """Receipts and identities read from the evidence column, not the lossy result."""
 
-    def test_created_id_comes_from_evidence_when_result_is_a_truncated_head(self, h):
+    def test_created_id_comes_from_evidence_when_result_is_a_truncated_head(self, harness):
         row = {
             "endpoint": "POST /profiles",
             "ok": True,
             "result": '{"truncated": true, "head": "{"data": {"nam"}',
             "evidence": {"created_id": "pid-created-77"},
         }
-        assert h._created_ids_from_records([row]) == {"pid-created-77"}
+        assert harness._created_ids_from_records([row]) == {"pid-created-77"}
 
-    def test_created_id_falls_back_to_the_result_for_older_rows(self, h):
+    def test_created_id_falls_back_to_the_result_for_older_rows(self, harness):
         row = {"endpoint": "POST /profiles", "ok": True, "result": '{"data": {"id": "pid-old"}}'}
-        assert h._created_ids_from_records([row]) == {"pid-old"}
+        assert harness._created_ids_from_records([row]) == {"pid-old"}
 
-    def test_identity_pairs_beyond_the_projection_still_map(self, h):
+    def test_identity_pairs_beyond_the_projection_still_map(self, harness):
         """A list row projected to five items still yields all evidence identities."""
         row = {
             "endpoint": "GET /profiles/{profile_id}/denylist",
@@ -1366,7 +1368,7 @@ class TestEvidenceBackedExtraction:
                 ]
             },
         }
-        ident = h._identifiers_from_answers([row])
+        ident = harness._identifiers_from_answers([row])
         assert ident["entry-six"] == ["id-six-bbbb"]
         assert ident["entry-seven"] == ["id-seven-cccc"]
         assert ident["entry-one"] == ["id-one-aaaa"]
@@ -1375,26 +1377,26 @@ class TestEvidenceBackedExtraction:
 class TestSelfHealRequiresConfirmedDeletion:
     """Only a 404 proves the profile is gone; indeterminate reads must not create."""
 
-    def test_a_503_read_does_not_trigger_a_recreate(self, h):
+    def test_a_503_read_does_not_trigger_a_recreate(self, harness):
 
-        t = h.TaskTargets(profile_name="P", tag="abc")
+        t = harness.TaskTargets(profile_name="P", tag="abc")
         m = _FakeClient(by_path={"/profiles/pid1": {"status": 503, "ok": False, "body": "boom"}})
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == "pid1"
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == "pid1"
         assert m.posted == [], "a 503 is not proof of deletion; POSTing would duplicate the account"
 
-    def test_a_malformed_read_does_not_trigger_a_recreate(self, h):
+    def test_a_malformed_read_does_not_trigger_a_recreate(self, harness):
 
-        t = h.TaskTargets(profile_name="P", tag="abc")
+        t = harness.TaskTargets(profile_name="P", tag="abc")
         m = _FakeClient(by_path={"/profiles/pid1": None})
-        assert asyncio.run(h._self_heal_profile(m, "pid1", t)) == "pid1"
+        assert asyncio.run(harness._self_heal_profile(m, "pid1", t)) == "pid1"
         assert m.posted == []
 
 
-def test_never_delete_ids_use_the_server_normalization(h, monkeypatch):
+def test_never_delete_ids_use_the_server_normalization(harness, monkeypatch):
     """Upper-case env entries match the lower-case ids the sweep compares."""
     monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "Home12 , PLOT99,")
     monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "Plot99")
-    assert h._never_delete_ids() == {"home12", "plot99"}
+    assert harness._never_delete_ids() == {"home12", "plot99"}
 
 
 async def test_equivalent_truth_skips_child_read_when_no_call_landed_on_it():

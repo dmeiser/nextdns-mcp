@@ -51,7 +51,7 @@ def _awaited_args(run: AsyncMock) -> tuple[Any, ...]:
 
 
 def test_flag_overrides_replace_config_fields_and_tool_search(
-    h: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any
+    harness: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any
 ):
     cfg_path = tmp_path / "cfg.json"
     cfg_path.write_text(
@@ -101,7 +101,7 @@ def test_flag_overrides_replace_config_fields_and_tool_search(
     assert "VERDICT : PASS" in capsys.readouterr().out
 
 
-def test_defaults_leave_config_fields_unchanged(h: Any, passed_run: AsyncMock, tmp_path: Path):
+def test_defaults_leave_config_fields_unchanged(harness: Any, passed_run: AsyncMock, tmp_path: Path):
     cfg_path = tmp_path / "cfg.json"
     cfg_path.write_text(json.dumps({"model": "base-model", "timeout_s": 10.0}), encoding="utf-8")
 
@@ -112,7 +112,7 @@ def test_defaults_leave_config_fields_unchanged(h: Any, passed_run: AsyncMock, t
     assert "NEXTDNS_TOOL_SEARCH" not in config.server["env"]
 
 
-def test_summarize_exits_before_any_run(h: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
+def test_summarize_exits_before_any_run(harness: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
     for idx, status in enumerate(("failed", "failed")):
         cli.write_report(
             Report(results=[CheckResult("s1", "lists", "add", status, error="boom")]),
@@ -125,7 +125,7 @@ def test_summarize_exits_before_any_run(h: Any, passed_run: AsyncMock, tmp_path:
     passed_run.assert_not_awaited()
 
 
-def test_print_steps_exits_with_the_catalog(h: Any, passed_run: AsyncMock, capsys: Any):
+def test_print_steps_exits_with_the_catalog(harness: Any, passed_run: AsyncMock, capsys: Any):
     assert cli.main(["--print-steps"]) == 0
     out = capsys.readouterr().out
     assert "profiles.create" in out and "lists.allowlist.add" in out
@@ -140,7 +140,7 @@ def test_print_steps_exits_with_the_catalog(h: Any, passed_run: AsyncMock, capsy
     ],
 )
 def test_targeted_selection_populates_the_config(
-    h: Any, passed_run: AsyncMock, argv: list[str], expected_steps: str, expected_range: tuple[str, str]
+    harness: Any, passed_run: AsyncMock, argv: list[str], expected_steps: str, expected_range: tuple[str, str]
 ):
     assert cli.main([*argv, "--quiet"]) == 0
     _, config = _awaited_args(passed_run)
@@ -148,7 +148,7 @@ def test_targeted_selection_populates_the_config(
     assert (config.start_step, config.end_step) == expected_range
 
 
-def test_bad_selection_exits_2_without_running(h: Any, passed_run: AsyncMock, capsys: Any):
+def test_bad_selection_exits_2_without_running(harness: Any, passed_run: AsyncMock, capsys: Any):
     code = cli.main(["--steps", "999", "--quiet"])
     err = capsys.readouterr().err
     assert code == 2
@@ -157,7 +157,7 @@ def test_bad_selection_exits_2_without_running(h: Any, passed_run: AsyncMock, ca
 
 
 def test_env_file_supplies_and_overrides_the_api_key(
-    h: Any, passed_run: AsyncMock, monkeypatch: Any, tmp_path: Path, capsys: Any
+    harness: Any, passed_run: AsyncMock, monkeypatch: Any, tmp_path: Path, capsys: Any
 ):
     env_path = tmp_path / "custom.env"
     env_path.write_text("NEXTDNS_API_KEY=from-env-file\n", encoding="utf-8")
@@ -198,7 +198,7 @@ def test_missing_api_key_with_stdout_report_writes_no_file(monkeypatch: Any, tmp
 
 
 def test_a_key_file_credential_does_not_skip_the_run(
-    h: Any, passed_run: AsyncMock, monkeypatch: Any, tmp_path: Path, capsys: Any
+    harness: Any, passed_run: AsyncMock, monkeypatch: Any, tmp_path: Path, capsys: Any
 ):
     """The gate resolves the credential the child will use, not the ambient variable.
 
@@ -217,7 +217,7 @@ def test_a_key_file_credential_does_not_skip_the_run(
     assert "SKIP:" not in capsys.readouterr().out
 
 
-def test_invalid_config_file_exits_2(h: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
+def test_invalid_config_file_exits_2(harness: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
     bad = tmp_path / "bad.json"
     bad.write_text("{not json", encoding="utf-8")
     code = cli.main(["--config", str(bad), "--quiet"])
@@ -226,7 +226,7 @@ def test_invalid_config_file_exits_2(h: Any, passed_run: AsyncMock, tmp_path: Pa
     passed_run.assert_not_awaited()
 
 
-def test_run_harness_value_error_exits_2(h: Any, passed_run: AsyncMock, capsys: Any):
+def test_run_harness_value_error_exits_2(harness: Any, passed_run: AsyncMock, capsys: Any):
     passed_run.side_effect = ValueError("no steps selected")
     code = cli.main(["--quiet"])
     assert code == 2
@@ -242,7 +242,7 @@ def test_run_harness_value_error_exits_2(h: Any, passed_run: AsyncMock, capsys: 
     ],
 )
 def test_verdict_exit_codes(
-    h: Any, passed_run: AsyncMock, statuses: list[str], expected_code: int, skip_notice: bool, capsys: Any
+    harness: Any, passed_run: AsyncMock, statuses: list[str], expected_code: int, skip_notice: bool, capsys: Any
 ):
     passed_run.return_value = Report(
         results=[CheckResult(f"s{i}", "profiles", "check", status) for i, status in enumerate(statuses)]
@@ -252,7 +252,7 @@ def test_verdict_exit_codes(
     assert ("step(s) skipped; steps that did not run" in out) is skip_notice
 
 
-def test_quiet_and_verbose_reporting(h: Any, passed_run: AsyncMock, capsys: Any):
+def test_quiet_and_verbose_reporting(harness: Any, passed_run: AsyncMock, capsys: Any):
     passed_run.return_value = Report(
         results=[CheckResult("s1", "profiles", "create", "passed")], actor_stderr="actor boom"
     )

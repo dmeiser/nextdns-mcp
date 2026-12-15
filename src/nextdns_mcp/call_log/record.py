@@ -25,15 +25,19 @@ logger = logging.getLogger(__name__)
 def result_error(res: Any) -> str:
     """Error text of a tool result: raised, or a typed error payload in the body.
 
+    ``res`` is the public parameter name: this function is re-exported by
+    ``nextdns_mcp.call_log``, so external keyword callers pass ``res=``.
+
     The server's error contract returns ``{"code": ..., "error": ...}`` bodies
     rather than raising, so ``is_error`` alone is not enough to tell success
     from failure. A body carrying no ``code`` or carrying ``data`` is data,
     matching ``transport.is_error_payload`` (ADR 0010).
     """
-    text = typed_error_text(getattr(res, "structured_content", None))
+    result = res
+    text = typed_error_text(getattr(result, "structured_content", None))
     if text is not None:
         return text
-    if getattr(res, "is_error", False):
+    if getattr(result, "is_error", False):
         return "tool reported an error"
     return ""
 
