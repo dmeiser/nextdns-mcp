@@ -383,3 +383,17 @@ def test_logs_download_passes_with_retained_logs_on_the_target_profile(harness: 
     )
     assert status == "passed" and rest["has_logs"] is True
     assert rest["endpoint"] == "GET /profiles/pid1/logs"
+
+
+def test_logs_clear_reads_back_cleared_state(harness: Any):
+    # Read-back only: the verifier confirms the cleared state with a GET and
+    # never issues its own DELETE, so the step cannot pass on the verifier's
+    # own write.
+    client = _FakeClient(by_path={"/profiles/pid1/logs": {"status": 200, "ok": True, "body": {"data": []}}})
+    status, _, _, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "logs_clear"))
+    )
+    assert status == "passed" and rest["verified_cleared"] is True
+    assert client.got == [("/profiles/pid1/logs", {"limit": 10})]
+    assert client.deleted == []
+    assert rest["endpoint"] == "GET /profiles/pid1/logs"
