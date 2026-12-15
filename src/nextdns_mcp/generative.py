@@ -30,10 +30,11 @@ from fastmcp.tools.base import ToolAnnotations, ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
-from pydantic import AnyUrl, PrivateAttr
+from pydantic import AnyUrl
 
 from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
+from .chart_ui import rendered_app
 from .config import is_read_only
 from .constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI, json_wire_bytes
 from .errors import ErrorCode, error_payload
@@ -357,7 +358,7 @@ def _result_size_bytes(result: Any) -> int:
     measure every result ceiling in this package uses, so this cap and the
     chart surface's ceiling count the same bytes for the same document.
 
-    The app a render returns is a :class:`RenderedApp`, so the payload measured
+    The app a render returns is a :class:`~nextdns_mcp.chart_ui.RenderedApp`, so the payload measured
     here is the same payload FastMCP's Prefab conversion hands to the client: the
     response is serialized once per render, not once per reader.
     """
@@ -374,67 +375,6 @@ def _result_size_bytes(result: Any) -> int:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"result serialization via model_dump_json failed: {exc}") from exc
     return len(str(result).encode("utf-8"))
-
-
-class RenderedApp(PrefabApp):
-    """The app one render produced, holding the payload its size guard serialized.
-
-    ``generate_prefab_ui`` serializes the rendered app to measure
-    ``MAX_RESULT_BYTES``, again to walk it for blocked content, and FastMCP's
-    Prefab conversion then asks that same app for the same payload to build the
-    tool result. This class keeps the payload from the first serialization, so
-    every reader shares one serialized response instead of each asking for its
-    own.
-
-    Prefab's serializer consults ``tool_resolver`` for callable tool references.
-    Instances are made only by :func:`_rendered_app`, from the app prefab-ui built
-    out of the worker's wire frame — every value in it was parsed out of JSON, so
-    no callable reference is there for a resolver to rewrite, and the cached
-    payload is what ``to_json`` would have returned with one. That premise is
-    pinned by ``test_wire_built_payload_ignores_the_tool_resolver``.
-
-    The cache lives in a Pydantic private attribute, not in a field, so it
-    reaches neither ``model_dump`` nor the wire payload. Only a serialization
-    without a resolver is cached: that is the one the size guard measures. A
-    caller that brings a resolver before the guard does (nothing in this server
-    does) still reaches Prefab's serializer with it forwarded.
-    """
-
-    _wire_payload: dict[str, Any] | None = PrivateAttr(default=None)
-
-    @classmethod
-    def from_app(cls, app: PrefabApp) -> "RenderedApp":
-        """Build a fresh ``RenderedApp`` carrying ``app``'s fields, leaving ``app`` untouched."""
-        return cls.model_construct(**{name: getattr(app, name) for name in app.model_fields_set})
-
-    def to_json(self, *, tool_resolver: Callable[..., Any] | None = None) -> dict[str, Any]:
-        """Serialize on the first call; give every reader its own top-level dict.
-
-        FastMCP annotates the payload it receives with tool-reference identities
-        and middleware may attach more metadata, so every call hands out a fresh
-        shallow copy of the cached payload: a consumer's edits cannot change the
-        bytes the guard measured or what a later reader sees. Nested values
-        remain shared, so those must not be mutated by consumers.
-        """
-        payload = self._wire_payload
-        if payload is None:
-            payload = super().to_json(tool_resolver=tool_resolver)
-            if tool_resolver is None:
-                self._wire_payload = payload
-        return dict(payload)
-
-
-def _rendered_app(app: PrefabApp) -> PrefabApp:
-    """Wrap the app one render produced, so its payload is serialized once.
-
-    A fresh :class:`RenderedApp` carries the app's fields across explicitly,
-    rather than re-tagging ``app``'s class in place or writing into its instance
-    dictionary. Anything that is not a plain :class:`PrefabApp` (a stub injected
-    by a test, or an app already wrapped) is handed on untouched.
-    """
-    if type(app) is not PrefabApp:
-        return app
-    return RenderedApp.from_app(app)
 
 
 # PrefabApp.from_json uses model_construct, bypassing pydantic validation
@@ -1035,7 +975,7 @@ async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker:
 
     The tag anchors the render's single response serialization: the app prefab-ui
     returns is the one it built from the worker's wire frame, which is what
-    :class:`RenderedApp` requires (see there).
+    :class:`~nextdns_mcp.chart_ui.RenderedApp` requires (see there).
     """
     try:
         app = await asyncio.wait_for(
@@ -1047,7 +987,7 @@ async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker:
         # discards the worker on CancelledError, so the lock is released.
         logger.warning("generate_prefab_ui execution exceeded %ss; the worker was discarded", EXECUTION_TIMEOUT)
         raise TimeoutError(f"generate_prefab_ui execution exceeded {EXECUTION_TIMEOUT}s") from None
-    return _rendered_app(app)
+    return rendered_app(app)
 
 
 class PrefabGenerativeUI(Provider):
