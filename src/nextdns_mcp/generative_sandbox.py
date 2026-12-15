@@ -14,6 +14,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import atexit
+import contextlib
 import json
 import logging
 import os
@@ -168,6 +169,15 @@ def _drop_sandbox_deno_dir() -> None:
         _remove_sandbox_tree(path)
 
 
+def _sandbox_cache_is_populated(cache_dir: Path) -> bool:
+    """True once a bootstrap worker finished populating this shared cache directory.
+
+    A filesystem stat, so callers on the event loop run it off the loop (the
+    spawn path does); the ready marker is written only by a completed seal.
+    """
+    return (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file()
+
+
 def _sandbox_cache_populate_lock() -> asyncio.Lock:
     """Serialize the one-time cache bootstrap per event loop so cold starts never race."""
     global _sandbox_cache_lock_loop, _sandbox_cache_lock
@@ -245,10 +255,31 @@ def _create_sandbox_scratch_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix=_SANDBOX_SCRATCH_PREFIX)).resolve()
 
 
+_deno_binary_lock = threading.Lock()
+_deno_binary_path: str | None = None
+
+
+def _deno_binary() -> str:
+    """Path to the Deno executable, searched for once per process.
+
+    ``shutil.which`` stats every ``PATH`` entry until it finds a match, and a
+    worker is spawned per render (the worker is discarded after every execution),
+    so an uncached lookup repeats that walk on every render. Only a successful
+    lookup is cached: a host that installs Deno later is found on its next call.
+    """
+    global _deno_binary_path
+    with _deno_binary_lock:
+        resolved = _deno_binary_path
+        if resolved is None:
+            resolved = shutil.which("deno")
+            if resolved is None:
+                raise RuntimeError("Deno is required for the Prefab sandbox. Install it from https://deno.land")
+            _deno_binary_path = resolved
+        return resolved
+
+
 def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False) -> list[str]:
-    deno = shutil.which("deno")
-    if deno is None:
-        raise RuntimeError("Deno is required for the Prefab sandbox. Install it from https://deno.land")
+    deno = _deno_binary()
     # These flags are the filesystem boundary for generated code: reads are
     # confined to Prefab assets and the shared dependency cache, and writes are
     # confined to the per-execution scratch directory (dmeiser/nextdns-mcp#593).
@@ -280,20 +311,27 @@ def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = 
     ]
 
 
-def _spawn_deno(
-    env: dict[str, str], cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
-) -> "asyncio.Future[subprocess.Popen[bytes]]":
-    loop = asyncio.get_running_loop()
-    return loop.run_in_executor(
-        None,
-        lambda: subprocess.Popen(
-            _deno_command(cache_dir, scratch_dir, cache_writable=cache_writable),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        ),
+def _spawn_worker(cache_dir: Path, scratch_dir: Path, cache_writable: bool) -> subprocess.Popen[bytes]:
+    """Build the worker environment and launch the process — every syscall here, off the loop.
+
+    The environment copy and the ``PATH`` walk behind the Deno lookup belong to
+    the spawn itself, so they are assembled here rather than by the event-loop
+    caller that hands the spawn over (:func:`_spawn_deno`).
+    """
+    return subprocess.Popen(
+        _deno_command(cache_dir, scratch_dir, cache_writable=cache_writable),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_sandbox_startup_env(cache_dir, scratch_dir),
     )
+
+
+def _spawn_deno(
+    cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
+) -> "asyncio.Future[subprocess.Popen[bytes]]":
+    """Hand worker startup to the running loop's executor; nothing blocking runs on the loop."""
+    return asyncio.get_running_loop().run_in_executor(None, _spawn_worker, cache_dir, scratch_dir, cache_writable)
 
 
 def _close_pipe(stream: Any) -> None:
@@ -814,9 +852,25 @@ class DenoPyodideSandbox:
             _remove_sandbox_tree(scratch_dir)
 
     async def _start(self) -> _Worker:
-        """Spawn the worker with a sanitized environment, a bounded heap, and a bounded stdout."""
-        scratch_dir = self._prepare_scratch_dir()
+        """Spawn the worker with a sanitized environment, a bounded heap, and a bounded stdout.
+
+        The scratch directory is prepared in a worker thread: it takes the
+        ``threading.Lock`` guarding the process slot, creates a private temp
+        directory, canonicalizes it, and removes the previous worker's tree, and
+        none of that may run on the event loop. A cancellation landing during that
+        prep waits for the thread to finish, so the directory it creates is still
+        owned and removed instead of leaked, and it stays the reported failure: a
+        prep error arriving after the cancellation must not replace it, or a
+        cold-start timeout reaches the caller as an internal error.
+        """
+        preparing = asyncio.create_task(asyncio.to_thread(self._prepare_scratch_dir))
         try:
+            try:
+                scratch_dir = await asyncio.shield(preparing)
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await _await_uninterruptible(preparing)
+                raise
             return await self._start_with_cache(scratch_dir)
         except (Exception, asyncio.CancelledError):
             self._drop_scratch_dir()
@@ -829,9 +883,9 @@ class DenoPyodideSandbox:
         bootstrap/seal/rollback so a concurrent start never trusts a marker
         written before the first start's seal and teardown finished.
         """
-        cache_dir = _sandbox_deno_dir()
+        cache_dir = await asyncio.to_thread(_sandbox_deno_dir)
         async with _sandbox_cache_populate_lock():
-            if not (cache_dir / _SANDBOX_CACHE_READY_MARKER).is_file():
+            if not await asyncio.to_thread(_sandbox_cache_is_populated, cache_dir):
                 await self._populate_and_seal_cache(cache_dir, scratch_dir)
         return await self._spawn_and_ready(cache_dir, scratch_dir)
 
@@ -865,9 +919,7 @@ class DenoPyodideSandbox:
 
     async def _spawn_and_ready(self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False) -> _Worker:
         """Launch Deno against the per-call scratch directory and wait for readiness."""
-        starting = _spawn_deno(
-            _sandbox_startup_env(cache_dir, scratch_dir), cache_dir, scratch_dir, cache_writable=cache_writable
-        )
+        starting = _spawn_deno(cache_dir, scratch_dir, cache_writable=cache_writable)
         try:
             process = await asyncio.shield(starting)
         except asyncio.CancelledError:

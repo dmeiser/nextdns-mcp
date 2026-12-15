@@ -1379,7 +1379,7 @@ async def test_lifespan_exit_waits_for_a_gated_warmup_spawn_and_its_reap(monkeyp
     spawns: list[asyncio.Future[MagicMock]] = []
     reaped: list[object] = []
 
-    def gated_spawn(env: Any, _cache: Any, _scratch: Any, *, cache_writable: bool = False) -> asyncio.Future[MagicMock]:
+    def gated_spawn(_cache: Any, _scratch: Any, *, cache_writable: bool = False) -> asyncio.Future[MagicMock]:
         pending: asyncio.Future[MagicMock] = asyncio.get_running_loop().create_future()
         spawns.append(pending)
         return pending
