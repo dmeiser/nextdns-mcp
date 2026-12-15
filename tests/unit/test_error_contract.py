@@ -217,6 +217,26 @@ class TestErrorPayloadShape:
         assert payload["meta"] == {"reason": "y" * MAX_RESPONSE_BODY_CHARS + TRUNCATION_MARKER, "ok": True}
         assert payload["response_body_truncated"] is True
 
+    def test_http_error_payload_structured_error_container_is_never_stringified(self):
+        # The structured-body guard decides on truthiness alone. Reading the field as
+        # text first would traverse the whole container and allocate a string for it
+        # before the depth, key, and item caps run - unbounded work for content the
+        # bounder is about to cut anyway (WORK-519 review).
+        class _ContainerThatRefusesToStr(list):
+            def __str__(self) -> str:
+                raise AssertionError("the structured-error guard must not stringify the error field")
+
+        big = "x" * (100 * 1024)
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock()
+        exc.response.status_code = 400
+        exc.response.json.return_value = {"error": _ContainerThatRefusesToStr([big]), "code": "upstream_boom"}
+        payload = http_error_payload("msg", exc)
+        assert payload["error"] == [big[:MAX_RESPONSE_BODY_CHARS] + TRUNCATION_MARKER]
+        assert payload["code"] == "upstream_boom"
+        assert payload["status_code"] == 400
+        assert payload["response_body_truncated"] is True
+
     def test_http_error_payload_bounds_oversized_structured_field_key(self):
         # Issue #600: free-form keys reach the model just as values do, so they need the same bound.
         huge_key = "k" * (100 * 1024)
