@@ -663,4 +663,3 @@ def catalog_words_memo(memos: CatalogWordMemos, tools: Sequence[Tool]) -> Catalo
         memos.by_names[key] = memo
     memos.by_order[order_key] = memo
     return memo
-

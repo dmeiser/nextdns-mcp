@@ -1618,7 +1618,7 @@ class TestSeparatedRankingBoosts:
         from nextdns_mcp import tool_search_rank as rank
         from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTIONS
 
-        catalog = rank._catalog_words_for(self._tools())
+        catalog = rank.catalog_words_for(self._tools())
         dashboard_boosts = catalog.boosts["overviewDashboard"]
         for section in DASHBOARD_SECTIONS:
             if section != "all":
@@ -1631,7 +1631,7 @@ class TestSeparatedRankingBoosts:
         from nextdns_mcp import tool_search_rank as rank
 
         tools = self._tools()
-        catalog = rank._catalog_words_for(tools)
+        catalog = rank.catalog_words_for(tools)
         assert catalog.names["getProfile"] == {"get", "profile"}
         assert catalog.names["getSettings"] == {"get", "setting"}
         assert catalog.names["overviewDashboard"] == {"overview", "dashboard"}
@@ -1642,7 +1642,7 @@ class TestSeparatedRankingBoosts:
         ranked = rank.rank_by_name_overlap(tools, "profile details")
         assert ranked[0].name == "getProfile"
         # And when a memoized catalog carries the boosts.
-        ranked = rank.rank_by_name_overlap(tools, "profile details", catalog=rank._catalog_words_for(tools))
+        ranked = rank.rank_by_name_overlap(tools, "profile details", catalog=rank.catalog_words_for(tools))
         assert ranked[0].name == "getProfile"
 
     def test_supplying_a_memoized_name_map_alone_keeps_the_boosts(self):
@@ -1670,7 +1670,7 @@ class TestSeparatedRankingBoosts:
         ranked = rank.rank_by_name_overlap(tools, "analytics reasons")
         assert [tool.name for tool in ranked] == ["getAnalyticsReasons", "overviewDashboard"]
         # One vocabulary hit, zero boost hits: a section word never doubles up.
-        catalog = rank._catalog_words_for(tools)
+        catalog = rank.catalog_words_for(tools)
         assert (
             rank._words_score(
                 {"reason"}, {"overview", "dashboard"}, {"reason"}, "overview", catalog, boost_words={"reason"}
@@ -1682,14 +1682,14 @@ class TestSeparatedRankingBoosts:
         from nextdns_mcp import tool_search_rank as rank
 
         tools = self._tools()
-        catalog = rank._catalog_words_for(tools)
+        catalog = rank.catalog_words_for(tools)
 
         def fail_build(*_args, **_kwargs):
             raise AssertionError("catalog rebuilt on warm path")
 
-        monkeypatch.setattr(rank, "_catalog_words_for", fail_build)
+        monkeypatch.setattr(rank, "catalog_words_for", fail_build)
         # Warm path: the catalog already carries its words, so no rebuild.
-        scorer = rank._word_scorer({"detail"}, catalog)
+        scorer = rank.word_scorer({"detail"}, catalog)
         assert scorer("getProfile") > 0
 
     @pytest.mark.parametrize(
