@@ -425,7 +425,7 @@ def prefer_series(ranked: Sequence[Tool], query: str, query_words: set[str] | No
     return [*series, *rest]
 
 
-_SERIES_WORDS = frozenset({"serie", "series"})
+_SERIES_WORDS = frozenset({"serie", "series", "sery"})
 
 
 def _wants_series(query: str, query_words: set[str] | None = None) -> bool:

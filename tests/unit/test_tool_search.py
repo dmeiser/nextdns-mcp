@@ -1359,6 +1359,14 @@ class TestPreferSeries:
             "getAnalyticsStatusSeries",
         ]
 
+    def test_series_matches_through_its_folded_stem(self):
+        from nextdns_mcp.tool_search import _SERIES_WORDS, _wants_series
+        from nextdns_mcp.tool_search_rank import comparable_words
+
+        assert comparable_words("series") == {"sery"}
+        assert comparable_words("series") <= _SERIES_WORDS
+        assert _wants_series("time series") is True
+
 
 class TestPartition:
     """The stable single-pass partition every reordering in tool_search shares."""

@@ -550,6 +550,8 @@ class TestTheGenericVerbGate:
 
         return CatalogWords(
             names={},
+            boosts={},
+            scoring_names={},
             vocabulary={},
             leading={},
             generic_verbs=generic_verbs,
@@ -1535,3 +1537,197 @@ class TestAnalyticsBM25RankingContract:
             dash_res = await client.call_tool("search_tools", {"query": "show me a dashboard of my account"})
             dash_results = (dash_res.structured_content or {}).get("result", [])
             assert dash_results[0]["name"] == "overviewDashboard"
+
+
+class TestSeparatedRankingBoosts:
+    """Ranking boosts fold their plurals and stay apart from pure tool name words.
+
+    Boost words used to be injected straight into ``CatalogWords.names`` with
+    unfolded plurals: the plurals never matched ``comparable_words(query)``,
+    and ``profile/get`` no longer equalled ``getProfile``'s name-word set when
+    the catalog memo was supplied to ``call_tool`` name resolution.
+    """
+
+    @staticmethod
+    def _tools():
+        from fastmcp.tools.base import Tool
+
+        return [
+            Tool.from_function(lambda: None, name="overviewDashboard"),
+            Tool.from_function(lambda: None, name="getSettings"),
+            Tool.from_function(lambda: None, name="getProfile"),
+            Tool.from_function(lambda: None, name="listProfiles"),
+            Tool.from_function(lambda: None, name="getLogs"),
+        ]
+
+    @pytest.fixture(autouse=True)
+    def _server_env(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+
+    def test_dashboard_boost_tokens_derive_from_the_published_sections(self):
+        from nextdns_mcp import tool_search_rank as rank
+        from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTIONS
+
+        catalog = rank._catalog_words_for(self._tools())
+        dashboard_boosts = catalog.boosts["overviewDashboard"]
+        for section in DASHBOARD_SECTIONS:
+            if section != "all":
+                assert rank.comparable_words(section) <= dashboard_boosts
+        assert "all" not in dashboard_boosts
+        for unfolded in ("domains", "reasons", "devices", "countries", "settings", "details"):
+            assert all(unfolded not in words for words in catalog.boosts.values())
+
+    def test_pure_name_words_stay_separate_from_ranking_boosts(self):
+        from nextdns_mcp import tool_search_rank as rank
+
+        tools = self._tools()
+        catalog = rank._catalog_words_for(tools)
+        assert catalog.names["getProfile"] == {"get", "profile"}
+        assert catalog.names["getSettings"] == {"get", "setting"}
+        assert catalog.names["overviewDashboard"] == {"overview", "dashboard"}
+        assert catalog.boosts["getProfile"] == {"detail"}
+        assert catalog.boosts["getSettings"] == {"general", "setting"}
+        assert "detail" in catalog.scoring_names["getProfile"]
+        # An explicit boost set also applies when no catalog memo is supplied.
+        ranked = rank.rank_by_name_overlap(tools, "profile details")
+        assert ranked[0].name == "getProfile"
+        # And when a memoized catalog carries the boosts.
+        ranked = rank.rank_by_name_overlap(tools, "profile details", catalog=rank._catalog_words_for(tools))
+        assert ranked[0].name == "getProfile"
+
+    def test_supplying_a_memoized_name_map_alone_keeps_the_boosts(self):
+        from nextdns_mcp import tool_search_rank as rank
+
+        tools = self._tools()
+        memo = rank.catalog_words_memo(rank.CatalogWordMemos(), tools)
+        # The memoized catalog carries the boosts, so ranking still sees them.
+        assert rank.rank_by_name_overlap(tools, "profile details", catalog=memo)[0].name == "getProfile"
+
+    def test_a_boost_word_also_carried_in_vocabulary_counts_once(self):
+        from typing import Literal
+
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp import tool_search_rank as rank
+
+        def dashboard(section: Literal["overview", "reasons"] = "overview") -> None:
+            return None
+
+        tools = [
+            Tool.from_function(dashboard, name="overviewDashboard"),
+            Tool.from_function(lambda: None, name="getAnalyticsReasons"),
+        ]
+        ranked = rank.rank_by_name_overlap(tools, "analytics reasons")
+        assert [tool.name for tool in ranked] == ["getAnalyticsReasons", "overviewDashboard"]
+        # One vocabulary hit, zero boost hits: a section word never doubles up.
+        catalog = rank._catalog_words_for(tools)
+        assert (
+            rank._words_score(
+                {"reason"}, {"overview", "dashboard"}, {"reason"}, "overview", catalog, boost_words={"reason"}
+            )
+            == 1
+        )
+
+    def test_memoized_constants_skip_rebuilding_scoring_names(self, monkeypatch):
+        from nextdns_mcp import tool_search_rank as rank
+
+        tools = self._tools()
+        catalog = rank._catalog_words_for(tools)
+
+        def fail_build(*_args, **_kwargs):
+            raise AssertionError("catalog rebuilt on warm path")
+
+        monkeypatch.setattr(rank, "_catalog_words_for", fail_build)
+        # Warm path: the catalog already carries its words, so no rebuild.
+        scorer = rank._word_scorer({"detail"}, catalog)
+        assert scorer("getProfile") > 0
+
+    @pytest.mark.parametrize(
+        ("typed", "expected"),
+        [
+            ("profile/get", "getProfile"),
+            ("settings/get", "getSettings"),
+            ("dashboard/overview", "overviewDashboard"),
+        ],
+    )
+    async def test_word_order_names_resolve_with_the_catalog_memo(self, typed, expected):
+        from nextdns_mcp import tool_search_rank as rank
+
+        tools = self._tools()
+        names = [tool.name for tool in tools]
+        memo = rank.catalog_words_memo(rank.CatalogWordMemos(), tools)
+        assert search_shape._match_tool_name(typed, names, memo) == expected
+
+        class _Transform:
+            async def get_tool_catalog(self, context):
+                return list(tools)
+
+        endpoints = {
+            "getProfile": ("GET", "/profiles/{profile_id}"),
+            "getSettings": ("GET", "/profiles/{profile_id}/settings"),
+        }
+        middleware = ts.CallToolShapeMiddleware(transform=_Transform(), endpoints=endpoints)
+        resolved, target = await middleware._resolve_tool_name(typed, tools)
+        assert resolved == expected
+        assert target is not None and target.name == expected
+
+    async def test_profile_details_ranks_get_profile_first(self):
+        from fastmcp import Client
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp.tool_search_rank import rank_by_name_overlap
+
+        stub_tools = [
+            Tool.from_function(lambda: None, name="createProfile"),
+            Tool.from_function(lambda: None, name="deleteProfile"),
+            Tool.from_function(lambda: None, name="getProfile"),
+        ]
+        assert rank_by_name_overlap(stub_tools, "profile details")[0].name == "getProfile"
+
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": "profile details"})
+        assert found.data[0]["name"] == "getProfile"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "dashboard devices",
+            "dashboard reasons",
+            "dashboard countries",
+            "blocked domains dashboard",
+            "root domains dashboard",
+        ],
+    )
+    async def test_plural_dashboard_section_queries_rank_the_dashboard_first(self, query):
+        from fastmcp import Client
+
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": query})
+        assert found.data[0]["name"] == "overviewDashboard"
+
+    @pytest.mark.parametrize(
+        ("query", "expected"),
+        [
+            ("list all devices", "getAnalyticsDevices"),
+            ("all profiles", "listProfiles"),
+        ],
+    )
+    async def test_the_aggregate_section_word_does_not_hijack_quantifier_queries(self, query, expected):
+        from fastmcp import Client
+
+        async with Client(build_mcp_server()) as client:
+            found = await client.call_tool("search_tools", {"query": query})
+        assert found.data[0]["name"] == expected
+
+    async def test_profile_get_executes_the_resolved_profile_tool(self):
+        from fastmcp import Client
+
+        async with Client(build_mcp_server()) as client:
+            result = await client.call_tool(
+                "call_tool", {"name": "profile/get", "arguments": {"profile_id": "abc123"}}, raise_on_error=False
+            )
+        content = json.dumps(getattr(result, "structured_content", None) or {})
+        assert "/profiles/abc123" in content, content
+        assert (result.structured_content or {}).get("resolved_name") == "getProfile"
