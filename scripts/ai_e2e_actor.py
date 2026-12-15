@@ -532,7 +532,7 @@ async def _collect_streams(
                 if not chunk:
                     return
                 capture.feed_stdout(chunk)
-        except Exception as exc:  # noqa: BLE001 - the gather swallows task errors; surface them on the run
+        except Exception as exc:  # the gather swallows task errors; surface them on the run
             capture.note_stream_error(exc)
             capture.truncated = True
             await _drain_remainder(stream)
@@ -543,7 +543,7 @@ async def _collect_streams(
         while True:
             try:
                 chunk = await stream.read(65536)
-            except Exception as exc:  # noqa: BLE001 - record, then keep the pipe drained
+            except Exception as exc:  # record, then keep the pipe drained
                 capture.note_stderr_error(exc)
                 capture.stderr_truncated = True
                 await _drain_remainder(stream)
