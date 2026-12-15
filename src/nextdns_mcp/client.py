@@ -287,50 +287,87 @@ def _unmatchable_profile_url(request_path: str | None) -> bool:
     return not _is_profiles_collection_path(request_path)
 
 
-def _base_host(base_url: Any) -> str:
-    """The host of the client's base URL, read directly when already parsed."""
-    return base_url.host if isinstance(base_url, httpx.URL) else httpx.URL(str(base_url)).host
+_HTTP_SCHEMES = frozenset({"http", "https"})
 
 
-def _destination_host(base_url: Any, parsed: httpx.URL | None) -> str:
-    """Return the host a request would actually be sent to.
+class _NoParsedUrl:
+    """Sentinel: the caller has no already-parsed copy of the request URL."""
+
+
+_NO_PARSED_URL = _NoParsedUrl()
+
+
+def _outgoing_destination(
+    client: httpx.AsyncClient, method: str, url: Any, parsed: httpx.URL | None
+) -> tuple[str, str]:
+    """Return the ``(host, scheme)`` of the request ``client`` will actually send.
 
     ``parsed`` is the request URL already parsed by :func:`_parse_request_url`
-    (None when httpx could not parse it at all). Relative URLs resolve
-    against the client's ``base_url``, exactly as httpx merges them, so a
-    client built on a non-NextDNS base is caught here too; a base that is
-    already an ``httpx.URL`` (the wrapped client's own) contributes its
-    ``host`` directly instead of being re-parsed. A relative URL on a
-    client with no base URL yields "", and so does a URL httpx cannot
-    parse: there is no destination to allow, and the access-controlled
-    client still denies the unclassifiable request (issue #747). The
-    ACL-free probe client hands such a URL to httpx, which rejects it
-    before any I/O.
+    (None when httpx could not parse it at all). Building the request with the
+    client's own ``build_request`` resolves relative and authority-bearing URLs
+    (such as ``//host/path``) exactly as the send path does. A URL that supplies
+    any other scheme is reported with that scheme even though httpx would merge
+    its path onto the base, so the guard refuses it instead of silently
+    rewriting it (issue #969). An empty host, or a URL httpx cannot parse or
+    merge at all, yields ``("", "")`` so the caller fails closed (issue #747):
+    a merge failure that httpx raises only while joining the base is still a
+    denial here, never an unhandled transport error.
     """
     if parsed is None:
-        return ""
-    if parsed.is_absolute_url or parsed.scheme or parsed.host:
-        return _normalized_host(parsed.host)
-    return _normalized_host(_base_host(base_url))
+        return "", ""
+    if parsed.scheme and parsed.scheme not in _HTTP_SCHEMES:
+        return _normalized_host(parsed.host), parsed.scheme
+    try:
+        outgoing = client.build_request(method, url).url
+    except httpx.InvalidURL:
+        return "", ""
+    return _normalized_host(outgoing.host), outgoing.scheme
 
 
-def _check_destination(base_url: Any, method: str, parsed: httpx.URL | None, configured_base: str = "") -> None:
-    """Refuse a request whose destination host is not an approved NextDNS host.
+def _is_allowed_scheme(host: str, scheme: str) -> bool:
+    """Return True for https to any host, or plain http only to a loopback test double."""
+    if scheme == "https":
+        return True
+    return scheme == "http" and host in LOOPBACK_HOSTS
 
-    Runs before the request is handed to httpx, so nothing is sent and the
-    X-Api-Key header never leaves the process. The message carries the host
-    only - never the URL (which may hold query-string PII) and never any
-    credential. ``configured_base`` is the API base this client resolved when
-    it was created; see :func:`_allowed_destination_hosts` for why it is passed
-    in rather than re-read here.
-    """
-    host = _destination_host(base_url, parsed)
+
+def _refusal_message(host: str, scheme: str) -> str:
+    """Name why a destination was refused, without quoting the URL or any credential."""
     if not host:
-        return
-    if host in _allowed_destination_hosts(configured_base):
+        return "Blocked request with no destination host"
+    if not _is_allowed_scheme(host, scheme):
+        return f"Blocked request to {host} over scheme {scheme or 'none'}: only https is approved outside loopback"
+    return f"Blocked request to non-NextDNS host: {host}"
+
+
+def _check_destination(
+    client: httpx.AsyncClient,
+    method: str,
+    url: Any,
+    configured_base: str = "",
+    parsed: httpx.URL | None | _NoParsedUrl = _NO_PARSED_URL,
+) -> None:
+    """Refuse a request whose outgoing destination host or scheme is not approved.
+
+    Runs before the request is sent, so nothing leaves the process and the
+    X-Api-Key header is never transmitted in cleartext. Only ``https`` may
+    reach a non-loopback host, and an empty host, empty scheme, or
+    non-``http(s)`` scheme is refused. The message names the host or scheme
+    cause only - never the URL (which may hold query-string PII) and never
+    any credential. ``configured_base`` is the API base this client resolved
+    when it was created; see :func:`_allowed_destination_hosts` for why it is
+    passed in rather than re-read here. ``parsed`` is the request URL the caller
+    already parsed for its own checks, reused here; it is parsed here only for a
+    caller that has no copy to hand over, so an unparseable URL is parsed once
+    and denied without a second attempt.
+    """
+    if isinstance(parsed, _NoParsedUrl):
+        parsed = _parse_request_url(url)
+    host, scheme = _outgoing_destination(client, method, url, parsed)
+    if host and _is_allowed_scheme(host, scheme) and host in _allowed_destination_hosts(configured_base):
         return
 
-    error_msg = f"Blocked request to non-NextDNS host: {host}"
+    error_msg = _refusal_message(host, scheme)
     logger.warning(error_msg)
     raise AccessDeniedError(error_msg, code=ErrorCode.ACCESS_DENIED)
 
@@ -512,7 +549,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         and an access-control decision.
         """
         parsed = _parse_request_url(url)
-        _check_destination(self._client.base_url, method, parsed, self._configured_base)
+        _check_destination(self._client, method, url, self._configured_base, parsed)
 
         url_str = str(url)
         request_path = _normalized_request_path(parsed)
@@ -705,7 +742,7 @@ class RawProbeTransport(_WrappedHttpxClient):
         :meth:`get_status` - call this, so the allow-list stays a single doorway
         rather than a check each method remembers to make (issue #262).
         """
-        _check_destination(self._client.base_url, method, _parse_request_url(url), self._configured_base)
+        _check_destination(self._client, method, url, self._configured_base, _parse_request_url(url))
 
     async def get_status(self, url: Any, **kwargs: Any) -> httpx.Response:
         """Send a GET, answer from its status line, and leave the body unfetched.
