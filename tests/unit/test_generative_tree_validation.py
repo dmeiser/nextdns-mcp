@@ -14,6 +14,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastmcp import Client, FastMCP
 from prefab_ui.app import PrefabApp
 from prefab_ui.components import DataTable, DataTableColumn, Embed, ExpandableRow, Histogram
 from prefab_ui.components import Image as PrefabImage
@@ -1029,8 +1030,64 @@ async def test_generate_ui_rejects_active_tree_from_sandbox():
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = active
-        with pytest.raises(ValueError, match="Generated UI rejected"):
-            await gen_tool.fn(code="print(1)")
+        result = await gen_tool.fn(code="print(1)")
+
+    assert result.is_error is True
+    assert result.structured_content == {
+        "code": "invalid_argument",
+        "error": "Generated UI rejected: component type 'Embed' is not allowed in generated UIs",
+    }
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_rejected_tree_warning_omits_url_query(caplog: pytest.LogCaptureFixture):
+    """A rejected URL may carry credentials in its query string; keep it out of the warning log."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    rejected = _wire_app(
+        {"view": {"type": "Link", "content": "go", "href": "http://example.test/cb?token=dummysecret"}}
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
+    ):
+        mock_exec.return_value = rejected
+        result = await gen_tool.fn(code="print(1)")
+
+    assert result.is_error is True
+    assert result.structured_content["code"] == "invalid_argument"
+    assert "token=dummysecret" in result.structured_content["error"]
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "nextdns_mcp.generative" and record.levelno >= logging.WARNING
+    ]
+    assert warnings == ["Generated UI tree refused: Link href must be an https:// URL"]
+    assert "dummysecret" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, bad_field",
+    [
+        ({"query": 123}, "query"),
+        ({"detail": "not-a-bool"}, "detail"),
+        ({"limit": "not-an-int"}, "limit"),
+    ],
+)
+async def test_search_prefab_components_wrong_type_is_a_typed_error_over_mcp(arguments: dict[str, Any], bad_field: str):
+    """Signature-level refusals on the component search tool answer the typed contract over MCP."""
+    server = FastMCP("NextDNS MCP Test")
+    server.add_provider(PrefabGenerativeUI())
+
+    async with Client(server) as client:
+        result = await client.call_tool("search_prefab_components", arguments, raise_on_error=False)
+
+    assert result.is_error is True
+    assert result.structured_content is not None
+    assert result.structured_content["code"] == "invalid_argument"
+    assert bad_field in result.structured_content["error"]
 
 
 @pytest.mark.asyncio

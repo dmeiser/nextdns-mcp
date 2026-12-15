@@ -106,20 +106,26 @@ async def test_host_smoke_rejects_active_generated_trees() -> None:
     gen_tool = await _generate_tool(gen_ui)
 
     embed_code = 'from prefab_ui.components import Embed\nwith PrefabApp() as app:\n    Embed(html="<script>alert(1)</script>")\n'
-    with pytest.raises(ValueError, match="Generated UI rejected"):
-        await gen_tool.fn(code=embed_code)
+    embed_result = await gen_tool.fn(code=embed_code)
+    assert embed_result.is_error is True
+    assert embed_result.structured_content["code"] == "invalid_argument"
+    assert "Generated UI rejected" in embed_result.structured_content["error"]
 
     bridge_code = (
         "from prefab_ui.actions import CallTool\n"
         "with PrefabApp() as app:\n"
         "    Button(label='go', on_click=CallTool('list_profiles'))\n"
     )
-    with pytest.raises(ValueError, match="Generated UI rejected"):
-        await gen_tool.fn(code=bridge_code)
+    bridge_result = await gen_tool.fn(code=bridge_code)
+    assert bridge_result.is_error is True
+    assert bridge_result.structured_content["code"] == "invalid_argument"
+    assert "Generated UI rejected" in bridge_result.structured_content["error"]
 
     stylesheet_code = "with PrefabApp(stylesheets=['https://evil.example/x.css']) as app:\n    Text('x')\n"
-    with pytest.raises(ValueError, match="Generated UI rejected"):
-        await gen_tool.fn(code=stylesheet_code)
+    stylesheet_result = await gen_tool.fn(code=stylesheet_code)
+    assert stylesheet_result.is_error is True
+    assert stylesheet_result.structured_content["code"] == "invalid_argument"
+    assert "Generated UI rejected" in stylesheet_result.structured_content["error"]
 
     app = await gen_tool.fn(code=SMOKE_CODE)
     assert app.model_dump(by_alias=True)["title"] == "Prefab"

@@ -921,6 +921,7 @@ def _wire_dict(result: Any) -> dict[str, Any]:
     to_json = getattr(result, "to_json", None)
     wire = to_json() if callable(to_json) else None
     if not isinstance(wire, dict):
+        logger.warning("Generated UI tree refused: non-app result")
         raise ValueError(  # noqa: TRY004
             "generate_prefab_ui expected the sandbox to return a Prefab app"
         )
@@ -1332,7 +1333,13 @@ def _build_generate_tool(
         result = await _run_guarded(run, code, payload)
         if isinstance(result, ToolResult):
             return result
-        _validate_generated_tree(result)
+        try:
+            _validate_generated_tree(result)
+        except ValueError as exc:
+            # Rejection reasons can quote a caller-supplied URL with a query
+            # string; the safe rule is already logged by _reject_tree, and the
+            # caller-facing payload carries the full reason.
+            return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
         return result
 
     # Plain Tool.from_function would reject wrong-typed arguments (e.g.
@@ -1361,7 +1368,9 @@ def _build_components_tool(name: str) -> Tool:
         return prefab_generative.search_components(query, detail=detail, limit=limit)
 
     doc = (prefab_generative.search_components.__doc__ or "") + _CHART_PLACEMENT_NOTE
-    return Tool.from_function(
+    # Plain Tool.from_function would reject wrong-typed arguments before the
+    # body runs with bare ValidationError text; keep the typed error contract.
+    return TypedArgumentTool.from_function(
         search_prefab_components,
         name=name,
         description=doc,
