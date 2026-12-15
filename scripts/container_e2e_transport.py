@@ -24,7 +24,7 @@ import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from scripts import ai_e2e_common
+from nextdns_mcp.private_fs import open_private_file
 from scripts.container_e2e_config import (
     ADAPTIVE_PACE_CAP_SECONDS,
     ADAPTIVE_PACE_MULTIPLIER,
@@ -290,7 +290,7 @@ class ToolExecutor:
         if error_msg:
             record["error"] = error_msg
 
-        with ai_e2e_common.private_open(self.report_file, "a") as f:
+        with open_private_file(self.report_file, "a") as f:
             f.write(json.dumps(record) + "\n")
 
     def record_skip(self, tool: str, reason: str) -> None:
@@ -301,7 +301,7 @@ class ToolExecutor:
             "reason": reason,
             "timestamp": datetime.now(UTC).isoformat(),
         }
-        with ai_e2e_common.private_open(self.report_file, "a") as f:
+        with open_private_file(self.report_file, "a") as f:
             f.write(json.dumps(record) + "\n")
         self.stats.skipped += 1
 

@@ -23,6 +23,7 @@ existing import paths (and the unit tests, which import it as
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -146,7 +147,7 @@ class HarnessConfig:
     profile_name: str = ""
     prompt: str = ""
     workdir: str = ""
-    server: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(DEFAULT_SERVER)))
+    server: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_SERVER))
     timeout_s: float = 7200.0
     step_timeout_s: float = 300.0
     verbose: bool = False

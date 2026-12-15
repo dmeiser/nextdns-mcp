@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from scripts import ai_e2e_common
+from nextdns_mcp.private_fs import open_private_file
 from scripts.run_container_e2e import (
     WRITE_CASES,
     ContainerE2ERunner,
@@ -463,17 +463,17 @@ class TestPrivateArtifacts:
         import stat
 
         path = tmp_path / "report.jsonl"
-        with ai_e2e_common.private_open(path, "a") as fh:
+        with open_private_file(path, "a") as fh:
             fh.write('{"x": 1}\n')
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         os.chmod(path, 0o644)
-        with ai_e2e_common.private_open(path, "a") as fh:
+        with open_private_file(path, "a") as fh:
             fh.write('{"x": 2}\n')
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert len(path.read_text().splitlines()) == 2
 
 
-def test_private_open_refuses_when_the_mode_cannot_be_established(tmp_path, monkeypatch):
+def test_open_private_file_refuses_when_the_mode_cannot_be_established(tmp_path, monkeypatch):
     """No 0600, no artifact: the report carries profile ids and payloads."""
     import os
 
@@ -482,12 +482,12 @@ def test_private_open_refuses_when_the_mode_cannot_be_established(tmp_path, monk
 
     monkeypatch.setattr(os, "fchmod", boom)
     path = tmp_path / "report.jsonl"
-    with pytest.raises(PermissionError), ai_e2e_common.private_open(path, "a"):
+    with pytest.raises(PermissionError), open_private_file(path, "a"):
         pass
     assert not path.exists() or path.stat().st_size == 0
 
 
-def test_private_open_refuses_a_preplanted_symlink(tmp_path):
+def test_open_private_file_refuses_a_preplanted_symlink(tmp_path):
     """O_NOFOLLOW: neither the append nor the tightening fchmod lands through a link."""
     import os
     import stat
@@ -497,13 +497,13 @@ def test_private_open_refuses_a_preplanted_symlink(tmp_path):
     os.chmod(target, 0o644)
     link = tmp_path / "report.jsonl"
     link.symlink_to(target)
-    with pytest.raises(OSError), ai_e2e_common.private_open(link, "a"):
+    with pytest.raises(OSError), open_private_file(link, "a"):
         pass
     assert target.read_text(encoding="utf-8") == "not an artifact\n"
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
 
 
-def test_private_open_refuses_a_fifo_without_blocking(tmp_path):
+def test_open_private_file_refuses_a_fifo_without_blocking(tmp_path):
     """O_NONBLOCK: a FIFO with no reader is refused, not waited on forever.
 
     The attempt runs on a daemon thread joined with a 3s timeout, so the old
@@ -518,7 +518,7 @@ def test_private_open_refuses_a_fifo_without_blocking(tmp_path):
 
     def attempt() -> None:
         try:
-            with ai_e2e_common.private_open(fifo, "a"):
+            with open_private_file(fifo, "a"):
                 pass
         except OSError:
             pass
@@ -527,5 +527,5 @@ def test_private_open_refuses_a_fifo_without_blocking(tmp_path):
     worker = threading.Thread(target=attempt, daemon=True)
     worker.start()
     worker.join(timeout=3.0)
-    assert not worker.is_alive(), "private_open blocked on a FIFO instead of refusing it"
+    assert not worker.is_alive(), "open_private_file blocked on a FIFO instead of refusing it"
     assert finished == [True]

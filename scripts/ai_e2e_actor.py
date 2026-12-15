@@ -12,6 +12,7 @@ subprocess driver (``run_actor``). Split out of ``ai_e2e_harness.py``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -297,7 +298,7 @@ def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
         return
     except PermissionError:
         pass
-    with _suppress():
+    with contextlib.suppress(Exception):
         proc.kill()
 
 
@@ -318,9 +319,9 @@ async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list
     """Cancel and gather pending pipe drains, then reap the actor process."""
     for drain in drains:
         drain.cancel()
-    with _suppress():
+    with contextlib.suppress(Exception):
         await asyncio.gather(*drains, return_exceptions=True)
-    with _suppress():
+    with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=5)
 
 
@@ -375,11 +376,12 @@ async def _collect_streams(proc: asyncio.subprocess.Process, timeout_s: float) -
     # The pipes close when the process does, so the drains finish on their own;
     # bounded so a child that leaves a grandchild holding a pipe cannot hang the
     # harness here. Cancellation arriving DURING this drain used to be swallowed
-    # by ``_suppress`` and vanish: the run kept going while the actor's process
-    # group stayed alive. It now propagates - after the same group teardown as
-    # any other abnormal exit.
+    # by a broad ``suppress(BaseException)`` and vanish: the run kept going while
+    # the actor's process group stayed alive. It now propagates - after the same
+    # group teardown as any other abnormal exit.
     try:
-        with _suppress():
+        # Exception, never BaseException: CancelledError and KeyboardInterrupt must propagate.
+        with contextlib.suppress(Exception):
             await asyncio.wait_for(asyncio.gather(*drains, return_exceptions=True), timeout=10)
     except (asyncio.CancelledError, KeyboardInterrupt):
         _kill_process_group(proc)
@@ -500,7 +502,7 @@ async def _record_event_stream(
     # not only abnormal ones. Reproduced live: an actor that exits 0 can
     # leave the MCP server it spawned running, and the nonzero-exit-only
     # cleanup below used to let that whole process group leak; a
-    # cancellation arriving mid-drain was swallowed by _suppress the same
+    # cancellation arriving mid-drain was swallowed by a broad suppress the same
     # way. killpg on an already-gone group is a no-op (ProcessLookupError),
     # so unconditional teardown costs nothing on the clean path.
     _kill_process_group(proc)
@@ -524,20 +526,3 @@ def _settle_exit(run: ActorRun, proc: asyncio.subprocess.Process) -> None:
 
 def _retry_after_attempt(run: ActorRun) -> bool:
     return not run.ok and _is_transient(run.error + " " + run.stderr)
-
-
-class _suppress:
-    """Best-effort cleanup guard: swallow ordinary errors, never cancellation.
-
-    Regular exceptions from a best-effort step are swallowed so cleanup cannot
-    mask the original error. ``BaseException`` subclasses propagate:
-    ``CancelledError`` arriving during the drain gather used to be swallowed
-    here, which cancelled the run's cancellation and left the actor's process
-    group alive.
-    """
-
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, exc_type: type[BaseException] | None, *exc: object) -> bool:
-        return exc_type is not None and issubclass(exc_type, Exception)
