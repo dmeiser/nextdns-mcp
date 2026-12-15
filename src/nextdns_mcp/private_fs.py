@@ -2,32 +2,44 @@
 
 SPDX-License-Identifier: MIT
 
-The call log and the E2E harness both hold account data, so both write through
-this function: a descriptor is created ``0600`` and validated before anything
-is written or truncated. It depends on the standard library only, so the
-call-log file contract stays importable without a server.
+The call log, the log download, and the E2E harness all hold account data, so
+they open files through this module: a descriptor is created ``0600`` and
+validated before anything is written or truncated. It depends on the standard
+library only, so the call-log file contract stays importable without a server.
 """
 
 import errno
 import os
 import stat
+from collections.abc import Callable
 from typing import BinaryIO, Literal, TextIO, cast, overload
 
 
-def _private_fd(path: str | os.PathLike[str], append: bool, truncate: bool) -> int:
-    """A validated, 0600 write descriptor; close and re-raise if setup fails."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0)
-    fd = os.open(os.fspath(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "private file is not a regular file", os.fspath(path))
-        os.fchmod(fd, 0o600)
-        if truncate:
-            os.ftruncate(fd, 0)
-    except OSError:
-        os.close(fd)
-        raise
-    return fd
+def _private_opener(truncate: bool) -> Callable[[str, int], int]:
+    """An ``open(..., opener=...)`` callback owning the descriptor until it returns.
+
+    ``open`` computes the base flags from the mode; stripping ``O_TRUNC`` keeps
+    truncation deferred until after the regular-file check and ``fchmod(0600)``.
+    If setup raises before returning, the callback closes the descriptor itself.
+    Once returned, ``open`` owns the descriptor: a later stream-construction
+    failure closes it inside ``io.open``, so cleanup never closes it twice.
+    """
+
+    def open_checked(_file: str, open_flags: int) -> int:
+        fd = os.open(_file, (open_flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "private file is not a regular file", _file)
+            if open_flags & (os.O_WRONLY | os.O_RDWR):
+                os.fchmod(fd, 0o600)
+                if truncate:
+                    os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return open_checked
 
 
 @overload
@@ -52,18 +64,36 @@ def open_private_file(path: str | os.PathLike[str], mode: Literal["w", "a", "wb"
     with no reader before the open can hang, and ``fstat`` refuses anything
     not regular. Both callers get the same guard from this one open.
 
-    ``mode`` is the mode handed to ``os.fdopen``. Text modes ``"w"``/``"a"``
-    and binary modes ``"wb"``/``"ab"`` are supported; the chosen flags must
-    agree with the mode, so any other mode is rejected before the path is
-    touched. Truncation is deferred until after validation: if 0600 cannot be
-    established, an existing file keeps its contents rather than being
-    destroyed on the way out.
+    ``mode`` selects the text modes ``"w"``/``"a"`` or binary modes
+    ``"wb"``/``"ab"``; any other mode is rejected before the path is touched,
+    so the mode and the flags cannot disagree. Truncation is deferred until
+    after validation: if 0600 cannot be established, an existing file keeps
+    its contents rather than being destroyed on the way out. The path is
+    normalized with ``os.fspath`` so a caller-supplied descriptor is refused
+    rather than wrapped without the guard. Any ``BaseException`` during setup
+    or stream construction closes the descriptor exactly once.
     """
     if mode not in ("w", "a", "wb", "ab"):
         raise ValueError(f"open_private_file supports only 'w', 'a', 'wb', or 'ab', not {mode!r}")
-    append = mode in ("a", "ab")
     truncate = mode in ("w", "wb")
-    fd = _private_fd(path, append=append, truncate=truncate)
     if mode in ("wb", "ab"):
-        return cast(BinaryIO, os.fdopen(fd, mode))
-    return cast(TextIO, os.fdopen(fd, mode, encoding="utf-8"))
+        return cast(BinaryIO, open(os.fspath(path), mode, opener=_private_opener(truncate=truncate)))
+    return cast(TextIO, open(os.fspath(path), mode, encoding="utf-8", opener=_private_opener(truncate=truncate)))
+
+
+def open_private_reader(path: str | os.PathLike[str], errors: str = "strict") -> TextIO:
+    """Open ``path`` read-only as UTF-8 text after the shared regular-file guard."""
+    return open(os.fspath(path), "r", encoding="utf-8", errors=errors, opener=_private_opener(truncate=False))
+
+
+def open_private_binary(path: str | os.PathLike[str]) -> BinaryIO:
+    """Create ``path`` exclusively, 0600, and open it for binary writing.
+
+    ``"xb"`` requests ``O_CREAT | O_EXCL``: a pre-existing file or symlink is
+    refused instead of truncated or followed, which the fresh ``0o700``
+    download directory makes safe. The shared regular-file guard and
+    ``fchmod(0600)`` run inside the opener before ownership transfers to
+    ``open``, so any setup or stream-construction failure closes the
+    descriptor exactly once.
+    """
+    return open(os.fspath(path), "xb", opener=_private_opener(truncate=False))

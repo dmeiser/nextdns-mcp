@@ -628,6 +628,22 @@ class TestOffsetReader:
         assert read_call_log_rows(str(path), offset=len(first + corrupt)) == expected
         assert get_call_log(str(path)) == [{"tool": "first"}, *expected]
 
+    def test_the_reader_uses_the_shared_private_reader(self, tmp_path, monkeypatch):
+        from nextdns_mcp.call_log import read_call_log_rows, store
+
+        path = tmp_path / "calls.jsonl"
+        path.write_text('{"tool": "ok"}\n', encoding="utf-8")
+        opened: list[str] = []
+        real_reader = store.open_private_reader
+
+        def spy(target: str, **kwargs: str):
+            opened.append(target)
+            return real_reader(target, **kwargs)
+
+        monkeypatch.setattr(store, "open_private_reader", spy)
+        assert read_call_log_rows(str(path)) == [{"tool": "ok"}]
+        assert opened == [str(path)]
+
 
 class TestLoggingCannotBreakACall:
     """A log that cannot be written must not fail the call it records.

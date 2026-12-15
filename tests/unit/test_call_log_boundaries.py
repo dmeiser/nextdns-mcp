@@ -141,8 +141,7 @@ def test_store_is_the_only_module_that_touches_the_log_file():
     assert "_write_lock" in store, "store.py no longer holds the write lock"
     assert "open_private_file" in store, "store.py must open the log through the shared fail-closed opener"
     opener_source = (REPO_ROOT / "src" / "nextdns_mcp" / "private_fs.py").read_text(encoding="utf-8")
-    # store.py keeps _checked_fd for the read path (issue #332); only the
-    # private WRITE path must not re-inline the shared open.
+    assert "open_private_reader" in store, "store.py must read the log through the shared fail-closed opener"
     tree = ast.parse(store)
     writer = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_open_log_file"), None)
     assert writer is not None, "store.py lost _open_log_file"
