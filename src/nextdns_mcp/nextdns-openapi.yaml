@@ -52,10 +52,12 @@ x-mcp-divergences:
     deleteProfile: x-mcp-destructive
   composite-tools:
     # Hand-written operations with no API endpoint to describe - the declared
-    # exceptions to full derivability from this document
-    # (nextdns_mcp/server.py _COMPOSITE_TOOLS).
+    # exceptions to full derivability from this document. The catalog names
+    # them once in nextdns_mcp.catalog.composite_tool_names; the unit test
+    # suite pins this map to that tuple so the two cannot drift apart.
     plotAnalytics: renders a chart from an analytics series
     dohLookup: resolves a name through the profile's DoH resolver
+    overviewDashboard: renders the profile dashboard as an interactive Prefab view
 
 components:
   securitySchemes:
