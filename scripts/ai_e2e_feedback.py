@@ -17,14 +17,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from nextdns_mcp.errors import ConfigurationError
-from scripts.ai_e2e_actor import ActorRun, ToolCall
+from scripts.ai_e2e_actor import ActorRun, ToolCall, _event_error_message, _parse_event_line
 from scripts.ai_e2e_checklist import Step, _server_calls_text
 from scripts.ai_e2e_config import _BUILTIN_TOOLS, allowed_tools
-
-
-def _error_message(ev: dict[str, Any]) -> Any:
-    error = ev.get("error") or {}
-    return error.get("message") if isinstance(error, dict) else str(error)
 
 
 def _error_message_from_line(line: Any) -> str:
@@ -35,21 +30,19 @@ def _error_message_from_line(line: Any) -> str:
     object before filtering for the rare error event made ordinary step
     evaluation allocate the whole stream at once.
     """
-    try:
-        ev = json.loads(line)
-    except (ValueError, TypeError):
+    ev = _parse_event_line(line)
+    if ev is None or ev.get("type") != "error":
         return ""
-    if not isinstance(ev, dict) or ev.get("type") != "error":
-        return ""
-    return str(_error_message(ev) or "")
+    return _event_error_message(ev)
 
 
 def _extract_error_events(run: ActorRun) -> list[str]:
-    """Pull provider/actor error messages out of the raw event stream."""
-    errs = [message for line in run.raw_lines if (message := _error_message_from_line(line))]
+    """Pull provider/actor error messages from the incremental capture and raw tail."""
+    errs = list(run.error_events)
+    errs.extend(message for line in run.raw_lines if (message := _error_message_from_line(line)))
     if run.error:
         errs.append(run.error)
-    return errs
+    return list(dict.fromkeys(errs))
 
 
 def _call_blob(call: ToolCall) -> str:

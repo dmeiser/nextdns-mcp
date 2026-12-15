@@ -303,8 +303,46 @@ def _call_log_offset(state: _RunState) -> int:
     return state.call_log.stat().st_size if state.call_log.exists() else 0
 
 
+_CALLS_TRUNCATED_NOTE = "actor tool-call capture hit its memory bound: only the first parsed calls were observed"
+_OUTPUT_TRUNCATED_NOTE = "actor stream capture hit a bound: only bounded tails of raw output and stderr were kept"
+_SPOOL_DEGRADED_NOTE = "actor raw-stream spool error: bounded capture continued with in-memory tails"
+_STDERR_CAPTURE_NOTE = "actor stderr capture error: bounded capture continued with partial stderr"
+
+
+def _note_once(state: _RunState, note: str) -> None:
+    if note not in state.report.notes:
+        state.report.notes.append(note)
+
+
+def _note_spool_error(state: _RunState, spool_error: str) -> None:
+    if not any(n.startswith(_SPOOL_DEGRADED_NOTE) for n in state.report.notes):
+        state.report.notes.append(f"{_SPOOL_DEGRADED_NOTE} ({spool_error})")
+
+
+def _note_stderr_error(state: _RunState, stderr_error: str) -> None:
+    if not any(n.startswith(_STDERR_CAPTURE_NOTE) for n in state.report.notes):
+        state.report.notes.append(f"{_STDERR_CAPTURE_NOTE} ({stderr_error})")
+
+
+def _note_capture_bounds(state: _RunState, run: Any) -> None:
+    """Record when a capture bound made the run's observation partial."""
+    if run.calls_truncated:
+        _note_once(state, _CALLS_TRUNCATED_NOTE)
+    if run.raw_truncated and not run.spool_error:
+        _note_once(state, _OUTPUT_TRUNCATED_NOTE)
+    _note_capture_errors(state, run)
+
+
+def _note_capture_errors(state: _RunState, run: Any) -> None:
+    if run.spool_error:
+        _note_spool_error(state, run.spool_error)
+    if run.stderr_error:
+        _note_stderr_error(state, run.stderr_error)
+
+
 def _record_attempt(state: _RunState, run: Any, log_offset: int) -> list[dict[str, Any]]:
     state.total_events += len(run.tool_calls)
+    _note_capture_bounds(state, run)
     for tool in run.tools_used():
         if tool not in state.tools_used:
             state.tools_used.append(tool)

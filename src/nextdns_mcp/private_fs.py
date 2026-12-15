@@ -11,7 +11,7 @@ call-log file contract stays importable without a server.
 import errno
 import os
 import stat
-from typing import TextIO, cast
+from typing import BinaryIO, Literal, TextIO, cast, overload
 
 
 def _private_fd(path: str | os.PathLike[str], append: bool, truncate: bool) -> int:
@@ -30,7 +30,15 @@ def _private_fd(path: str | os.PathLike[str], append: bool, truncate: bool) -> i
     return fd
 
 
-def open_private_file(path: str | os.PathLike[str], mode: str = "w") -> TextIO:
+@overload
+def open_private_file(path: str | os.PathLike[str], mode: Literal["w", "a"] = "w") -> TextIO: ...
+
+
+@overload
+def open_private_file(path: str | os.PathLike[str], mode: Literal["wb", "ab"]) -> BinaryIO: ...
+
+
+def open_private_file(path: str | os.PathLike[str], mode: Literal["w", "a", "wb", "ab"] = "w") -> TextIO | BinaryIO:
     """Open ``path`` for writing with its permissions guaranteed 0600, or raise.
 
     ``open(..., "w")`` applies the process umask (often ``0022``) at creation;
@@ -44,15 +52,18 @@ def open_private_file(path: str | os.PathLike[str], mode: str = "w") -> TextIO:
     with no reader before the open can hang, and ``fstat`` refuses anything
     not regular. Both callers get the same guard from this one open.
 
-    ``mode`` is the text mode handed to ``os.fdopen``; only ``"w"`` (truncate
-    after the mode is established) and ``"a"`` (append) are supported, so the
-    mode and the flags cannot disagree. Any other mode - including binary
-    modes - is rejected before the file is touched. Truncation is deferred
-    until after validation: if 0600 cannot be established, an existing file
-    keeps its contents rather than being destroyed on the way out.
+    ``mode`` is the mode handed to ``os.fdopen``. Text modes ``"w"``/``"a"``
+    and binary modes ``"wb"``/``"ab"`` are supported; the chosen flags must
+    agree with the mode, so any other mode is rejected before the path is
+    touched. Truncation is deferred until after validation: if 0600 cannot be
+    established, an existing file keeps its contents rather than being
+    destroyed on the way out.
     """
-    if mode not in ("w", "a"):
-        raise ValueError(f"open_private_file supports only 'w' or 'a', not {mode!r}")
-    fd = _private_fd(path, append=mode == "a", truncate=mode == "w")
-    # os.fdopen is typed IO[Any]; the text mode chosen above makes it text.
+    if mode not in ("w", "a", "wb", "ab"):
+        raise ValueError(f"open_private_file supports only 'w', 'a', 'wb', or 'ab', not {mode!r}")
+    append = mode in ("a", "ab")
+    truncate = mode in ("w", "wb")
+    fd = _private_fd(path, append=append, truncate=truncate)
+    if mode in ("wb", "ab"):
+        return cast(BinaryIO, os.fdopen(fd, mode))
     return cast(TextIO, os.fdopen(fd, mode, encoding="utf-8"))
