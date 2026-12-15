@@ -151,9 +151,17 @@ jobs:
           # same way Validate Versions reads version_sync.py: a PR must not be
           # able to weaken the check that grades its own labels by editing the
           # evaluator in its own tree. `main` is named literally, never the
-          # event ref.
+          # event ref. This job runs in the PR context, so it narrows what a PR
+          # can rewrite (the policy itself) rather than making the step
+          # uneditable: the file that invokes it is still the PR's revision.
+          # What would close that remaining gap is a base-branch job
+          # (pull_request_target reading only `main`) or CODEOWNERS/required
+          # review over .github/workflows/, and this repository has neither
+          # file today - that is a repository-policy act, not a step this PR
+          # can take without redening the check on its own run.
           ref: main
           path: main
+          sparse-checkout: scripts
           persist-credentials: false
 
       - name: Validate Labels
@@ -242,8 +250,20 @@ jobs:
             echo "::error::$SCRIPT is missing from the baseline checkout; refusing to run the PR's copy" >&2
             exit 1
           fi
-          if ! policy=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS"); then
-            echo "::error::could not read this PR's label set: '$LABELS'" >&2
+          # `|| status=$?` rather than `if ! …`: the `!` in a condition resets
+          # $? to 0, which would report every failure as "exit 0".
+          policy_status=0
+          policy=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS" 2>&1) || policy_status=$?
+          if [ "$policy_status" != "0" ]; then
+            # Exit 2 is the evaluator's own answer to a label set it cannot
+            # parse. Anything else is the evaluator or the runner failing, and
+            # must not be reported as a labeling mistake on a PR that is
+            # correctly labelled.
+            if [ "$policy_status" = "2" ]; then
+              echo "::error::could not read this PR's label set: '$LABELS'" >&2
+            else
+              echo "::error::the baseline evaluator failed (exit $policy_status): $policy" >&2
+            fi
             exit 1
           fi
           # An unreadable decision must not read as "no label found": that

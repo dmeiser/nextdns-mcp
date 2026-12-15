@@ -249,6 +249,7 @@ def test_guard_label_job_reads_policy_from_a_baseline_checkout_only():
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["ref"] == "main"
     assert checkout["with"]["path"] == "main"
+    assert checkout["with"]["sparse-checkout"] == "scripts", "the job needs only the scripts tree"
     steps = [step.get("name") for step in doc["jobs"]["check-labels"]["steps"]]
     assert steps.index("Checkout main (baseline) for the label policy") < steps.index(VALIDATE_STEP)
     assert "${{ github.ref" not in yaml.safe_dump(checkout), "the baseline checkout must not follow the event ref"
@@ -277,6 +278,20 @@ def test_guard_never_evaluates_the_pull_request_copy(tmp_path: Path):
         timeout=60,
     )
     assert bypass.returncode == 0 and '"valid": true' in bypass.stdout
+
+
+def test_guard_blames_the_evaluator_when_the_evaluator_breaks(tmp_path: Path):
+    """A runner or evaluator failure is not reported as a labeling mistake."""
+    _stage_baseline(tmp_path).write_text(
+        "#!/usr/bin/env python3\nimport sys\nprint('Traceback: boom', file=sys.stderr)\nsys.exit(3)\n"
+    )
+    result, _ = _run(tmp_path, payload=json.dumps(["no-release"]), baseline=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "the baseline evaluator failed (exit 3)" in output
+    assert "Traceback: boom" in output
+    assert "could not read this PR's label set" not in output
+    assert "No release label found" not in output
 
 
 def test_guard_reports_an_unreadable_decision_instead_of_a_missing_label(tmp_path: Path):
