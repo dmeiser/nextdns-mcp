@@ -78,7 +78,9 @@ _TableRows = list[dict[str, Any] | ExpandableRow]
 
 # ``DataTable`` serializes every row it receives: ``section="all"`` at
 # ``limit=500`` embedded thousands of rows in one model result (issue #789).
-# Cap and paginate centrally so no card can bypass either bound.
+# Cap and paginate centrally so no card can bypass either bound. The card
+# builders cut their own window first, so this slice is the backstop and not
+# the only thing standing between a page and 500 formatted rows (issue #1042).
 MAX_TABLE_ROWS = 100
 TABLE_PAGE_SIZE = 25
 
@@ -169,8 +171,12 @@ def _pie_chart(chart_data: list[dict[str, Any]]) -> PieChart:
 
 
 def _domain_table(items: list[tuple[str, int]]) -> DataTable:
-    """Build a domain table from the labels already shaped for the summary."""
-    rows: _TableRows = [{"domain": label, "queries": queries} for label, queries in items]
+    """Build a domain table from the labels already shaped for the summary.
+
+    The window is cut before any row is built: a 500-row section only ever
+    renders ``MAX_TABLE_ROWS`` of them (issue #1042).
+    """
+    rows: _TableRows = [{"domain": label, "queries": queries} for label, queries in items[:MAX_TABLE_ROWS]]
     return _data_table(
         [
             DataTableColumn(key="domain", header="Domain", sortable=True),
@@ -254,8 +260,14 @@ def build_domains_card(
 
 
 def _reasons_table(items: list[tuple[str, int]]) -> DataTable:
-    """Build a reasons table from labels already shaped for the summary."""
-    rows: _TableRows = cast(_TableRows, reason_rows(items))
+    """Build a reasons table from labels already shaped for the summary.
+
+    The aggregate is taken over the whole section before the window is cut, so the
+    share each rendered row reports still covers every fetched reason while only
+    ``MAX_TABLE_ROWS`` of them are formatted (issue #1042).
+    """
+    total = sum(queries for _, queries in items)
+    rows: _TableRows = cast(_TableRows, reason_rows(items[:MAX_TABLE_ROWS], total))
     return _data_table(
         [
             DataTableColumn(key="name", header="Reason / Filter", sortable=True),
@@ -284,8 +296,14 @@ def build_reasons_card(items: list[tuple[str, int]], view_type: str = "auto") ->
 
 
 def _devices_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
-    """Build a devices table, reusing the labels already shaped for the summary."""
-    rows: _TableRows = cast(_TableRows, device_rows(data, items))
+    """Build a devices table, reusing the labels already shaped for the summary.
+
+    The window is cut before the rows are formatted: only ``MAX_TABLE_ROWS`` of
+    them reach the card, while the share each row reports stays measured
+    against every fetched device (issue #1042).
+    """
+    total = sum(queries for _, queries in items)
+    rows: _TableRows = cast(_TableRows, device_rows(data[:MAX_TABLE_ROWS], items[:MAX_TABLE_ROWS], total))
     return _data_table(
         [
             DataTableColumn(key="device", header="Device", sortable=True),
@@ -319,8 +337,16 @@ def build_devices_card(data: list[dict[str, Any]], items: list[tuple[str, int]],
 
 
 def _ips_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
-    """Build an IP table, reusing the labels already shaped for the summary."""
-    rows: _TableRows = [ip_row(item, label) for item, (label, _) in zip(data, items, strict=True)]
+    """Build an IP table, reusing the labels already shaped for the summary.
+
+    The window is cut before formatting: an IP row sanitizes its ISP and
+    location, and a 500-row answer would pay for 400 rows this table cannot
+    render (issue #1042). The pair stays strict over the window, and both
+    sequences come from the same fetched section.
+    """
+    rows: _TableRows = [
+        ip_row(item, label) for item, (label, _) in zip(data[:MAX_TABLE_ROWS], items[:MAX_TABLE_ROWS], strict=True)
+    ]
     return _data_table(
         [
             DataTableColumn(key="ip", header="IP Address", sortable=True),
@@ -427,8 +453,16 @@ def build_security_card(encryption_rate: tuple[int, int, float], dnssec_rate: tu
 
 
 def _destinations_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
-    """Build a destinations table, reusing the labels already shaped for the summary."""
-    rows: _TableRows = [destination_row(item, label) for item, (label, _) in zip(data, items, strict=True)]
+    """Build a destinations table, reusing the labels already shaped for the summary.
+
+    The window is cut before formatting, for the same reason as the IP table:
+    a destination row sanitizes its code and joins its sample domains, and only
+    ``MAX_TABLE_ROWS`` of those can render (issue #1042).
+    """
+    rows: _TableRows = [
+        destination_row(item, label)
+        for item, (label, _) in zip(data[:MAX_TABLE_ROWS], items[:MAX_TABLE_ROWS], strict=True)
+    ]
     return _data_table(
         [
             DataTableColumn(key="country", header="Country", sortable=True),
