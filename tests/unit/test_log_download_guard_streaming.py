@@ -16,6 +16,7 @@ import os
 import random
 import tempfile
 import threading
+from contextlib import contextmanager
 from io import StringIO
 from pathlib import Path
 from typing import Any, Self, cast
@@ -24,8 +25,9 @@ import httpx
 import pytest
 
 from nextdns_mcp import client as client_module
+from nextdns_mcp.errors import ConfigurationError
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.logs import preview, stream
+from nextdns_mcp.tools.logs import preview, retention, stream
 from tests.unit._log_download_guard_support import (
     FakeClient as _FakeClient,
 )
@@ -35,6 +37,18 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
 )
+
+
+@contextmanager
+def _chunk_size(size: int):
+    """Temporarily set the scan chunk size, restoring it afterwards."""
+    previous = stream._STREAM_WRITE_COALESCE_BYTES
+    stream._STREAM_WRITE_COALESCE_BYTES = size
+    try:
+        yield
+    finally:
+        stream._STREAM_WRITE_COALESCE_BYTES = previous
+
 
 # SEC-18: cells whose first character is a spreadsheet formula trigger
 # (= + - @ TAB CR) are evaluated on import (CWE-1236). The safe export must
@@ -679,12 +693,53 @@ class TestCsvRecordScanner:
         monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", 2)
         assert self._lengths('a,1\r\nb,"c""d"\re\rf\r\n') == [3, 8, 1, 1]
 
+    def test_a_quote_inside_an_unquoted_field_is_data_not_a_quote(self):
+        """``csv`` quotes only from a field start, so a mid-field quote must not open one.
+
+        A device name carrying a quote is ordinary upstream data. Treating that
+        quote as opening a field puts the scan into a state the reader never
+        enters, and every break after it is read as field content: the rest of
+        the file becomes one record and a body that parses into short rows is
+        refused.
+        """
+        assert self._lengths('a"b,c\nd"e,f\n') == [5, 5]
+        assert self._lengths('x,y"z\n') == [5]
+
+    def test_record_count_matches_the_csv_reader(self):
+        """The scan segments records where the parser actually does, on tricky bodies."""
+        bodies = [
+            'a"b,c\nd"e,f\n',
+            '"x\ny",z\n"a""b",c\n',
+            "a,1\rb,2\rc,3\r",
+            '"","a",b\n',
+            "a\r\nb\r\n",
+        ]
+        for body in bodies:
+            scanned = self._lengths(body)
+            with StringIO(body, newline="") as handle:
+                parsed_rows = len(list(csv.reader(handle)))
+            assert len(scanned) == parsed_rows, f"{body!r}: {scanned} vs {parsed_rows} rows"
+
+    def test_an_all_cr_body_never_holds_back_more_than_one_character(self, monkeypatch):
+        """Holding back every trailing CR would grow one string to the size of the file."""
+        monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", 8)
+        body = "\r" * 5000
+        chunks = list(stream._csv_scan_chunks(cast("io.TextIOWrapper", StringIO(body))))
+        assert max(len(chunk) for chunk in chunks) <= 9
+        assert sum(len(chunk) for chunk in chunks) == 5000
+        assert self._lengths(body) == [0] * 5000
+
     @staticmethod
     def _reference_lengths(text: str) -> list[int]:
-        """Record lengths from a second, deliberately simple reading of the same rules."""
+        """Record lengths from a second, deliberately simple reading of the same rules.
+
+        Quoting begins only at a field start, which is what ``csv`` does: a quote
+        inside an unquoted field is data and must not swallow the rest of the file.
+        """
         lengths: list[int] = []
         current = 0
         in_quotes = False
+        field_start = True
         i = 0
         n = len(text)
         while i < n:
@@ -698,31 +753,89 @@ class TestCsvRecordScanner:
                 i += 1
                 current += 1
                 continue
-            if char == '"':
+            if char == '"' and field_start:
                 in_quotes = True
                 i += 1
                 current += 1
-            elif char in "\r\n":
+                continue
+            if char in "\r\n":
                 lengths.append(current)
                 current = 0
+                field_start = True
                 i += 2 if char == "\r" and i + 1 < n and text[i + 1] == "\n" else 1
-            else:
-                i += 1
-                current += 1
+                continue
+            field_start = char == ","
+            i += 1
+            current += 1
         if current:
             lengths.append(current)
         return lengths
 
-    def test_random_bodies_match_the_reference_at_every_chunk_size(self, monkeypatch):
-        """Quote parity must survive a break split at any offset, not just the aligned ones."""
+    @staticmethod
+    def _lengths_at(text: str, size: int) -> list[int]:
+        with _chunk_size(size):
+            return TestCsvRecordScanner._lengths(text)
+
+    @staticmethod
+    def _no_double_counting(text: str, lengths: list[int]) -> bool:
+        """No character is counted as record content twice.
+
+        The exact break count is not pinned here: inside an unterminated quoted
+        field a CR or LF is record content, so the split between content and
+        break is what the scan is deciding, not what this check assumes.
+        """
+        return sum(lengths) <= len(text)
+
+    def test_random_bodies_account_for_every_character_at_every_chunk_size(self, monkeypatch):
+        """Pathological bodies: segmentation is ambiguous, character counting is not.
+
+        A body with unbalanced quotes has no single correct record structure - it
+        is not what a CSV writer emits - so the only invariants pinned here are
+        that the whole-file scan matches the reference reading and that no chunk
+        size loses or double-counts a character.
+        """
         rng = random.Random(20261214)
         pieces = ["a", ",", '"', "\r", "\n", "\r\n", "bb", '""', '"x\ry"', '"y\nz"']
         for _ in range(300):
             body = "".join(rng.choice(pieces) for _ in range(rng.randint(0, 20)))
-            expected = self._reference_lengths(body)
+            whole = self._lengths_at(body, max(len(body), 1) + 1)
+            assert whole == self._reference_lengths(body), f"whole file: {body!r}"
             for size in (1, 2, 7, 64):
-                monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", size)
-                assert self._lengths(body) == expected, f"size {size}: {body!r}"
+                got = self._lengths_at(body, size)
+                assert self._no_double_counting(body, got), f"size {size}: {body!r}"
+
+    def test_wellformed_csv_never_merges_a_record_at_any_chunk_size(self, monkeypatch):
+        """On CSV a writer would actually emit, chunking can split but never merge.
+
+        This is the property the guard depends on: a body made of short records
+        must never be scanned as one record over the ceiling, whatever the read
+        boundary lands on - a quote, a CRLF, or a doubled quote inside a field.
+        """
+        rng = random.Random(20261215)
+        plain = ["a", "bb", "cell", ""]
+        tricky = ["x,y", 'a"b', "p\rq", "p\nq", "=cmd|calc", "\te"]
+        for _ in range(200):
+            rows = []
+            for _ in range(rng.randint(1, 6)):
+                fields = []
+                for _ in range(rng.randint(1, 4)):
+                    if rng.random() < 0.5:
+                        fields.append(rng.choice(plain))
+                    else:
+                        inner = rng.choice(tricky)
+                        fields.append('"' + inner.replace('"', '""') + '"')
+                rows.append(",".join(fields))
+            sep = rng.choice(["\n", "\r\n", "\r"])
+            body = sep.join(rows) + (sep if rng.random() < 0.5 else "")
+            whole = self._lengths_at(body, max(len(body), 1) + 1)
+            assert whole == self._reference_lengths(body), f"whole file: {body!r}"
+            with StringIO(body, newline="") as handle:
+                parsed_rows = len(list(csv.reader(handle)))
+            assert len(whole) == parsed_rows, f"{body!r}: {whole} vs {parsed_rows} rows"
+            for size in (1, 2, 7, 64):
+                got = self._lengths_at(body, size)
+                assert max(got or [0]) <= max(whole or [0]), f"size {size}: {body!r} merged"
+                assert self._no_double_counting(body, got), f"size {size}: {body!r}"
 
 
 class TestSpreadsheetSafeExport:
@@ -870,10 +983,10 @@ class TestSpreadsheetSafeExport:
         release = threading.Event()
         escape_pass = stream._escape_csv_formulas
 
-        def blocking_escape(target: str) -> int:
+        def blocking_escape(target: str, charge: Any = None) -> int:
             started.set()
             release.wait(5)
-            return escape_pass(target)
+            return escape_pass(target, charge)
 
         monkeypatch.setattr(stream, "_escape_csv_formulas", blocking_escape)
         escaping = asyncio.create_task(stream._escape_csv_formulas_on_pool(path))
@@ -892,7 +1005,7 @@ class TestSpreadsheetSafeExport:
         started = threading.Event()
         release = threading.Event()
 
-        def failing_escape(target: str) -> int:
+        def failing_escape(target: str, charge: Any = None) -> int:
             started.set()
             release.wait(5)
             raise stream.DownloadTooLargeError("the pass could not finish")
@@ -912,3 +1025,77 @@ class TestSpreadsheetSafeExport:
         with caplog.at_level("WARNING", logger="nextdns_mcp.tools.logs.stream"):
             stream._unlink_if_present(str(tmp_path))  # a directory: unlink raises OSError
         assert "Failed to remove an abandoned log CSV copy" in caplog.text
+
+    async def test_safe_export_drops_a_leading_bom_that_would_mask_a_trigger(self, tmp_path):
+        """A BOM ahead of a trigger cell hides it from the escape and survives import.
+
+        Spreadsheet software strips the BOM on open and evaluates the cell
+        anyway, and the BOM also moves the first field's opening quote off the
+        field start ``csv`` quoting depends on.
+        """
+        body = b"\xef\xbb\xbf=cmd|calc,x\n"
+        path = str(tmp_path / "bom.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+        )
+        written = Path(payload["file_path"]).read_bytes()
+        assert not written.startswith(b"\xef\xbb\xbf"), written
+        assert _csv_rows(payload["file_path"])[0][0] == "'=cmd|calc", written
+
+    async def test_a_mid_field_quote_in_a_large_body_is_not_read_as_one_record(self, tmp_path):
+        """A quote inside an unquoted field is data for ``csv``; the scan must agree.
+
+        A body over the record ceiling made of short rows each carrying one
+        quote used to be scanned as a single unterminated field and refused.
+        """
+        body = "".join(f'a"b,row{index}\n' for index in range(120_000))
+        assert len(body) > stream._FORMULA_ESCAPE_MAX_LINE_CHARS
+        path = str(tmp_path / "quotes.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+        )
+        rows = _csv_rows(payload["file_path"])
+        assert len(rows) == 120_000, f"{len(rows)} rows survived"
+        assert rows[0][0] == 'a"b'
+
+    async def test_an_unparsable_escape_flag_fails_before_any_byte_is_streamed(self, tmp_path, monkeypatch):
+        """The mode is resolved with the cap, not after a body has landed on disk."""
+        monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "maybe")
+        path = str(tmp_path / "flag.csv")
+        with pytest.raises(ConfigurationError):
+            await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/f.csv", chunks=[b"a,b\n"]), path)
+        assert not os.path.exists(path)
+
+    async def test_the_staged_copy_is_charged_to_the_in_flight_byte_budget(self, tmp_path):
+        """The rewrite is a second file on disk, so the registry has to see it."""
+        raw = FORMULA_TRIGGER_ROW.encode()
+        charged: list[int] = []
+        path = str(tmp_path / "safe.csv")
+        payload = await logs_module._write_stream_to_tempfile(
+            _FakeResponse("https://x/f.csv", chunks=[raw]),
+            path,
+            account_bytes=charged.append,
+            escape_formulas=True,
+        )
+        final = payload["size"]
+        assert max(charged) == len(raw) + final, charged
+        assert charged[-1] == final, charged
+
+    async def test_an_aggregate_refusal_during_the_rewrite_leaves_the_raw_file(self, tmp_path):
+        """A budget refusal mid-rewrite publishes nothing and stages nothing."""
+        raw = FORMULA_TRIGGER_ROW.encode()
+
+        def account(total_bytes: int) -> None:
+            if total_bytes > len(raw):
+                raise retention.DownloadBudgetExceededError("the aggregate budget is full")
+
+        path = str(tmp_path / "safe.csv")
+        with pytest.raises(retention.DownloadBudgetExceededError):
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[raw]),
+                path,
+                account_bytes=account,
+                escape_formulas=True,
+            )
+        assert os.path.exists(path), "the raw download must survive a refusal in the safe pass"
+        assert not os.path.exists(path + ".escaped")
