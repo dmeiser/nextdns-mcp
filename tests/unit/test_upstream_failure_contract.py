@@ -12,7 +12,6 @@ error payload rather than success.
 import gzip
 import json
 import logging
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
@@ -70,24 +69,6 @@ class _StubUpstream(BaseHTTPRequestHandler):
         pass
 
 
-class _QuietThreadingHTTPServer(ThreadingHTTPServer):
-    """A stub-upstream server that stays quiet about expected disconnects (WORK-509).
-
-    The capped-response tests close a connection mid-body while this
-    server is still writing its oversized reply; the resulting
-    ``ConnectionResetError`` / ``BrokenPipeError`` raised in the request
-    thread is expected and should not print as a passing test's traceback.
-    Any other exception delegates to ``BaseServer.handle_error`` and still
-    reports loudly, so a genuinely broken stub handler is never swallowed.
-    """
-
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        _exc_type, exc, _tb = sys.exc_info()
-        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
-            return
-        super().handle_error(request, client_address)
-
-
 @pytest.fixture
 async def stub_nextdns_api(monkeypatch, request):
     """Serve canned upstream statuses over real HTTP through the real ACL client."""
@@ -105,7 +86,7 @@ async def stub_nextdns_api(monkeypatch, request):
             "/profiles/abc123/upstream/unauthorized": (401, '{"error":"invalid api key"}'),
         }
     )
-    httpd = _QuietThreadingHTTPServer(("127.0.0.1", 0), _StubUpstream)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstream)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
@@ -123,13 +104,12 @@ async def stub_nextdns_api(monkeypatch, request):
             yield base_url
     finally:
         client_module.__dict__.pop("api_client", None)
-        try:
-            if not client.is_closed:
-                await client.aclose()
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            _UPSTREAM.clear()
+        if not client.is_closed:
+            await client.aclose()
+        await client.aclose()
+        httpd.shutdown()
+        httpd.server_close()
+        _UPSTREAM.clear()
 
 
 def _serve(status: int, body: str | bytes) -> None:

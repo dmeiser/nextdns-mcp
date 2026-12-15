@@ -11,9 +11,12 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import io
+import ipaddress
 import os
+import socket
 import tempfile
 import threading
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -22,16 +25,202 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.logs import preview, stream
-from tests.unit._log_download_guard_support import (
-    FakeClient as _FakeClient,
-)
-from tests.unit._log_download_guard_support import (
-    FakeResponse as _FakeResponse,
-)
-from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
-)
+from nextdns_mcp.tools.logs import guard, preview, stream
+
+# example.com: an address Python's ipaddress module reports as globally routable.
+PUBLIC_IP = "93.184.216.34"
+PRIVATE_IPS = ("127.0.0.1", "10.0.0.5", "169.254.169.254", "172.16.0.1", "fc00::1", "::1")
+
+
+def _is_ip_literal(host: str) -> bool:
+    """Whether a URL's host is an address rather than a name to resolve."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+class _FakeResponse:
+    """A streaming response shaped the way ``_write_stream_to_tempfile`` reads one."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        chunks: list[str] | None = None,
+        location: str | None = None,
+        status_code: int = 200,
+        content_type: str = "text/csv",
+        set_cookie: str | None = None,
+    ) -> None:
+        self.request = httpx.Request("GET", url)
+        self.status_code = status_code
+        headers = {"location": location} if location else {} | ({"content-type": content_type} if content_type else {})
+        if set_cookie:
+            # A target's ``Set-Cookie`` is what the shared cookie jar has to
+            # survive: see the isolation test on the persistent redirect client.
+            headers["set-cookie"] = set_cookie
+        self.headers = httpx.Headers(headers)
+        self._chunks = chunks or []
+        # Tracks the fake's own consumption so is_stream_consumed matches a
+        # real httpx stream: unconsumed until every chunk has been iterated.
+        self._consumed = False
+
+    @property
+    def has_redirect_location(self) -> bool:
+        return "location" in self.headers
+
+    @property
+    def is_error(self) -> bool:
+        return self.status_code >= 400
+
+    @property
+    def is_stream_consumed(self) -> bool:
+        return self._consumed
+
+    def raise_for_status(self) -> None:
+        if self.is_error:
+            # Faithful to streaming httpx: the error carries the *streaming*
+            # response (body still unread), which is the shape that used to
+            # crash the payload builder with ResponseNotRead.
+            raise httpx.HTTPStatusError(
+                f"upstream said {self.status_code}", request=self.request, response=cast(httpx.Response, self)
+            )
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+        self._consumed = True
+
+    async def aiter_text(self) -> AsyncIterator[str]:
+        for chunk in self._chunks:
+            yield chunk
+        self._consumed = True
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        return None
+
+
+class _FakeClient:
+    """Records the requests made through it, so the absence of a key is checkable."""
+
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self.responses = responses
+        self.calls: list[dict[str, Any]] = []
+
+    def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+        self.calls.append({"method": method, "url": str(url), "kwargs": kwargs})
+        if not self.responses:
+            raise AssertionError(f"no scripted response left for {method} {url}")
+        return self.responses.pop(0)
+
+
+class _FakeRedirectClients:
+    """Shared record of the per-download clients built over one owner's pool."""
+
+    def __init__(self, responses: list[_FakeResponse]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, str]] = []
+        self.jars: list[dict[str, str]] = []
+        self.timeouts: list[Any] = []
+        self.clients: list[_FakeUnauthenticatedClient] = []
+
+    @property
+    def constructions(self) -> int:
+        return len(self.clients)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self.clients) and all(client.closed for client in self.clients)
+
+
+class _FakeUnauthenticatedClient:
+    """Stands in for one per-download unauthenticated client with its own cookie jar."""
+
+    def __init__(self, shared: _FakeRedirectClients) -> None:
+        self._shared = shared
+        self.closed = False
+        self.cookies: dict[str, str] = {}
+
+    def stream(self, method: str, url: str, **kwargs: Any) -> _FakeResponse:
+        self._shared.jars.append(dict(self.cookies))
+        self._shared.timeouts.append(kwargs.get("timeout"))
+        self._shared.calls.append((method, str(url)))
+        if not self._shared.responses:
+            raise AssertionError(f"no scripted redirect response left for {url}")
+        response = self._shared.responses.pop(0)
+        for item in response.headers.get_list("set-cookie"):
+            name, _, value = item.partition("=")
+            self.cookies[name.strip()] = value.strip()
+        return response
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def unauthenticated(monkeypatch):
+    """Route per-download redirect clients through fakes sharing one pool record."""
+
+    def _install(responses: list[_FakeResponse]) -> _FakeRedirectClients:
+        shared = _FakeRedirectClients(responses)
+
+        def factory(*args: Any, **kwargs: Any) -> _FakeUnauthenticatedClient:
+            assert kwargs.get("follow_redirects") is False
+            assert not kwargs.get("headers")
+            assert isinstance(kwargs.get("transport"), guard._BorrowedTransport)
+            client = _FakeUnauthenticatedClient(shared)
+            shared.clients.append(client)
+            return client
+
+        monkeypatch.setattr(httpx, "AsyncClient", factory)
+        return shared
+
+    return _install
+
+
+@pytest.fixture
+def owned_api_client(monkeypatch):
+    """Build a context manager publishing an API-client owner around a fake.
+
+    The download path resolves the client through the current owner (issue
+    #642), so tests install the fake as the owner's lazy build instead of
+    patching the old module-level ``api_client`` attribute. Enter the context
+    around the download call: the owner is scoped to the calling context.
+    """
+
+    def _owner_publishing(fake):
+        monkeypatch.setattr(client_module, "create_nextdns_client", lambda: fake)
+        return client_module.api_client_owned(client_module.ApiClientOwner())
+
+    return _owner_publishing
+
+
+@pytest.fixture(autouse=True)
+def _public_dns(monkeypatch):
+    """Resolve every name to a public address unless a test says otherwise.
+
+    A literal IP resolves to itself: the vetting has to see the address the URL
+    actually names, or a test about a metadata address would pass by accident of
+    the fake resolver rather than of the guard.
+    """
+
+    def fake_getaddrinfo(host: str, port: Any, **kwargs: Any) -> list[Any]:
+        address = host if _is_ip_literal(host) else PUBLIC_IP
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (address, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
 class TestStreamingToDisk:

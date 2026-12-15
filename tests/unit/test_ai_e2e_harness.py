@@ -19,13 +19,26 @@ import sys
 import pytest
 
 from scripts import ai_e2e_run as run_mod
-from tests.unit._ai_e2e_support import install_probe_httpx_stub
 
 
 @pytest.fixture(autouse=True)
-def _stub_probe_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fake the profile-protection probe's HTTP answer for the whole module."""
-    install_probe_httpx_stub(monkeypatch)
+def _stub_probe_httpx(monkeypatch):
+    """The profile-protection probe's HTTP answer is faked for the whole module.
+
+    The probe fails closed, so an unstubbed probe would abort every config
+    load in tests that set NEXTDNS_API_KEY (and would hit the real network).
+    Tests that exercise probe behaviour install their own fake, which
+    overrides this one.
+    """
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": []}
+
+    monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
 
 
 class TestCheckFromCall:
