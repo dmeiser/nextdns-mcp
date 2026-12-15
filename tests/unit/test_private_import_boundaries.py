@@ -85,11 +85,11 @@ REPORTED_PRIVATE_IMPORTS: dict[str, dict[str, frozenset[str]]] = {
                 "_catalog_words_for",
                 "_catalog_words_memo",
                 "_flat_key",
-                "_tool_properties",
                 "_word_scorer",
                 "_words",
             }
         ),
+        "utils": frozenset({"_tool_properties"}),
     },
     "spec_validation.py": {"spec_arguments": frozenset({"_mapped_location", "_query_value"})},
     "spec_descriptions.py": {"utils": frozenset({"_truncate_at_boundary"})},
@@ -133,13 +133,13 @@ PUBLIC_DEFINITIONS: dict[str, frozenset[str]] = {
             "named_tools",
             "rank_by_name_overlap",
             "strip_scope_mentions",
-            "tool_properties",
             "variant_words",
             "word_scorer",
         }
     ),
+    "generative": frozenset({"check_json_limits"}),
     "relaxation": frozenset({"append_content_note", "sync_result_content"}),
-    "utils": frozenset({"truncate_at_boundary"}),
+    "utils": frozenset({"tool_properties", "truncate_at_boundary"}),
     "call_log.store": frozenset({"append_row"}),
     "constants": frozenset({"is_write_tool"}),
     "server": frozenset({"run_server"}),
@@ -153,26 +153,7 @@ PUBLIC_DEFINITIONS: dict[str, frozenset[str]] = {
 # helpers). Add nothing here without naming the card that owns the edge.
 LEGACY_CROSS_MODULE_PRIVATES: dict[str, dict[str, frozenset[str]]] = {
     "call_log/__init__.py": {"call_log.projection": frozenset({"_PROJECTION_BOUNDS"})},
-    "config.py": {
-        "profile_access": frozenset(
-            {
-                "_BOOL_FALSE_TOKENS",
-                "_BOOL_TOKENS",
-                "_BOOL_TRUE_TOKENS",
-                "_combine_readable",
-                "_combine_set_readable",
-                "_is_allow_all",
-                "_is_empty_profile_list",
-                "_mutable_profile_set",
-                "_normalized_profile_ids",
-                "_parse_bool_env",
-                "_profile_ids_env",
-                "_profile_list_env",
-                "_read_only_from_env",
-                "_strict_bool_env",
-            }
-        )
-    },
+    "config.py": {"profile_access": frozenset({"_BOOL_TOKENS", "_parse_bool_env", "_strict_bool_env"})},
     "server.py": {
         "run_options": frozenset({"_is_loopback_host", "_parse_port", "_resolve_transport"}),
         "tools.logs": frozenset({"_download_logs_to_tempfile"}),

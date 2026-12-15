@@ -236,7 +236,7 @@ def _guard_json_children(node: Any, level: int, active: set[int]) -> Iterable[An
     return children
 
 
-def _check_json_limits(value: Any) -> None:
+def check_json_limits(value: Any) -> None:
     """Bound nesting depth and reject non-finite numbers and cycles in UI data.
 
     The walk is iterative and depth-first on purpose. Recursion would raise
@@ -276,7 +276,7 @@ def _parse_ui_data(data: str | dict[str, Any] | None) -> dict[str, Any] | None:
     else:
         raise ValueError(f"data parameter must be a dict or JSON object string, got {type(data).__name__}")
     if parsed is not None:
-        _check_json_limits(parsed)
+        check_json_limits(parsed)
     return parsed
 
 

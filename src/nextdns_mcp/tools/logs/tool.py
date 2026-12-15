@@ -323,7 +323,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
         # The slot comes before the temp directory, so a queued request holds no
         # filesystem entry. Reclaim inside the slot releases bytes only once any
         # partial CSV is gone; on reclaim failure the bytes stay charged.
-        async with registry.download_slot(stream._current_download_cap()) as bind:
+        async with registry.download_slot(stream.current_download_cap()) as bind:
             # Created off the loop, and shielded: see ``_create_download_path``.
             path = await _create_download_path()
             return await _stream_download(profile_id, path, bind(path), registrations, commits, registry)

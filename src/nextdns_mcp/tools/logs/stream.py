@@ -37,7 +37,7 @@ from . import preview as _preview
 logger = logging.getLogger(__name__)
 
 
-def _current_download_cap() -> int:
+def current_download_cap() -> int:
     """The cap for this call: the serving server's snapshot if one exists."""
     config = current_server_config()
     return get_download_max_bytes() if config is None else config.download_max_bytes
@@ -276,7 +276,7 @@ async def _write_stream_to_tempfile(
     so a single download cannot fill the temp directory.
     """
     await _raise_for_streamed_status(response)
-    max_total = _current_download_cap()
+    max_total = current_download_cap()
     preview_lines: list[str] = []
     preview_bytes = 0
     row_count = 0

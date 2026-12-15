@@ -48,11 +48,9 @@ class CallLogMiddleware(Middleware):
     def _cache_endpoint_write(self, name: str) -> None:
         """A write route settles the flag; a read route leaves it to the tool.
 
-        The route map says what the request method is, and a write method is a
-        write whatever the tool claims. A read method is not: ``downloadLogs``
-        is a GET whose tool declares ``read_only_hint=False`` because the call
-        writes a CSV, so caching a GET as a read here would skip the annotation
-        lookup and log a mutation as a read.
+        A write method is a write whatever the tool claims; a read method is not:
+        ``downloadLogs`` is a GET annotated ``read_only_hint=False`` because it
+        writes a CSV, so caching a GET as a read logs a mutation as a read.
         """
         endpoint = self._endpoints.get(name)
         if endpoint is not None and is_write_operation(endpoint[0]):

@@ -979,10 +979,10 @@ def _check_response_depth(response: Any) -> None:
     ``generative`` imports this module at load time, so the shared depth walk
     is imported at call time rather than at module load.
     """
-    from .generative import _check_json_limits
+    from .generative import check_json_limits
 
     try:
-        _check_json_limits(response)
+        check_json_limits(response)
     except ValueError as exc:
         raise _WorkerGone("Invalid sandbox response") from exc
 
