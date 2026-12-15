@@ -36,7 +36,13 @@ runs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       with:
         script: |
-          const { GATE_APPROVAL_MARKER, ADD_PULL_REQUEST_REVIEW_MUTATION } = require(process.env.AUTO_MERGE_CONSTANTS_PATH);
+          const constants = require(process.env.AUTO_MERGE_CONSTANTS_PATH);
+          for (const key of ['GATE_APPROVAL_MARKER', 'ADD_PULL_REQUEST_REVIEW_MUTATION']) {
+            if (typeof constants[key] !== 'string' || constants[key].trim() === '') {
+              throw new Error(`auto-merge-constants.json did not provide ${key}`);
+            }
+          }
+          const { GATE_APPROVAL_MARKER, ADD_PULL_REQUEST_REVIEW_MUTATION } = constants;
           const prNodeId = process.env.VALIDATED_PR_NODE_ID;
           const validatedHeadSha = process.env.VALIDATED_HEAD_SHA;
 
@@ -69,7 +75,11 @@ runs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       with:
         script: |
-          const { ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION } = require(process.env.AUTO_MERGE_CONSTANTS_PATH);
+          const constants = require(process.env.AUTO_MERGE_CONSTANTS_PATH);
+          if (typeof constants.ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION !== 'string' || constants.ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION.trim() === '') {
+            throw new Error('auto-merge-constants.json did not provide ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION');
+          }
+          const { ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION } = constants;
           const prNumber = process.env.VALIDATED_PR_NUMBER;
           const prNodeId = process.env.VALIDATED_PR_NODE_ID;
           const validatedHeadSha = process.env.VALIDATED_HEAD_SHA;

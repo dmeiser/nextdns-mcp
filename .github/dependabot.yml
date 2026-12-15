@@ -37,12 +37,11 @@ updates:
       - dependencies
       - no-release
   - package-ecosystem: "github-actions"
-    # "/" scans .github/workflows; nested composite actions need explicit entries.
+    # "/" scans .github/workflows; the glob covers every composite action
+    # directly under .github/actions/, current and future.
     directories:
       - "/"
-      - "/.github/actions/prepare-auto-merge-cleanup-fixture"
-      - "/.github/actions/validate-auto-merge-cleanup-fixture"
-      - "/.github/actions/setup-python-uv"
+      - "/.github/actions/*"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
