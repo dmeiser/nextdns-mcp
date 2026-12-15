@@ -346,7 +346,7 @@ class ToolExecutor:
                 last_error = ""
             except Exception as e:
                 last_error = str(e)
-                if retry_on_error and attempt < max_retries:
+                if self._can_retry_exception(retry_on_error, attempt, max_retries):
                     log_warn(f"  Error on attempt {attempt}/{max_retries}: {e}; retrying in {retry_delay}s...")
                     await asyncio.sleep(retry_delay)
                     attempt += 1
@@ -358,6 +358,11 @@ class ToolExecutor:
             attempt += 1
 
         return time.time() - start_time, last_error, result, content
+
+    @staticmethod
+    def _can_retry_exception(retry_on_error: bool, attempt: int, max_retries: int) -> bool:
+        """True when a raised call may be retried; non-idempotent calls opt out (#973)."""
+        return retry_on_error and attempt < max_retries
 
     def _call_failure(
         self, result: Any, tool_name: str, content: ResponseContent
