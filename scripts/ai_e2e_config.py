@@ -374,18 +374,14 @@ class HarnessConfig:
     # reads only this delta: it must be able to find a data-bearing profile to
     # read, and must not pick one the operator protected on purpose.
     auto_protected: frozenset[str] = frozenset()
-    # server["env"] as this config was GIVEN, captured verbatim on its first run
-    # and restored at the start of every later one. A run's own answers — the profile-protection denylist, the
-    # auto-selected plot profile, the tool-search switch — land on
-    # ``server["env"]``, which is shared by reference with every child builder
-    # (effective_child_env, child_server_env, the actor's opencode.json). Left
-    # unwrapped, a caller that reuses the config for a second run inherits run
-    # one's plot profile as if the operator had SELECTED it — discovery is then
-    # skipped and the read-only steps query the previous account's id — and
-    # inherits its denylist, which is no longer this run's probe answer.
-    # Every mutation site swaps in a fresh dict (never mutates the one it was
-    # handed), so restoring this snapshot at the next run's entry leaves nothing
-    # generated behind.
+    # What the CURRENT run wrote into ``server["env"]``, so the next run's
+    # ``_begin_run`` can undo exactly those writes and nothing else: the ids it
+    # appended to NEXTDNS_PROTECTED_PROFILES, and the NEXTDNS_PLOT_PROFILE it
+    # selected (with the value that stood before it). None means no run is in
+    # progress — config loading writes operator-requested protections and is not
+    # journaled. The revert is the inverse of each recorded write, so a value the
+    # caller added or changed between runs is left standing, and the map a caller
+    # owns is never mutated: a revert swaps in a fresh dict.
     run_env_writes: dict[str, _RunEnvWrite] | None = field(default=None, repr=False, compare=False)
     # The credential and API base the fail-closed probe ANSWERED for, pinned for
     # the duration of one run (cleared by ``_begin_run`` at the next one). Every consumer — the measuring client, the
@@ -398,14 +394,14 @@ class HarnessConfig:
     # declared no credential.
     run_probe_api_key: str | None = field(default=None, repr=False, compare=False)
     run_probe_api_base: str = field(default="", repr=False, compare=False)
-    # The baseline denylist as the OPERATOR wrote it, captured in ``load`` before
-    # this process's own defaults and its own plot-profile protection are folded
-    # into ``server.env``. ``auto_protected`` is measured against this, not
-    # against whatever ``server.env`` happens to hold when the probe finishes:
-    # by then the run's own writes are in the map, and a run-written id would be
-    # counted as operator intent and stay out of the probe's delta. ``None``
-    # means no baseline was captured (a directly constructed config), in which
-    # case the probe reads the effective child environment.
+    # The baseline denylist as the OPERATOR stated it, re-read at every run entry
+    # (``_begin_run``) from the caller's current input, after the previous run's
+    # writes are undone and before this run adds its own. ``load`` also captures
+    # it, so a config that never runs still answers. ``auto_protected`` is
+    # measured against this, never against whatever ``server.env`` holds when the
+    # probe finishes: by then the run's own writes are in the map, and a
+    # run-written id counted as operator intent would leave a profile the operator
+    # protects eligible for automatic plot/log reads.
     operator_protected: frozenset[str] | None = None
 
     def _range_part(self, total: int) -> str:
@@ -790,10 +786,11 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     cfg.run_probe_api_key = api_key
     cfg.run_probe_api_base = api_base
     rows = _probe_listing(_probe_httpx(), api_base, api_key)
-    baseline = cfg.operator_protected
-    if baseline is None:
-        baseline = frozenset(normalized_profile_ids(env.get("NEXTDNS_PROTECTED_PROFILES", "")))
-    _record_protected_rows(cfg, rows, baseline)
+    # The baseline is the operator's denylist as it stands at this run's entry
+    # (_begin_run re-reads it there), never the load-time snapshot: a caller who
+    # protects one more profile between runs must not have their id counted as
+    # this probe's own write and thereby re-opened to plot/log discovery.
+    _record_protected_rows(cfg, rows, cfg.operator_protected or frozenset())
 
 
 def _probe_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, Any]]:
@@ -1066,6 +1063,14 @@ def _begin_run(config: HarnessConfig) -> None:
     config.run_probe_api_key = None
     config.run_probe_api_base = ""
     config.auto_protected = frozenset()
+    # Re-read the operator's denylist HERE — after the previous run's writes are
+    # undone and before this run adds its own. The set captured at load() is
+    # stale the moment a caller protects one more profile between two runs of one
+    # config: their new id would be classified as probe-written (it is not in the
+    # stale baseline), and plot/log discovery subtracts the probe's delta from its
+    # exclusion set — so a profile they just put off limits becomes an automatic
+    # read target, even though it stays protected from writes.
+    config.operator_protected = _operator_protected_baseline(config)
 
 
 def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:

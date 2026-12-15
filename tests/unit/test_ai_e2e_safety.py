@@ -1115,6 +1115,43 @@ class TestEffectiveChildEnvironment:
         assert "op2" in {p.strip().lower() for p in cfg.effective_env()["NEXTDNS_PROTECTED_PROFILES"].split(",")}
         assert len(calls) == 2
 
+    def test_a_protected_id_added_between_runs_stays_out_of_auto_discovery(self, h, monkeypatch):
+        """The operator baseline is this run's input, not the load-time snapshot.
+
+        A config built through load() captured its denylist once. When the caller
+        protects one more profile before the next run and that id appears in the
+        new listing, the stale baseline classifies it as probe-written; plot and
+        log discovery subtracts the probe's delta from its exclusion set, so the
+        profile the operator just put off limits becomes an automatic read target
+        (it stays protected from writes, so the emitted denylist still looks
+        right).
+        """
+        from scripts import ai_e2e_measure as measure_mod
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PROTECTED_PROFILES", "op1")
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        calls = _paging_pages(
+            monkeypatch,
+            [
+                {"data": [{"id": "acct1"}, {"id": "dataprofile"}]},
+                {"data": [{"id": "acct1"}, {"id": "op2"}, {"id": "dataprofile"}]},
+            ],
+        )
+        cfg = h.HarnessConfig.load(None)
+        assert cfg.operator_protected == frozenset({"op1"})
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"acct1", "dataprofile"})
+        # The caller protects one more profile before the next run.
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1,op2"
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.auto_protected == frozenset({"acct1", "dataprofile"}), "op2 is the operator's, not the probe's"
+        env = cfg.effective_env()
+        assert {"op1", "op2"} <= set(env["NEXTDNS_PROTECTED_PROFILES"].split(","))
+        never = measure_mod._never_delete_ids(env) - cfg.auto_protected
+        assert "op2" in never, "a newly protected id must stay excluded from plot/log discovery"
+        assert len(calls) == 2
+
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):
         """A literal server.env entry does not beat the actor's own environment.
 
