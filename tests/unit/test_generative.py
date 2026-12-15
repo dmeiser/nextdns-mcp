@@ -13,6 +13,8 @@ import ast
 import asyncio
 import inspect
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -49,6 +51,29 @@ from tests.unit._generative_support import (
 from tests.unit._generative_support import (
     tool_map as _tool_map,
 )
+
+
+def test_pure_validation_module_loads_no_provider_stack():
+    """The split is a real dependency boundary, not just a file move (WORK-485).
+
+    The guards, constants, prelude and tool documentation used to sit in the provider
+    module, so testing one rule pulled in FastMCP and a provider instance. Probed in a
+    fresh interpreter because this test module has already imported the provider, and
+    probed at import time rather than over the import statements, because what a test
+    pays is the transitive graph: an eager import of the sandbox used to bring the
+    Prefab runtime in behind the guards.
+    """
+    code = (
+        "import sys\n"
+        "import nextdns_mcp.generative_validation as validation\n"
+        "assert validation.validate_generated_tree and validation.MAX_DATA_BYTES\n"
+        "loaded = {name.split('.')[0] for name in sys.modules}\n"
+        "assert not loaded & {'fastmcp', 'prefab_ui'}, sorted(loaded & {'fastmcp', 'prefab_ui'})\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 def test_parse_ui_data():

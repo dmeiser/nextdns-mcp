@@ -2,10 +2,12 @@
 
 This module holds the FastMCP-free part of the generative UI stack: the code
 and data size guards, the JSON depth/cycle guards, the sandbox prelude and tool
-documentation constants, the result-size measure, and the display-only
-wire-tree gate. Nothing here imports FastMCP or builds a provider, tool, or
-resource, so unit tests of the validation rules import this module without
-pulling the provider stack in. ``generative`` (the provider) imports from here.
+documentation constants, the result-size measure, the payload the guards hand the
+request frame, and the display-only wire-tree gate. Its only package imports are
+``chart_placement`` and ``constants``, so importing a validation rule loads no
+FastMCP, no provider, and no sandbox runtime — the sandbox imports this module
+for the payload type and the shared depth guard, never the other way round.
+``generative`` (the provider) imports the guards it calls.
 
 SPDX-License-Identifier: MIT
 """
@@ -18,7 +20,6 @@ from typing import Any
 
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .constants import json_wire_bytes
-from .generative_sandbox import WirePayload
 
 # The guards logged through this name before the split and the log-routing tests
 # pin it, so the split does not move a log record; the provider uses the same name.
@@ -275,6 +276,36 @@ def _require_byte_limit(text: str, limit: int, source: str) -> None:
             "generate_prefab_ui refused the %s argument: %d bytes exceeds the %d byte cap", source, size, limit
         )
         raise ValueError(message)
+
+
+class WirePayload(dict[str, Any]):
+    """The parsed ``data`` payload carrying the JSON text already serialized for it.
+
+    ``generate_prefab_ui`` measures ``MAX_DATA_BYTES`` against a serialization of
+    the payload and then needs that same text again for the request frame, so the
+    payload carries it: the frame is assembled from the buffer the guard already
+    produced instead of walking the same object twice.
+
+    Subclassing ``dict`` keeps the ``dict[str, Any] | None`` value that
+    :func:`prefab_ui.generative.execute` forwards to :meth:`DenoPyodideSandbox.run`
+    inside its declared type, and it compares equal to the plain dict it wraps, so
+    nothing between the tool and the wire can tell the difference. Only
+    ``generative_sandbox._request_frame`` reads :attr:`json_text`; re-serializing an
+    instance yields the same JSON, so a payload that never reaches the wire costs
+    nothing.
+
+    No-mutation contract: ``json_text`` is a snapshot of the dict at guard time,
+    and the shallow ``super().__init__(data)`` copy shares nested values with the
+    caller. The tool hands this payload straight to the sandbox without changing
+    it; a caller that mutates it between the guard and the frame must not expect
+    the spliced bytes to follow.
+    """
+
+    __slots__ = ("json_text",)
+
+    def __init__(self, data: dict[str, Any], json_text: str) -> None:
+        super().__init__(data)
+        self.json_text = json_text
 
 
 def _guarded_wire_payload(parsed_data: dict[str, Any] | None) -> dict[str, Any] | None:
