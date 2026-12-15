@@ -22,6 +22,7 @@ from typing import Any
 
 from fastmcp.tools.base import Tool
 
+from .tools.dashboard.constants import DASHBOARD_SECTIONS
 from .utils import tool_properties
 
 _WORD_SPLIT = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|[_\W]+")
@@ -204,52 +205,50 @@ def _leading_word(name: str) -> str:
     return ""
 
 
-_DASHBOARD_SECTION_WORDS = frozenset(
-    {
-        "overview",
-        "dashboard",
-        "widget",
-        "card",
-        "visual",
-        "kpi",
-        "domains",
-        "blocked",
-        "reasons",
-        "devices",
-        "ips",
-        "root",
-        "countries",
-        "gafam",
-        "security",
-        "encrypted",
-        "dnssec",
-    }
+# `section="all"` renders every card at once; as a query word it is a
+# quantifier ("list all devices"), not a dashboard subject, so boosting on it
+# would pull overviewDashboard ahead of the tool the caller actually named.
+_NON_SUBJECT_SECTIONS = frozenset({"all"})
+# Words the dashboard renders but no section spells: the widget and card
+# vocabulary, plus the two spellings the old hand-written list carried for the
+# encrypted-DNS and DNSSEC cards.
+_DASHBOARD_VISUAL_WORDS = frozenset({"widget", "card", "visual", "encrypted", "dnssec"})
+_DASHBOARD_SECTION_WORDS = _DASHBOARD_VISUAL_WORDS | frozenset(
+    word for section in DASHBOARD_SECTIONS if section not in _NON_SUBJECT_SECTIONS for word in comparable_words(section)
 )
 
 
 def _name_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
-    """The words of each tool's name, plus the acronyms the splitter breaks up.
+    """The pure comparable words of each tool's name, plus split-broken acronyms.
 
-    ``overviewDashboard`` is a composite whose section names never appear in
-    its (camelCase) name, so a caller asking for "security analytics" or
-    "encrypted DNS" never reached it by name. Its sections are its
-    capabilities, so they ride along as name words: the dashboard tool is the
-    one a section name names.
+    Ranking boosts live apart in :func:`_boost_words` so exact word-set name
+    matching (``profile/get`` -> ``getProfile``) compares only words the
+    caller actually typed against words the tool's name actually spells.
     """
-    out: dict[str, set[str]] = {}
-    for tool in tools:
-        words = set(comparable_words(tool.name)) | _acronym_words(tool.name)
-        if getattr(tool, "name", "") == "overviewDashboard":
-            words |= set(_DASHBOARD_SECTION_WORDS)
-        # getSettings is the parent endpoint for logs, blockPage, performance.
-        # A query for "settings" or "general settings" should reach it first.
-        if getattr(tool, "name", "") == "getSettings":
-            words |= {"general", "settings"}
-        # getProfile is the primary "get profile" tool; boost it for bare "profile" queries.
-        if getattr(tool, "name", "") == "getProfile":
-            words |= {"details"}
-        out[tool.name] = words
-    return out
+    return {tool.name: set(comparable_words(tool.name)) | _acronym_words(tool.name) for tool in tools}
+
+
+_STATIC_TOOL_BOOSTS: Mapping[str, frozenset[str]] = {
+    # ``overviewDashboard`` is a composite whose section names never appear in
+    # its (camelCase) name, so a caller asking for "security analytics" or
+    # "dashboard reasons" never reached it by name. Its sections are its
+    # capabilities, and they ride along as ranking words.
+    "overviewDashboard": _DASHBOARD_SECTION_WORDS,
+    # getSettings is the parent endpoint for logs, blockPage, and performance.
+    "getSettings": frozenset(comparable_words("general settings")),
+    # getProfile is the primary "get profile" tool ("profile details").
+    "getProfile": frozenset(comparable_words("details")),
+}
+
+
+def _boost_words(tools: Sequence[Tool]) -> dict[str, set[str]]:
+    """Ranking-only boosts per tool, every token folded through :func:`comparable_words`.
+
+    An unfolded token is dead: the old list spelled "details" and "countries",
+    and `comparable_words` folds a query to "detail" and "country", so the
+    boost matched nothing it was written for.
+    """
+    return {tool.name: set(_STATIC_TOOL_BOOSTS.get(tool.name, ())) for tool in tools}
 
 
 def _accepted_value_words(schema: Any) -> set[str]:
@@ -354,9 +353,17 @@ class CatalogWords:
     index; these memos deliberately key on names only, because names are
     what these structures are keyed by. Passed as one value through the
     ranking chain so interchangeable word sets cannot swap positions.
+
+    ``names`` holds only the words each tool's name actually spells, so exact
+    word-set name resolution (``profile/get`` -> ``getProfile``) is unaffected
+    by ranking boosts. ``boosts`` holds the ranking-only words, and
+    ``scoring_names`` their union for shared-word discounting and named-tool
+    rescue.
     """
 
     names: dict[str, set[str]]
+    boosts: dict[str, set[str]]
+    scoring_names: dict[str, set[str]]
     vocabulary: dict[str, set[str]]
     leading: dict[str, str]
     generic_verbs: frozenset[str]
@@ -369,16 +376,25 @@ class CatalogWords:
     max_name_words: int = 0
 
 
+def _scoring_names(names: dict[str, set[str]], boosts: dict[str, set[str]]) -> dict[str, set[str]]:
+    """The pure name words and ranking boosts together, for scoring and rescue."""
+    return {name: words | boosts.get(name, set()) for name, words in names.items()}
+
+
 def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
     names = _name_words(tools)
+    boosts = _boost_words(tools)
+    scoring_names = _scoring_names(names, boosts)
     vocabulary = _vocabulary_words(tools)
-    name_shared, vocab_shared = _shared_word_sets(names, vocabulary)
+    name_shared, vocab_shared = _shared_word_sets(scoring_names, vocabulary)
     flat_names = {tool.name: _flat_key(tool.name) for tool in tools}
     return CatalogWords(
         names=names,
+        boosts=boosts,
+        scoring_names=scoring_names,
         vocabulary=vocabulary,
         leading={name: _leading_word(name) for name in names},
-        generic_verbs=frozenset(_generic_leading_words(names)),
+        generic_verbs=frozenset(_generic_leading_words(scoring_names)),
         scope=_scope_words(tools),
         raw_names=_catalog_name_words(tools),
         name_shared=name_shared,
@@ -423,32 +439,45 @@ def _verb_counts(
     return _matches_beyond_verb(query_words, name_words, vocabulary_words, leading_word, catalog)
 
 
+def _discounted_hits(query_words: set[str], words: set[str] | None, shared: set[str]) -> set[str]:
+    """The caller's words this side carries, minus the words too shared to single it out."""
+    return query_words & (words - shared) if words else set()
+
+
 def _words_score(
     query_words: set[str],
     name_words: set[str] | None,
     vocabulary_words: set[str] | None,
     leading_word: str,
     catalog: CatalogWords,
+    boost_words: set[str] | None = None,
 ) -> int:
     """How much of the caller's wording one tool's own words account for.
 
-    A name counts twice a vocabulary word, because a name is what the tool is for
-    while prose is what it talks about. The name's leading word counts once more
-    again: it is the verb, and the verb is the only thing two tools over the same
-    object differ on, so "add entry to denylist" has to answer ``addToDenylist``
-    rather than ``updateDenylistEntry`` on the strength of the word "add". A verb
-    generic to the catalog (`get`, `update`) earns that weight - its name hit and
-    its bonus - only when an informative second word also reaches the tool; a
-    query of verb plus shared scope word ("update profile") says what to do and
-    where, not to what, and must not lift every ``update*`` tool at once.
+    A name counts twice a vocabulary or boost word, because a name is what the
+    tool is for while prose and ranking boosts are supporting signals. A boost
+    counts once, and never doubles a name or vocabulary hit, so a folded section
+    boost ("dashboard reasons") lifts ``overviewDashboard`` without tying or
+    outranking the dedicated analytics endpoint on a raw query ("analytics
+    reasons"). The name's leading word counts once more again: it is the verb,
+    and the verb is the only thing two tools over the same object differ on, so
+    "add entry to denylist" has to answer ``addToDenylist`` rather than
+    ``updateDenylistEntry`` on the strength of the word "add". A verb generic to
+    the catalog (`get`, `update`) earns that weight - its name hit and its bonus
+    - only when an informative second word also reaches the tool; a query of
+    verb plus shared scope word ("update profile") says what to do and where,
+    not to what, and must not lift every ``update*`` tool at once.
     """
-    name_hits = query_words & (name_words - catalog.name_shared) if name_words else set()
+    name_hits = _discounted_hits(query_words, name_words, catalog.name_shared)
+    vocab_hits = _discounted_hits(query_words, vocabulary_words, catalog.vocab_shared)
+    boost_hits = _discounted_hits(query_words, boost_words, catalog.name_shared) - name_hits - vocab_hits
+    effective_name = (name_words or set()) | (boost_words or set())
     verb_hit = leading_word in query_words
-    gate = _verb_counts(query_words, name_words, vocabulary_words, leading_word, catalog)
+    gate = _verb_counts(query_words, effective_name, vocabulary_words, leading_word, catalog)
     if verb_hit and not gate:
         name_hits -= {leading_word}
         verb_hit = False
-    return len(name_hits) * 2 + int(verb_hit) + _overlap(query_words, vocabulary_words, catalog.vocab_shared)
+    return len(name_hits) * 2 + len(boost_hits) + int(verb_hit) + len(vocab_hits)
 
 
 def _tool_named_by(
@@ -524,7 +553,7 @@ def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:
     """
     return {
         name
-        for name, name_words in catalog.names.items()
+        for name, name_words in catalog.scoring_names.items()
         if _tool_named_by(
             query_words,
             name_words,
@@ -547,6 +576,7 @@ def _word_scorer(query_words: set[str], catalog: CatalogWords) -> Callable[[str]
         catalog.vocabulary.get(name),
         catalog.leading.get(name, ""),
         catalog,
+        catalog.boosts.get(name),
     )
 
 
@@ -593,11 +623,6 @@ def rank_by_name_overlap(
 
     indexed = sorted(enumerate(tools), key=_key)
     return [tool for _, tool in indexed]
-
-
-def _overlap(query_words: set[str], words: set[str] | None, shared: set[str]) -> int:
-    """How many of a tool's own words the caller used."""
-    return len(query_words & (words - shared)) if words else 0
 
 
 class CatalogWordMemos:
