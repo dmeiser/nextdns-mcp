@@ -20,8 +20,9 @@ SPDX-License-Identifier: MIT
 import math
 import re
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from .errors import ErrorCode, error_payload
 from .utils import RELATIVE_AMOUNT_PATTERN, RELATIVE_UNIT_CLASS, RELATIVE_UNIT_SECONDS
@@ -86,15 +87,32 @@ def _finite_query_count(value: Any) -> int | float:
     return value if math.isfinite(value) else 0
 
 
-def _query_values(series: dict[str, Any]) -> list[Any]:
-    """Return a series' query entries as a list, tolerating a missing/null field."""
+class _PreparedSeries(NamedTuple):
+    """One series' metadata paired with its validated query counts."""
+
+    series: dict[str, Any]
+    queries: list[int | float]
+
+
+def _query_values(series: dict[str, Any]) -> list[Any] | tuple[Any, ...]:
+    """Return a series' query entries, tolerating a missing/null field."""
     queries = series.get("queries")
-    return list(queries) if isinstance(queries, (list, tuple)) else []
+    return queries if isinstance(queries, (list, tuple)) else []
 
 
 def _validated_series_queries(series: dict[str, Any]) -> list[int | float]:
     """Return one series' query entries as finite numbers, in interval order."""
     return [_finite_query_count(value) for value in _query_values(series)]
+
+
+def _validated_pairs(series_data: list[dict[str, Any]]) -> list[_PreparedSeries]:
+    """Validate each series' query counts once, keeping the source metadata."""
+    return [_PreparedSeries(series, _validated_series_queries(series)) for series in series_data]
+
+
+def _with_queries(pair: _PreparedSeries, queries: list[int | float]) -> _PreparedSeries:
+    """Pair a series' metadata with new query counts, keeping the dict in sync."""
+    return _PreparedSeries({**pair.series, "queries": queries}, queries)
 
 
 def _extract_series_queries(series_data: list[dict[str, Any]]) -> list[list[int | float]]:
@@ -123,8 +141,7 @@ def _build_chart_point(
     _parse_series_timestamp(time_str)
     point: dict[str, Any] = {"time": time_str}
     for key, queries in zip(series_keys, query_lists, strict=True):
-        value = queries[time_index] if time_index < len(queries) else 0
-        point[key] = _finite_query_count(value)
+        point[key] = queries[time_index] if time_index < len(queries) else 0
     return point
 
 
@@ -143,14 +160,13 @@ def build_chart_data(
     return [_build_chart_point(t, idx, query_lists, series_keys) for idx, t in enumerate(times)]
 
 
-def _sum_query_bucket(values: list[int | float]) -> int | float:
-    """Sum one bucket, falling back to 0 when the aggregate is unplottable.
+def _bounded_total(total: Any) -> int | float:
+    """Apply the JSON exact-integer bound to a final numeric aggregate."""
+    return _bounded_int_count(total) if isinstance(total, int) else total
 
-    Valid counts are JSON-safe integers or finite floats. Adding a large int
-    to a float at the edge of the double range can raise during conversion, and
-    a sum of finite floats can reach infinity. Either makes the whole bucket
-    unplottable, so it falls back to zero (issue #763).
-    """
+
+def _sum_validated(values: Iterable[int | float]) -> int | float:
+    """Sum validated counts without the JSON integer bound, guarding float overflow."""
     total: int | float = 0
     for value in values:
         try:
@@ -162,17 +178,36 @@ def _sum_query_bucket(values: list[int | float]) -> int | float:
     return total
 
 
-def _bucket_series_queries(queries: list[Any] | None, n: int, bucket_size: int) -> list[int | float]:
-    """Sum a single series' valid query counts into chunks of ``bucket_size``."""
-    q = [_finite_query_count(value) for value in (queries or [])]
-    return [_sum_query_bucket(q[start : min(start + bucket_size, n)]) for start in range(0, n, bucket_size)]
+def _sum_query_bucket(values: Iterable[int | float]) -> int | float:
+    """Sum one bucket, falling back to 0 when the aggregate is unplottable.
+
+    Valid counts are JSON-safe integers or finite floats. Adding a large int
+    to a float at the edge of the double range can raise during conversion, and
+    a sum of finite floats can reach infinity. Either makes the whole bucket
+    unplottable, so it falls back to zero (issue #763). An integer sum past
+    the JSON exact-integer range likewise falls back to zero.
+    """
+    return _bounded_total(_sum_validated(values))
 
 
-def _bucket_single_series(series: dict[str, Any], n: int, bucket_size: int) -> dict[str, Any]:
-    """Return a copy of ``series`` with its query counts bucketed."""
-    updated = dict(series)
-    updated["queries"] = _bucket_series_queries(series.get("queries"), n, bucket_size)
-    return updated
+def _bucket_validated_queries(queries: list[int | float], n: int, bucket_size: int) -> list[int | float]:
+    """Sum already-validated query counts into chunks of ``bucket_size``."""
+    return [_sum_query_bucket(queries[start : min(start + bucket_size, n)]) for start in range(0, n, bucket_size)]
+
+
+def _downsample_prepared(
+    times: list[str],
+    prepared: list[_PreparedSeries],
+    max_points: int,
+) -> tuple[list[str], list[_PreparedSeries]]:
+    """Bucket already-validated series into at most ``max_points`` intervals."""
+    n = len(times)
+    if n <= max_points:
+        return times, prepared
+    bucket_size = math.ceil(n / max_points)
+    new_times = [times[i] for i in range(0, n, bucket_size)]
+    new_series = [_with_queries(pair, _bucket_validated_queries(pair.queries, n, bucket_size)) for pair in prepared]
+    return new_times, new_series
 
 
 def downsample_chart_series(
@@ -191,13 +226,10 @@ def downsample_chart_series(
     ``len(times)``, not the downsampled length: the chart was drawn with
     fewer points, but the series the caller asked for still had all of them.
     """
-    n = len(times)
-    if n <= max_points:
+    if len(times) <= max_points:
         return times, series_data
-    bucket_size = math.ceil(n / max_points)
-    new_times = [times[i] for i in range(0, n, bucket_size)]
-    new_series = [_bucket_single_series(s, n, bucket_size) for s in series_data]
-    return new_times, new_series
+    chart_times, prepared = _downsample_prepared(times, _validated_pairs(series_data), max_points)
+    return chart_times, [pair.series for pair in prepared]
 
 
 def _chart_row_queries(row: dict[str, Any]) -> int:
@@ -227,18 +259,27 @@ def cap_chart_categories(
     return [*kept, rollup]
 
 
-def _series_query_total(series: dict[str, Any]) -> int | float:
-    """Total one series' validated queries; an unplottable total counts as zero."""
-    return _sum_query_bucket(_validated_series_queries(series))
-
-
-def _series_rollup(omitted: list[dict[str, Any]], width: int, rollup_label: str) -> dict[str, Any]:
-    """Sum the omitted series into the one rollup series, interval by interval."""
-    per_series = [_validated_series_queries(series) for series in omitted]
+def _series_rollup(omitted: list[_PreparedSeries], width: int, rollup_label: str) -> _PreparedSeries:
+    """Sum the omitted validated series into the one rollup series."""
     totals: list[int | float] = [
-        _sum_query_bucket([values[index] for values in per_series if index < len(values)]) for index in range(width)
+        _sum_query_bucket(pair.queries[index] for pair in omitted if index < len(pair.queries))
+        for index in range(width)
     ]
-    return {"name": rollup_label, "queries": totals}
+    return _PreparedSeries({"name": rollup_label, "queries": totals}, totals)
+
+
+def _cap_prepared(
+    prepared: list[_PreparedSeries],
+    max_series: int,
+    rollup_label: str,
+) -> list[_PreparedSeries]:
+    """Cap already-validated series, reusing their validated query lists."""
+    if len(prepared) <= max_series:
+        return prepared
+    ranked = sorted(prepared, key=lambda pair: _sum_validated(pair.queries), reverse=True)
+    kept, omitted = ranked[: max_series - 1], ranked[max_series - 1 :]
+    width = max((len(pair.queries) for pair in prepared), default=0)
+    return [*kept, _series_rollup(omitted, width, rollup_label)]
 
 
 def cap_chart_series(
@@ -257,10 +298,39 @@ def cap_chart_series(
     """
     if len(series_data) <= max_series:
         return series_data
-    ranked = sorted(series_data, key=_series_query_total, reverse=True)
-    kept, omitted = ranked[: max_series - 1], ranked[max_series - 1 :]
-    width = max((len(_query_values(series)) for series in series_data), default=0)
-    return [*kept, _series_rollup(omitted, width, rollup_label)]
+    prepared = _cap_prepared(_validated_pairs(series_data), max_series, rollup_label)
+    return [pair.series for pair in prepared]
+
+
+def _prepared_total(prepared: list[_PreparedSeries]) -> int | float:
+    """Total already-validated query counts, bounded to a JSON-safe integer."""
+    return _sum_query_bucket(value for pair in prepared for value in pair.queries)
+
+
+def series_total_queries(series_data: list[dict[str, Any]]) -> int | float:
+    """Total a payload's validated query counts, bounded to a JSON-safe integer."""
+    return _prepared_total(_validated_pairs(series_data))
+
+
+def prepare_chart_series(
+    times: list[str],
+    series_data: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int | float]:
+    """Validate, cap, downsample, and build rows for a chart, plus the validated total.
+
+    Both analytics surfaces run the same ``cap -> downsample -> build``
+    pipeline. Validating each series once up front lets the summary total and
+    every stage reuse the validated query lists instead of re-reading and
+    re-sanitizing them.
+    """
+    prepared = _validated_pairs(series_data)
+    total_queries = _prepared_total(prepared)
+    prepared = _cap_prepared(prepared, CHART_MAX_SERIES, CHART_ROLLUP_LABEL)
+    chart_times, prepared = _downsample_prepared(times, prepared, PLOT_CHART_MAX_POINTS)
+    series_keys = [f"series_{idx}" for idx in range(len(prepared))]
+    query_lists = [pair.queries for pair in prepared]
+    chart_data = [_build_chart_point(t, idx, query_lists, series_keys) for idx, t in enumerate(chart_times)]
+    return chart_data, [pair.series for pair in prepared], total_queries
 
 
 def current_time() -> float:

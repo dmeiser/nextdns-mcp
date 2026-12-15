@@ -495,6 +495,114 @@ class TestChartSeriesRenderCap:
         assert len(wire) <= chart_ui_module.MAX_RESULT_BYTES
 
 
+class TestChartSeriesPreparation:
+    """Shared validation, summary totals, and JSON-safe integer bounds (issue #976)."""
+
+    @staticmethod
+    def _metrics(result):
+        return {
+            c["label"]: c["value"]
+            for c in result.structured_content["view"]["children"][0]["children"][1]["children"]
+            if c.get("type") == "Metric"
+        }
+
+    def test_build_series_chart_sanitizes_invalid_counts_before_totalling(self):
+        times = ["2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z"]
+        series_data = [
+            {"name": "none", "queries": [None, 10]},
+            {"name": "text", "queries": ["bad", 7]},
+            {"name": "nonfinite", "queries": [float("nan"), float("inf")]},
+            {"name": "bool", "queries": [True, 3]},
+        ]
+        result = plots_module._build_series_chart("status", times, series_data)
+
+        assert isinstance(result, ToolResult)
+        assert "20 total queries across 2 intervals" in result.content[0].text
+        assert self._metrics(result)["Total Queries"] == "20"
+        chart = result.structured_content["view"]["children"][0]["children"][2]
+        assert [row["series_0"] for row in chart["data"]] == [0, 10]
+        assert [row["series_1"] for row in chart["data"]] == [0, 7]
+        assert [row["series_2"] for row in chart["data"]] == [0, 0]
+        assert [row["series_3"] for row in chart["data"]] == [0, 3]
+
+    def test_build_series_chart_bounds_unsafe_integer_totals(self):
+        times = ["2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z"]
+        series_data = [
+            {"name": "a", "queries": [2**53 - 1, 1]},
+            {"name": "b", "queries": [2**53 - 1, 5]},
+        ]
+        result = plots_module._build_series_chart("status", times, series_data)
+
+        assert isinstance(result, ToolResult)
+        assert "0 total queries across 2 intervals" in result.content[0].text
+        assert self._metrics(result)["Total Queries"] == "0"
+        chart = result.structured_content["view"]["children"][0]["children"][2]
+        assert [row["series_0"] for row in chart["data"]] == [2**53 - 1, 1]
+        assert [row["series_1"] for row in chart["data"]] == [2**53 - 1, 5]
+
+    def test_bucket_sums_above_js_safe_integer_fall_back_to_zero(self):
+        assert charts_module._sum_query_bucket([2**53 - 1, 1]) == 0
+        assert charts_module._sum_query_bucket([2**53 - 1, 0]) == 2**53 - 1
+        times = ["2024-01-01T00:00:00Z", "2024-01-01T01:00:00Z"]
+        _, out_series = charts_module.downsample_chart_series(times, [{"queries": [2**53 - 1, 1]}], max_points=1)
+        assert out_series[0]["queries"] == [0]
+
+    def test_series_total_queries_sanitizes_and_bounds(self):
+        assert (
+            charts_module.series_total_queries([{"queries": [1, 2.5, None, "3", True, float("inf"), float("nan")]}])
+            == 3.5
+        )
+        assert charts_module.series_total_queries([{"queries": [2**53 - 1, 1]}]) == 0
+        assert charts_module.series_total_queries([{"queries": [1e308, 1e308]}]) == 0
+        assert charts_module.series_total_queries([{"queries": [10**400, 1.5]}]) == 1.5
+
+    def test_prepare_chart_series_validates_each_series_once(self, monkeypatch):
+        class _CountingSeries(dict):
+            get_calls = 0
+
+            def get(self, key, default=None):
+                if key == "queries":
+                    self.get_calls += 1
+                return super().get(key, default)
+
+        times = [f"2024-01-{i // 24 + 1:02d}T{i % 24:02d}:00:00Z" for i in range(300)]
+        series_data = [_CountingSeries(name=f"s{i}", queries=[i + 1] * 300) for i in range(30)]
+        validations = 0
+        real_finite = charts_module._finite_query_count
+
+        def _counting_finite(value):
+            nonlocal validations
+            validations += 1
+            return real_finite(value)
+
+        monkeypatch.setattr(charts_module, "_finite_query_count", _counting_finite)
+        result = plots_module._build_series_chart("status", times, series_data)
+
+        expected_total = sum(sum([i + 1] * 300) for i in range(30))
+        assert isinstance(result, ToolResult)
+        assert validations == 30 * 300
+        assert [s.get_calls for s in series_data] == [1] * 30
+        assert self._metrics(result)["Total Queries"] == f"{expected_total:,}"
+        chart = result.structured_content["view"]["children"][0]["children"][2]
+        assert len(chart["series"]) == charts_module.CHART_MAX_SERIES
+        assert len(chart["data"]) == 150
+        series_keys = [key for key in chart["data"][0] if key != "time"]
+        assert sum(sum(row[key] for key in series_keys) for row in chart["data"]) == expected_total
+
+    def test_prepare_chart_series_keeps_busiest_series_past_safe_integer_sum(self):
+        times = ["2024-01-15T10:00:00Z", "2024-01-15T11:00:00Z"]
+        series_data = [{"name": "busiest", "queries": [2**53 - 1, 1]}] + [
+            {"name": f"s{i}", "queries": [1, 0]} for i in range(25)
+        ]
+        chart_data, chart_series_data, total_queries = charts_module.prepare_chart_series(times, series_data)
+
+        assert chart_series_data[0]["name"] == "busiest"
+        assert [row["series_0"] for row in chart_data] == [2**53 - 1, 1]
+        assert chart_series_data[-1]["name"] == charts_module.CHART_ROLLUP_LABEL
+        assert [row["series_24"] for row in chart_data] == [2, 0]
+        assert total_queries == 0
+
+
 @pytest.fixture
 def now():
     """A fixed clock so relative from/to values resolve deterministically."""
