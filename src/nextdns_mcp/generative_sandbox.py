@@ -959,14 +959,29 @@ def _frame_answers(response: Any, request_id: str) -> bool:
     return isinstance(response.get("result"), dict) or isinstance(response.get("error"), str)
 
 
+def _check_response_depth(response: Any) -> None:
+    """Refuse an answer frame nested past ``MAX_JSON_DEPTH``.
+
+    ``generative`` imports this module at load time, so the shared depth walk
+    is imported at call time rather than at module load.
+    """
+    from .generative import _check_json_limits
+
+    try:
+        _check_json_limits(response)
+    except ValueError as exc:
+        raise _WorkerGone("Invalid sandbox response") from exc
+
+
 def _decode_response(line: bytes, request_id: str) -> dict[str, Any]:
     """Parse one answer frame off the wire and return its result half."""
     if not line:
         raise _WorkerGone("Sandbox process died unexpectedly")
     try:
         response = json.loads(line)
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
         raise _WorkerGone("Invalid sandbox response") from exc
+    _check_response_depth(response)
     if not _frame_answers(response, request_id):
         raise _WorkerGone("Invalid sandbox response")
     error = response.get("error")

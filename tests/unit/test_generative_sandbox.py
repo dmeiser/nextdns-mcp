@@ -30,6 +30,7 @@ from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp.generative import (
     MAX_CONCURRENT_SANDBOXES,
+    MAX_JSON_DEPTH,
     PrefabGenerativeUI,
     _result_size_bytes,
 )
@@ -441,6 +442,67 @@ async def test_run_rejects_a_malformed_frame():
 
     with pytest.raises(RuntimeError, match="Invalid sandbox response"):
         await sandbox.run("print(1)")
+
+
+def _nested_result_answer(request: dict[str, Any], depth: int) -> bytes:
+    """Answer frame whose innermost array sits at container level ``depth``.
+
+    The frame root is container level 1 and ``result`` is level 2, matching
+    ``generative._check_json_limits``.
+    """
+    value: Any = 1
+    for _ in range(depth - 2):
+        value = [value]
+    return json.dumps({"id": request["id"], "result": {"view": value}}).encode() + b"\n"
+
+
+def test_decode_response_rejects_an_over_depth_frame():
+    """A 20 KiB answer nested past MAX_JSON_DEPTH parses on Python 3.14 yet must be refused."""
+    line = b'{"id":"x","result":{"v":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}}"
+    assert len(line) <= sandbox_module.MAX_WIRE_LINE_BYTES
+
+    with pytest.raises(sandbox_module._WorkerGone, match="Invalid sandbox response") as raised:
+        sandbox_module._decode_response(line, "x")
+    assert isinstance(raised.value.__cause__, ValueError)
+
+
+def test_decode_response_maps_a_decoder_stack_blowout_to_worker_gone():
+    """A C-scanner stack overflow raises RecursionError, not ValueError, and must map to _WorkerGone."""
+    line = b'{"id":"x","result":{"view":"ok"}}'
+    with (
+        patch.object(sandbox_module.json, "loads", side_effect=RecursionError("maximum recursion depth")),
+        pytest.raises(sandbox_module._WorkerGone, match="Invalid sandbox response") as raised,
+    ):
+        sandbox_module._decode_response(line, "x")
+    assert isinstance(raised.value.__cause__, RecursionError)
+
+
+@pytest.mark.asyncio
+async def test_run_rejects_an_over_depth_frame_and_discards_the_worker():
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    proc = _StubProcess(responder=lambda request: _nested_result_answer(request, MAX_JSON_DEPTH))
+    _attach_worker(sandbox, proc)
+
+    with pytest.raises(RuntimeError, match="Invalid sandbox response"):
+        await sandbox.run("print(1)")
+
+    assert proc.terminated
+    assert sandbox._worker is None
+
+
+@pytest.mark.asyncio
+async def test_run_accepts_a_frame_within_the_depth_cap():
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    proc = _StubProcess(responder=lambda request: _nested_result_answer(request, MAX_JSON_DEPTH - 1))
+    _attach_worker(sandbox, proc)
+
+    result = await sandbox.run("print(1)")
+
+    value: Any = result["view"]
+    for _ in range(MAX_JSON_DEPTH - 3):
+        assert isinstance(value, list) and len(value) == 1
+        value = value[0]
+    assert value == 1
 
 
 @pytest.mark.asyncio
