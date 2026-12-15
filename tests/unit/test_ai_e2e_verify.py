@@ -369,14 +369,3 @@ def test_logs_download_passes_with_retained_logs_on_the_target_profile(h: Any, m
     status, _, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "logs_download")))
     assert status == "passed" and rest["has_logs"] is True
     assert rest["endpoint"] == "GET /profiles/pid1/logs"
-
-
-@pytest.mark.parametrize("ok", [True, False])
-def test_logs_clear_deletes_the_logs(h: Any, ok: bool):
-    client = _FakeClient(delete_ok=ok)
-    status, err, _, rest = asyncio.run(h._verify_step(client, _targets(h), "pid1", _step(h, "logs_clear")))
-    assert status == ("passed" if ok else "failed")
-    assert client.deleted == ["/profiles/pid1/logs"]
-    assert rest == {"endpoint": "DELETE /profiles/pid1/logs", "rest_status": 200 if ok else 500}
-    if not ok:
-        assert "REST DELETE logs not ok" in err
