@@ -13,6 +13,7 @@ out of ``ai_e2e_harness.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -268,13 +269,38 @@ def _never_delete_ids(env: Mapping[str, str] | None = None) -> set[str]:
     return ids
 
 
-async def _first_plot_candidate(m: MeasureClient, listing: dict[str, str], never: set[str]) -> str:
-    """The first candidate id the read-only steps can get query data from."""
-    for candidate in listing:
-        if candidate.lower() in never:
-            continue
-        probe = await m.rest_get(f"/profiles/{candidate}/analytics/status")
+# Cap simultaneous `/analytics/status` probes to the same conservative fan-out
+# the dashboard overview uses against the upstream API.
+_PLOT_PROBE_CONCURRENCY = 4
+
+
+async def _probe_plot_batch(m: MeasureClient, batch: list[str]) -> list[tuple[str, Any]]:
+    probes = [m.rest_get(f"/profiles/{candidate}/analytics/status") for candidate in batch]
+    results = await asyncio.gather(*probes, return_exceptions=True)
+    return list(zip(batch, results, strict=True))
+
+
+def _first_plot_hit(probes: list[tuple[str, Any]]) -> str:
+    for candidate, probe in probes:
+        if isinstance(probe, BaseException):
+            raise probe
         if common._analytics_has_data(probe):
+            return candidate
+    return ""
+
+
+async def _first_plot_candidate(m: MeasureClient, listing: dict[str, str], never: set[str]) -> str:
+    """The first candidate id the read-only steps can get query data from.
+
+    Probing one candidate at a time multiplied setup latency by the number of
+    empty profiles on the account. Small bounded batches cut that latency
+    while keeping upstream concurrency capped and preserving listing order:
+    the first hit within the first batch that has data wins.
+    """
+    candidates = [candidate for candidate in listing if candidate.lower() not in never]
+    for start in range(0, len(candidates), _PLOT_PROBE_CONCURRENCY):
+        batch = candidates[start : start + _PLOT_PROBE_CONCURRENCY]
+        if candidate := _first_plot_hit(await _probe_plot_batch(m, batch)):
             return candidate
     return ""
 
@@ -300,7 +326,7 @@ async def _ensure_plot_profile(
     so server ACLs do not filter them; the explicit ``never`` exclusion set
     keeps the test profile and protected ids out of candidates — and return
     it so the caller can record it on run state/config (prompt routing, REST
-    evidence, `_never_delete_ids`).
+    evidence, ``_never_delete_ids``).
 
     ``auto_protected`` is *only* the probe's delta (see
     ``_record_protected_rows``): ids the operator already protected are not in
