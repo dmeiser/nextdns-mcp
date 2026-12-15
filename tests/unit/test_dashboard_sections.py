@@ -88,6 +88,152 @@ class TestFanoutShortCircuit:
         assert payloads.extra is None
         assert started == ["status", "status;series", "domains", "domains"]
 
+    @pytest.mark.asyncio
+    async def test_an_in_flight_wave_is_recalled_when_another_fails(self, monkeypatch):
+        """The overview answers at the failure; the active waves beside it are cancelled.
+
+        A queued wave never runs, but an active one used to be awaited all the way
+        to its own timeout: with four waves in flight, an error that arrived at t=0
+        still returned only once the other three answered (issue #1042). These stubs
+        wait forever, so a fan-out that waits for them never answers inside the
+        ``wait_for`` budget, and a fan-out that recalls them names each one it cut.
+        """
+        pending = asyncio.Event()
+        started: list[str] = []
+        cancelled: list[str] = []
+        rejection = {"code": "http_error", "error": "upstream said 502", "status_code": 502}
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            started.append(endpoint)
+            await asyncio.sleep(0)
+            if endpoint == "status":
+                return None, rejection
+            try:
+                await pending.wait()
+            except asyncio.CancelledError:
+                cancelled.append(endpoint)
+                raise
+            return {"data": []}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+
+        _, _, _, _, extra, err = await asyncio.wait_for(
+            data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=True), timeout=1
+        )
+
+        assert err == rejection
+        assert extra is None
+        assert started == ["status", "status;series", "domains", "domains"]
+        assert sorted(cancelled) == ["domains", "domains", "status;series"]
+
+    @pytest.mark.asyncio
+    async def test_a_caller_cancelling_the_fan_out_is_not_absorbed(self, monkeypatch):
+        """A wave recalled by the stop signal reports the error; a teardown of the whole fan-out
+        still propagates, so an MCP request timeout is not turned into a result."""
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            await asyncio.Event().wait()
+            return {"data": []}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        fan_out = asyncio.ensure_future(data_mod.fetch_overview_payloads("p1", "-30d", "now", 10))
+        await asyncio.sleep(0.05)
+        fan_out.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await fan_out
+
+    @pytest.mark.asyncio
+    async def test_a_teardown_after_the_latch_is_not_reported_as_the_latched_error(self):
+        """Only a recall this signal ordered is converted into the latched error.
+
+        ``task.cancelled()`` is true for both cancellations: ``observe`` cancels the
+        wave, and so does a caller tearing the fan-out down, because asyncio
+        propagates that cancel into the wave the wrapper is awaiting. Once an error
+        is latched, the second shape still has to propagate, or a request timeout
+        is answered with a result instead of a cancellation (issue #1042).
+        """
+        stop = data_mod._FanoutStop()
+        stop.observe({"code": "http_error", "error": "upstream said 502", "status_code": 502})
+
+        async def pending() -> data_mod.FetchResult:
+            await asyncio.Event().wait()
+            return {}, None
+
+        wave = asyncio.ensure_future(stop.run(pending()))
+        await asyncio.sleep(0)
+        wave.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await wave
+
+    @pytest.mark.asyncio
+    async def test_a_second_typed_failure_does_not_replace_the_latched_error(self, monkeypatch):
+        """The overview answers with the error that stopped the fan-out, not a later peer's.
+
+        Unpacking reads ``status`` before ``status;series``, so a second typed
+        failure on an earlier-read endpoint would otherwise win on order alone.
+        Here ``status;series`` fails first and ``status`` fails afterwards, so latch
+        order and unpacking order disagree, and the latched error has to be the one
+        handed back (issue #1042).
+        """
+        latched = {"code": "response_too_large", "error": "response crossed the byte budget"}
+        later = {"code": "http_error", "error": "upstream said 502", "status_code": 502}
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            if endpoint == "status;series":
+                await asyncio.sleep(0)
+                return None, latched
+            if endpoint == "status":
+                await asyncio.sleep(0.05)
+                return None, later
+            await asyncio.sleep(0)
+            return {"data": [{"domain": "example.com", "queries": 1}]}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+
+        _, _, _, _, extra, err = await asyncio.wait_for(
+            data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=False), timeout=1
+        )
+
+        assert err == latched
+        assert extra is None
+
+    @pytest.mark.asyncio
+    async def test_a_peer_that_answered_at_the_latch_still_reports_the_latched_error(self, monkeypatch):
+        """A wave ``_FanoutStop`` never recalled is still bound to the latched error.
+
+        ``status`` is held at a gate and ``status;series`` opens that gate on its way to
+        failing, so the ``status`` fetch answers at the same loop tick the latch lands:
+        its task is finished by then and is never recalled, and its wrapper hands back
+        the answer it already has. That answer must still be the error that stopped the
+        fan-out - unpacking reads ``status`` before ``status;series``, so a peer naming its
+        own failure would replace the latched one on read order alone (issue #1042).
+        """
+        latched = {"code": "response_too_large", "error": "series crossed the byte budget"}
+        peer = {"code": "http_error", "error": "status 502", "status_code": 502}
+        gate = asyncio.Event()
+
+        async def fake_fetch(pid: str, endpoint: str, params=None):
+            if endpoint == "status":
+                await gate.wait()
+                return None, peer
+            if endpoint == "status;series":
+                await asyncio.sleep(0)
+                gate.set()
+                return None, latched
+            await asyncio.sleep(0)
+            return {"data": []}, None
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+
+        _, _, _, _, extra, err = await asyncio.wait_for(
+            data_mod.fetch_overview_payloads("p1", "-30d", "now", 10, include_extra=False), timeout=1
+        )
+
+        assert err == latched
+        assert extra is None
+
     def test_stop_signal_latches_the_first_error_and_only_errors(self):
         """A success never latches; the first error is the one reported."""
         stop = data_mod._FanoutStop()

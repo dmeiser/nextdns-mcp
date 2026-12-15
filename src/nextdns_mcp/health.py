@@ -18,7 +18,7 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .client import ProbeClientOwner
+from .client import ProbeClientOwner, RawProbeTransport
 from .config import ConfigurationError
 from .lifespan import server_resources
 
@@ -27,8 +27,9 @@ logger = logging.getLogger(__name__)
 HEALTH_PROBE_PATH = "/profiles"
 """Cheapest authenticated read on the NextDNS API.
 
-``GET /profiles`` returns the caller's profile list, so a 2xx proves the API
-key is accepted without touching (or mutating) any specific profile."""
+The probe sends ``HEAD /profiles``: a 2xx proves the API key is accepted
+without touching (or mutating) any specific profile, and without reading the
+profile-list response body into memory."""
 
 HEALTH_PROBE_TIMEOUT = 5.0
 """Seconds allowed for the readiness probe before NextDNS is called unreachable."""
@@ -131,7 +132,7 @@ class ReadinessProber:
         """Probe the NextDNS API once with the configured credentials.
 
         The request goes through this prober's raw probe transport owner
-        (``client.ProbeClientOwner.get()``), which bypasses profile access
+        (``client.ProbeClientOwner.get_async()``), which bypasses profile access
         control: a local ACL denial must not mask the true upstream
         authentication state. Only the status code and the exception type
         name are reported, never the API key, the auth headers, or the response
@@ -142,8 +143,8 @@ class ReadinessProber:
             _HealthFailure.
         """
         try:
-            probe_client = self._probe_client.get()
-            response = await probe_client.request("GET", HEALTH_PROBE_PATH, timeout=HEALTH_PROBE_TIMEOUT)
+            probe_client = await self._probe_client.get_async()
+            response = await _probe_response(probe_client)
         except ConfigurationError as exc:
             return _configuration_failure(exc)
         except httpx.TimeoutException:
@@ -184,6 +185,39 @@ def register_health_route(mcp: FastMCP) -> None:
         return JSONResponse({"status": "error"}, status_code=503)
 
     mcp.custom_route("/health", methods=["GET"])(health_check)
+
+
+_HEAD_UNSUPPORTED_STATUSES = (405, 501)
+"""Answers that mean the probe method is not routed, not that the API is unusable.
+
+A self-hosted ``NEXTDNS_API_BASE`` proxy, or an upstream edge change, can refuse
+``HEAD`` while the same credentials work over ``GET``. Classifying that as
+``unreachable`` would keep a healthy server reporting itself permanently
+unready, so the probe retries the method it has always supported. The retry goes
+through the status-only GET, so even this branch reads no body.
+"""
+
+
+async def _probe_response(probe_client: RawProbeTransport) -> httpx.Response:
+    """Ask NextDNS for readiness, preferring the header-only request.
+
+    ``HEAD`` answers without a body. When the target does not route that method
+    (see :data:`_HEAD_UNSUPPORTED_STATUSES`) the probe repeats the request as a
+    ``GET``, so an unrouted method cannot read as an unhealthy API; that retry is
+    sent through :meth:`RawProbeTransport.get_status`, which closes the response
+    at the status line, so the fallback costs a round trip rather than the whole
+    profile list. The two calls share one deadline, so
+    :data:`HEALTH_PROBE_TIMEOUT` bounds the whole probe rather than each attempt:
+    a ``HEAD`` answered slowly at the deadline leaves no budget for the retry,
+    which is not sent.
+    """
+    started_at = time.monotonic()
+    response = await probe_client.head(HEALTH_PROBE_PATH, timeout=HEALTH_PROBE_TIMEOUT)
+    if response.status_code in _HEAD_UNSUPPORTED_STATUSES:
+        remaining = HEALTH_PROBE_TIMEOUT - (time.monotonic() - started_at)
+        if remaining > 0:
+            return await probe_client.get_status(HEALTH_PROBE_PATH, timeout=remaining)
+    return response
 
 
 def _log_readiness_failure(failure: _HealthFailure) -> None:

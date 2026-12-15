@@ -329,15 +329,28 @@ def _reap_process(process: subprocess.Popen[bytes]) -> None:
             _close_pipe(stream)
 
 
-def _discard_startup(future: "asyncio.Future[subprocess.Popen[bytes]]") -> None:
-    """Reclaim a worker whose start was cancelled before it completed.
+async def _reap_cancelled_startup(starting: "asyncio.Future[subprocess.Popen[bytes]]") -> None:
+    """Wait out a cancelled spawn, then reap the worker it produced, if any.
 
-    Done callbacks run on the event loop, and reaping blocks for up to ~5s, so
-    the reap is handed to the default executor instead of stalling the loop.
+    Cancelling the start cannot cancel ``Popen`` itself: the spawn runs in an
+    executor thread, so the child either still appears or the spawn fails. The
+    caller keeps ownership until the child is reaped, which is what lets a
+    provider's teardown finish only after every subprocess it started is gone
+    (issue #996): a reap scheduled as a detached done-callback would run after
+    the provider had already returned from shutdown.
     """
-    if future.cancelled() or future.exception() is not None:
+    while not starting.done():
+        try:
+            await asyncio.gather(asyncio.shield(starting), return_exceptions=True)
+        except asyncio.CancelledError:
+            # Re-shield and keep waiting: the caller's cancellation must not
+            # abandon a child that still lives in the executor thread.
+            continue
+    if starting.cancelled() or starting.exception() is not None:
+        # A cancelled or failed spawn produced no process, so there is nothing
+        # to reap; the caller re-raises the cancellation that reached the start.
         return
-    future.get_loop().run_in_executor(None, _reap_process, future.result())
+    await _reap_process_off_loop(starting.result())
 
 
 def _startup_error(stderr_lines: list[str]) -> RuntimeError:
@@ -660,25 +673,47 @@ class DenoPyodideSandbox:
         async with self._lock:
             await self._ensure_worker()
 
+    def has_live_worker(self) -> bool:
+        """True when a worker this sandbox started is still running.
+
+        A queued pre-started worker can die while it waits, and the caller must
+        re-start it on the cold-start budget instead of discovering the death
+        inside the execution budget (issue #996).
+        """
+        with self._state_lock:
+            worker = self._worker
+        return worker is not None and worker.process.poll() is None
+
     def stop(self) -> None:
         """Discard the worker, remove its scratch directory, and close this sandbox.
 
         The slots are taken under ``_state_lock`` so a concurrent cold start
         cannot publish a worker behind the shutdown, and the reaping and scratch
         removal happen outside the lock because reaping blocks for up to 5s.
-        Calling ``stop()`` twice is safe: the second call finds nothing left.
+        Calling ``stop()`` twice is safe: the second call finds nothing left to
+        take, and once the first stop's reap has finished it is a cheap no-op.
+        A second call that arrives *while the first reap is still running*
+        waits for it on ``_stopped_reap_done`` instead of returning over a
+        live subprocess (issue #996): the render's finally-block and the
+        provider's teardown sweep overlap exactly there.
         """
         with self._state_lock:
             self._closed = True
             worker, self._worker = self._worker, None
             scratch_dir, self._scratch_dir = self._scratch_dir, None
+            stopped_reap_done = self._stopped_reap_done
             if worker is not None:
-                self._stopped_reap_done.clear()
+                stopped_reap_done.clear()
         if worker is not None:
             try:
                 _reap_process(worker.process)
             finally:
-                self._stopped_reap_done.set()
+                stopped_reap_done.set()
+        elif not stopped_reap_done.is_set():
+            # A concurrent stop already took the process slot and is reaping
+            # it in another thread. Returning now would let teardown finish
+            # over a still-living worker.
+            stopped_reap_done.wait()
         if scratch_dir is not None:
             _remove_sandbox_tree(scratch_dir)
 
@@ -700,7 +735,27 @@ class DenoPyodideSandbox:
 
     async def _execute(self, code: str, data: dict[str, Any] | None) -> dict[str, Any]:
         request_id = uuid4().hex
-        worker = await self._ensure_worker()
+        # Snapshot the slot and the closed flag together under ``_state_lock``
+        # (every writer holds it): a concurrent stop() swaps both, so reading
+        # them apart could dispatch a worker the shutdown already closed.
+        with self._state_lock:
+            closed = self._closed
+            published = self._worker
+        if published is not None:
+            if closed:
+                raise _WorkerGone("Sandbox is shut down")
+            # Dispatch the worker the provider already started, taken once.
+            # Re-polling it here (or calling _ensure_worker again) leaves a
+            # window in which a death is discovered inside EXECUTION_TIMEOUT and
+            # answered with a replacement boot that budget cannot afford; a
+            # worker that exits is reported by the exchange's own dead-worker
+            # path instead (#996).
+            worker = published
+        else:
+            # Never started: the request-path contract still cold-starts here,
+            # and a sandbox the provider already stopped refuses rather than
+            # spawning a worker nothing will reap.
+            worker = await self._ensure_worker()
         # Only a live worker means a dispatched execution: a sandbox that was
         # already shut down must not leave an execution record behind.
         logger.info(
@@ -816,8 +871,14 @@ class DenoPyodideSandbox:
         try:
             process = await asyncio.shield(starting)
         except asyncio.CancelledError:
-            # Popen may still be running in its executor thread; reclaim it.
-            starting.add_done_callback(_discard_startup)
+            # Popen may still be running in its executor thread; reclaim it and
+            # hold ownership until that reap is done before surfacing the cancel.
+            # The reap's own failure is logged, not allowed to replace the
+            # cancellation that reached this start (#996).
+            try:
+                await _reap_cancelled_startup(starting)
+            except Exception:
+                logger.warning("Failed to reap a cancelled sandbox startup", exc_info=True)
             raise
         try:
             await _await_ready(process)

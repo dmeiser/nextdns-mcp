@@ -153,7 +153,7 @@ treat that failure as a chain-order question before changing logging behavior.
 - A ranked search answer is not the whole catalog, so a caller must not infer catalog
   size from one answer.
 - The transform borrows FastMCP's private surface — `_search`, `_make_search_tool`,
-  `_make_call_tool`, `_render_results`, and the privately-set `_max_results` — which is
+  `_make_call_tool`, and the privately-set `_max_results` — which is
   why the `fastmcp>=4.1.8` floor in `pyproject.toml` is kept with it. The complete
   upstream compatibility inventory and its bump checks live in
   [ADR 0008](0008-upstream-integration-compatibility-surface.md); these private hooks

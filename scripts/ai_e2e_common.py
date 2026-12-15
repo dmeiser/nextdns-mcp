@@ -28,13 +28,12 @@ repository root on ``sys.path`` so it is importable as
 
 from __future__ import annotations
 
-import contextlib
 import os
 import random
 import string
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, get_args
+from typing import Any, get_args
 
 from nextdns_mcp.config import get_api_base
 from nextdns_mcp.payload import error_field_text
@@ -215,28 +214,8 @@ def write_private_text(path: Any, text: str) -> None:
     file; if it fails, nothing is written and the error propagates - an
     artifact that cannot be made private is an artifact not written.
     """
-    with private_open(path, "w") as fh:
+    with open_private_file(path, "w") as fh:
         fh.write(text)
-
-
-@contextlib.contextmanager
-def private_open(path: Any, mode: Literal["w", "a"] = "w"):
-    """Open a harness artifact 0600, creating or tightening it.
-
-    The report records tool names with profile ids and call payloads; the
-    container's umask default would leave that readable by every user of the
-    CI host. The fail-closed open itself is the shared
-    ``private_fs.open_private_file`` (issue #804), which applies the mode through
-    the fd so a pre-existing permissive file is tightened too, not only a
-    brand-new one made private; if 0600 cannot be established the artifact is
-    not written at all. The shared open also refuses symlinks, FIFOs and
-    non-regular files before the mode change (issue #332).
-    """
-    fh = open_private_file(path, mode)
-    try:
-        yield fh
-    finally:
-        fh.close()
 
 
 @dataclass

@@ -36,6 +36,7 @@ from .config import (
     is_generative_ui_enabled,
     validate_configuration,
 )
+from .constants import RENDERER_RESOURCE_URI
 from .errors import StateOwnershipError
 from .run_options import (  # noqa: F401
     _is_loopback_host,
@@ -89,14 +90,12 @@ _DELEGATED_HANDLERS: dict[str, DelegatedHandler] = {"downloadLogs": _delegate_do
 
 _COMPOSITE_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
 
-_COMPOSITE_RENDERER_URI = "ui://nextdns/renderer.html"
-
 
 def _register_composite_renderer(server: FastMCP) -> None:
     """Publish the self-contained renderer the app-flagged composite tools point at."""
 
     @server.resource(
-        _COMPOSITE_RENDERER_URI,
+        RENDERER_RESOURCE_URI,
         name="NextDNS Prefab Renderer",
         mime_type=UI_MIME_TYPE,
         app=AppConfig(
@@ -189,7 +188,7 @@ def _register_composite_tools(server: FastMCP) -> None:
 def _composite_meta(composite: _CompositeTool) -> dict[str, Any] | None:
     """Point an app-flagged composite at the bundled renderer resource."""
     if composite.app:
-        return {"ui": app_config_to_meta_dict(AppConfig(resource_uri=_COMPOSITE_RENDERER_URI))}
+        return {"ui": app_config_to_meta_dict(AppConfig(resource_uri=RENDERER_RESOURCE_URI))}
     return None
 
 

@@ -97,7 +97,7 @@ def test_flag_overrides_replace_config_fields_and_tool_search(
     assert config.profile_name == "custom-prof"
     assert config.timeout_s == 120.0 and config.step_timeout_s == 30.0
     assert config.verbose is True and config.codemode is True
-    assert cli.os.environ["NEXTDNS_TOOL_SEARCH"] == "bm25"
+    assert config.server["env"]["NEXTDNS_TOOL_SEARCH"] == "bm25"
     assert "VERDICT : PASS" in capsys.readouterr().out
 
 
@@ -109,7 +109,7 @@ def test_defaults_leave_config_fields_unchanged(h: Any, passed_run: AsyncMock, t
     _, config = _awaited_args(passed_run)
     assert config.model == "base-model" and config.timeout_s == 10.0
     assert config.verbose is False and config.codemode is False
-    assert "NEXTDNS_TOOL_SEARCH" not in cli.os.environ
+    assert "NEXTDNS_TOOL_SEARCH" not in config.server["env"]
 
 
 def test_summarize_exits_before_any_run(h: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
@@ -180,7 +180,7 @@ def test_missing_api_key_skips_and_writes_the_skip_report(monkeypatch: Any, tmp_
 
     assert cli.main(["--report", str(report_path)]) == 0
     out = capsys.readouterr().out
-    assert "SKIP: NEXTDNS_API_KEY is not set" in out
+    assert "SKIP: no NextDNS API key resolved" in out
     assert report_path.exists()
     run.assert_not_awaited()
 
@@ -192,9 +192,29 @@ def test_missing_api_key_with_stdout_report_writes_no_file(monkeypatch: Any, tmp
     run = AsyncMock()
     monkeypatch.setattr(ai_e2e_run, "run_harness", run)
     assert cli.main(["--report", "-"]) == 0
-    assert "SKIP: NEXTDNS_API_KEY is not set" in capsys.readouterr().out
+    assert "SKIP: no NextDNS API key resolved" in capsys.readouterr().out
     assert list(tmp_path.iterdir()) == []
     run.assert_not_awaited()
+
+
+def test_a_key_file_credential_does_not_skip_the_run(
+    h: Any, passed_run: AsyncMock, monkeypatch: Any, tmp_path: Path, capsys: Any
+):
+    """The gate resolves the credential the child will use, not the ambient variable.
+
+    A run whose only credential is NEXTDNS_API_KEY_FILE used to write the SKIP
+    report before the config was even loaded, even though the probe, the actor
+    child and the measuring client all resolve the file key correctly.
+    """
+    key_file = tmp_path / "secret"
+    key_file.write_text("sk-from-file\n", encoding="utf-8")
+    monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+    monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+
+    assert cli.main(["--report", "-", "--quiet"]) == 0
+    api_key, _ = _awaited_args(passed_run)
+    assert api_key == "sk-from-file"
+    assert "SKIP:" not in capsys.readouterr().out
 
 
 def test_invalid_config_file_exits_2(h: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):

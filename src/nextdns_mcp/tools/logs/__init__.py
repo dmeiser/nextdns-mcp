@@ -56,7 +56,11 @@ from .redirects import (
     redirect_client_owned,
 )
 from .retention import (
+    MAX_CONCURRENT_DOWNLOADS,
+    MAX_IN_FLIGHT_DOWNLOAD_BYTES,
     MAX_RETAINED_DOWNLOADS,
+    MAX_UNRECLAIMED_DOWNLOADS,
+    DownloadBudgetExceededError,
     DownloadRegistry,
     MissingDownloadRegistryError,
     _download_registry,  # noqa: F401
@@ -84,7 +88,11 @@ __all__ = [
     "BODY_SLICE_BYTES",
     "DOWNLOAD_PREVIEW_MAX_BYTES",
     "DOWNLOAD_PREVIEW_MAX_LINES",
+    "MAX_CONCURRENT_DOWNLOADS",
+    "MAX_IN_FLIGHT_DOWNLOAD_BYTES",
     "MAX_RETAINED_DOWNLOADS",
+    "MAX_UNRECLAIMED_DOWNLOADS",
+    "DownloadBudgetExceededError",
     "DownloadRedirectRefusedError",
     "DownloadRegistry",
     "DownloadTooLargeError",

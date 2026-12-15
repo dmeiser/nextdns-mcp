@@ -34,6 +34,7 @@ from nextdns_mcp.errors import (
     upstream_error_codes,
 )
 from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEYS
+from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.plots import _plot_analytics_series_impl
 from nextdns_mcp.transport import is_error_payload
 
@@ -73,6 +74,18 @@ def owned_api_client() -> Iterator[None]:
     network request.
     """
     with client_module.api_client_owned(client_module.ApiClientOwner()):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def owned_download_registry():
+    """Publish a download registry, as a server lifespan would.
+
+    A download with no owner is refused before it streams, so a tool-level
+    download contract test needs one to reach its failure mode. Publishing a
+    fresh registry per test also keeps a download from leaking into another.
+    """
+    with logs_module.downloads_owned():
         yield
 
 
@@ -215,6 +228,26 @@ class TestErrorPayloadShape:
         assert payload["retryAfter"] == 10**9
         assert payload["context"] == ["x" * MAX_RESPONSE_BODY_CHARS + TRUNCATION_MARKER]
         assert payload["meta"] == {"reason": "y" * MAX_RESPONSE_BODY_CHARS + TRUNCATION_MARKER, "ok": True}
+        assert payload["response_body_truncated"] is True
+
+    def test_http_error_payload_structured_error_container_is_never_stringified(self):
+        # The structured-body guard decides on truthiness alone. Reading the field as
+        # text first would traverse the whole container and allocate a string for it
+        # before the depth, key, and item caps run - unbounded work for content the
+        # bounder is about to cut anyway (WORK-519 review).
+        class _ContainerThatRefusesToStr(list):
+            def __str__(self) -> str:
+                raise AssertionError("the structured-error guard must not stringify the error field")
+
+        big = "x" * (100 * 1024)
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock()
+        exc.response.status_code = 400
+        exc.response.json.return_value = {"error": _ContainerThatRefusesToStr([big]), "code": "upstream_boom"}
+        payload = http_error_payload("msg", exc)
+        assert payload["error"] == [big[:MAX_RESPONSE_BODY_CHARS] + TRUNCATION_MARKER]
+        assert payload["code"] == "upstream_boom"
+        assert payload["status_code"] == 400
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_bounds_oversized_structured_field_key(self):

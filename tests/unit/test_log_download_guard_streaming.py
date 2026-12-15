@@ -748,6 +748,9 @@ class TestCancellationDuringAWrite:
         )
         owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
         owner_cm.__enter__()
+        # A download without an owner is refused before it streams, so publish one.
+        registry_cm = logs_module.downloads_owned()
+        registry_cm.__enter__()
 
         loop = asyncio.get_running_loop()
         cancel_requested = threading.Event()
@@ -765,6 +768,7 @@ class TestCancellationDuringAWrite:
         finally:
             thread.join(_WRITE_START_SECONDS + _RELEASE_SECONDS)
             await other
+            registry_cm.__exit__(None, None, None)
             owner_cm.__exit__(None, None, None)
 
         assert watcher.loop_stayed_free, watcher.note

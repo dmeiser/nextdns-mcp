@@ -25,18 +25,37 @@ permissions:
   contents: read
 
 # WORK-381: a shared concurrency group let one ref supersede another ref's
-# pending required check. Keep groups ref-scoped and cancel-in-progress=false:
-# cancellation can skip deleteProfile teardown and leak profiles, and can remove
-# the main-branch run Auto Release gates on. A group cannot queue multiple
-# pending runs, so a repo-wide queue would reintroduce cross-ref cancellation.
+# pending required check. Keep cancel-in-progress=false: cancellation can
+# skip deleteProfile teardown and leak profiles, and can remove the
+# main-branch run Auto Release gates on.
+# Cross-ref serialization: ``queue: max`` (GA May 2026) allows up to 100
+# pending runs in a concurrency group, so a repo-wide group now QUEUES later
+# arrivals behind this run instead of cancelling them. One live suite runs
+# account-wide at a time while every ref's pending check completes.
+# Tradeoff, accepted for WORK-381: same-ref supersession goes away too, so a
+# rapid push cadence queues obsolete heads FIFO ahead of a later required
+# check (bounded at 100 pending, past which arrivals are cancelled). Watch
+# queue depth ahead of main runs as push velocity grows.
 concurrency:
-  group: nextdns-live-api-${{ github.ref }}
+  group: nextdns-live-api
   cancel-in-progress: false
+  queue: max
 
 jobs:
   e2e:
     name: E2E Container (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    # Bounded so one hung suite cannot hold the repo-wide queue's running slot
+    # for GitHub's 360-minute default. No step-level timeout is added on top:
+    # a step timeout SIGTERMs the suite past its in-process finally that calls
+    # cleanup_profile/deleteProfile, and the runner installs no signal handler,
+    # so it would trade a stuck queue slot for a leaked test profile. The
+    # suite bounds its own waits instead: bounded per-call attempts and the
+    # suite-wide 429 wait ceiling (RATE_LIMIT_WAIT_BUDGET_SECONDS in
+    # scripts/container_e2e_config.py). A call that hangs with no 429 at all
+    # is a separate defect, and recovering a profile whose suite died before
+    # teardown is WORK-421's, not something a step timeout papers over.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       # Live-write runs against the shared dev account trip the upstream rate

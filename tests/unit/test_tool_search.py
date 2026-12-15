@@ -8,10 +8,13 @@ transforms in. The call-path half of the suite lives in
 """
 
 import json
+from collections.abc import Sequence
+from typing import Any
 
 import pytest
 
 from nextdns_mcp import tool_search as ts
+from nextdns_mcp import tool_search_answer as search_answer
 from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.config import ConfigurationError, get_tool_search_mode
 from nextdns_mcp.server import build_mcp_server, published_tool_names
@@ -299,9 +302,12 @@ class TestExactNamedToolPrecedence:
             Tool.from_function(lambda: None, name="dohLookup"),
             Tool.from_function(lambda: None, name="listProfiles"),
         ]
-        ranked = await transform._search(tools, "dohLookup")
-        assert ts.exact_named_answer.get() == frozenset({"dohLookup"})
-        await transform._render_results(ranked)
+        # Publish happens inside the answer scope, which is how the server
+        # reaches the search; a bare ``_search()`` leaves the context alone.
+        async with ts.fallback_answer_scope():
+            ranked = await transform._search(tools, "dohLookup")
+            assert ts.exact_named_answer.get() == frozenset({"dohLookup"})
+            await transform._render_results(ranked)
         assert ts.exact_named_answer.get() == frozenset()
 
 
@@ -947,8 +953,8 @@ class TestParametersSentBesideTheName:
         assert "totally_made_up" in json.dumps(getattr(result, "structured_content", None) or {})
 
 
-class TestFallbackAnswerModeTokens:
-    """The fallback flag is set with a token and restored, never stamped False."""
+class TestFallbackAnswerScope:
+    """The fallback flag is scoped to search-and-render, never stamped False or left set."""
 
     @staticmethod
     def _catalog():
@@ -964,20 +970,22 @@ class TestFallbackAnswerModeTokens:
         transform = ts.FallbackBM25SearchTransform(endpoints={})
         tools = self._catalog()
 
-        ranked = await transform._search(tools, "qxqv zzxj unmatchable words")
-        assert ts.fallback_answer.get() is True, "the fallback budget must be visible to the render"
-        await transform._render_results(ranked)
-        assert ts.fallback_answer.get() is False, "the render must restore the prior mode"
+        async with search_answer.fallback_answer_scope():
+            ranked = await transform._search(tools, "qxqv zzxj unmatchable words")
+            assert ts.fallback_answer.get() is True, "the fallback budget must be visible to the render"
+            await transform._render_results(ranked)
+        assert ts.fallback_answer.get() is False, "leaving the scope must restore the prior mode"
 
     @pytest.mark.asyncio
     async def test_an_unrendered_search_yields_to_the_next_one(self):
         transform = ts.FallbackBM25SearchTransform(endpoints={})
         tools = self._catalog()
 
-        await transform._search(tools, "qxqv zzxj unmatchable words")
-        ranked = await transform._search(tools, "profile")
-        assert ts.fallback_answer.get() is False, "a second search must not inherit the first's mode"
-        await transform._render_results(ranked)
+        async with search_answer.fallback_answer_scope():
+            await transform._search(tools, "qxqv zzxj unmatchable words")
+            ranked = await transform._search(tools, "profile")
+            assert ts.fallback_answer.get() is False, "a second search must not inherit the first's mode"
+            await transform._render_results(ranked)
         assert ts.fallback_answer.get() is False
 
     @pytest.mark.asyncio
@@ -986,8 +994,9 @@ class TestFallbackAnswerModeTokens:
         tools = self._catalog()
         token = ts.fallback_answer.set(True)
         try:
-            ranked = await transform._search(tools, "profile")
-            await transform._render_results(ranked)
+            async with search_answer.fallback_answer_scope():
+                ranked = await transform._search(tools, "profile")
+                await transform._render_results(ranked)
             assert ts.fallback_answer.get() is True, "reset must restore the caller's value, not stamp False"
         finally:
             ts.fallback_answer.reset(token)
@@ -997,12 +1006,222 @@ class TestFallbackAnswerModeTokens:
         from unittest.mock import Mock
 
         transform = ts.FallbackBM25SearchTransform(endpoints={})
-        ranked = await transform._search(self._catalog(), "qxqv zzxj unmatchable words")
         monkeypatch.setattr(ts, "budget_results", Mock(side_effect=RuntimeError("render failed")))
 
-        with pytest.raises(RuntimeError, match="render failed"):
-            await transform._render_results(ranked)
+        async with search_answer.fallback_answer_scope():
+            ranked = await transform._search(self._catalog(), "qxqv zzxj unmatchable words")
+            with pytest.raises(RuntimeError, match="render failed"):
+                await transform._render_results(ranked)
         assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    async def test_a_caller_supplied_serializer_is_used(self, is_async):
+        """The base render path invokes the supplied serializer instead of our own."""
+        from fastmcp import Client, FastMCP
+
+        seen: list[bool] = []
+
+        def serializer(tools):
+            seen.append(ts.fallback_answer.get())
+            return [{"name": "custom", "count": len(tools)}]
+
+        async def async_serializer(tools):
+            return serializer(tools)
+
+        server = FastMCP("serializer-test")
+        for tool in self._catalog():
+            server.add_tool(tool)
+        server.add_transform(
+            ts.FallbackBM25SearchTransform(
+                search_result_serializer=async_serializer if is_async else serializer,
+                endpoints={},
+            )
+        )
+
+        async with Client(server) as client:
+            result = await client.call_tool("search_tools", {"query": "qxqv zzxj unmatchable words"})
+
+        assert result.data == [{"name": "custom", "count": 2}]
+        assert seen == [True], "the fallback flag must stay visible to a supplied serializer"
+        assert ts.fallback_answer.get() is False, "the flag must not leak past a supplied serializer"
+
+    @pytest.mark.asyncio
+    async def test_a_supplied_serializer_failure_restores_the_fallback_mode(self):
+        """A serializer that raises must not leave the task's fallback flag set."""
+        from fastmcp import Client, FastMCP
+
+        seen: list[bool] = []
+
+        def exploding_serializer(tools):
+            seen.append(ts.fallback_answer.get())
+            raise RuntimeError("supplied serializer failed")
+
+        server = FastMCP("failing-serializer-test")
+        for tool in self._catalog():
+            server.add_tool(tool)
+        server.add_transform(
+            ts.FallbackBM25SearchTransform(search_result_serializer=exploding_serializer, endpoints={})
+        )
+
+        async with Client(server) as client:
+            failed = await client.call_tool(
+                "search_tools", {"query": "qxqv zzxj unmatchable words"}, raise_on_error=False
+            )
+            assert failed.is_error
+            assert seen == [True]
+            assert ts.fallback_answer.get() is False
+
+            await client.call_tool("search_tools", {"query": "profile"}, raise_on_error=False)
+            assert seen == [True, False], "a ranked search after the failure must start from the prior mode"
+            assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
+    async def test_a_falsy_but_callable_serializer_still_renders(self):
+        """A callable that reports itself falsy survives registration and answers the call.
+
+        FastMCP's own constructor registers the serializer with `or`, so the
+        assertion is on what `search_tools` returns, not on what was forwarded.
+        """
+        from fastmcp import Client, FastMCP
+        from fastmcp.tools.base import Tool
+
+        class FalsySerializer:
+            def __bool__(self) -> bool:
+                return False
+
+            def __call__(self, tools: Sequence[Tool]) -> list[dict[str, Any]]:
+                return [{"name": "falsy_supplied", "count": len(tools)}]
+
+        server = FastMCP("falsy-serializer-test")
+        for tool in self._catalog():
+            server.add_tool(tool)
+        server.add_transform(ts.FallbackBM25SearchTransform(search_result_serializer=FalsySerializer(), endpoints={}))
+
+        async with Client(server) as client:
+            result = await client.call_tool("search_tools", {"query": "qxqv zzxj unmatchable words"})
+        assert result.data == [{"name": "falsy_supplied", "count": 2}]
+
+    @pytest.mark.asyncio
+    async def test_a_supplied_serializer_scope_restores_the_exact_named_context(self):
+        """A supplied serializer that bypasses `_serialize_results` must not leak exact names.
+
+        The base renderer never reaches `_serialize_results`'s finally, so the
+        scope has to restore the exact-name context on exit like the fallback
+        flag. Asserted in the search's own task: a mounted `Client` call runs
+        the tool body in a different one and would never observe the leak.
+        """
+        transform = ts.FallbackBM25SearchTransform(search_result_serializer=lambda tools: [], endpoints={})
+        tools = self._catalog()
+
+        assert ts.exact_named_answer.get() == frozenset()
+        async with search_answer.fallback_answer_scope():
+            ranked = await transform._search(tools, "getProfile")
+            assert ts.exact_named_answer.get() == frozenset({"getProfile"}), "the search must publish exact names"
+            await transform._render_results(ranked)
+            assert ts.exact_named_answer.get() == frozenset({"getProfile"}), "the supplied serializer cannot clear them"
+        assert ts.exact_named_answer.get() == frozenset(), "leaving the scope must restore the exact-name context"
+
+    @pytest.mark.asyncio
+    async def test_a_raising_supplied_serializer_scope_erases_the_exact_named_context(self):
+        """A supplied serializer that raises must also leave no exact names behind."""
+
+        def exploding_serializer(tools):
+            raise RuntimeError("supplied serializer failed")
+
+        transform = ts.FallbackBM25SearchTransform(search_result_serializer=exploding_serializer, endpoints={})
+        tools = self._catalog()
+
+        async with search_answer.fallback_answer_scope():
+            ranked = await transform._search(tools, "getProfile")
+            with pytest.raises(RuntimeError, match="supplied serializer failed"):
+                await transform._render_results(ranked)
+        assert ts.exact_named_answer.get() == frozenset()
+        assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
+    async def test_a_standalone_search_publishes_no_answer_state(self):
+        """A search outside the scope leaves both answer contexts untouched.
+
+        Exact names are published for the render, so a search that never
+        renders must not publish them either - the same contract as the mode.
+        """
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        await transform._search(self._catalog(), "getProfile")
+
+        assert ts.exact_named_answer.get() == frozenset()
+        assert ts.fallback_answer.get() is False
+
+    @pytest.mark.asyncio
+    async def test_a_standalone_search_does_not_break_the_next_server_search(self):
+        """A bare search must not poison a later server search in the same process.
+
+        The search runs in the test's context and the tool body in a child task;
+        state the search leaves behind is inherited by that task, and a reset
+        token from the parent context fails there.
+        """
+        from fastmcp import Client, FastMCP
+
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        await transform._search(self._catalog(), "getProfile")
+
+        server = FastMCP("inherit-after-search-test")
+        server.add_transform(transform)
+        for tool in self._catalog():
+            server.add_tool(tool)
+
+        async with Client(server) as client:
+            failed = await client.call_tool("search_tools", {"query": "getProfile"}, raise_on_error=False)
+            assert not failed.is_error, failed
+            assert ts.exact_named_answer.get() == frozenset()
+
+    @pytest.mark.asyncio
+    async def test_a_standalone_search_leaves_the_task_mode_alone(self):
+        """A direct `_search` that never renders must not publish the fallback budget."""
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        tools = self._catalog()
+
+        assert ts.fallback_answer.get() is False
+        await transform._search(tools, "qxqv zzxj unmatchable words")
+        assert ts.fallback_answer.get() is False, "a standalone fallback search must not publish its mode"
+
+        token = ts.fallback_answer.set(True)
+        try:
+            await transform._search(tools, "profile")
+            assert ts.fallback_answer.get() is True, "a standalone search must not stamp the mode False"
+        finally:
+            ts.fallback_answer.reset(token)
+
+    def test_a_search_tool_without_a_writable_fn_fails_loudly(self, monkeypatch):
+        """A FastMCP bump that changes `FunctionTool.fn` must raise, not silently drop the scope."""
+        from fastmcp.server.transforms.search import BM25SearchTransform
+        from fastmcp.tools.base import Tool
+
+        from nextdns_mcp.config import ConfigurationError
+
+        plain_tool = Tool.model_construct(name="search_tools")
+        monkeypatch.setattr(BM25SearchTransform, "_make_search_tool", lambda self: plain_tool)
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        with pytest.raises(ConfigurationError, match="search_tools"):
+            transform._make_search_tool()
+
+    def test_a_search_tool_with_a_frozen_fn_fails_loudly(self, monkeypatch):
+        """A frozen `fn` must raise ConfigurationError too, not the raw assignment error."""
+        from fastmcp.tools.function_tool import FunctionTool
+
+        from nextdns_mcp.config import ConfigurationError
+
+        real_setattr = FunctionTool.__setattr__
+
+        def freezing_setattr(instance: FunctionTool, name: str, value: Any) -> None:
+            if name == "fn":
+                raise ValueError("model is frozen")
+            real_setattr(instance, name, value)
+
+        monkeypatch.setattr(FunctionTool, "__setattr__", freezing_setattr)
+        transform = ts.FallbackBM25SearchTransform(endpoints={})
+        with pytest.raises(ConfigurationError, match="search_tools"):
+            transform._make_search_tool()
 
 
 class TestAcronymPluralWords:

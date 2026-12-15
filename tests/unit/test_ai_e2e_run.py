@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -190,6 +191,274 @@ class TestStepRangeCli:
             ]
         )
         assert seen == {"steps": "20-21,profiles.delete", "start": "logs.get", "end": "99"}
+
+    def test_tool_search_flag_reaches_the_server_env_without_leaking_into_process_env(self, h, monkeypatch, tmp_path):
+        """--tool-search used to write os.environ without restoring it."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
+        seen: dict[str, object] = {}
+
+        async def fake_run(api_key, config):
+            seen["tool_search"] = config.server["env"].get("NEXTDNS_TOOL_SEARCH")
+            return h.Report(started_at=1.0, finished_at=2.0)
+
+        monkeypatch.setattr(run_mod, "run_harness", fake_run)
+        assert h.main(["--tool-search", "off", "--report", str(tmp_path / "r.jsonl"), "--quiet"]) == 0
+        assert seen["tool_search"] == "off"
+        assert "NEXTDNS_TOOL_SEARCH" not in os.environ
+
+    def test_tool_search_flag_does_not_leak_on_an_early_exit(self, h, monkeypatch, capsys):
+        monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
+        assert h.main(["--tool-search", "off", "--print-steps"]) == 0
+        assert "Step catalog (" in capsys.readouterr().out
+        assert "NEXTDNS_TOOL_SEARCH" not in os.environ
+
+    def test_a_probe_abort_is_a_clean_error_exit(self, h, monkeypatch, capsys, tmp_path):
+        """The probe aborts inside run_harness now; the CLI still exits 2 with 'error:'."""
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+
+        def _boom(config):
+            raise h.HarnessAbortError("profile-protection probe failed (boom)")
+
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", _boom)
+        report_path = tmp_path / "r.jsonl"
+        assert h.main(["--steps", "1", "--report", str(report_path), "--quiet"]) == 2
+        captured = capsys.readouterr()
+        assert "error: profile-protection probe failed (boom)" in captured.err
+        assert not report_path.exists()
+
+
+class TestInProcessEnvironmentIsolation:
+    """A resolved plot profile belongs to one run, not to the next in-process run."""
+
+    def test_auto_selected_plot_profile_does_not_leak_into_later_runs(self, h, monkeypatch, tmp_path):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
+
+        prompts: list[str] = []
+        active: dict[str, bool] = {"first": True}
+
+        class _FakeMeasureClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                self.api_key = api_key
+                self.api_base = api_base
+                self.plot_profile = plot_profile
+                self.deleted: set[str] = set()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def rest_get(self, path, params=None):
+                if path == "/profiles":
+                    rows = [{"id": "testpid", "name": "Test"}]
+                    if active["first"]:
+                        rows.append({"id": "home12", "name": "Home"})
+                    return {"status": 200, "ok": True, "body": {"data": rows}}
+                if path == "/profiles/testpid" and "testpid" not in self.deleted:
+                    return {"status": 200, "ok": True, "body": {"data": {"id": "testpid"}}}
+                if path == "/profiles/home12/analytics/status":
+                    return {"status": 200, "ok": True, "body": {"data": [{"queries": 5}]}}
+                return {"status": 404, "ok": False, "body": {}}
+
+            async def rest_delete(self, path):
+                self.deleted.add(path.rsplit("/", 1)[-1])
+                return {"status": 200, "ok": True, "body": {}}
+
+        async def _provision(config, targets):
+            return "testpid", "provisioned"
+
+        async def _delete(config, pid):
+            return ""
+
+        async def _actor(config, prompt, workdir, retries=0):
+            prompts.append(prompt)
+            return h.ActorRun(command=["fake"])
+
+        monkeypatch.setattr(run_mod, "MeasureClient", _FakeMeasureClient)
+        monkeypatch.setattr(run_mod, "_harness_provision_profile", _provision)
+        monkeypatch.setattr(run_mod, "_harness_delete_profile", _delete)
+        monkeypatch.setattr(run_mod, "run_actor", _actor)
+
+        had_tmpdir = "TMPDIR" in os.environ
+        old_tmpdir = os.environ.get("TMPDIR")
+        try:
+            first_cfg = h.HarnessConfig(steps="plots.status")
+            asyncio.run(h.run_harness("sk-test", first_cfg))
+            assert "home12" in prompts[-1]
+            assert first_cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] == "home12"
+            assert "home12" in first_cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"]
+            assert "NEXTDNS_PLOT_PROFILE" not in os.environ
+
+            # A second run on the same process, against an account whose only
+            # profile is the fresh test profile: it must not inherit "home12".
+            active["first"] = False
+            second_cfg = h.HarnessConfig(steps="plots.status")
+            asyncio.run(h.run_harness("sk-test", second_cfg))
+            assert "testpid" in prompts[-1]
+            assert "home12" not in prompts[-1]
+            assert "NEXTDNS_PLOT_PROFILE" not in second_cfg.server["env"]
+            assert "NEXTDNS_PLOT_PROFILE" not in os.environ
+        finally:
+            if had_tmpdir:
+                os.environ["TMPDIR"] = old_tmpdir  # type: ignore[index]
+            else:
+                os.environ.pop("TMPDIR", None)
+
+    def test_a_run_without_plot_steps_keeps_the_measuring_client_on_the_live_profile(self, h, monkeypatch):
+        """The verifiers read ``m.plot_profile``; the prompts read ``state.plot_profile``.
+
+        ``_resolve_plot_profile`` used to return early when the selection had no
+        plot/log step, so the measuring client kept whatever value was captured
+        at construction. With NEXTDNS_PLOT_PROFILE declared, an explicit
+        re-entry that clears it leaves the prompts targeting the test profile
+        while the plot/log verifiers read the stale id.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "home12")
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", lambda cfg: None)
+
+        seen: dict[str, object] = {}
+
+        class _StubClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                self.plot_profile = plot_profile
+                seen["client"] = self
+
+            async def __aenter__(self):
+                raise _Stop
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class _Stop(Exception):
+            pass
+
+        monkeypatch.setattr(run_mod, "MeasureClient", _StubClient)
+        cfg = h.HarnessConfig(steps="profiles.list")
+        with pytest.raises(_Stop):
+            asyncio.run(h.run_harness("sk-test", cfg))
+        client = seen["client"]
+        assert client.plot_profile == "home12"
+
+        # Same state, profile cleared: the client follows the live state rather
+        # than the construction-time value.
+        state = run_mod._RunState(
+            config=cfg,
+            targets=h.TaskTargets("name", "tag"),
+            report=h.Report(started_at=1.0),
+            workdir=Path("."),
+            call_log=Path("log"),
+            step_cfg=None,
+            selected=[],
+            total=1,
+        )
+        state.plot_profile = ""
+        asyncio.run(run_mod._resolve_plot_profile(state, client))
+        assert client.plot_profile == "", "the verifier must not read a cleared profile"
+
+    def test_the_run_still_resolves_a_plot_profile_after_the_probe_protected_the_account(self, h, monkeypatch):
+        """The real probe protects every pre-existing profile; the plot fallback still finds one.
+
+        Both act on the same config: if the fallback honoured the whole
+        widened protected list, no account profile would be eligible and every
+        plot step would skip as data-starved.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+
+        class _Page:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"data": [{"id": "home12"}, {"id": "testpid"}]}
+
+        monkeypatch.setattr("httpx.get", lambda url, **kw: _Page())
+        prompts: list[str] = []
+
+        class _FakeMeasureClient:
+            def __init__(self, api_key, api_base=None, plot_profile=""):
+                self.api_key = api_key
+                self.plot_profile = plot_profile
+                self.deleted: set[str] = set()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def rest_get(self, path, params=None):
+                if path == "/profiles":
+                    return {"status": 200, "ok": True, "body": {"data": [{"id": "home12"}, {"id": "testpid"}]}}
+                if path == "/profiles/testpid" and "testpid" not in self.deleted:
+                    return {"status": 200, "ok": True, "body": {"data": {"id": "testpid"}}}
+                if path == "/profiles/home12/analytics/status":
+                    return {"status": 200, "ok": True, "body": {"data": [{"queries": 5}]}}
+                return {"status": 404, "ok": False, "body": {}}
+
+            async def rest_delete(self, path):
+                self.deleted.add(path.rsplit("/", 1)[-1])
+                return {"status": 200, "ok": True, "body": {}}
+
+        async def _provision(config, targets):
+            return "testpid", "provisioned"
+
+        async def _delete(config, pid):
+            return ""
+
+        async def _actor(config, prompt, workdir, retries=0):
+            prompts.append(prompt)
+            return h.ActorRun(command=["fake"])
+
+        monkeypatch.setattr(run_mod, "MeasureClient", _FakeMeasureClient)
+        monkeypatch.setattr(run_mod, "_harness_provision_profile", _provision)
+        monkeypatch.setattr(run_mod, "_harness_delete_profile", _delete)
+        monkeypatch.setattr(run_mod, "run_actor", _actor)
+
+        cfg = h.HarnessConfig(steps="plots.status")
+        asyncio.run(h.run_harness("sk-test", cfg))
+        assert cfg.auto_protected == frozenset({"home12", "testpid"})
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "home12,testpid"
+        assert "home12" in prompts[-1]
+
+    def test_the_probe_runs_off_the_event_loop(self, h, monkeypatch):
+        """A slow probe must yield the loop so other tasks keep making progress.
+
+        In-process runs share one loop with actor I/O and wait_for step
+        deadlines that count the stalled wall clock.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        state = {"probed": False}
+
+        def _slow_probe(cfg):
+            time.sleep(0.3)
+            state["probed"] = True
+
+        async def _scoped(api_key, config):
+            return h.Report(started_at=1.0, finished_at=2.0)
+
+        monkeypatch.setattr(run_mod, "_profile_protection_probe", _slow_probe)
+        monkeypatch.setattr(run_mod, "run_harness_scoped", _scoped)
+        ticks_before_probe: list[int] = []
+
+        async def _ticker():
+            for _ in range(4):
+                await asyncio.sleep(0.02)
+                if not state["probed"]:
+                    ticks_before_probe.append(1)
+
+        async def _main():
+            await asyncio.gather(h.run_harness("sk-test", h.HarnessConfig()), _ticker())
+
+        asyncio.run(_main())
+        assert ticks_before_probe
 
 
 class TestCliConfigOverrides:

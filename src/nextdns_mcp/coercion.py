@@ -7,11 +7,13 @@ from typing import Annotated
 
 from pydantic import BeforeValidator
 
+from .utils import is_usable_integer
+
 
 def _coerce_profile_id(v: object) -> object:
     """Coerce int profile_id values to str; leave everything else as-is."""
     # bool is a subclass of int but is never a profile id; refuse to stringify it.
-    if isinstance(v, int) and not isinstance(v, bool):
+    if is_usable_integer(v):
         return str(v)
     return v
 

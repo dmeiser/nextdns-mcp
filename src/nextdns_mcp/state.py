@@ -35,8 +35,9 @@ context is the channel FastMCP itself provides for exactly this.
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Protocol
 
@@ -44,6 +45,7 @@ from fastmcp.server.context import Context
 from fastmcp.server.dependencies import fastmcp_request_ctx, get_context
 
 from .config import ServerConfig, get_http_timeout
+from .errors import StateOwnershipError
 
 RESOURCES_LIFESPAN_KEY = "nextdns_resources"
 
@@ -181,12 +183,62 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         self.config = config
         self._factory = factory
         self._client: ClientT | None = client
+        self._build_lock = asyncio.Lock()
+        self._pending_builds: set[asyncio.Task[ClientT]] = set()
 
     def get(self) -> ClientT:
-        """Return this owner's client, creating it on first use."""
+        """Return this owner's client, creating it on first use (synchronously).
+
+        A warm slot is always returned: a pending build cannot race a read, only
+        a competing build, so this refuses nothing once the owner holds a client.
+
+        Raises:
+            StateOwnershipError: When the slot is empty and an async build is
+                pending on this owner. A synchronous build then would put the
+                factory's blocking ``NEXTDNS_API_KEY_FILE`` read back on the
+                calling thread, and the pending build would later overwrite the
+                slot and orphan this client, so no :meth:`aclose` could ever close
+                it. Async code calls :meth:`get_async` instead.
+        """
+        if self._client is None and self._pending_builds:
+            raise StateOwnershipError(
+                "An async client build is in flight on this owner; call get_async() instead of get()."
+            )
         if self._client is None:
             self._client = self._factory(self.config)
         return self._client
+
+    async def get_async(self) -> ClientT:
+        """Return this owner's client, building it off the event loop on first use.
+
+        The factory reads a file-backed ``NEXTDNS_API_KEY_FILE`` synchronously, so
+        the build runs in a worker thread - and a worker thread cannot be
+        interrupted. The build therefore runs as its own shielded task instead of
+        inline in the caller: cancelling a caller stops that caller and never
+        abandons a build mid-flight, so what the thread produced is stored and can
+        still be closed. The build is registered in :attr:`_pending_builds`
+        synchronously, before this coroutine yields, so a close scheduled in the
+        same event-loop turn as this call can see it and synchronize; :meth:`aclose`
+        waits for pending builds before it detaches the slot, so it can never
+        return ahead of a client a build is about to store. That pending set is
+        also what :meth:`get` checks, so a sync caller cannot build a second client
+        into the same slot while a build runs.
+        """
+        task = asyncio.create_task(self._build_under_lock())
+        self._pending_builds.add(task)
+        task.add_done_callback(self._pending_builds.discard)
+        return await asyncio.shield(task)
+
+    async def _build_under_lock(self) -> ClientT:
+        """Build once under the owner's build lock and hand the client to the slot."""
+        async with self._build_lock:
+            if self._client is None:
+                self._client = await self._build_off_loop()
+            return self._client
+
+    async def _build_off_loop(self) -> ClientT:
+        """Run one factory call in a worker thread, keeping its call shape."""
+        return await asyncio.to_thread(self._factory, self.config)
 
     def _detach_client(self) -> ClientT | None:
         """Take this owner's client slot and clear it, so a later :meth:`get` rebuilds."""
@@ -195,8 +247,21 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
         return client
 
     async def aclose(self) -> None:
-        """Close this owner's client if one exists; the next :meth:`get` rebuilds."""
-        client = self._detach_client()
+        """Close this owner's client if one exists; the next :meth:`get` rebuilds.
+
+        Waits for every build registered at the moment of the close - the snapshot
+        is taken once, so an unbroken stream of getters cannot hold shutdown open.
+        A build that was registered but has not been scheduled yet holds neither the
+        build lock nor a client, so detaching the slot then would miss a client
+        landing a moment later: open, and owned by an owner already shut down. A
+        build that failed leaves nothing to close, and its error belongs to whoever
+        awaited it, not to this close.
+        """
+        for task in tuple(self._pending_builds):
+            with suppress(Exception):
+                await asyncio.shield(task)
+        async with self._build_lock:
+            client = self._detach_client()
         if client is not None:
             await client.aclose()
 

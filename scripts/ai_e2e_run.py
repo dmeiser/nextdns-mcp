@@ -35,7 +35,12 @@ from scripts.ai_e2e_checklist import (
     select_steps,
 )
 from scripts.ai_e2e_common import CheckResult, Report
-from scripts.ai_e2e_config import HarnessConfig, _protect_server_profile, write_mcp_config
+from scripts.ai_e2e_config import (
+    HarnessConfig,
+    _profile_protection_probe,
+    set_run_plot_profile,
+    write_mcp_config,
+)
 from scripts.ai_e2e_feedback import (
     PROVIDER_OUTAGE_STEPS,
     TRANSIENT_ATTEMPTS,
@@ -90,6 +95,7 @@ class _RunState:
         self.selected = selected
         self.total = total
         self.pid = ""
+        self.plot_profile = config.effective_env().get("NEXTDNS_PLOT_PROFILE", "").strip()
         self.started = time.monotonic()
         self.budget = config.timeout_s
         self.total_events = 0
@@ -185,7 +191,9 @@ async def _teardown_owned_profile(state: _RunState, m: Any) -> None:
 
 
 async def _sweep_created_extras(state: _RunState, m: Any) -> None:
-    sweep_note = await _sweep_stray_profiles(m, state.created_ids, {state.pid} if state.pid else set())
+    sweep_note = await _sweep_stray_profiles(
+        m, state.created_ids, {state.pid} if state.pid else set(), env=state.config.effective_env()
+    )
     if sweep_note:
         _progress(f"  NOTE    : {sweep_note}")
         state.report.notes.append(sweep_note)
@@ -230,20 +238,38 @@ def _reprotect_plot_profile(state: _RunState) -> None:
     # config is built, but a fallback resolved after that point was
     # left writable — the one data-bearing profile the actor must never
     # mutate. Re-protect and re-write the config before any step launches.
-    if chosen := os.environ.get("NEXTDNS_PLOT_PROFILE", "").strip():
-        _protect_server_profile(state.config, chosen)
+    # Recording it on the run's own server env (never os.environ) keeps
+    # later in-process runs from inheriting this run's plot profile.
+    if state.plot_profile:
+        # Journaled through the config, so the next run's _begin_run undoes this
+        # selection (and only this selection) instead of inheriting it.
+        set_run_plot_profile(state.config, state.plot_profile)
         write_mcp_config(state.config, state.workdir)
 
 
 async def _resolve_plot_profile(state: _RunState, m: Any) -> None:
     """Resolve the data-bearing profile the read-only steps run against."""
+    # The verifiers read ``m.plot_profile`` while the prompts read
+    # ``state.plot_profile``; they must be the same value on every path, not
+    # only on the path that resolves a fallback. A run with no plot steps, or a
+    # cleared NEXTDNS_PLOT_PROFILE, otherwise leaves the measuring client on the
+    # value captured at construction while the prompts follow the live state.
+    m.plot_profile = state.plot_profile
     if not _needs_plot_profile(state):
         return
-    if not (plot_note := await _ensure_plot_profile(m, state.pid)):
-        return
-    state.report.notes.append(plot_note)
-    _progress(f"plot profile: {plot_note}")
+    chosen, plot_note = await _ensure_plot_profile(
+        m,
+        state.pid,
+        env=state.config.effective_env(),
+        auto_protected=state.config.auto_protected,
+    )
+    if chosen:
+        state.plot_profile = chosen
+    m.plot_profile = state.plot_profile
     _reprotect_plot_profile(state)
+    if plot_note:
+        state.report.notes.append(plot_note)
+        _progress(f"plot profile: {plot_note}")
 
 
 async def _heal_profile(state: _RunState, m: Any) -> None:
@@ -268,10 +294,8 @@ async def _heal_profile(state: _RunState, m: Any) -> None:
 def _render_step_prompt(state: _RunState, step: Any) -> tuple[str, str]:
     """The step's prompt with the profile id it should act on rendered in."""
     prompt_pid = state.pid
-    if (step.section in {"plots", "dashboard"} or step.id == "logs.download") and os.environ.get(
-        "NEXTDNS_PLOT_PROFILE"
-    ):
-        prompt_pid = os.environ["NEXTDNS_PLOT_PROFILE"]
+    if (step.section in {"plots", "dashboard"} or step.id == "logs.download") and state.plot_profile:
+        prompt_pid = state.plot_profile
     return step.prompt.replace("{profile_id}", prompt_pid), prompt_pid
 
 
@@ -616,6 +640,7 @@ def _report_step(state: _RunState, step: Any, att: _Attempt, prompt: str, attemp
         att.rest_v,
         server_calls=att.server_calls,
         verbose=state.config.verbose,
+        env=state.config.effective_env(),
     )
     for ln in fb:
         _progress(ln)
@@ -653,7 +678,20 @@ def _select_reported(selection: list[tuple[int, Any]]) -> str:
 
 
 async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
-    async with MeasureClient(api_key) as m:
+    # effective_env carries the credential and base the probe answered for once
+    # it has answered, so the measuring client, the actor's child env, the
+    # lifecycle transport and teardown all read ONE resolution. Resolving again
+    # per consumer (get_api_key rereads NEXTDNS_API_KEY_FILE) let a credential
+    # that rotates mid-run send part of the run to an account whose existing
+    # profiles the probe never protected — with writes allowed throughout.
+    env = state.config.effective_env()
+    async with MeasureClient(
+        # "" is a legitimate probe answer (the config declared no credential):
+        # it must not fall back to the CLI's ambient api_key argument.
+        env.get("NEXTDNS_API_KEY", api_key),
+        api_base=common.get_api_base(env),
+        plot_profile=state.plot_profile,
+    ) as m:
         try:
             # No startup deletion of same-name profiles: a name this run did not
             # create has no proven link to it, and deleting it would destroy a
@@ -718,14 +756,55 @@ def _restore_temp_environment(
         tempfile.tempdir = old_tempfile_tempdir
 
 
+def _step_config(config: HarnessConfig) -> HarnessConfig:
+    """The per-step config the actor is launched from.
+
+    Built from the run's config but not the same object: a step may render its
+    own overrides, and the run's answers must not be mutated per step. The
+    probe's pinned account and auto_protected delta DO travel (see
+    ``HarnessConfig.adopt_run_answer``): without them a child launched from
+    this copy re-resolves the credential — rereading a key file that may have
+    rotated since the probe answered — and writes to an account never listed.
+    """
+    step_cfg = HarnessConfig()
+    step_cfg.command = list(config.command)
+    step_cfg.model = config.model
+    step_cfg.server = config.server
+    step_cfg.timeout_s = config.step_timeout_s
+    step_cfg.adopt_run_answer(config)
+    return step_cfg
+
+
 async def run_harness_scoped(api_key: str, config: Any) -> Any:
-    """The run flow: checklist selection, scratch setup, step loop, teardown, report."""
+    """The run flow: checklist selection, scratch setup, step loop, teardown, report.
+
+    The run's own answers land on ``config``, not on a copy: the profile-protection
+    probe's denylist and ``auto_protected`` delta, the auto-selected plot profile,
+    and the credential/base the probe pinned (``run_probe_api_key`` /
+    ``_api_base``). ``_profile_protection_probe`` re-anchors the config to the
+    environment it was given at the top of every entry, so a caller that reuses
+    the config for a second run inherits none of them — see
+    ``HarnessConfig.run_env_writes``.
+    """
     tag = common._random_tag()
     resolved_profile_name = common._resolve_profile_name(config.profile_name or None)
     targets = TaskTargets(profile_name=resolved_profile_name, tag=tag)
     report = Report(started_at=time.time(), api_key_present=True, profile_name=targets.profile_name)
     report.actor_kind = "mcp-native-harness (per-step)"
     report.actor_command = config.command
+
+    # Fail closed BEFORE anything is built: the probe is what makes an
+    # ALL-writable server safe, and it lives here rather than only in
+    # run_harness because run_harness_scoped is itself an importable entrypoint
+    # (and was the de-facto one before the split). A caller that goes straight
+    # to scoped must not start a run with zero pre-existing profiles protected.
+    # It is paged HTTP with a 10 s timeout per page, so it runs off the event
+    # loop: a task pinned to the loop stalls every other in-process run's actor
+    # I/O and its ``asyncio.wait_for`` step deadlines, which count the stalled
+    # wall clock. One probe per run entry: a config reused for a second
+    # in-process run probes again, so profiles that appeared since the first
+    # answer are protected too.
+    await asyncio.to_thread(_profile_protection_probe, config)
 
     steps = build_steps(targets)
     selected = select_steps(steps, config.step_selection(len(steps)))
@@ -749,11 +828,7 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
         write_mcp_config(config, workdir)
         call_log = workdir / CALL_LOG_NAME
 
-        step_cfg = HarnessConfig()
-        step_cfg.command = list(config.command)
-        step_cfg.model = config.model
-        step_cfg.server = config.server
-        step_cfg.timeout_s = config.step_timeout_s
+        step_cfg = _step_config(config)
 
         state = _RunState(config, targets, report, workdir, call_log, step_cfg, selected, total)
 
@@ -784,6 +859,19 @@ _RUN_HARNESS_LOCK = asyncio.Lock()
 
 
 async def run_harness(api_key: str, config: HarnessConfig) -> Report:
-    """Run the harness; in-process runs serialize on the scratch-dir globals."""
+    """Run the harness; in-process runs serialize on the scratch-dir globals.
+
+    The fail-closed profile-protection probe runs inside
+    :func:`run_harness_scoped`, against the config's effective child
+    environment, before any scratch dir or run artifact exists:
+    ``HarnessConfig.load`` assembles config without network I/O, so every path
+    that can start a key-bearing run — the CLI, this function, and
+    ``run_harness_scoped`` called directly — probes first.
+
+    The lock stays here because the probe widens this config's protected set
+    and two runs probing at once would race on that answer; the probe itself
+    runs off the event loop (paged HTTP, 10 s per page) so it cannot stall
+    another in-process run's actor I/O or step deadlines.
+    """
     async with _RUN_HARNESS_LOCK:
         return await run_harness_scoped(api_key, config)

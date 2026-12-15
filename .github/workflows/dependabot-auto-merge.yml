@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 105
     if: github.actor == 'dependabot[bot]'
+    env:
+      AUTO_MERGE_CONSTANTS_PATH: .github/scripts/auto-merge-constants.json
 
     permissions:
       contents: write
@@ -45,6 +47,22 @@ jobs:
               'OpenAPI Lint',
               'Pre-merge Container Build'
             ];
+            // Loaded from the base workflow commit so pull_request_target never
+            // needs a checkout of PR code.
+            const loadAutoMergeConstants = async () => {
+              const ref = process.env.GITHUB_WORKFLOW_SHA || context.sha;
+              if (!ref) throw new Error('Workflow SHA unavailable; refusing to load auto-merge constants');
+              const { data } = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: process.env.AUTO_MERGE_CONSTANTS_PATH,
+                ref
+              });
+              if (typeof data.content !== 'string' || !data.content) {
+                throw new Error(`Could not read auto-merge constants at ${ref}`);
+              }
+              return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+            };
             const pr_number = context.issue.number;
             // Each poll issues pulls.get, listWorkflowRunsForRepo, and (for
             // lockfile PRs) checks.listForRef: roughly three to five API calls
@@ -444,8 +462,12 @@ jobs:
                   // unsatisfiable by design. The body says so rather than claim
                   // an E2E pass that did not happen.
                   const e2e_note = '- E2E Container: not among the checks that ran (it is not gated here, and for fork or Dependabot PRs its MCP tool suite is not exercised, so no E2E result is claimed)';
+                  const { GATE_APPROVAL_MARKER } = await loadAutoMergeConstants();
+                  if (typeof GATE_APPROVAL_MARKER !== 'string' || GATE_APPROVAL_MARKER.trim() === '') {
+                    throw new Error('auto-merge-constants.json did not provide GATE_APPROVAL_MARKER');
+                  }
                   const approval_body = [
-                    '✅ Auto-approved: every required check passed',
+                    GATE_APPROVAL_MARKER,
                     '',
                     ...required_workflow_names.map((name) => `- ${name}: ✅ Passed`),
                     ...required_audit_checks.map((name) => `- ${name}: ✅ Passed`),
@@ -565,13 +587,33 @@ jobs:
           echo "✅ All required checks passed for PR #$PR_NUMBER at $EXPECTED_HEAD_SHA"
           echo "Approving and enabling auto-merge..."
 
+          # Read from the base workflow commit so pull_request_target stays checkout-free.
+          # Fetch and decode are separate so a failed API call is reported as such
+          # rather than as malformed constants.
+          if ! CONSTANTS_B64="$(
+            gh api --method GET "repos/$REPO/contents/$AUTO_MERGE_CONSTANTS_PATH" \
+              -f ref="${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" --jq '.content'
+          )"; then
+            mark_no_cleanup "Could not load the auto-merge constants at ${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}"
+            exit 2
+          fi
+          if ! CONSTANTS_JSON="$(printf '%s' "$CONSTANTS_B64" | base64 -d)"; then
+            mark_no_cleanup "Could not decode the auto-merge constants at ${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}"
+            exit 2
+          fi
+          if ! ADD_REVIEW_MUTATION="$(jq -er '.ADD_PULL_REQUEST_REVIEW_MUTATION | select(type == "string" and length > 0)' <<<"$CONSTANTS_JSON")" ||
+             ! ENABLE_AUTO_MERGE_MUTATION="$(jq -er '.ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION | select(type == "string" and length > 0)' <<<"$CONSTANTS_JSON")"; then
+            mark_no_cleanup "Auto-merge constants at ${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA} did not provide the required mutations"
+            exit 2
+          fi
+
           # Approve the PR. The body was written by the gate from the same
           # required_workflows list that decided success, so the comment cannot
           # drift from the gate and cannot claim a check that did not run
           # (issue #271). commitOID binds the approval to the exact reviewed
           # head, so a push in the race between verification and write makes the
           # write itself fail rather than approving an unreviewed commit.
-          if ! gh api graphql -f query='mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) { addPullRequestReview(input: { pullRequestId: $pullRequestId, commitOID: $commitOID, event: $event, body: $body }) { pullRequestReview { id } } }' -f pullRequestId="$PR_NODE_ID" -f commitOID="$EXPECTED_HEAD_SHA" -f event=APPROVE -F body="$APPROVAL_BODY"; then
+          if ! gh api graphql -f query="$ADD_REVIEW_MUTATION" -f pullRequestId="$PR_NODE_ID" -f commitOID="$EXPECTED_HEAD_SHA" -f event=APPROVE -F body="$APPROVAL_BODY"; then
             mark_cleanup "Could not approve the reviewed PR head"
             exit 1
           fi
@@ -591,7 +633,7 @@ jobs:
 
           # Enable auto-merge. expectedHeadOid is evaluated by GitHub against the
           # exact reviewed head, so this call cannot arm after an unnoticed push.
-          if ! gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' -f query='mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { pullRequest { id } } }' -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
+          if ! gh api graphql --header 'Accept: application/vnd.github.merge-info-preview+json' -f query="$ENABLE_AUTO_MERGE_MUTATION" -f pullRequestId="$PR_NODE_ID" -f expectedHeadOid="$EXPECTED_HEAD_SHA"; then
             mark_cleanup "Could not enable auto-merge for the reviewed PR head"
             exit 1
           fi
