@@ -35,6 +35,16 @@ PROFILE_ID_HINT = "the profile id is 6 to 10 characters; listProfiles() returns 
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
+# The one renderer document this server advertises. The composite app tools and
+# the generative tool publish the same bundled HTML (``prefab_ui`` builds both
+# resources from ``get_renderer_html(mode="bundled")``), so advertising it under
+# upstream's second ``ui://prefab/generative.html`` URI made a host that rendered
+# a composite result and a generated result transfer the same bytes twice, with
+# no URI a host cache could deduplicate. The name lives here because both
+# consumers publish it and ``server`` must not import ``generative`` at module
+# scope (issue #780 keeps the Prefab UI tree out of catalog reads).
+RENDERER_RESOURCE_URI = "ui://nextdns/renderer.html"
+
 SYNTHETIC_TOOL_NAMES = frozenset({"search_tools", "call_tool"})
 
 VALID_DNS_RECORD_TYPES = [

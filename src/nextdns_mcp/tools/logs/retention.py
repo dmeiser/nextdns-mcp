@@ -23,17 +23,37 @@ Stdlib only; nothing here knows about HTTP.
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 import contextlib
 import contextvars
 import logging
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 
 from ...errors import StateOwnershipError
 from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
+
+# Per-server download bounds. MAX_IN_FLIGHT_DOWNLOAD_BYTES covers only bytes
+# reserved by streams currently holding a slot; a completed CSV keeps its disk
+# until evicted or reclaimed, so one server can hold up to
+# MAX_RETAINED_DOWNLOADS x NEXTDNS_DOWNLOAD_MAX_BYTES of retained CSVs on top
+# of this in-flight budget. Both limits are code-level; neither has an env hook.
+# With no explicit ``max_in_flight_bytes`` the aggregate floor also rises to the
+# largest per-download cap the registry has admitted (see ``effective_budget``);
+# an explicit ``max_in_flight_bytes`` wins unconditionally, so a single download
+# can then be budget-rejected below its own per-download cap.
+MAX_CONCURRENT_DOWNLOADS = 4
+MAX_IN_FLIGHT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+# A reclaim whose unlink failed parks its path (and its ``nextdns_logs_*``
+# directory) until a retry removes it. Charging those bytes bounds the disk,
+# but not the count: a download that fails before its first chunk is reserved
+# parks a path with nothing charged, so an unremovable temp area could grow a
+# directory per attempt forever. Admission stops once this many paths are
+# stranded, which caps outstanding temp paths at one per slot plus this many.
+MAX_UNRECLAIMED_DOWNLOADS = MAX_CONCURRENT_DOWNLOADS
 
 
 def _remove_temp_file(path: str) -> bool:
@@ -43,7 +63,8 @@ def _remove_temp_file(path: str) -> bool:
     unlink failed. A failed unlink is logged, never raised, so it cannot mask
     the download's own error; the caller that tracks the path (the download
     registry) keeps a False path registered so a later cleanup can retry, and
-    the failed-download path ignores the flag and cleans up fire-and-forget.
+    a failed download parks the same way via ``note_failed_reclaim`` instead of
+    dropping the flag on the floor.
     Parent-directory removal is attempted on every exit and its errors are
     tolerated: another download may be writing in the same parent, and that is
     not worth replacing the download's own error with an unrelated one about a
@@ -75,6 +96,10 @@ class MissingDownloadRegistryError(StateOwnershipError):
     """
 
 
+class DownloadBudgetExceededError(RuntimeError):
+    """Raised when concurrent in-flight downloads would exceed the aggregate byte budget."""
+
+
 class DownloadRegistry:
     """Owns the successful downloadLogs CSVs for one explicit lifetime.
 
@@ -83,8 +108,38 @@ class DownloadRegistry:
     first: that order is the eviction order.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_concurrent: int = MAX_CONCURRENT_DOWNLOADS,
+        max_in_flight_bytes: int | None = None,
+    ) -> None:
+        # Fail at construction: a zero slot count builds a semaphore that never
+        # admits anyone (so ``downloadLogs`` hangs, with no acquire timeout to
+        # save it), and a negative one only raises lazily from deep inside a
+        # download, where the typed-error mapping cannot tell it from a defect.
+        if max_concurrent < 1:
+            raise ValueError(f"max_concurrent must be at least 1, got {max_concurrent}")
+        if max_in_flight_bytes is not None and max_in_flight_bytes < 0:
+            raise ValueError(f"max_in_flight_bytes must be None or non-negative, got {max_in_flight_bytes}")
+        self.max_in_flight_bytes = max_in_flight_bytes
+        self._max_concurrent = max_concurrent
+        # The largest per-download cap this registry has ever admitted. The
+        # aggregate floor rises to it so the biggest download it lets run can
+        # finish; it is the registry's number, not each call's, so concurrent
+        # streams with different caps are charged against one budget.
+        self._max_download_cap = 0
+        # ``asyncio.Semaphore`` binds to a loop on its first blocking acquire,
+        # so it cannot outlive one; it is (re)built per running loop below.
+        self._semaphore: asyncio.Semaphore | None = None
+        self._semaphore_loop: asyncio.AbstractEventLoop | None = None
+        self._reserved_bytes: dict[str, int] = {}
+        self._reserved_total = 0
         self._paths: dict[str, None] = {}
+        # Reclaims whose unlink failed: the path belongs to no set a sweep
+        # visits, so it waits here with its bytes still charged until a retry
+        # removes it. Guarded by ``_bytes_lock`` (it exists to hold a
+        # reservation), never by ``_lock`` (whose holders unlink large CSVs).
+        self._failed_reclaims: dict[str, None] = {}
         # In-flight paths do not count toward retention: cancelling one must
         # not evict a CSV already returned to another caller.
         self._in_flight: dict[str, None] = {}
@@ -92,6 +147,126 @@ class DownloadRegistry:
         # under one lock so concurrent mutation cannot raise "dictionary
         # changed size during iteration" after a download already succeeded.
         self._lock = threading.Lock()
+        # Byte accounting runs on the event loop once per streamed chunk. Keep
+        # it off ``self._lock``: its holders unlink multi-hundred-MB CSVs while
+        # holding it, which would stall the loop in the streaming hot path.
+        self._bytes_lock = threading.Lock()
+
+    def effective_budget(self) -> int:
+        """The one in-flight byte budget every stream of this registry is charged against.
+
+        An explicit ``max_in_flight_bytes`` wins unconditionally. Otherwise the
+        floor is the constant, raised to the largest per-download cap admitted
+        so far, so the biggest download this registry allows can still finish.
+        """
+        if self.max_in_flight_bytes is not None:
+            return self.max_in_flight_bytes
+        return max(MAX_IN_FLIGHT_DOWNLOAD_BYTES, self._max_download_cap)
+
+    def note_download_cap(self, per_download_cap: int) -> None:
+        """Record the per-download cap of a download about to hold a slot."""
+        with self._bytes_lock:
+            self._max_download_cap = max(self._max_download_cap, per_download_cap)
+
+    def _slot_semaphore(self) -> asyncio.Semaphore:
+        """The slot semaphore of the running loop, built on first use.
+
+        A registry can outlive an event loop: an embedded server restarted in
+        one process, or one ``downloads_owned`` block spanning several
+        ``asyncio.run`` sessions. A semaphore's first contended acquire binds
+        it to that loop and any other loop's acquire then raises, so rebuild
+        when the loop changed. Downloads already inside a slot keep releasing
+        the semaphore they entered on their own loop.
+        """
+        loop = asyncio.get_running_loop()
+        with self._bytes_lock:
+            if self._semaphore is None or self._semaphore_loop is not loop:
+                self._semaphore = asyncio.Semaphore(self._max_concurrent)
+                self._semaphore_loop = loop
+            return self._semaphore
+
+    @contextlib.asynccontextmanager
+    async def download_slot(self, per_download_cap: int = 0) -> AsyncIterator[Callable[[str], Callable[[int], None]]]:
+        """Hold one per-server concurrency slot; bytes are reserved per path.
+
+        The slot is acquired before any temp directory exists, so a queued
+        request holds no filesystem entry. Byte reservation (and its release)
+        is driven by the caller, which releases only after a failed download's
+        partial CSV has been reclaimed - keeping partial bytes charged when
+        reclaim fails.
+        """
+        self.note_download_cap(per_download_cap)
+        async with self._slot_semaphore():
+            with self._bytes_lock:
+                stranded = bool(self._failed_reclaims)
+            if stranded:
+                # A reclaim that failed its unlink kept its bytes charged, so
+                # admitting a stream is where that capacity has to come back -
+                # checked after the acquire, because the slot holder this call
+                # queued behind can park one while this call waits. The unlinks
+                # run on a worker thread: they are the same multi-hundred-MB
+                # removals every other reclaim point defers to the pool for.
+                await asyncio.to_thread(self.retry_failed_reclaims)
+            with self._bytes_lock:
+                unreclaimed = len(self._failed_reclaims)
+            if unreclaimed >= MAX_UNRECLAIMED_DOWNLOADS:
+                # The retries are not clearing anything, so the temp area is
+                # unhealthy: allocating another directory would trade a bounded
+                # leak for an unbounded one, and grow the backlog every retry
+                # has to walk. Fail typed, before any directory exists.
+                raise DownloadBudgetExceededError(
+                    f"{unreclaimed} log download temp paths could not be removed; refusing another "
+                    f"download until the {MAX_UNRECLAIMED_DOWNLOADS}-path unreclaimed limit clears"
+                )
+
+            def bind(path: str) -> Callable[[int], None]:
+                return lambda total_bytes: self.reserve_bytes(path, total_bytes)
+
+            yield bind
+
+    def reserve_bytes(self, path: str, total_bytes: int) -> None:
+        """Reserve ``total_bytes`` cumulative bytes for ``path``, or fail closed over the budget."""
+        limit = self.effective_budget()
+        with self._bytes_lock:
+            previous = self._reserved_bytes.get(path, 0)
+            if self._reserved_total - previous + total_bytes > limit:
+                raise DownloadBudgetExceededError(
+                    f"Log download would exceed the {limit}-byte aggregate in-flight disk budget"
+                )
+            self._reserved_bytes[path] = total_bytes
+            self._reserved_total += total_bytes - previous
+
+    def note_failed_reclaim(self, path: str) -> None:
+        """Park a partial CSV whose unlink failed, keeping its bytes charged.
+
+        A failed download is registered in neither ``_paths`` nor ``_in_flight``,
+        so no other sweep would ever see the file again: without this the budget
+        shrinks a little on every transient unlink failure until nothing can
+        download, and the partial CSV is orphaned for the process lifetime.
+        """
+        with self._bytes_lock:
+            self._failed_reclaims[path] = None
+
+    def retry_failed_reclaims(self) -> None:
+        """Retry every parked failed reclaim, releasing the bytes each one frees.
+
+        Called at slot acquisition (where the charged bytes actually cost
+        something) and by ``cleanup``. The unlink runs outside the lock, like
+        every other removal here, so a slow disk cannot block the ledger.
+        """
+        with self._bytes_lock:
+            paths = list(self._failed_reclaims)
+        for path in paths:
+            if not _remove_temp_file(path):
+                continue
+            with self._bytes_lock:
+                self._failed_reclaims.pop(path, None)
+            self.release_bytes(path)
+
+    def release_bytes(self, path: str) -> None:
+        """Release an in-flight download's byte reservation."""
+        with self._bytes_lock:
+            self._reserved_total -= self._reserved_bytes.pop(path, 0)
 
     def note(self, path: str, downloaded: bool, *, evict: bool = True) -> None:
         """Register a fully-written CSV for reclaim; failures stay unregistered.
@@ -167,6 +342,9 @@ class DownloadRegistry:
             for path in list(self._paths):
                 if _remove_temp_file(path):
                     self._paths.pop(path, None)
+        # Outside the registration lock: ``retry_failed_reclaims`` takes the
+        # byte lock, and ``threading.Lock`` is not reentrant.
+        self.retry_failed_reclaims()
 
     def forget(self, path: str) -> None:
         """Drop a registration whose download was cancelled before handoff.

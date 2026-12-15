@@ -732,8 +732,49 @@ class RawProbeTransport(_WrappedHttpxClient):
             AccessDeniedError: If the destination host is not an approved
                 NextDNS host. No network request is made.
         """
-        _check_destination(self._client, method, url, self._configured_base, _parse_request_url(url))
+        self._guard_destination(method, url)
         return await self._client.request(method, url, **kwargs)
+
+    def _guard_destination(self, method: str, url: Any) -> None:
+        """Run the one destination allow-list every request through this transport passes.
+
+        Both request shapes here - the buffered :meth:`request` and the status-only
+        :meth:`get_status` - call this, so the allow-list stays a single doorway
+        rather than a check each method remembers to make (issue #262).
+        """
+        _check_destination(self._client, method, url, self._configured_base, _parse_request_url(url))
+
+    async def get_status(self, url: Any, **kwargs: Any) -> httpx.Response:
+        """Send a GET, answer from its status line, and leave the body unfetched.
+
+        ``request()`` reads the whole response, which for ``GET /profiles`` means
+        waiting for and holding the entire profile list - the exact cost the
+        header-only probe exists to avoid. This sends the same allow-list-guarded
+        request as a stream and closes it before returning, so an upstream that
+        does not route ``HEAD`` costs the readiness probe a status line instead of
+        a document, and no unconsumed stream is left open on the transport.
+
+        Args:
+            url: Request URL
+            **kwargs: Additional request arguments (timeout, params, headers)
+
+        Returns:
+            The response, already closed: its status and headers are populated,
+            its body was never read.
+
+        Raises:
+            AccessDeniedError: If the destination host is not an approved
+                NextDNS host. No network request is made.
+        """
+        self._guard_destination("GET", url)
+        request = self._client.build_request("GET", url, **kwargs)
+        response = await self._client.send(request, stream=True)
+        await response.aclose()
+        return response
+
+    async def head(self, url: Any, **kwargs: Any) -> httpx.Response:
+        """Send a header-only probe request through the one guarded request path."""
+        return await self.request("HEAD", url, **kwargs)
 
 
 def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTransport:
@@ -846,6 +887,11 @@ def get_api_client() -> AccessControlledClient:
     effects and configuration changes (e.g. in tests) are picked up.
     """
     return current_api_client_owner().get()
+
+
+async def get_api_client_async() -> AccessControlledClient:
+    """Return the current owner's client without building it on the event loop."""
+    return await current_api_client_owner().get_async()
 
 
 async def close_api_client() -> None:

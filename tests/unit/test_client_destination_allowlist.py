@@ -669,6 +669,21 @@ class TestRawPathKeepsTheDestinationAllowList:
         assert response.status_code == 200
         assert seen[0].url.host == "api.nextdns.io"
 
+    async def test_raw_status_get_to_off_site_host_is_refused(self) -> None:
+        """The status-only probe GET passes the same allow-list, and sends nothing when refused."""
+        seen: list[httpx.Request] = []
+        raw = RawProbeTransport(
+            base_url=API_BASE,
+            transport=httpx.MockTransport(lambda request: seen.append(request) or httpx.Response(200)),  # type: ignore[func-returns-value]
+            headers={"X-Api-Key": API_KEY},
+        )
+        async with raw:
+            with pytest.raises(AccessDeniedError) as exc_info:
+                await raw.get_status("https://evil.example/profiles")
+
+        assert exc_info.value.code == "access_denied"
+        assert seen == []
+
 
 class TestStreamFailsClosed:
     """stream() applies the same URL classification as request() (issue #262).

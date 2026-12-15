@@ -1234,12 +1234,15 @@ class TestPlotProfileFallback:
                 "/profiles/home12/analytics/status": {"ok": True, "body": {"data": [{"queries": 42}]}},
             },
         )
-        note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
-        assert os.environ.get("NEXTDNS_PLOT_PROFILE") == "home12"
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        assert chosen == "home12"
         assert "home12" in note and "unset" in note
+        # The resolved id comes back on the return value instead of being
+        # written into os.environ: a later in-process run must not inherit it.
+        assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         # The fallback registers as the plot profile, so the stray sweep and
         # the never-delete set both protect it.
-        assert "home12" in h._never_delete_ids()
+        assert "home12" in h._never_delete_ids({"NEXTDNS_PLOT_PROFILE": chosen})
 
     def test_the_test_profile_and_protected_ids_are_never_candidates(self, h, monkeypatch):
 
@@ -1248,7 +1251,8 @@ class TestPlotProfileFallback:
         # Both readable profiles are excluded: one is the write target of the
         # run, the other is on the denylist. No probe may pick them.
         m = _FakeClient(profiles=[{"id": "testpid", "name": "P"}, {"id": "home12", "name": "Home"}])
-        note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "no readable profile" in note
 
@@ -1256,14 +1260,64 @@ class TestPlotProfileFallback:
 
         monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "aa11aa")
         m = _FakeClient()
-        assert asyncio.run(h._ensure_plot_profile(m, "testpid")) == ""
+        assert asyncio.run(h._ensure_plot_profile(m, "testpid")) == ("", "")
         assert os.environ["NEXTDNS_PLOT_PROFILE"] == "aa11aa"
+
+    def test_the_child_environment_decides_whether_a_plot_profile_exists(self, h, monkeypatch):
+        """A run's effective child env is consulted, not this process's ambient env.
+
+        An in-process run that resolved its plot profile left it in os.environ,
+        so the next run — possibly against another account — silently read it.
+        """
+        monkeypatch.setenv("NEXTDNS_PLOT_PROFILE", "stale-from-an-earlier-run")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        m = _FakeClient(
+            profiles=[{"id": "testpid", "name": "P"}, {"id": "home12", "name": "Home"}],
+            by_path={"/profiles/home12/analytics/status": {"ok": True, "body": {"data": [{"queries": 7}]}}},
+        )
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid", env={}))
+        assert chosen == "home12", "an unset child env must resolve a fallback despite the ambient value"
+        assert "unset" in note
+
+    def test_the_probe_s_account_wide_list_is_not_a_read_denylist(self, h, monkeypatch):
+        """The probe protects every pre-existing profile so writes cannot hit them.
+
+        ``_resolve_plot_profile`` runs after that probe on the same config.
+        Treating the widened variable as a read denylist would exclude every
+        profile on the account and starve all plot steps, while an id the
+        operator wrote into NEXTDNS_PROTECTED_PROFILES still excludes.
+        """
+        monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
+        m = _FakeClient(
+            profiles=[{"id": "testpid", "name": "P"}, {"id": "empty1", "name": "E"}, {"id": "home12", "name": "H"}],
+            by_path={
+                "/profiles/empty1/analytics/status": {"ok": True, "body": {"data": []}},
+                "/profiles/home12/analytics/status": {"ok": True, "body": {"data": [{"queries": 3}]}},
+            },
+        )
+        cfg = h.HarnessConfig()
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "empty1,home12"
+        cfg.auto_protected = frozenset({"empty1", "home12"})
+        chosen, note = asyncio.run(
+            h._ensure_plot_profile(m, "testpid", env=cfg.effective_env(), auto_protected=cfg.auto_protected)
+        )
+        assert chosen == "home12"
+        assert "home12" in note
+
+        # The very same ids configured by the operator (no probe) still bind.
+        cfg.auto_protected = frozenset()
+        chosen, note = asyncio.run(
+            h._ensure_plot_profile(m, "testpid", env=cfg.effective_env(), auto_protected=cfg.auto_protected)
+        )
+        assert chosen == ""
+        assert "data-starved" in note
 
     def test_a_failed_listing_says_so_and_sets_nothing(self, h, monkeypatch):
 
         monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
         m = _FakeClient(by_path={"/profiles": {"status": 503, "ok": False, "body": "boom"}})
-        note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "listing failed" in note
 
@@ -1275,7 +1329,8 @@ class TestPlotProfileFallback:
             profiles=[{"id": "other", "name": "Other"}],
             by_path={"/profiles/other/analytics/status": {"ok": True, "body": {"data": []}}},
         )
-        note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        chosen, note = asyncio.run(h._ensure_plot_profile(m, "testpid"))
+        assert chosen == ""
         assert "NEXTDNS_PLOT_PROFILE" not in os.environ
         assert "data-starved" in note
 

@@ -16,11 +16,9 @@ from itertools import islice
 from typing import Any, NamedTuple
 
 from ...charts import (
-    build_chart_data,
-    cap_chart_series,
     current_time,
-    downsample_chart_series,
     extract_series_fields,
+    prepare_chart_series,
     resolve_time_point,
     series_budget_error,
 )
@@ -135,9 +133,13 @@ def reason_row(name: str, queries: int, total: int) -> dict[str, Any]:
     }
 
 
-def reason_rows(items: list[tuple[str, int]]) -> list[dict[str, Any]]:
-    """Format the reasons table rows from already-shaped labels and counts."""
-    total = sum(queries for _, queries in items)
+def reason_rows(items: list[tuple[str, int]], total: int) -> list[dict[str, Any]]:
+    """Format the reason rows the table renders, against the total of every fetched reason.
+
+    ``total`` arrives from the caller rather than from ``items``: the share each row
+    reports covers every reason in the section, while only the window the table can
+    render is handed here to be formatted (issue #1042).
+    """
     return [reason_row(name, queries, total) for name, queries in items]
 
 
@@ -166,9 +168,13 @@ def device_row(item: dict[str, Any], total: int, device: str, queries: int) -> d
     }
 
 
-def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> list[dict[str, Any]]:
-    """Format the devices table rows, pairing fetched rows with shaped labels."""
-    total = sum(queries for _, queries in items)
+def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]], total: int) -> list[dict[str, Any]]:
+    """Format the device rows the table renders, against the total of every fetched device.
+
+    ``total`` arrives from the caller rather than from ``items``: the share each
+    row reports covers every device in the section, while only the window the
+    table can render is handed here to be formatted (issue #1042).
+    """
     return [device_row(item, total, label, queries) for item, (label, queries) in zip(data, items, strict=True)]
 
 
@@ -234,9 +240,7 @@ def prepare_queries_series(series_payload: dict[str, Any]) -> tuple[list[dict[st
         times, series_data = extract_series_fields(series_payload)
         if not times or not series_data:
             return None
-        series_data = cap_chart_series(series_data)
-        chart_times, chart_series_data = downsample_chart_series(times, series_data)
-        chart_data = build_chart_data(chart_times, chart_series_data)
+        chart_data, chart_series_data, _ = prepare_chart_series(times, series_data)
     except (ValueError, TypeError, KeyError, AttributeError):
         logger.warning("Error preparing queries series data")
         return None
@@ -361,16 +365,47 @@ class _FanoutStop:
     The unpacking layer answers the overview with the first error it is handed
     and discards every payload beside it, so once any fetch has failed the
     waves still queued can only spend quota and latency on results that will
-    never be read - a 5xx, a timeout or an over-large body included.
+    never be read - a 5xx, a timeout or an over-large body included. The waves
+    already in flight are recalled on the same latch: ``gather`` does not hand
+    the answer back before they finish, so an error that arrives after one
+    second still waits out every other wave's full timeout (issue #1042).
     """
 
     def __init__(self) -> None:
         self.error: dict[str, Any] | None = None
+        self._in_flight: set[asyncio.Task[FetchResult]] = set()
+        # Waves this signal cancelled itself. ``task.cancelled()`` cannot tell the two
+        # cancellations apart - a caller tearing the fan-out down cancels the awaited
+        # wave just as faithfully - so the recall is recorded by name instead.
+        self._recalled: set[asyncio.Task[FetchResult]] = set()
 
     def observe(self, err: dict[str, Any] | None) -> None:
-        """Latch the first error; later failures keep the first one's payload."""
+        """Latch the first error and recall every wave still waiting on upstream."""
         if self.error is None and err is not None:
             self.error = err
+            for task in list(self._in_flight):
+                self._recalled.add(task)
+                task.cancel()
+
+    async def run(self, fetch: Awaitable[FetchResult]) -> FetchResult:
+        """Start one wave as a task this signal can recall, and wait for its answer.
+
+        The wave runs as its own task rather than inline in the bounded wrapper so
+        recalling it cannot cancel the wrapper that owns the fan-out slot: the
+        wrapper answers with the originating error and ``gather`` sees a completed
+        child, which keeps the typed-error contract intact. A cancellation this
+        signal did not order - the caller tearing the fan-out down - is not absorbed,
+        even after the latch, and keeps propagating.
+        """
+        task = asyncio.ensure_future(fetch)
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self.error is None or task not in self._recalled:
+                raise
+            return None, self.error
 
 
 async def _bounded_fetch_analytics_payload(
@@ -387,13 +422,24 @@ async def _bounded_fetch_analytics_payload(
     the fan-out has already failed. The answer handed back is the originating error
     payload, so the unpacking layer reports the same typed failure it would have
     reported had the wave run.
+
+    The request itself is owned by the stop signal, so a wave that has not answered
+    yet is cancelled the moment another one fails, and that cancellation is reported
+    as the same originating error. A cancellation the wave did not cause - the caller
+    tearing the fan-out down - is not absorbed: it keeps propagating.
+
+    Once the fan-out has stopped, every wave answers with the stopping error, even
+    one whose own request went on to fail differently or to succeed: the overview is
+    already decided by the wave that failed first, and a peer reporting its own
+    failure instead would let the unpacking layer name whichever error it reads
+    first in its own fixed order (issue #1042).
     """
     async with semaphore:
         if stop.error is not None:
             return None, stop.error
-        payload, err = await _fetch_analytics_payload(profile_id, endpoint, params)
-    stop.observe(err)
-    return payload, err
+        result = await stop.run(_fetch_analytics_payload(profile_id, endpoint, params))
+    stop.observe(result[1])
+    return (None, stop.error) if stop.error is not None else result
 
 
 def _first_error(*errs: Any) -> dict[str, Any] | None:

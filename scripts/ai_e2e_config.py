@@ -23,37 +23,50 @@ existing import paths (and the unit tests, which import it as
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from nextdns_mcp.config import get_api_base, get_api_key, is_generative_ui_enabled, is_read_only
+from nextdns_mcp.errors import ConfigurationError
+from nextdns_mcp.profile_access import normalized_profile_ids
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import CALL_LOG_NAME
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-@lru_cache(maxsize=1)
-def allowed_tools() -> frozenset[str]:
+def allowed_tools(env: Mapping[str, str] | None = None) -> frozenset[str]:
+    """The tool names this run's server can publish, for the env it will get.
+
+    The set is not static. ``NEXTDNS_READONLY`` hides the write tools and
+    ``NEXTDNS_GENERATIVE_UI_MCP`` hides the UI components, so the allowlist
+    that rejects an unannounced call, and the comparison against what the
+    server announced, both have to be the set *this* server publishes. A
+    cached or import-time snapshot is another environment that disagrees
+    with the one the child got, and it fails as a tool-not-found denial
+    that reads like the model misbehaved.
+    """
     from nextdns_mcp.server import published_tool_names
 
-    return frozenset(published_tool_names())
+    resolved = os.environ if env is None else env
+    return frozenset(
+        published_tool_names(
+            generative_ui_enabled=is_generative_ui_enabled(resolved),
+            read_only=is_read_only(resolved),
+        )
+    )
 
 
 _BUILTIN_TOOLS = frozenset(
     {"execute", "glob", "read", "write", "edit", "bash", "search", "websearch", "patch", "search_tools", "call_tool"}
 )
-
-
-def _known_tools() -> frozenset[str]:
-    """Catalog plus the harness-side tool names."""
-    return allowed_tools() | _BUILTIN_TOOLS
 
 
 DEFAULT_SERVER = {
@@ -105,18 +118,210 @@ def _expand_env_refs(env: dict[str, Any]) -> dict[str, str]:
     return {name: _ENV_REF.sub(lambda m: os.environ.get(m.group(1), ""), value) for name, value in expanded.items()}
 
 
-def _redacted_server_env(server: dict[str, Any]) -> dict[str, str]:
+def _credential_suppressed(server: dict[str, Any]) -> bool:
+    """True when the config DECLARES a credential that resolves to nothing.
+
+    The decision is taken on the resolved, ``{env:...}``-expanded, stripped value
+    rather than the raw string's truthiness: a whitespace-only key and a reference
+    to a missing variable are both "declared but empty", and
+    :func:`_effective_api_key` already treats them that way for the probe and the
+    measuring client. Without the same answer for the environment the child server
+    is built from, the child authenticates from ``NEXTDNS_API_KEY_FILE`` and writes
+    under ``NEXTDNS_WRITABLE_PROFILES=ALL`` on an account the probe never protected
+    and the measurement never read.
+    """
+    declared = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
+    if "NEXTDNS_API_KEY" not in declared:
+        return False
+    return not _expand_env_refs(declared).get("NEXTDNS_API_KEY", "").strip()
+
+
+def _key_file_unusable_for_run(server: dict[str, Any], config: HarnessConfig | None) -> bool:
+    """Whether the serialized server env must stop naming NEXTDNS_API_KEY_FILE.
+
+    Two ways a run ends up with no credential of its own, and both have to reach
+    the environment opencode spawns the ACTOR's server from (this is that map,
+    not a launch map): the config declares a credential that resolves to nothing,
+    or the probe already ANSWERED "no credential" for this run
+    (``run_probe_api_key == ""``). The second is the timing case the first misses:
+    a config that names only ``NEXTDNS_API_KEY_FILE``, whose file is absent or
+    empty when the probe runs, has no credential to protect an account with — if
+    the path stayed in the generated config, a file mounted or restored mid-run
+    would authenticate the actor's server as an account whose profiles were never
+    listed, with NEXTDNS_WRITABLE_PROFILES=ALL in force.
+    """
+    if config is not None and config.run_probe_api_key == "":
+        return True
+    return _credential_suppressed(server)
+
+
+def _redacted_server_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
     """The server's environment with the API key reduced to its ``{env:...}`` reference.
 
-    Anything built from the server env that can leave this process — the generated
-    client config, the ``{server_env}`` placeholder, the report's command line — goes
-    through here, so an ``--config`` file that inlines a real key cannot smuggle it
-    into the actor's argv either.
+    Anything built from the server env that can LEAVE this process — the generated
+    client config, the ``{server_env}`` placeholder, the report's command line —
+    goes through here, so an ``--config`` file that inlined a real key cannot
+    smuggle it into the actor's argv either.
+
+    It is a serialization view, not a launch environment: only opencode expands the
+    reference written here, so a stdio child the harness launches itself must be
+    started from :func::`child_server_env` instead. Pass the run's ``config`` so a
+    run with no credential also stops handing the key file to opencode
+    (:func:`_key_file_unusable_for_run`).
     """
     env = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
     if env.get("NEXTDNS_API_KEY"):
         env["NEXTDNS_API_KEY"] = ENV_REF_API_KEY
+    if _key_file_unusable_for_run(server, config):
+        env.pop("NEXTDNS_API_KEY_FILE", None)
+    return _serialize_pinned_base(env, config)
+
+
+def _serialize_pinned_base(env: dict[str, str], config: HarnessConfig | None) -> dict[str, str]:
+    """Write the base this run's probe answered for into the SERIALIZED server env.
+
+    The configured value is often a ``{env:NAME}`` reference, and opencode expands
+    references itself when it loads the document — with the server's own
+    ``environment`` entry taking precedence over the actor process's inherited
+    environment for the server it spawns. So leaving the reference in place lets a
+    host that moves after the probe reach the actor's server: the probe protected
+    one account's profiles, the child writes to another's. The base is not a
+    secret, so the validated answer is written literally; the key stays a reference
+    (SEC-4).
+    """
+    if config is None or not config.run_probe_api_base:
+        return env
+    env["NEXTDNS_API_BASE"] = config.run_probe_api_base
     return env
+
+
+def effective_child_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
+    """The environment the in-process stdio server actually gets.
+
+    A subprocess inherits this process's environment and then has the
+    config's ``server.env`` overlaid on it, after ``{env:NAME}`` references
+    are expanded. The probe, the MeasureClient, the actor child and the
+    tool allowlist all have to read the account and modes out of that same
+    map. Anything that reads ``os.environ`` instead answers for a *different*
+    server — which is what let one run probe a profile on account A, protect
+    account A, protect the plot profile on A, and then measure and write on
+    account B while reporting B's profile as protected.
+
+    ``NEXTDNS_API_KEY`` is materialized through the server's own resolver,
+    ``get_api_key``: the child resolves its credential that way, including the
+    ``NEXTDNS_API_KEY_FILE`` fallback, so a probe that looked only at the
+    variable would guard no account while the child wrote under
+    ``NEXTDNS_WRITABLE_PROFILES=ALL``. An empty key the config *declares* is the
+    one case where the resolver's precedence is overridden: it means "no
+    credential", and it has to suppress the file fallback for the child as well
+    or the run writes on an account nothing protected.
+
+    ``config`` carries the run's pinned account (see
+    :func:`_pin_run_account`): once the probe has answered, every caller that
+    needs the run's environment passes its config and reads the pinned
+    credential and base instead of re-resolving — ``get_api_key`` rereads the
+    key file on every call, so an unpinned read after a mid-run rotation would
+    answer for another account. A caller with no config (a test, a diagnostic)
+    reads a fresh resolution and says so by passing none.
+    """
+    declared = {str(k): str(v) for k, v in (server.get("env") or {}).items()}
+    ambient = {str(k): str(v) for k, v in os.environ.items()}
+    # Only config-authored values carry {env:NAME} references. Expanding the
+    # merged map would rewrite an inherited variable that legitimately contains
+    # that literal (a secret, a prompt template) — the child inherits those
+    # verbatim, so the probe would read a value the child never got.
+    env = {**ambient, **_expand_env_refs(declared)}
+    env["NEXTDNS_API_KEY"] = _run_credential(env, declared, config)
+    return _pin_run_account(env, config)
+
+
+def _run_credential(env: dict[str, str], declared: dict[str, str], config: HarnessConfig | None) -> str:
+    """The credential for this map: the run's pinned answer if it has one, else a fresh resolution.
+
+    A pinned answer is read, never re-resolved: ``get_api_key`` rereads
+    ``NEXTDNS_API_KEY_FILE`` on every call, so resolving first and overwriting
+    afterwards reads a secret the run already ruled out and logs "API key file
+    not found" once per consumer when the file has rotated away.
+    """
+    if config is not None and config.run_probe_api_key is not None:
+        return config.run_probe_api_key
+    return _effective_api_key(env, "NEXTDNS_API_KEY" in declared)
+
+
+def child_server_env(server: dict[str, Any], config: HarnessConfig | None = None) -> dict[str, str]:
+    """The environment a harness-launched stdio MCP server starts with.
+
+    Built from :func:`effective_child_env`, never from the declared
+    ``server.env`` alone. MCP's ``stdio_client`` launches the child with
+    ``get_default_environment()`` (HOME/PATH/…) updated by the transport env,
+    so a declared-only map drops the ambient environment entirely: the
+    lifecycle server (``createProfile`` / ``deleteProfile`` on a targeted run)
+    would resolve no credential — or a key-file one — while the probe and the
+    measuring client guarded the ambient account. A stdio child has no config
+    loader, so the ``{env:NAME}`` references are expanded here as well (only
+    opencode expands them itself, for the actor's server, SEC-4).
+
+    The :func:`_credential_suppressed` rule rides on top: a declared-but-empty
+    key stays empty and the key file is removed, so the child cannot
+    authenticate from the file on an account nothing protected.
+    """
+    env = effective_child_env(server, config)
+    if _credential_suppressed(server):
+        env["NEXTDNS_API_KEY"] = ""
+        env.pop("NEXTDNS_API_KEY_FILE", None)
+    return env
+
+
+def get_api_base_or_empty(env: dict[str, str]) -> str:
+    """The API base for a run that will not use one; "" when it is unusable.
+
+    The no-credential probe path still has to record an answer for the base, but
+    a malformed base cannot abort there the way it aborts a key-bearing probe:
+    there is no listing to fail closed over, and "" simply means "no answer to
+    pin", which leaves consumers on their own resolution — of nothing.
+    """
+    try:
+        return get_api_base(env)
+    except ConfigurationError:
+        return ""
+
+
+def _pin_run_account(env: dict[str, str], config: HarnessConfig | None = None) -> dict[str, str]:
+    """Overlay the credential and base the current run's probe answered for.
+
+    The credential overlay is applied by :func:`effective_child_env` before it
+    would resolve one; this is the base overlay and the backstop for a map built
+    without going through it. An
+    empty pinned key IS an answer: the probe found no credential for this run,
+    and no consumer may resolve one for itself afterwards.
+    """
+    if config is None:
+        return env
+    if config.run_probe_api_key is not None:
+        env["NEXTDNS_API_KEY"] = config.run_probe_api_key
+        # An empty answer means "no credential for this run", and the file has
+        # to go with it: get_api_key would fall back to it and the child would
+        # authenticate as an account this probe never listed.
+        if not config.run_probe_api_key:
+            env.pop("NEXTDNS_API_KEY_FILE", None)
+    if config.run_probe_api_base:
+        env["NEXTDNS_API_BASE"] = config.run_probe_api_base
+    return env
+
+
+def _effective_api_key(env: dict[str, str], key_declared: bool) -> str:
+    """The credential the child server will authenticate with, resolved once.
+
+    ``get_api_key`` is the server's own resolver, ``NEXTDNS_API_KEY_FILE``
+    fallback included. A declared-but-empty override is the one case where its
+    precedence is overridden: the config said "no key", and that has to suppress
+    the file fallback for the child too, or the child writes under
+    ``NEXTDNS_WRITABLE_PROFILES=ALL`` on an account the probe never protected and
+    the measurement never read.
+    """
+    if key_declared and not env.get("NEXTDNS_API_KEY", "").strip():
+        return ""
+    return get_api_key(env) or ""
 
 
 def step_range(start: str | None, end: str | None, total: int) -> str:
@@ -146,7 +351,7 @@ class HarnessConfig:
     profile_name: str = ""
     prompt: str = ""
     workdir: str = ""
-    server: dict[str, Any] = field(default_factory=lambda: json.loads(json.dumps(DEFAULT_SERVER)))
+    server: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(DEFAULT_SERVER))
     timeout_s: float = 7200.0
     step_timeout_s: float = 300.0
     verbose: bool = False
@@ -162,6 +367,42 @@ class HarnessConfig:
     steps: str = ""
     start_step: str = ""
     end_step: str = ""
+    # Profiles the protection probe added to NEXTDNS_PROTECTED_PROFILES during
+    # this run. The probe protects the whole account before anything is built,
+    # which makes that list an account-wide read DENYLIST unless the reader can
+    # tell probe-written ids apart from operator-written ones. Plot selection
+    # reads only this delta: it must be able to find a data-bearing profile to
+    # read, and must not pick one the operator protected on purpose.
+    auto_protected: frozenset[str] = frozenset()
+    # What the CURRENT run wrote into ``server["env"]``, so the next run's
+    # ``_begin_run`` can undo exactly those writes and nothing else: the ids it
+    # appended to NEXTDNS_PROTECTED_PROFILES, and the NEXTDNS_PLOT_PROFILE it
+    # selected (with the value that stood before it). None means no run is in
+    # progress — config loading writes operator-requested protections and is not
+    # journaled. The revert is the inverse of each recorded write, so a value the
+    # caller added or changed between runs is left standing, and the map a caller
+    # owns is never mutated: a revert swaps in a fresh dict.
+    run_env_writes: dict[str, _RunEnvWrite] | None = field(default=None, repr=False, compare=False)
+    # The credential and API base the fail-closed probe ANSWERED for, pinned for
+    # the duration of one run (cleared by ``_begin_run`` at the next one). Every consumer — the measuring client, the
+    # actor's child env, the lifecycle stdio server, cleanup's REST delete —
+    # otherwise resolves them again, and each resolution rereads
+    # NEXTDNS_API_KEY_FILE: a credential that rotates mid-run would let a child
+    # write through NEXTDNS_WRITABLE_PROFILES=ALL to an account whose existing
+    # profiles the probe never protected. None means no probe has answered this
+    # run (a standalone run_actor caller), and "" is an answer: the config
+    # declared no credential.
+    run_probe_api_key: str | None = field(default=None, repr=False, compare=False)
+    run_probe_api_base: str = field(default="", repr=False, compare=False)
+    # The baseline denylist as the OPERATOR stated it, re-read at every run entry
+    # (``_begin_run``) from the caller's current input, after the previous run's
+    # writes are undone and before this run adds its own. ``load`` also captures
+    # it, so a config that never runs still answers. ``auto_protected`` is
+    # measured against this, never against whatever ``server.env`` holds when the
+    # probe finishes: by then the run's own writes are in the map, and a
+    # run-written id counted as operator intent would leave a profile the operator
+    # protects eligible for automatic plot/log reads.
+    operator_protected: frozenset[str] | None = None
 
     def _range_part(self, total: int) -> str:
         """The start_step/end_step shorthand as a range, or "" when unused."""
@@ -180,22 +421,55 @@ class HarnessConfig:
         cfg = cls()
         if path:
             _apply_config_file(cfg, json.loads(Path(path).read_text(encoding="utf-8")))
+        # The operator's denylist, before this process adds anything of its own:
+        # the config file's server.env plus the environment variable the ACL
+        # passthrough will copy in. Everything after this line is run-written,
+        # and run-written ids must land in the probe's delta, not in this set.
+        cfg.operator_protected = _operator_protected_baseline(cfg)
         _apply_harness_env_overrides(cfg)
         _apply_server_env_overrides(cfg)
         _apply_server_env_defaults(cfg)
         # The data-bearing profile used for plots/log-download steps is only
         # ever read by the actor; protect it against hallucinated writes
         # (e.g. deleteProfile with the wrong id) even under ALL.
-        if plot_pid := os.environ.get("NEXTDNS_PLOT_PROFILE"):
+        # the child's environment, not this process's — ``--config``/server.env
+        # is an override of this process environment, and protecting the
+        # ambient id while the server was told another profile is the plot
+        # profile protects a profile the run will never read.
+        if plot_pid := effective_child_env(cfg.server, cfg).get("NEXTDNS_PLOT_PROFILE"):
             _protect_server_profile(cfg, plot_pid.strip())
-        # Protect every profile that already exists on the account, so a model
-        # picking a wrong id during a write cannot hit a real profile. The probe
-        # FAILS CLOSED: any request or JSON failure aborts the run rather than
-        # continuing with an unknown pre-existing profile set (which, under
-        # NEXTDNS_WRITABLE_PROFILES=ALL, would leave every real profile
-        # model-writable).
-        _profile_protection_probe(cfg)
+        # Loading stays pure: no network, no mutation of os.environ. The
+        # fail-closed profile-protection probe runs in the run entrypoint
+        # (run_harness / ai_e2e_cli._run_and_finalize) before anything is
+        # built or measured, so a wrong-environment run still aborts before
+        # it can write — but config loading alone does not issue a request.
         return cfg
+
+    def effective_env(self) -> dict[str, str]:
+        """The environment the run's server gets — the probe's and the measurement's.
+
+        Carries the credential and base the probe answered for, once it has
+        answered: every consumer that builds its client from this map (the
+        measuring client, the actor's child env, teardown's REST path) then
+        reads one answer instead of re-resolving — a key file reread mid-run
+        would otherwise point part of the run at another account.
+        """
+        return effective_child_env(self.server, self)
+
+    def adopt_run_answer(self, source: HarnessConfig) -> None:
+        """Carry this run's pinned account onto a config derived from it.
+
+        ``run_harness_scoped`` launches the actor from a per-step config that
+        copies the command, model and server spec but is not this config. The
+        pinned credential and base are part of the server spec's meaning — a
+        child built from the copy resolves them again, rereading a key file
+        that may have rotated since the probe answered. Everything the probe
+        answered for has to travel with the copy.
+        """
+        self.run_probe_api_key = source.run_probe_api_key
+        self.run_probe_api_base = source.run_probe_api_base
+        self.auto_protected = source.auto_protected
+        self.operator_protected = source.operator_protected
 
     def render_argv(self, values: dict[str, str]) -> list[str]:
         """Expand the command template's placeholders into a concrete argv."""
@@ -419,14 +693,16 @@ def _probe_httpx() -> Any:
     return httpx_module
 
 
-def _probe_page(client: Any, api_key: str, cursor: str | None) -> tuple[list[dict[str, Any]], str | None]:
+def _probe_page(
+    client: Any, api_base: str, api_key: str, cursor: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
     params = {"cursor": cursor} if cursor else {}
-    resp = client.get(f"{common.api_base()}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
+    resp = client.get(f"{api_base}/profiles", headers={"X-Api-Key": api_key}, params=params, timeout=10.0)
     resp.raise_for_status()
     return _validated_profile_page(resp.json())
 
 
-def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]]:
+def _profile_rows_from_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, Any]]:
     """Every row of the account's profile listing, following its cursor.
 
     FAIL CLOSED: a cursor that repeats or a listing that never ends raises
@@ -437,7 +713,7 @@ def _profile_rows_from_listing(client: Any, api_key: str) -> list[dict[str, Any]
     pagination = _ProfilePagination()
     try:
         while True:
-            page_rows, next_cursor = _probe_page(client, api_key, pagination.cursor)
+            page_rows, next_cursor = _probe_page(client, api_base, api_key, pagination.cursor)
             if pagination.advance(page_rows, next_cursor) is None:
                 return pagination.rows
     except _PaginationLoopedError as exc:
@@ -469,12 +745,58 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
     run with a non-zero exit. A run that never starts cannot write to a
     profile it was never told to protect.
     """
-    api_key = os.environ.get("NEXTDNS_API_KEY")
+    # Re-anchor the config BEFORE anything reads server.env: on a reused config
+    # the previous run's denylist is still in that map, and the baseline below
+    # would read it as operator intent (shrinking auto_protected to only newly
+    # listed ids and excluding every data-bearing profile from plot selection).
+    _begin_run(cfg)
+    env = effective_child_env(cfg.server)
+    api_key = env.get("NEXTDNS_API_KEY")
     if not api_key:
+        # "No credential" is itself the answer for this run, and it has to be
+        # pinned: without it every later consumer resolves the credential again,
+        # and a key file mounted (or restored by a rotation) AFTER this probe
+        # would authenticate the measuring client, the actor's server and the
+        # lifecycle server as an account this probe never listed — with
+        # NEXTDNS_WRITABLE_PROFILES=ALL in force. A later run still re-probes:
+        # _begin_run clears the pin at every run entry, so a key file populated
+        # between runs is found then, and protected then.
+        cfg.run_probe_api_key = ""
+        cfg.run_probe_api_base = get_api_base_or_empty(env)
         return
-    client = _probe_httpx()
     try:
-        rows = _profile_rows_from_listing(client, api_key)
+        api_base = get_api_base(env)
+    except ConfigurationError as exc:
+        # A malformed base is a probe failure like every other failure mode:
+        # the contract is HarnessAbortError, so a direct run_harness caller
+        # gets the documented fail-closed abort rather than a bare
+        # ConfigurationError escaping the probe.
+        raise HarnessAbortError(
+            f"profile-protection probe refused the configured NEXTDNS_API_BASE ({exc}); "
+            "refusing to run with an unknown pre-existing profile set"
+        ) from exc
+    # Pin the run's account the moment both halves of it have resolved:
+    # every later consumer (the measuring client, the actor's child env, the
+    # lifecycle stdio server, teardown's REST delete) reads the pinned answer
+    # instead of re-resolving, and get_api_key rereads NEXTDNS_API_KEY_FILE on
+    # every call — a credential that rotates mid-run would otherwise send part
+    # of the run to an account this probe never listed, writes allowed. The
+    # listing below is the last consumer of the unpinned resolution; a failed
+    # listing aborts the run, and the next entry clears the pins again.
+    cfg.run_probe_api_key = api_key
+    cfg.run_probe_api_base = api_base
+    rows = _probe_listing(_probe_httpx(), api_base, api_key)
+    # The baseline is the operator's denylist as it stands at this run's entry
+    # (_begin_run re-reads it there), never the load-time snapshot: a caller who
+    # protects one more profile between runs must not have their id counted as
+    # this probe's own write and thereby re-opened to plot/log discovery.
+    _record_protected_rows(cfg, rows, cfg.operator_protected or frozenset())
+
+
+def _probe_listing(client: Any, api_base: str, api_key: str) -> list[dict[str, Any]]:
+    """Fetch every page, translating transport/shape failures into a fail-closed abort."""
+    try:
+        return _profile_rows_from_listing(client, api_base, api_key)
     except HarnessAbortError:
         raise
     except Exception as exc:
@@ -483,7 +805,32 @@ def _profile_protection_probe(cfg: HarnessConfig) -> None:
             f"({type(exc).__name__}: {exc}); refusing to run with an unknown pre-existing "
             "profile set — set NEXTDNS_PROTECTED_PROFILES explicitly or fix the API reachability"
         ) from exc
+
+
+def _record_protected_rows(cfg: HarnessConfig, rows: list[dict[str, Any]], operator_ids: frozenset[str]) -> None:
+    """Write the account's pre-existing profiles into the config and remember what the probe added.
+
+    ``auto_protected`` is the probe's delta ONLY: ``operator_ids`` — the denylist
+    as the operator wrote it, taken before this run's own defaults and its own
+    plot-profile protection reached ``server.env`` — is subtracted, because those
+    ids were never probe-written and must stay in the exclusion set the plot
+    fallback reads. An operator-protected id is never an auto-selected read
+    target; a run-written id is a write guard only.
+    """
+    listed_ids = normalized_profile_ids(",".join(str(row["id"]) for row in rows))
+    cfg.auto_protected = frozenset(listed_ids - operator_ids)
     _protect_server_profiles(cfg, (str(row["id"]) for row in rows))
+
+
+def _operator_protected_baseline(cfg: HarnessConfig) -> frozenset[str]:
+    """The denylist as the operator stated it: config file plus the ACL environment."""
+    # A config may spell the denylist as a {env:NAME} reference, which the client
+    # expands for the child. Normalizing the literal would put "{env:name}" in the
+    # baseline and leave genuinely operator-protected ids in the probe's delta, so
+    # the plot fallback could auto-select a profile the operator excluded.
+    from_config = _expand_env_refs({"denylist": cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES", "")})["denylist"]
+    from_env = os.environ.get("NEXTDNS_PROTECTED_PROFILES", "")
+    return frozenset(normalized_profile_ids(f"{from_config},{from_env}"))
 
 
 def _profile_page_data(payload: object) -> tuple[dict[str, Any], list[Any]]:
@@ -566,6 +913,166 @@ def _protected_id_parts(raw: str) -> tuple[list[str], set[str]]:
     return ids, {p.strip().lower() for p in ids}
 
 
+# server.env keys a run may write, and how each reverts.
+#   NEXTDNS_PROTECTED_PROFILES  the run only ever APPENDS ids to it, so the
+#                               revert subtracts exactly the ids it appended.
+#   NEXTDNS_PLOT_PROFILE        the run SETS it to a profile it selected; the
+#                               revert restores what was there before, but only
+#                               while the value is still the one the run wrote.
+# NEXTDNS_TOOL_SEARCH and every other entry are caller/operator input (the ACL
+# passthrough, --tool-search, the operator denylist): a list of key names cannot
+# tell a run-written value from an operator one, so those keys are never touched.
+_PROTECTED_ENV_KEY = "NEXTDNS_PROTECTED_PROFILES"
+_PLOT_ENV_KEY = "NEXTDNS_PLOT_PROFILE"
+
+
+@dataclass
+class _RunEnvWrite:
+    """What one run wrote into ``server.env``, so the next run can undo exactly that.
+
+    ``added`` holds ids the run appended to an accumulate-only key; ``value`` and
+    ``previous`` describe a key the run overwrote. A revert that works from a
+    static list of key names would also undo whatever the caller changed between
+    the two runs — an added protection id, a switched tool-search, a replacement
+    credential — so the undo has to be expressed as the inverse of the write.
+    """
+
+    added: set[str] = field(default_factory=set)
+    value: str | None = None
+    previous: str | None = None
+    overwritten: bool = False
+
+
+def _run_local_env(config: HarnessConfig) -> dict[str, str]:
+    """The config's server env, detached from whatever map the caller handed in.
+
+    Every write of a generated value goes through here so it swaps in a NEW
+    dict: the map an operator (or a previous run) owns stays untouched, and
+    :func:`_begin_run` can roll the config back to it at the next run's entry
+    instead of picking run one's answers up as run two's inputs.
+    """
+    env = {str(k): str(v) for k, v in (config.server.get("env") or {}).items()}
+    config.server["env"] = env
+    return env
+
+
+def _note_run_append(config: HarnessConfig, key: str, ids: Iterable[str]) -> None:
+    """Record the ids this run appended to an accumulate-only key."""
+    journal = config.run_env_writes
+    if journal is None:
+        return
+    entry = journal.setdefault(key, _RunEnvWrite())
+    entry.added.update(i.strip().lower() for i in ids if i.strip())
+
+
+def _journal_set(config: HarnessConfig, key: str, value: str) -> None:
+    """Record that this run is about to set ``key`` to ``value``.
+
+    Call it BEFORE the write: what it captures as ``previous`` is the value that
+    stands now, and after the write that question can no longer be answered. The
+    first write of the run records the pre-run value; a later write by the same
+    run updates its own ``value`` and keeps that ``previous``.
+    """
+    journal = config.run_env_writes
+    if journal is None:
+        return
+    entry = journal.get(key)
+    if entry is None:
+        entry = _RunEnvWrite(previous=(config.server.get("env") or {}).get(key))
+        journal[key] = entry
+    entry.value = value
+    entry.overwritten = True
+
+
+def _without_ids(value: str, added: set[str]) -> str | None:
+    """The comma list minus the given ids; None when nothing of it is left.
+
+    None means the key held only this run's additions, so it goes away rather
+    than being written back as an empty value.
+    """
+    kept = [p for p in value.split(",") if p.strip() and p.strip().lower() not in added]
+    return ",".join(kept) if kept else None
+
+
+def _revert_run_id_additions(env: dict[str, str], key: str, added: set[str]) -> None:
+    """Subtract the ids a run appended, leaving anything the caller added standing."""
+    kept = _without_ids(env.get(key, ""), added)
+    if kept is None:
+        env.pop(key, None)
+    else:
+        env[key] = kept
+
+
+def _revert_run_overwrite(env: dict[str, str], key: str, entry: _RunEnvWrite) -> None:
+    """Undo a run's overwrite — but only while the value is still the run's.
+
+    If the caller changed the key after the run wrote it, that change is this
+    run's input and the stale value is left exactly where the caller put it.
+    """
+    if env.get(key) != entry.value:
+        return
+    if entry.previous is None:
+        env.pop(key, None)
+    else:
+        env[key] = entry.previous
+
+
+def _revert_run_env_writes(config: HarnessConfig) -> None:
+    """Undo only what a previous run wrote into ``server.env``.
+
+    A journal is None between runs (config loading writes are not run answers),
+    so the first run of a process reverts nothing. Every revert swaps in a fresh
+    map so the caller's own dict is never mutated underneath them.
+    """
+    journal = config.run_env_writes
+    if not journal:
+        return
+    env = dict(config.server.get("env") or {})
+    for key, entry in journal.items():
+        _revert_one_run_write(env, key, entry)
+    config.server["env"] = env
+
+
+def _revert_one_run_write(env: dict[str, str], key: str, entry: _RunEnvWrite) -> None:
+    """Undo one recorded write: subtract an append, restore an overwrite."""
+    if entry.added:
+        _revert_run_id_additions(env, key, entry.added)
+    if entry.overwritten:
+        _revert_run_overwrite(env, key, entry)
+
+
+def _begin_run(config: HarnessConfig) -> None:
+    """Start one run on this config: undo the previous run, keep the caller's input.
+
+    Clears the previous run's answers — the pinned credential and base, the
+    ``auto_protected`` delta, and every ``server.env`` value that run wrote (the
+    ids it appended to the denylist, the plot profile it selected) — then opens a
+    fresh journal for this run. Run two's probe answer therefore cannot be seeded
+    from run one's, while anything the caller changed in between (a protection id,
+    a tool-search switch, a replacement credential or base) stands untouched,
+    because the undo is the inverse of a recorded write rather than a snapshot of
+    key names.
+
+    Every consumer of the run's environment has to call this (or run the probe,
+    which does) BEFORE reading ``server.env``: the credential check, the probe
+    baseline and the plot selection all read that map, and reading it first
+    answers for the previous run.
+    """
+    _revert_run_env_writes(config)
+    config.run_env_writes = {}
+    config.run_probe_api_key = None
+    config.run_probe_api_base = ""
+    config.auto_protected = frozenset()
+    # Re-read the operator's denylist HERE — after the previous run's writes are
+    # undone and before this run adds its own. The set captured at load() is
+    # stale the moment a caller protects one more profile between two runs of one
+    # config: their new id would be classified as probe-written (it is not in the
+    # stale baseline), and plot/log discovery subtracts the probe's delta from its
+    # exclusion set — so a profile they just put off limits becomes an automatic
+    # read target, even though it stays protected from writes.
+    config.operator_protected = _operator_protected_baseline(config)
+
+
 def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:
     """Add every id in ``profile_ids`` to NEXTDNS_PROTECTED_PROFILES in one pass.
 
@@ -576,13 +1083,30 @@ def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) 
     re-join the growing string for every profile on the account - quadratic in
     the account's profile count.
     """
-    env = config.server["env"] = dict(config.server["env"])
-    ids, seen = _protected_id_parts(env.get("NEXTDNS_PROTECTED_PROFILES", ""))
+    env = _run_local_env(config)
+    ids, seen = _protected_id_parts(env.get(_PROTECTED_ENV_KEY, ""))
+    appended: list[str] = []
     for profile_id in profile_ids:
         if profile_id.lower() not in seen:
             seen.add(profile_id.lower())
             ids.append(profile_id)
-    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
+            appended.append(profile_id)
+    env[_PROTECTED_ENV_KEY] = ",".join(ids)
+    _note_run_append(config, _PROTECTED_ENV_KEY, appended)
+
+
+def set_run_plot_profile(config: HarnessConfig, profile_id: str) -> None:
+    """Record the plot profile this run selected, on the run's own server env.
+
+    The selection is a run answer: it must reach the child server for THIS run
+    and never become the next run's explicit selection (which would skip
+    discovery and query a profile from the previous account). Journaling it is
+    what lets the next run's ``_begin_run`` undo exactly this write.
+    """
+    _protect_server_profile(config, profile_id)
+    env = _run_local_env(config)
+    _journal_set(config, _PLOT_ENV_KEY, profile_id)
+    env[_PLOT_ENV_KEY] = profile_id
 
 
 def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:
@@ -618,7 +1142,7 @@ def write_mcp_config(config: HarnessConfig, dest_dir: str | Path) -> Path:
     # still receives the key while the file carries only a reference. The
     # redaction also covers a `--config` file that inlined a real key: it is
     # reduced to the reference before it reaches this document too.
-    srv_env = _redacted_server_env(srv)
+    srv_env = _redacted_server_env(srv, config)
     # The server records here every tool call it actually executes. A read
     # leaves no trace in the NextDNS API, so this is the only evidence that a
     # step's operation really happened — the harness reads it back per step.

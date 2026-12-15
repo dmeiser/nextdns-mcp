@@ -17,9 +17,16 @@ from typing import TYPE_CHECKING, Any
 
 from mcp import ClientSession
 
+from nextdns_mcp.private_fs import open_private_file
 from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
 from scripts import ai_e2e_common, validate_schema
-from scripts.container_e2e_config import log_error, log_info, log_success, log_warn
+from scripts.container_e2e_config import (
+    DEFAULT_MAX_RETRIES,
+    log_error,
+    log_info,
+    log_success,
+    log_warn,
+)
 from scripts.container_e2e_transport import open_session
 from scripts.container_e2e_validation import (
     GENERATIVE_UI_TOOLS,
@@ -85,7 +92,7 @@ async def preflight(runner: ContainerE2ERunner, session: ClientSession) -> bool:
     served = {tool.name for tool in tools_result.tools}
     runner.tool_schemas = {tool.name: _input_schema(tool) for tool in tools_result.tools}
 
-    drift = _catalog_drift(served)
+    drift = _catalog_drift(served, runner.expected_tools)
     if drift:
         for message in drift:
             log_error(message)
@@ -115,7 +122,7 @@ async def _create_profile(runner: ContainerE2ERunner, session: ClientSession) ->
     ok, res = await runner.execute_call(session, "createProfile", {"name": p_name})
     created_profile_id = _unwrap_id(res) if ok else ""
     if created_profile_id:
-        with ai_e2e_common.private_open(runner.artifacts_dir / "test_profile_id.txt", "w") as f:
+        with open_private_file(runner.artifacts_dir / "test_profile_id.txt", "w") as f:
             f.write(created_profile_id)
         log_success(f"Created test profile: {created_profile_id}")
     else:
@@ -434,7 +441,7 @@ async def verify_security_toggles(runner: ContainerE2ERunner, session: ClientSes
             log_error(f"  {key}: {verdict}")
 
     verdict_file = runner.artifacts_dir / f"security_toggles_{runner.variant}.json"
-    with ai_e2e_common.private_open(verdict_file, "w") as f:
+    with open_private_file(verdict_file, "w") as f:
         f.write(json.dumps(toggle_verdicts, indent=2))
     log_info(f"Toggle verdicts written to {verdict_file}")
 
@@ -451,8 +458,17 @@ async def cleanup_profile(runner: ContainerE2ERunner, created_profile_id: str) -
             # operator's account (CI accumulated 28 of them while a 429 on
             # this delete ended the run). Still bounded - a delete that
             # cannot outlast the window is logged, not retried forever.
+            # The attempt count rides one above the normal call's so the
+            # ladder's last (longest) entry is available here, and the 429
+            # wait budget is refilled first: a suite that already spent that
+            # budget is throttled, which is exactly when the delete needs to
+            # keep waiting.
+            runner.pacing.reset_rate_limit_wait_budget()
             await runner.execute_call(
-                cleanup_session, "deleteProfile", {"profile_id": created_profile_id}, max_retries=5
+                cleanup_session,
+                "deleteProfile",
+                {"profile_id": created_profile_id},
+                max_retries=DEFAULT_MAX_RETRIES + 1,
             )
     except Exception as e:  # noqa: BLE001
         log_warn(f"Failed to delete test profile {created_profile_id}: {e}")

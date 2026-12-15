@@ -33,7 +33,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 import httpx
 from mcp import ClientSession
 
-from scripts import ai_e2e_common
+from nextdns_mcp.private_fs import open_private_file
 from scripts.container_e2e_config import (
     ADAPTIVE_PACE_CAP_SECONDS,
     ADAPTIVE_PACE_MULTIPLIER,
@@ -44,6 +44,7 @@ from scripts.container_e2e_config import (
     RATE_LIMIT_BACKOFF,
     RATE_LIMIT_STATUS,
     RATE_LIMIT_UPSTREAM_CODE,
+    RATE_LIMIT_WAIT_BUDGET_SECONDS,
     READ_PACE_SECONDS,
     WRITE_PACE_SECONDS,
     ContainerTarget,
@@ -80,7 +81,6 @@ from scripts.container_e2e_transport import (
 )
 from scripts.container_e2e_validation import (
     DENO_SANDBOX_ERROR,
-    EXPECTED_TOOLS,
     GENERATIVE_UI_CONTENT_TOOLS,
     GENERATIVE_UI_DATA_TOOLS,
     GENERATIVE_UI_TOOLS,
@@ -112,7 +112,6 @@ __all__ = [
     "ADAPTIVE_PACE_MULTIPLIER",
     "DEFAULT_MAX_RETRIES",
     "DENO_SANDBOX_ERROR",
-    "EXPECTED_TOOLS",
     "GENERATIVE_UI_CONTENT_TOOLS",
     "GENERATIVE_UI_DATA_TOOLS",
     "GENERATIVE_UI_TOOLS",
@@ -124,6 +123,7 @@ __all__ = [
     "RATE_LIMIT_BACKOFF",
     "RATE_LIMIT_STATUS",
     "RATE_LIMIT_UPSTREAM_CODE",
+    "RATE_LIMIT_WAIT_BUDGET_SECONDS",
     "READ_ARGUMENT_DEFAULTS",
     "READ_PACE_SECONDS",
     "SEARCH_COMPONENTS_QUERY",
@@ -173,9 +173,11 @@ class ContainerE2ERunner:
         self.tool_schemas: dict[str, dict[str, Any]] = {}
 
         self.spec: dict[str, Any] = {}
+        self.expected_tools: list[str] = []
         if SPEC_PATH.exists():
             self.spec = _load_spec_once(SPEC_PATH)
-            assert_operation_coverage(self.spec, EXPECTED_TOOLS)
+            self.expected_tools = expected_tools(self.spec)
+            assert_operation_coverage(self.spec, self.expected_tools)
         else:
             log_warn(f"OpenAPI spec not found at {SPEC_PATH}; schema validation disabled")
         self.executor = ToolExecutor(self.spec, self.report_file, self.pacing, self.stats)
@@ -427,7 +429,7 @@ class ContainerE2ERunner:
     async def run(self) -> int:
         """Initialize the run artifacts and execute the configured mode."""
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        with ai_e2e_common.private_open(self.report_file, "w"):
+        with open_private_file(self.report_file, "w"):
             pass
 
         log_info("================================")
@@ -444,7 +446,7 @@ class ContainerE2ERunner:
         log_info("================================")
         log_info(f"Execution Summary ({self.variant})")
         log_info("================================")
-        log_info(f"Expected NextDNS tools: {len(EXPECTED_TOOLS)}")
+        log_info(f"Expected NextDNS tools: {len(self.expected_tools)}")
         log_success(f"Executed calls: {self.executed_count}")
         log_warn(f"Skipped: {self.skipped_count}")
         if self.failed_count > 0:

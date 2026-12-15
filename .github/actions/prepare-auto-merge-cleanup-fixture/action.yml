@@ -33,24 +33,21 @@ runs:
         poll_timeout_seconds: '180'
 
     - name: Add the reviewed-head approval
-      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       with:
         script: |
-          const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
+          const constants = require(process.env.AUTO_MERGE_CONSTANTS_PATH);
+          for (const key of ['GATE_APPROVAL_MARKER', 'ADD_PULL_REQUEST_REVIEW_MUTATION']) {
+            if (typeof constants[key] !== 'string' || constants[key].trim() === '') {
+              throw new Error(`auto-merge-constants.json did not provide ${key}`);
+            }
+          }
+          const { GATE_APPROVAL_MARKER, ADD_PULL_REQUEST_REVIEW_MUTATION } = constants;
           const prNodeId = process.env.VALIDATED_PR_NODE_ID;
           const validatedHeadSha = process.env.VALIDATED_HEAD_SHA;
 
           await github.graphql(
-            `mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) {
-               addPullRequestReview(input: {
-                 pullRequestId: $pullRequestId,
-                 commitOID: $commitOID,
-                 event: $event,
-                 body: $body
-               }) {
-                 pullRequestReview { id }
-               }
-             }`,
+            ADD_PULL_REQUEST_REVIEW_MUTATION,
             {
               pullRequestId: prNodeId,
               commitOID: validatedHeadSha,
@@ -61,6 +58,7 @@ runs:
       env:
         VALIDATED_PR_NODE_ID: ${{ steps.validate-before-approval.outputs.pull_request_node_id }}
         VALIDATED_HEAD_SHA: ${{ steps.validate-before-approval.outputs.validated_head_sha }}
+        AUTO_MERGE_CONSTANTS_PATH: ${{ github.action_path }}/../../scripts/auto-merge-constants.json
 
     - name: Revalidate immediately before the auto-merge arm
       id: validate-before-arm
@@ -74,22 +72,19 @@ runs:
         poll_timeout_seconds: '0'
 
     - name: Arm cleanup against the newly validated head
-      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       with:
         script: |
+          const constants = require(process.env.AUTO_MERGE_CONSTANTS_PATH);
+          if (typeof constants.ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION !== 'string' || constants.ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION.trim() === '') {
+            throw new Error('auto-merge-constants.json did not provide ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION');
+          }
+          const { ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION } = constants;
           const prNumber = process.env.VALIDATED_PR_NUMBER;
           const prNodeId = process.env.VALIDATED_PR_NODE_ID;
           const validatedHeadSha = process.env.VALIDATED_HEAD_SHA;
           await github.graphql(
-            `mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) {
-               enablePullRequestAutoMerge(input: {
-                 pullRequestId: $pullRequestId,
-                 mergeMethod: SQUASH,
-                 expectedHeadOid: $expectedHeadOid
-               }) {
-                 pullRequest { id }
-               }
-             }`,
+            ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION,
             {
               pullRequestId: prNodeId,
               expectedHeadOid: validatedHeadSha,
@@ -101,3 +96,4 @@ runs:
         VALIDATED_PR_NUMBER: ${{ steps.validate-before-arm.outputs.pull_request_number }}
         VALIDATED_PR_NODE_ID: ${{ steps.validate-before-arm.outputs.pull_request_node_id }}
         VALIDATED_HEAD_SHA: ${{ steps.validate-before-arm.outputs.validated_head_sha }}
+        AUTO_MERGE_CONSTANTS_PATH: ${{ github.action_path }}/../../scripts/auto-merge-constants.json

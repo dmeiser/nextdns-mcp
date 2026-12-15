@@ -15,15 +15,23 @@ and asserts the host-contract surface the client must honor:
 Requires the Deno binary (the Prefab sandbox backend); skipped without it.
 """
 
+import asyncio
 import shutil
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp.chart_placement import validate_chart_placement
-from nextdns_mcp.generative import PrefabGenerativeUI, _build_renderer_resource, _renderer_csp
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, MAX_WIRE_LINE_BYTES
+from nextdns_mcp.generative import (
+    WORKER_POOL_SIZE,
+    PrefabGenerativeUI,
+    _build_renderer_resource,
+    _renderer_csp,
+)
+from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, MAX_WIRE_LINE_BYTES, SANDBOX_START_TIMEOUT
 
 requires_deno = pytest.mark.skipif(
     shutil.which("deno") is None,
@@ -212,3 +220,45 @@ with PrefabApp() as app:
     text = tree["view"]["children"][0]
     assert text["type"] == "Text"
     assert text["content"] == "clean"
+
+
+@requires_deno
+@pytest.mark.asyncio
+async def test_host_smoke_pooled_workers_serve_renders_without_state_leak() -> None:
+    """Pre-started pool workers render without request-path cold start and stay single-use (issue #996).
+
+    Entering the provider lifespan pre-starts the idle pool; both renders are
+    served from that pool, and the second render cannot see state injected by
+    the first.
+    """
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = await _generate_tool(gen_ui)
+
+    poison = """import builtins
+builtins._nextdns_poison = "injected"
+with PrefabApp() as app:
+    Heading("poison")
+"""
+    probe = """import builtins
+with PrefabApp() as app:
+    Text(str(getattr(builtins, "_nextdns_poison", "clean")))
+"""
+    async with gen_ui.lifespan():
+        async with asyncio.timeout(SANDBOX_START_TIMEOUT + 5):
+            while len(gen_ui._ready_workers) < WORKER_POOL_SIZE:
+                await asyncio.sleep(0.05)
+        pooled_order = list(gen_ui._ready_workers)
+        pooled = set(pooled_order)
+
+        with patch.object(
+            generative_module, "_execute_within_budget", wraps=generative_module._execute_within_budget
+        ) as exec_spy:
+            await gen_tool.fn(code=poison)
+            app = await gen_tool.fn(code=probe)
+
+        # The renders are served by the pooled workers, not a freshly cold-started one.
+        assert [call.args[2] for call in exec_spy.call_args_list] == pooled_order
+
+        text = app.model_dump(by_alias=True)["view"]["children"][0]
+        assert text["content"] == "clean"
+        assert pooled.isdisjoint(gen_ui._ready_workers)

@@ -1,0 +1,5 @@
+{
+  "GATE_APPROVAL_MARKER": "✅ Auto-approved: every required check passed",
+  "ADD_PULL_REQUEST_REVIEW_MUTATION": "mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $event: PullRequestReviewEvent!, $body: String!) { addPullRequestReview(input: { pullRequestId: $pullRequestId, commitOID: $commitOID, event: $event, body: $body }) { pullRequestReview { id } } }",
+  "ENABLE_PULL_REQUEST_AUTO_MERGE_MUTATION": "mutation($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId, mergeMethod: SQUASH, expectedHeadOid: $expectedHeadOid }) { pullRequest { id } } }"
+}

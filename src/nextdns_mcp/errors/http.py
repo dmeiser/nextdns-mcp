@@ -13,6 +13,7 @@ SPDX-License-Identifier: MIT
 import re
 from typing import Any
 
+from ..payload import has_error_field_text
 from .body import (
     MAX_RESPONSE_BODY_CHARS,
     TRUNCATION_MARKER,
@@ -83,7 +84,7 @@ def _structured_error_payload(parsed: Any, fallback_code: str, status_code: Any)
     ``is_error_payload`` (a typed failure never carries ``data``). None means
     the body is not one, and the generic payload path applies instead.
     """
-    if not (isinstance(parsed, dict) and parsed.get("error")):
+    if not has_error_field_text(parsed):
         return None
     payload = dict(parsed)
     if "data" in payload:

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +20,6 @@ from mcp.types import TextContent, Tool
 
 from scripts import ai_e2e_common, validate_schema
 from scripts.run_container_e2e import (
-    EXPECTED_TOOLS,
     SPEC_PATH,
     WRITE_CASES,
     ContainerE2ERunner,
@@ -27,6 +27,7 @@ from scripts.run_container_e2e import (
     PacingConfig,
     RunMode,
     RunnerConfig,
+    expected_tools,
     parse_args,
 )
 
@@ -72,9 +73,25 @@ def test_expected_tools_match_registered_and_schema_tools():
 
     spec = load_openapi_spec(str(SPEC_PATH))
 
-    assert set(EXPECTED_TOOLS) == set(published_tool_names())
+    expected = expected_tools(spec)
+    assert set(expected) == set(published_tool_names())
     assert_operation_coverage(spec, published_tool_names())
-    assert set(spec_operations(spec)) - set(EXPECTED_TOOLS) == {"streamLogs"}
+    assert set(spec_operations(spec)) - set(expected) == {"streamLogs"}
+
+
+def test_expected_tools_are_derived_at_runner_construction_not_import(tmp_path: Path, monkeypatch):
+    """The expected catalog is computed from the spec the runner actually loads."""
+    spec_file = tmp_path / "one-read.yaml"
+    spec_file.write_text(
+        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n"
+        "      responses:\n        '200':\n          content:\n            application/json:\n"
+        "              schema:\n                type: object\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", spec_file)
+    monkeypatch.setattr("scripts.run_container_e2e.expected_tools", lambda _spec: ["getLogs"])
+    runner = ContainerE2ERunner(_make_config(tmp_path))
+    assert runner.expected_tools == ["getLogs"]
 
 
 def test_operation_coverage_fails_when_the_container_lacks_an_operation():
@@ -82,7 +99,7 @@ def test_operation_coverage_fails_when_the_container_lacks_an_operation():
     from scripts.validate_schema import assert_operation_coverage, load_openapi_spec
 
     spec = load_openapi_spec(str(SPEC_PATH))
-    stale = [tool for tool in EXPECTED_TOOLS if tool != "getLogsSettings"]
+    stale = [tool for tool in expected_tools(spec) if tool != "getLogsSettings"]
 
     with pytest.raises(ValueError, match="spec operations published as no tool.*getLogsSettings"):
         assert_operation_coverage(spec, stale)
@@ -99,7 +116,7 @@ def test_operation_coverage_fails_on_a_tool_the_spec_does_not_describe():
     spec = load_openapi_spec(str(SPEC_PATH))
 
     with pytest.raises(ValueError, match="published tools that name no operation.*manageLists"):
-        assert_operation_coverage(spec, [*EXPECTED_TOOLS, "manageLists"])
+        assert_operation_coverage(spec, [*expected_tools(spec), "manageLists"])
 
 
 def test_read_arguments_come_from_the_served_schema(runner: ContainerE2ERunner):
@@ -345,19 +362,182 @@ def test_rate_limit_delay_walks_the_backoff_table_and_holds_its_last_entry(tmp_p
     assert runner._rate_limit_delay({}, attempt=9) == 10.0
 
 
+def test_rate_limit_delay_honours_an_upstream_rate_limit_reset(runner: ContainerE2ERunner):
+    """A future ``X-RateLimit-Reset`` epoch wins when it is later than ``retry_after``.
+
+    NextDNS advertises both dialects at once, and the reset window is the one
+    the account is actually throttled for, so the delay is the longer wait.
+    """
+    import time
+
+    future = time.time() + 45.0
+    delay = runner._rate_limit_delay({"retry_after": 15, "rate_limit_reset": str(future)}, attempt=1)
+    assert 43.0 <= delay <= 45.0
+
+
+def test_rate_limit_delay_ignores_a_past_or_unparseable_rate_limit_reset(runner: ContainerE2ERunner):
+    """A reset that already passed or is not a number falls back to the table."""
+    import time
+
+    assert runner._rate_limit_delay({"rate_limit_reset": str(time.time() - 10)}, attempt=1) == 0.0
+    assert runner._rate_limit_delay({"rate_limit_reset": "not-a-number"}, attempt=1) == 0.0
+
+
 def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: ContainerE2ERunner):
     """An absurd Retry-After is a stall, not a hint: the delay is capped.
 
-    While a retry sleeps the run holds the repo-wide ``nextdns-live-api``
-    concurrency lock, so an uncapped advertised delay (hours or days) would
-    freeze every other suite, not just this one.
+    While a retry sleeps the queued ``nextdns-live-api`` group holds behind
+    this run, so an uncapped advertised delay (hours or days) would freeze
+    every suite queued behind it, not just this one.
     """
     from scripts.run_container_e2e import MAX_ADVERTISED_RETRY_AFTER_SECONDS
 
-    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 120.0
+    assert MAX_ADVERTISED_RETRY_AFTER_SECONDS == 600.0
     assert runner._rate_limit_delay({"retry_after": 3600}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
-    assert runner._rate_limit_delay({"retry_after": 120}, attempt=1) == 120.0
-    assert runner._rate_limit_delay({"retry_after": 120.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
+    assert runner._rate_limit_delay({"retry_after": 600}, attempt=1) == 600.0
+    assert runner._rate_limit_delay({"retry_after": 600.001}, attempt=1) == MAX_ADVERTISED_RETRY_AFTER_SECONDS
+
+
+def test_rate_limit_delay_is_clamped_to_the_suite_wide_wait_budget(tmp_path: Path):
+    """429 waits share one suite budget, not a fresh ladder per tool call."""
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(90.0,),
+                rate_limit_wait_budget_seconds=30.0,
+                read_delay=0.0,
+            ),
+        )
+    )
+    assert r._rate_limit_delay({}, attempt=1) == 30.0
+    r.pacing._rate_limit_wait_spent = 30.0
+    assert r._rate_limit_delay({}, attempt=1) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_retry_stops_when_the_suite_wait_budget_is_exhausted(tmp_path: Path, monkeypatch):
+    """A throttled call fails fast once the suite-wide 429 budget is spent."""
+    from mcp.types import TextContent
+
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(30.0,),
+                rate_limit_wait_budget_seconds=30.0,
+                read_delay=0.0,
+            ),
+        )
+    )
+    session = AsyncMock()
+
+    class _Result:
+        def __init__(self, payload: dict) -> None:
+            self.is_error = False
+            self.content = [TextContent(type="text", text=json.dumps(payload))]
+
+    limited = {"error": "rate limited", "status_code": 429, "upstream_code": "rateLimit"}
+    session.call_tool.side_effect = [_Result(limited), _Result(limited)]
+    ok, _ = await r.execute_call(session, "updatePrivacySettings", {"profile_id": "p1"}, max_retries=2)
+    assert ok is False
+    assert sleep_calls == [30.0]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"retry_after": float("inf")},
+        {"retry_after": float("nan")},
+        {"rate_limit_reset": "inf"},
+        {"rate_limit_reset": float("nan")},
+    ],
+)
+def test_non_finite_advertised_limits_fall_back_to_the_backoff_table(runner: ContainerE2ERunner, payload: dict):
+    """A bogus header is rejected, not clamped into a maximum-length stall.
+
+    The producer (``src/nextdns_mcp/errors/rate_limit.py``) already rejects
+    non-finite values with ``math.isfinite``; the reader has to mirror that or
+    an ``inf`` becomes a 600-second hold on the repo-wide queue. The fixture's
+    table is ``(0.0,)``, so any non-zero answer here means the payload won.
+    """
+    assert runner._rate_limit_delay(payload, attempt=1) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monkeypatch):
+    """A suite that spent the 429 budget must not leave deleteProfile with no wait."""
+    from scripts import container_e2e_phases as phases
+
+    sleep_calls: list[float] = []
+
+    async def _fake_sleep(secs: float) -> None:
+        sleep_calls.append(secs)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(30.0,),
+                rate_limit_wait_budget_seconds=30.0,
+                read_delay=0.0,
+            ),
+        )
+    )
+    r.pacing._rate_limit_wait_spent = 30.0  # the suite already spent the whole budget
+
+    session = AsyncMock()
+    session.call_tool.side_effect = [_tool_result(RATE_LIMITED_PAYLOAD), _tool_result({"id": "p1"})]
+
+    @asynccontextmanager
+    async def _fake_open_session(_endpoint: str):
+        yield session
+
+    monkeypatch.setattr(phases, "open_session", _fake_open_session)
+    await phases.cleanup_profile(r, "p1")
+
+    assert session.call_tool.call_count == 2
+    assert 30.0 in sleep_calls
+
+
+@pytest.mark.asyncio
+async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: Path, monkeypatch):
+    """Teardown outlasts a throttle window by one attempt more than a suite call."""
+    from scripts import container_e2e_phases as phases
+    from scripts.run_container_e2e import DEFAULT_MAX_RETRIES
+
+    async def _no_sleep(_secs: float) -> None:
+        return
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    r = ContainerE2ERunner(
+        _make_config(
+            tmp_path,
+            pacing=PacingConfig(
+                rate_limit_backoff=(0.0,),
+                rate_limit_wait_budget_seconds=1e9,
+                read_delay=0.0,
+            ),
+        )
+    )
+    session = AsyncMock()
+    session.call_tool.return_value = _tool_result(RATE_LIMITED_PAYLOAD)
+
+    @asynccontextmanager
+    async def _fake_open_session(_endpoint: str):
+        yield session
+
+    monkeypatch.setattr(phases, "open_session", _fake_open_session)
+    await phases.cleanup_profile(r, "p1")
+
+    assert session.call_tool.call_count == DEFAULT_MAX_RETRIES + 1
 
 
 def test_generative_ui_tool_names_come_from_the_server_catalog():
@@ -440,7 +620,7 @@ async def test_run_success_read_only(runner: ContainerE2ERunner):
     that never executed certifies nothing), so this run gets one.
     """
     runner.plot_profile = "analytics-profile"
-    tools_list = [Tool(name=t, description="", input_schema={}) for t in EXPECTED_TOOLS]
+    tools_list = [Tool(name=t, description="", input_schema={}) for t in runner.expected_tools]
     mock_tools_res = MagicMock()
     mock_tools_res.tools = tools_list
 
@@ -795,20 +975,22 @@ class TestStartContainerScript:
 
 
 class TestE2EWorkflowLiveSerialization:
-    """The live suite is serialized per ref; refs never cancel each other.
+    """Refs never cancel each other; the live suite serializes via queue.
 
-    A single constant concurrency group (the previous shape) held one pending
-    run repo-wide, so ANY ref's arrival — a merge to main, another PR's push,
-    another lane's dispatch — superseded a pending run belonging to a
-    different ref. Under parallel PR load every pending run was cancelled
-    before its jobs started (``conclusion: cancelled, jobs: []``), which made
-    the required E2E contexts unattainable for every PR head (WORK-381).
-    Keying the group to ``${{ github.ref }}`` confines supersession to the
-    same ref: only a newer run for that ref replaces its pending run. The
-    account-level quota race this re-opens across refs is absorbed by the
-    suite's bounded 429 backoff, and a suite in progress must still never be
-    cancelled: a cancelled write phase never reaches its teardown, which is
-    how test profiles leaked. Non-E2E workflows stay free to run concurrently.
+    A single constant concurrency group with the default ``queue: single``
+    held one pending run repo-wide, so ANY ref's arrival — a merge to main,
+    another PR's push, another lane's dispatch — superseded a pending run
+    belonging to a different ref. Under parallel PR load every pending run
+    was cancelled before its jobs started (``conclusion: cancelled,
+    jobs: []``), which made the required E2E contexts unattainable for every
+    PR head (WORK-381). Keying the group to ``${{ github.ref }}`` confines
+    that supersession to the same ref but lets different branches' live
+    suites overlap on the shared NextDNS account and 429 each other.
+    ``queue: max`` (GA May 2026) allows up to 100 pending runs per group, so
+    a repo-wide group with ``cancel-in-progress: false`` queues later
+    arrivals instead of cancelling any pending required check (and without
+    a GitHub environment, which neither serializes on its own nor completes
+    required checks without human reviewer approval).
     """
 
     WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / ".github" / "workflows"
@@ -822,10 +1004,11 @@ class TestE2EWorkflowLiveSerialization:
     def _job(self) -> dict:
         return self._doc()["jobs"]["e2e"]
 
-    def test_the_workflow_queues_per_ref(self):
+    def test_the_workflow_queues_live_runs_repo_wide(self):
         concurrency = self._doc().get("concurrency")
         assert concurrency is not None, "the E2E workflow has no concurrency group; supersession is undefined"
-        assert concurrency["group"] == "nextdns-live-api-${{ github.ref }}"
+        assert concurrency["group"] == "nextdns-live-api"
+        assert concurrency["queue"] == "max"
 
     def test_the_workflow_never_cancels_a_suite_in_progress(self):
         assert self._doc()["concurrency"]["cancel-in-progress"] is False
@@ -835,6 +1018,22 @@ class TestE2EWorkflowLiveSerialization:
 
     def test_the_matrix_still_serializes_the_image_variants(self):
         assert self._job()["strategy"]["max-parallel"] == 1
+
+    def test_the_matrix_job_does_not_gate_on_an_environment_reviewer(self):
+        # GitHub environments neither serialize deployments on their own nor
+        # let an unattended required check complete past required reviewers.
+        assert "environment" not in self._job()
+
+    def test_the_live_suite_runs_under_the_repo_wide_queue_without_a_lease(self):
+        steps = self._job()["steps"]
+        assert not any("live_api_lock" in str(s.get("run", "")) for s in steps)
+        # The job is bounded so one hung suite cannot hold the queue's running
+        # slot for GitHub's default, but no step gets its own timeout: a step
+        # timeout SIGTERMs the suite past the finally that deletes the test
+        # profile, and the runner installs no signal handler.
+        assert self._job()["timeout-minutes"] == 120
+        assert not any("timeout-minutes" in s for s in steps)
+        assert self._job().get("permissions", {}).get("contents") != "write"
 
     def test_only_e2e_workflow_holds_the_live_api_concurrency_group(self):
         import yaml

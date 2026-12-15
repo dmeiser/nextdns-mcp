@@ -741,6 +741,18 @@ class TestFeedbackBlockAttempts:
         assert any("create_profile" in ln for ln in attempts)
         assert any("session_rename" in ln for ln in attempts)
 
+    def test_invalid_mode_flags_fall_back_to_the_ambient_catalog(self, h):
+        """A report must still render when the child env carries a bad flag.
+
+        The server refuses to start in that case, but the per-step report is
+        display-only and must not turn a reportable step into an exception.
+        """
+        step = h.Step("x", "profiles", "getProfile", "d", "p", "profile_exists")
+        run = h.ActorRun(command=["x"])
+        run.tool_calls = [h.ToolCall(name="execute", args={"code": "1+1"})]
+        out = h._feedback_block(step, run, "passed", "", "", {}, env={"NEXTDNS_READ_ONLY": "maybe"}, verbose=True)
+        assert any("RESULT" in ln for ln in out)
+
     def test_quiet_omits_attempts(self, h):
         step = h.Step("x", "profiles", "getProfile", "d", "p", "profile_exists")
         out = h._feedback_block(step, self._run(h), "failed", "err", "", {}, verbose=False)

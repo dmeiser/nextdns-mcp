@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from prefab_ui.app import PrefabApp
@@ -825,17 +825,32 @@ class _SpyFuture(asyncio.Future):
 
 
 @pytest.mark.asyncio
-async def test_start_cancellation_registers_reclaim(monkeypatch):
+async def test_start_cancellation_waits_for_the_spawn_and_its_reap(monkeypatch):
+    """A cancelled cold start keeps the child owned until it is reaped (issue #996).
+
+    The spawn runs in an executor thread, so cancelling the start cannot stop
+    ``Popen``. If the reap were left to a detached done-callback, the caller
+    could return while the child was still starting; the start must stay alive
+    through the spawn resolving and the reap finishing.
+    """
     pending = _SpyFuture()
+    proc = _StubProcess()
+    reaped: list[object] = []
     monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env, _cache, _scratch, *, cache_writable=False: pending)
+    monkeypatch.setattr(sandbox_module, "_reap_process", lambda process: reaped.append(process))
     sandbox = sandbox_module.DenoPyodideSandbox()
 
     task = asyncio.ensure_future(sandbox._start())
     await asyncio.sleep(0)
     task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done(), "the cancelled start returned before its spawn resolved"
+    assert reaped == []
+
+    pending.set_result(proc)
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert pending.recorded_callbacks
+    assert reaped == [proc]
 
 
 @pytest.mark.asyncio
@@ -915,6 +930,55 @@ def test_stop_is_locked_and_idempotent():
     assert proc.terminate_calls == 1
     assert sandbox._worker is None
     assert sandbox._closed
+
+
+def test_concurrent_stop_waits_for_an_in_flight_reap(monkeypatch):
+    """A teardown sweep cannot return over a render's in-flight reap (#996).
+
+    The render's finally-block stops the worker first; the provider's
+    teardown sweep stops the same worker a heartbeat later. The second
+    stop must wait for the first reap to finish instead of finding an
+    empty process slot and returning over a still-live subprocess.
+    """
+    proc = _StubProcess()
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    _attach_worker(sandbox, proc)
+
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+
+    def gated_reap(process: Any) -> None:
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    first_stop = threading.Thread(target=sandbox.stop, name="first-stop")
+    first_stop.start()
+    assert reap_entered.wait(timeout=5)
+
+    second_finished = threading.Event()
+
+    def second_stop() -> None:
+        sandbox.stop()
+        second_finished.set()
+
+    second_thread = threading.Thread(target=second_stop, name="second-stop")
+    second_thread.start()
+    # The second stop blocks on the in-flight reap; it must not return early.
+    assert not second_finished.wait(timeout=1)
+    # A third stop started now also waits rather than returning.
+    third_thread = threading.Thread(target=sandbox.stop, name="third-stop")
+    third_thread.start()
+
+    release_reap.set()
+    first_stop.join(timeout=5)
+    second_thread.join(timeout=5)
+    third_thread.join(timeout=5)
+
+    assert second_finished.is_set()
+    assert sandbox._stopped_reap_done.is_set()
+    assert proc.terminate_calls == 0  # the gated stub replaced _reap_process; nothing else ran
 
 
 def _reap_mock(**poll_return: Any) -> MagicMock:
@@ -1030,34 +1094,159 @@ def test_deno_command_raises_when_deno_missing(monkeypatch, tmp_path):
         sandbox_module._deno_command(tmp_path, tmp_path)
 
 
-async def _wait_for_reap(stopped: list[object], expected: list[object]) -> None:
-    """The default executor runs the scheduled reap asynchronously; give it a bounded window."""
-    for _ in range(200):
-        if stopped == expected:
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"executor never ran the reap: {stopped!r}")
+def test_has_live_worker_reports_the_published_worker():
+    """The liveness gate behind the pool re-start answers for all three slot states.
+
+    A sandbox that never started, one whose worker is running, and one whose
+    worker died while idle must read differently: the last is the case that
+    would otherwise charge the replacement's boot to the execution budget (#996).
+    """
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    assert not sandbox.has_live_worker()
+
+    live = _StubProcess()
+    _attach_worker(sandbox, live)
+    assert sandbox.has_live_worker()
+
+    dead = _StubProcess()
+    dead.poll = lambda: 1
+    _attach_worker(sandbox, dead)
+    assert not sandbox.has_live_worker()
 
 
 @pytest.mark.asyncio
-async def test_discard_startup_reclaims_only_completed_workers():
-    """A cancelled or failed start is left alone; a completed one is reaped off the loop."""
+async def test_dispatch_never_restarts_a_published_worker(monkeypatch):
+    """A published worker\u2019s death cannot reach a boot inside the execution budget (#996).
+
+    Case B: the worker is live when the provider checks it and dies before the
+    render reaches the sandbox. Dispatch takes the published worker once and
+    never re-polls or re-enters ``_ensure_worker``, so there is no second poll
+    that could see the death and call ``_start()`` under
+    ``EXECUTION_TIMEOUT``. The exited worker surfaces through the exchange\u2019s
+    own dead-worker error instead.
+    """
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    proc = _StubProcess()
+    proc.stdin.write = Mock(side_effect=BrokenPipeError("worker exited"))
+    _attach_worker(sandbox, proc)
+
+    ensure = AsyncMock(side_effect=AssertionError("dispatch re-polled the published worker"))
+    start = AsyncMock()
+    monkeypatch.setattr(sandbox, "_ensure_worker", ensure)
+    monkeypatch.setattr(sandbox, "_start", start)
+
+    with pytest.raises(RuntimeError, match="Sandbox process died unexpectedly"):
+        await sandbox.run("pass")
+
+    ensure.assert_not_awaited()
+    start.assert_not_awaited()
+    assert proc.terminated
+
+
+@pytest.mark.asyncio
+async def test_dispatch_refuses_a_worker_the_shutdown_already_closed() -> None:
+    """A concurrent stop() cannot leave a published-but-closed worker dispatched.
+
+    ``_execute`` snapshots the worker slot and the closed flag under
+    ``_state_lock`` together; the third state QA probed directly — live child,
+    closed flag raised, worker slot still published — is refused with the
+    shut-down error before any exchange starts.
+    """
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    proc = _StubProcess()
+    _attach_worker(sandbox, proc)
+    sandbox._closed = True  # the transient state a racing stop() presents
+
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await sandbox.run("pass")
+
+    assert proc.requests == [], "the closed sandbox must not dispatch a frame"
+
+
+def test_start_on_a_live_worker_spawns_nothing(monkeypatch):
+    """A live pooled worker's start() is a no-op that never spawns Deno (issue #996).
+
+    The liveness decision and the boot share the sandbox's own lock, so a worker
+    that is already live neither re-checks liveness again in a racy way nor
+    spawns a second subprocess.
+    """
+
+    def fail_spawn(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("start() spawned a worker for a live pool worker")
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fail_spawn)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    live = _StubProcess()
+    _attach_worker(sandbox, live)
+    import asyncio as _asyncio
+
+    _asyncio.run(sandbox.start())
+
+
+@pytest.mark.asyncio
+async def test_cancelled_start_logs_a_failed_reap(caplog, monkeypatch):
+    """A reap that fails during a cancelled start is logged, not surfaced as the failure (issue #996)."""
+    import logging
+
+    pending: asyncio.Future = asyncio.get_running_loop().create_future()
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", lambda env, _cache, _scratch, *, cache_writable=False: pending)
+    monkeypatch.setattr(
+        sandbox_module, "_reap_process", lambda process: (_ for _ in ()).throw(RuntimeError("reap blew up"))
+    )
+    sandbox = sandbox_module.DenoPyodideSandbox()
+
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative_sandbox"):
+        task = asyncio.ensure_future(sandbox._start())
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        pending.set_result(_StubProcess())
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert "Failed to reap a cancelled sandbox startup" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reap_cancelled_startup_survives_repeated_cancellation(monkeypatch):
+    """Further cancels of the waiter must not abandon a spawn still running in the executor."""
+    pending: asyncio.Future = asyncio.get_running_loop().create_future()
+    proc = _StubProcess()
+    reaped: list[object] = []
+    monkeypatch.setattr(sandbox_module, "_reap_process", lambda process: reaped.append(process))
+
+    waiter = asyncio.create_task(sandbox_module._reap_cancelled_startup(pending))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    await asyncio.sleep(0.02)
+    waiter.cancel()
+    await asyncio.sleep(0.02)
+    assert not waiter.done(), "the waiter gave up on a spawn that had not resolved"
+    assert reaped == []
+
+    pending.set_result(proc)
+    await asyncio.wait_for(waiter, timeout=5)
+    assert reaped == [proc]
+
+
+@pytest.mark.asyncio
+async def test_reap_cancelled_startup_reclaims_only_a_resolved_spawn():
+    """A cancelled or failed spawn reclaims nothing; a resolved one is reaped off the loop."""
     stopped: list[object] = []
     fake_proc = MagicMock(name="proc")
     with patch.object(sandbox_module, "_reap_process", lambda p: stopped.append(p)):
         done: asyncio.Future = asyncio.get_running_loop().create_future()
         done.set_result(fake_proc)
-        sandbox_module._discard_startup(done)
-        await _wait_for_reap(stopped, [fake_proc])
+        await sandbox_module._reap_cancelled_startup(done)
+        assert stopped == [fake_proc]
 
         cancelled: asyncio.Future = asyncio.get_running_loop().create_future()
         cancelled.cancel()
-        sandbox_module._discard_startup(cancelled)
+        await sandbox_module._reap_cancelled_startup(cancelled)
         assert stopped == [fake_proc]
 
         failed: asyncio.Future = asyncio.get_running_loop().create_future()
         failed.set_exception(RuntimeError("spawn error"))
-        sandbox_module._discard_startup(failed)
+        await sandbox_module._reap_cancelled_startup(failed)
         assert stopped == [fake_proc]
 
 
@@ -1443,6 +1632,7 @@ async def test_sandbox_scratch_is_removed_on_startup_cancellation(isolated_sandb
     await asyncio.sleep(0)
     assert len(list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*"))) == 1
     task.cancel()
+    pending.set_result(_StubProcess())
     with pytest.raises(asyncio.CancelledError):
         await task
     assert list(tmp_path.glob("nextdns-mcp-sandbox-scratch-*")) == []
@@ -1893,14 +2083,16 @@ async def test_stop_owned_bootstrap_reap_finishes_before_releasing_cache_lock(
     assert await asyncio.to_thread(reap_started.wait, 5)
     second_stop = threading.Thread(target=first_sandbox.stop)
     second_stop.start()
-    second_stop.join(timeout=5)
-    assert not first_sandbox._stopped_reap_done.is_set(), "a no-op second stop() signalled the first stop's reap done"
+    second_stop.join(timeout=1)
+    assert second_stop.is_alive(), "a second stop() returned over the first stop's in-flight reap"
+    assert not first_sandbox._stopped_reap_done.is_set(), "the running reap was reported as finished"
 
     with pytest.raises(RuntimeError, match="Sandbox is shut down"):
         await first
     assert not second.done()
 
     finish_reap.set()
+    second_stop.join(timeout=5)
     second_worker = await second
     second_sandbox.stop()
     assert grants == [True, True, False]

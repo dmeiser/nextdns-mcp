@@ -98,10 +98,31 @@ obligations down instead of assuming them.**
   external CSS (`_validate_generated_tree()` at `src/nextdns_mcp/generative.py`). What the
   host must add around it is documented, not implied
   ([docs/generative-ui.md](../generative-ui.md)).
-- The subprocess belongs to the provider that started it. It is created lazily, owned by
-  the provider's own FastMCP lifespan, stopped off the event loop so a slow teardown
-  cannot stall the rest of shutdown, and reset so teardown is idempotent
-  (`src/nextdns_mcp/generative.py`).
+- The subprocess belongs to the provider that started it. The provider's own FastMCP
+  lifespan pre-starts a small bounded pool of never-executed workers in the background,
+  assigns each to a single render (falling back to a request-path cold start when the
+  pool is empty), and cancels warm-up tasks and stops idle and in-flight workers off
+  the event loop so a slow teardown cannot stall the rest of shutdown. Teardown runs
+  to completion before a cancellation that reaches it is re-raised, and a cancelled
+  warm-up keeps ownership of its subprocess through the spawn's completion and its
+  reap. When the render's reap and the teardown sweep overlap on the same worker,
+  the second `stop()` waits for that reap (signalled via `_stopped_reap_done`) rather
+  than returning over a live subprocess, and a worker being reaped through
+  `stop()` stays tracked until it ends — teardown never returns over a child
+  whose reap it owns (`_discard_worker`, `_stop_workers`, `stop()`). Children
+  started by async-owned paths whose reap is not tracked by
+  `_stopped_reap_done` (`_spawn_and_ready`'s ready-failure reap,
+  `_reap_cancelled_startup`, the bootstrap reap) can still outlive a lifespan
+  exit racing a render's cold start — pre-existing behaviour measured on
+  `main` (~8 s of post-shutdown lingering); tracking those reaps belongs with
+  that pre-existing gap, not with the pool. A pooled worker that
+  died while idle is detected before the render and re-started on the cold-start
+  budget, not the execution one; dispatch takes the published worker once and
+  never re-polls it, so a death in that window is answered by the exchange's
+  dead-worker error rather than a replacement boot inside the execution
+  timeout. Idle pooled workers wait outside the render
+  semaphore, so peak live workers per provider is
+  `WORKER_POOL_SIZE + MAX_CONCURRENT_SANDBOXES` (`src/nextdns_mcp/generative.py`).
 
 ## Consequences
 

@@ -5,3 +5,6 @@ paths:
   .github/workflows/dependabot-auto-merge.yml:
     ignore:
       - 'unknown permission scope "vulnerability-alerts"'
+  .github/workflows/e2e-container.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

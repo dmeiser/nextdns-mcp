@@ -17,6 +17,8 @@ jobs:
     name: Disarm a stale auto-merge
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      AUTO_MERGE_CONSTANTS_PATH: .github/scripts/auto-merge-constants.json
     steps:
       - name: Withdraw gate approvals and disable its auto-merge
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -56,9 +58,33 @@ jobs:
               core.setFailed(`Invalid pull request number: ${process.env.CLEANUP_PR_NUMBER}`);
             } else {
             const GATE_IDENTITY = 'github-actions[bot]';
-            const GATE_APPROVAL_MARKER = '✅ Auto-approved: every required check passed';
-
             const errorText = (error) => error && error.message ? error.message : String(error);
+
+            // Loaded from the base workflow commit so pull_request_target never
+            // needs a checkout of PR code. A failed load must not prevent the
+            // arm disarm below, so it lands in errors and the final failure
+            // report instead of throwing.
+            let GATE_APPROVAL_MARKER = '';
+            try {
+              const ref = process.env.GITHUB_WORKFLOW_SHA || context.sha;
+              if (!ref) throw new Error('Workflow SHA unavailable; refusing to load auto-merge constants');
+              const { data } = await github.rest.repos.getContent({
+                owner,
+                repo,
+                path: process.env.AUTO_MERGE_CONSTANTS_PATH,
+                ref,
+              });
+              if (typeof data.content !== 'string' || !data.content) {
+                throw new Error(`Could not read ${process.env.AUTO_MERGE_CONSTANTS_PATH} at ${ref}`);
+              }
+              GATE_APPROVAL_MARKER = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8')).GATE_APPROVAL_MARKER;
+              if (typeof GATE_APPROVAL_MARKER !== 'string' || GATE_APPROVAL_MARKER.trim() === '') {
+                throw new Error('auto-merge-constants.json did not provide GATE_APPROVAL_MARKER');
+              }
+            } catch (error) {
+              GATE_APPROVAL_MARKER = '';
+              errors.push(`gate approval marker lookup failed: ${errorText(error)}`);
+            }
 
             // Only recognized idempotent responses are treated as success.
             // A broad 404 could hide a wrong review ID or missing permission
@@ -96,6 +122,7 @@ jobs:
                   if (
                     review.user?.login === GATE_IDENTITY &&
                     review.state === 'APPROVED' &&
+                    GATE_APPROVAL_MARKER.length > 0 &&
                     typeof review.body === 'string' &&
                     review.body.startsWith(GATE_APPROVAL_MARKER)
                   ) {

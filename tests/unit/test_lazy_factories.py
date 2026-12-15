@@ -8,9 +8,11 @@ process-global fallback (issue #642: the old module-global singletons were
 hidden side channels between independent servers).
 """
 
+import asyncio
 import importlib
 import logging
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,7 +21,15 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp import config, server
-from nextdns_mcp.errors import StateOwnershipError
+from nextdns_mcp.errors import ConfigurationError, StateOwnershipError
+
+
+class _FakeBuildClient:
+    def __init__(self) -> None:
+        self.is_closed = False
+
+    async def aclose(self) -> None:
+        self.is_closed = True
 
 
 class TestLazyApiClient:
@@ -66,6 +76,243 @@ class TestLazyApiClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", "late_key")
         keyed_client = client_module.ApiClientOwner().get()
         assert keyed_client.headers["X-Api-Key"] == "late_key"
+
+    async def test_build_does_not_survive_a_close_that_lands_mid_build(self, monkeypatch) -> None:
+        """A shutdown during an off-loop build closes what that build produced."""
+
+        class _FakeClient:
+            def __init__(self) -> None:
+                self.is_closed = False
+
+            async def aclose(self) -> None:
+                self.is_closed = True
+
+        built = _FakeClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        build = asyncio.create_task(owner.get_async())
+        await started.wait()
+        close = asyncio.create_task(owner.aclose())
+        await asyncio.sleep(0)
+        release.set()
+
+        assert await build is built
+        await close
+        assert built.is_closed, "the owner stored a client its close had already passed"
+        assert owner._client is None
+
+    async def test_get_returns_a_warm_client_while_a_getter_is_alive(self, monkeypatch) -> None:
+        """The sync fence refuses a competing build, never a read of a client already held.
+
+        Every async getter registers a task for at least a couple of loop turns, so a
+        fence that reads only that set would refuse a sync caller on an owner that
+        already has a client - a call that cannot race anything and needs no build.
+        """
+        builds = 0
+        warm = _FakeBuildClient()
+
+        def factory(*args):
+            nonlocal builds
+            builds += 1
+            return warm
+
+        monkeypatch.setattr(client_module, "create_nextdns_client", factory)
+        owner = client_module.ApiClientOwner()
+
+        assert owner.get() is warm
+        assert builds == 1
+
+        getter = asyncio.create_task(owner.get_async())
+        await asyncio.sleep(0)  # the getter has registered its build task and yielded
+        assert owner._pending_builds, "the getter never registered, so the window is not exercised"
+
+        assert owner.get() is warm, "a sync caller was refused although the owner already held a client"
+        assert builds == 1, "the warm owner rebuilt for a getter that needed no client"
+
+        await getter
+        assert owner._client is warm
+
+    async def test_a_close_scheduled_in_the_same_turn_waits_for_the_build(self, monkeypatch) -> None:
+        """A getter and a close queued in one turn cannot leave a client outliving shutdown.
+
+        The build task is created and registered before the getter yields, so the
+        close sees a pending build and waits for it. Without that registration the
+        close detaches an empty slot and returns while the factory is still queued,
+        and the build then stores an open client on an owner that is already closed -
+        a client no later shutdown will ever reach.
+        """
+        built = _FakeBuildClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        getter = asyncio.create_task(owner.get_async())
+        closer = asyncio.create_task(owner.aclose())
+
+        await started.wait()
+        release.set()
+
+        assert await getter is built
+        await closer
+        assert built.is_closed, "the close returned before the build stored its client"
+        assert owner._client is None
+
+    async def test_a_failed_build_leaves_the_close_nothing_to_wait_on(self, monkeypatch) -> None:
+        """A build that raised is awaited by the close, but its error stays the getter's."""
+        boom = ConfigurationError("NEXTDNS_API_KEY_FILE is unreadable")
+
+        async def failing_build(func, *args):
+            raise boom
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", failing_build)
+
+        owner = client_module.ApiClientOwner()
+        getter = asyncio.create_task(owner.get_async())
+        closer = asyncio.create_task(owner.aclose())
+
+        with pytest.raises(ConfigurationError):
+            await getter
+        await closer
+        assert owner._client is None
+
+    async def test_a_cancelled_caller_leaves_the_build_owned_not_orphaned(self, monkeypatch) -> None:
+        """Cancelling the caller cannot drop a client the worker thread still produces.
+
+        The factory runs in a worker thread that cancellation cannot interrupt, so
+        an inline await would abandon what that thread returns: the client lands in
+        no slot, :meth:`aclose` sees an empty owner, and nothing ever closes it.
+        """
+        built = _FakeBuildClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        caller = asyncio.create_task(owner.get_async())
+        await started.wait()
+        caller.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert owner._client is None, "a cancelled caller stored a client nobody asked for"
+
+        release.set()  # the worker thread finishes whether or not a caller survives
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if owner._client is not None:
+                break
+
+        assert owner._client is built, "the detached build's client was dropped, not owned"
+        await owner.aclose()
+        assert built.is_closed, "no close could reach the client the thread produced"
+
+    async def test_off_loop_build_happens_once_under_concurrency(self, monkeypatch) -> None:
+        """Concurrent first use builds one client, not one per caller."""
+
+        class _FakeClient:
+            async def aclose(self) -> None:
+                pass
+
+        fake = _FakeClient()
+        builds = 0
+
+        def counting_factory(*args):
+            nonlocal builds
+            builds += 1
+            return fake
+
+        monkeypatch.setattr(client_module, "create_nextdns_client", counting_factory)
+
+        owner = client_module.ApiClientOwner()
+        first, second = await asyncio.gather(owner.get_async(), owner.get_async())
+
+        assert builds == 1, "the second caller rebuilt instead of waiting on the first build"
+        assert first is second is fake
+
+    async def test_get_refuses_while_an_async_build_is_in_flight(self, monkeypatch) -> None:
+        """A sync get() mid-build is refused rather than building a second client."""
+        built = _FakeBuildClient()
+        sync_built = _FakeBuildClient()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sync_builds: list[int] = []
+
+        def factory(*args):
+            sync_builds.append(1)
+            return sync_built
+
+        async def blocking_build(func, *args):
+            started.set()
+            await release.wait()
+            return built
+
+        monkeypatch.setattr(client_module, "create_nextdns_client", factory)
+        monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+
+        owner = client_module.ApiClientOwner()
+        build = asyncio.create_task(owner.get_async())
+        await started.wait()
+
+        with pytest.raises(StateOwnershipError, match="get_async"):
+            owner.get()
+
+        release.set()
+        assert await build is built
+        assert owner._client is built, "the sync get() overwrote the slot mid-build"
+        await owner.aclose()
+        assert built.is_closed
+        assert sync_builds == [], "the sync get() built a second client on the calling thread"
+        assert not sync_built.is_closed  # never built, so never owed a close
+
+    async def test_get_api_client_async_reads_key_file_off_the_loop_thread(self, monkeypatch, tmp_path: Path) -> None:
+        """Async lazy creation keeps the synchronous NEXTDNS_API_KEY_FILE read off the loop."""
+        import builtins
+        import threading
+
+        key_file = tmp_path / "api-key"
+        key_file.write_text("lazy-file-key\n", encoding="utf-8")
+        monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+
+        real_open = builtins.open
+        open_tids: list[int] = []
+
+        def spy_open(*args, **kwargs):
+            open_tids.append(threading.get_native_id())
+            return real_open(*args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", spy_open)
+
+        with client_module.api_client_owned(client_module.ApiClientOwner()):
+            built = await client_module.get_api_client_async()
+            try:
+                assert built.headers["X-Api-Key"] == "lazy-file-key"
+            finally:
+                await client_module.close_api_client()
+
+        assert open_tids
+        assert threading.get_native_id() not in open_tids
 
     def test_aclose_resets_the_owner_for_a_fresh_client(self, monkeypatch, mock_api_key):
         """Closing an owner releases its client; the next get builds a new one."""
