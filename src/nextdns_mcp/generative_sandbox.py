@@ -976,10 +976,10 @@ def _frame_answers(response: Any, request_id: str) -> bool:
 def _check_response_depth(response: Any) -> None:
     """Refuse an answer frame nested past ``MAX_JSON_DEPTH``.
 
-    ``generative`` imports this module at load time, so the shared depth walk
-    is imported at call time rather than at module load.
+    ``generative_validation`` imports this module at load time for ``WirePayload``, so the
+    shared depth walk is imported at call time rather than at module load.
     """
-    from .generative import check_json_limits
+    from .generative_validation import check_json_limits
 
     try:
         check_json_limits(response)

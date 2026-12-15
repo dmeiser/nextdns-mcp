@@ -330,7 +330,7 @@ class TestSecurityRefusalWarnings:
         app = PrefabApp.from_json({"view": {"type": "Link", "content": "docs", "href": href}})
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative._validate_generated_tree(app)
+            generative.validate_generated_tree(app)
 
         # The caller-facing refusal still names the rejected URL.
         assert "Generated UI rejected:" in str(excinfo.value)
@@ -351,7 +351,7 @@ class TestSecurityRefusalWarnings:
         app = PrefabApp.from_json(wire)
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative._validate_generated_tree(app)
+            generative.validate_generated_tree(app)
 
         assert self._TOKEN_ID in str(excinfo.value)
         warnings = [

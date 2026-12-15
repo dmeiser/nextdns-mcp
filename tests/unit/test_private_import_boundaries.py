@@ -43,7 +43,7 @@ SRC_DIR = SOURCE_ROOT / "nextdns_mcp"
 PACKAGE = "nextdns_mcp"
 
 REPORTED_PRIVATE_IMPORTS: dict[str, dict[str, frozenset[str]]] = {
-    "generative.py": {"chart_placement": frozenset({"_validate_chart_placement"})},
+    "generative_validation.py": {"chart_placement": frozenset({"_validate_chart_placement"})},
     "utils.py": {"config": frozenset({"_BOOL_FALSE_TOKENS", "_BOOL_TRUE_TOKENS"})},
     "transport.py": {"client": frozenset({"_log_safe_error", "_redacted"})},
     "spec_tools.py": {
@@ -137,7 +137,16 @@ PUBLIC_DEFINITIONS: dict[str, frozenset[str]] = {
             "word_scorer",
         }
     ),
-    "generative": frozenset({"check_json_limits"}),
+    "generative_validation": frozenset(
+        {
+            "CHART_PLACEMENT_NOTE",
+            "byte_limit_message",
+            "check_json_limits",
+            "result_size_bytes",
+            "validate_generated_tree",
+            "validated_payload",
+        }
+    ),
     "relaxation": frozenset({"append_content_note", "sync_result_content"}),
     "utils": frozenset({"tool_properties", "truncate_at_boundary"}),
     "call_log.store": frozenset({"append_row"}),

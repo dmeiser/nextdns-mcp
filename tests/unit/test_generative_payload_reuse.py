@@ -19,12 +19,9 @@ from nextdns_mcp import chart_ui
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp.constants import json_wire_bytes
-from nextdns_mcp.generative import (
-    MAX_DATA_BYTES,
-    PrefabGenerativeUI,
-    _validated_payload,
-)
+from nextdns_mcp.generative import PrefabGenerativeUI, validated_payload
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, WirePayload
+from nextdns_mcp.generative_validation import MAX_DATA_BYTES
 from tests.unit._generative_support import (
     stub_worker as _stub_worker,
 )
@@ -50,7 +47,7 @@ def _resolver_double() -> Callable[..., Any]:
 def test_guard_object_data_hands_on_the_buffer_it_measured():
     """The measured serialization is the one the request frame needs, not a throwaway."""
     payload = {"k": "v", "nested": {"n": [1, 2]}}
-    guarded = _validated_payload("print(1)", payload)
+    guarded = validated_payload("print(1)", payload)
     assert isinstance(guarded, WirePayload)
     assert guarded == payload, "the payload must stay equal to the dict the tool was given"
     assert guarded.json_text == json.dumps(payload, allow_nan=False)
@@ -59,7 +56,7 @@ def test_guard_object_data_hands_on_the_buffer_it_measured():
 def test_guard_object_data_still_enforces_the_byte_cap():
     oversize = {"k": "b" * (MAX_DATA_BYTES + 1)}
     with pytest.raises(ValueError, match="data exceeds maximum size"):
-        _validated_payload("print(1)", oversize)
+        validated_payload("print(1)", oversize)
 
 
 @pytest.mark.parametrize(
