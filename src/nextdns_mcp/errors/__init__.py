@@ -52,6 +52,7 @@ from .exceptions import (
     StateOwnershipAttributeError,
     StateOwnershipError,
 )
+
 if TYPE_CHECKING:
     from .body import (
         BODY_SLICE_BYTES,

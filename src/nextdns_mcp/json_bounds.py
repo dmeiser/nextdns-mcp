@@ -48,7 +48,6 @@ class BoundSpec:
     """
 
     max_string_chars: int
-    max_number_chars: int | None = None
     string_marker: str = ""
     max_items: int | None = None
     omitted_key: str | None = None
@@ -56,6 +55,7 @@ class BoundSpec:
     max_depth: int | None = None
     bound_keys: bool = False
     max_nodes: int | None = None
+    max_number_chars: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_items is not None and self.omitted_key is None:

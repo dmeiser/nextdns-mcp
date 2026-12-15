@@ -702,12 +702,12 @@ class TestUpstreamErrorDocument:
     async def test_2xx_error_code_past_the_cap_is_not_returned_as_data(self, mock_api_client, spec_call):
         """Error detection must not stop at the 20-entry diagnostic output cap."""
         document = {"errors": [{"detail": f"d{index}"} for index in range(20)] + [{"code": "duplicate"}]}
-        response = MagicMock()
-        response.status_code = 200
-        response.content = json.dumps(document).encode()
-        response.json.return_value = document
-        response.text = json.dumps(document)
-        mock_api_client.request.return_value = response
+        response = httpx.Response(
+            200,
+            content=json.dumps(document).encode(),
+            request=httpx.Request("GET", "https://api.nextdns.io/profiles/abc123"),
+        )
+        mock_api_client.stream = MagicMock(return_value=_ResponseCM(response))
 
         result = await spec_call("getProfile", profile_id="abc123")
 
@@ -715,7 +715,6 @@ class TestUpstreamErrorDocument:
         assert is_error_payload(result) is True
         assert result["code"] == ErrorCode.HTTP_ERROR
         assert result["status_code"] == 200
-        response.json.assert_called_once()
 
     def test_http_error_payload_surfaces_codes(self):
         exc = httpx.HTTPError("dup")
@@ -741,7 +740,6 @@ class TestUpstreamErrorDocument:
         assert result["code"] == ErrorCode.HTTP_ERROR
         assert result["status_code"] == 200
         assert result["upstream_code"] == "notFound"
-        response.json.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_4xx_error_document_with_data_key_is_flagged_as_error(self, mock_api_client):
