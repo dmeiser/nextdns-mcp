@@ -56,7 +56,7 @@ def _acronym_words(name: str) -> set[str]:
     return {_fold_word(match.casefold()) for match in _ACRONYM_PLURAL.findall(name)}
 
 
-def _flat_key(name: str) -> str:
+def flat_key(name: str) -> str:
     """A name with separators and case removed — the flat-equal comparison key."""
     return _WORD_SPLIT.sub("", name.casefold())
 
@@ -381,13 +381,13 @@ def _scoring_names(names: dict[str, set[str]], boosts: dict[str, set[str]]) -> d
     return {name: words | boosts.get(name, set()) for name, words in names.items()}
 
 
-def _catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
+def catalog_words_for(tools: Sequence[Tool]) -> CatalogWords:
     names = _name_words(tools)
     boosts = _boost_words(tools)
     scoring_names = _scoring_names(names, boosts)
     vocabulary = _vocabulary_words(tools)
     name_shared, vocab_shared = _shared_word_sets(scoring_names, vocabulary)
-    flat_names = {tool.name: _flat_key(tool.name) for tool in tools}
+    flat_names = {tool.name: flat_key(tool.name) for tool in tools}
     return CatalogWords(
         names=names,
         boosts=boosts,
@@ -564,7 +564,7 @@ def named_tools(query_words: set[str], catalog: CatalogWords) -> set[str]:
     }
 
 
-def _word_scorer(query_words: set[str], catalog: CatalogWords) -> Callable[[str], int]:
+def word_scorer(query_words: set[str], catalog: CatalogWords) -> Callable[[str], int]:
     """A scorer for how much of the query each tool's own words account for.
 
     Binds the catalog-wide word structures once, so ranking callers score by
@@ -609,12 +609,12 @@ def rank_by_name_overlap(
     folding the same query again.
     """
     if catalog is None:
-        catalog = _catalog_words_for(tools)
+        catalog = catalog_words_for(tools)
     if query_words is None:
         query_words = comparable_words(query)
     if not query_words:
         return list(tools)
-    scorer = _word_scorer(query_words, catalog)
+    scorer = word_scorer(query_words, catalog)
 
     def _key(pair: tuple[int, Tool]) -> tuple[int, int, int]:
         index, tool = pair
@@ -659,14 +659,7 @@ def catalog_words_memo(memos: CatalogWordMemos, tools: Sequence[Tool]) -> Catalo
     key = tuple(sorted(order_key))
     memo = memos.by_names.get(key)
     if memo is None:
-        memo = _catalog_words_for(tools)
+        memo = catalog_words_for(tools)
         memos.by_names[key] = memo
     memos.by_order[order_key] = memo
     return memo
-
-
-# Compatibility aliases for tool_search_shape's private imports.
-_words = comparable_words
-_catalog_words_memo = catalog_words_memo
-_CatalogWords = CatalogWords
-_CatalogWordMemos = CatalogWordMemos

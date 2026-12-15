@@ -28,7 +28,7 @@ from nextdns_mcp.call_log import (
     get_call_log,
     result_error,
 )
-from nextdns_mcp.call_log.store import _append_row
+from nextdns_mcp.call_log.store import append_row
 from nextdns_mcp.client import is_write_operation
 from nextdns_mcp.server import build_mcp_server
 
@@ -353,6 +353,46 @@ class TestCallLogMiddleware:
         await mw.on_call_tool(context, call_next)
         assert mw._writes == {"lateWrite": True}
         assert [row["write"] for row in _rows(path)] == [False, False, True]
+
+    @pytest.mark.asyncio
+    async def test_a_get_route_annotated_as_a_write_is_not_cached_as_a_read(self, tmp_path):
+        """A GET route whose tool declares readOnlyHint=False is a write on the log too.
+
+        ``downloadLogs`` is a GET that writes a CSV, so spec_tools sets
+        readOnlyHint=False on it. The middleware used to cache a GET as a
+        read and skip the annotation lookup, so the persisted row said
+        write:false. The shared classifier must win for the persisted row.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        path = tmp_path / "calls.jsonl"
+        mw = CallLogMiddleware(path=str(path), endpoints={"downloadLogs": ("GET", "/profiles/{profile_id}/logs")})
+        write_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=False))
+        read_tool = SimpleNamespace(annotations=SimpleNamespace(read_only_hint=True))
+        fastmcp = SimpleNamespace(get_tool=AsyncMock(side_effect=[write_tool, read_tool]))
+        context = SimpleNamespace(
+            message=SimpleNamespace(name="downloadLogs", arguments={"profile_id": "abc123"}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp),
+        )
+
+        async def call_next(ctx):
+            return SimpleNamespace(is_error=False, structured_content=None)
+
+        await mw.on_call_tool(context, call_next)
+        assert mw._writes == {"downloadLogs": True}
+        assert _rows(path)[0]["write"] is True
+
+        path2 = tmp_path / "calls2.jsonl"
+        mw2 = CallLogMiddleware(path=str(path2), endpoints={"getLogs": ("GET", "/profiles/{profile_id}/logs")})
+        fastmcp2 = SimpleNamespace(get_tool=AsyncMock(return_value=read_tool))
+        context2 = SimpleNamespace(
+            message=SimpleNamespace(name="getLogs", arguments={"profile_id": "abc123"}),
+            fastmcp_context=SimpleNamespace(fastmcp=fastmcp2),
+        )
+        await mw2.on_call_tool(context2, call_next)
+        assert mw2._writes == {"getLogs": False}
+        assert _rows(path2)[0]["write"] is False
 
 
 class TestFileIsSensitiveByDefault:
@@ -686,12 +726,12 @@ class TestExistingLogPermissions:
         path = tmp_path / "calls.jsonl"
         path.write_text("")
         os.chmod(path, 0o644)
-        _append_row(str(path), {"tool": "x", "ok": True})
+        append_row(str(path), {"tool": "x", "ok": True})
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     def test_a_new_log_is_created_private(self, tmp_path):
         path = tmp_path / "calls.jsonl"
-        _append_row(str(path), {"tool": "x", "ok": True})
+        append_row(str(path), {"tool": "x", "ok": True})
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
@@ -709,7 +749,7 @@ def test_a_fchmod_failure_drops_the_row_rather_than_writing_permissively(tmp_pat
     monkeypatch.setattr(os, "fchmod", boom)
     path = tmp_path / "calls.jsonl"
     with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
-        _append_row(str(path), {"tool": "x", "ok": True})
+        append_row(str(path), {"tool": "x", "ok": True})
     # os.open creates the (empty, 0600-mode) file before chmod runs; the
     # contract is that no account data reaches a file it cannot protect.
     assert not path.exists() or path.stat().st_size == 0, "a row reached a file whose mode is not established"
@@ -732,7 +772,7 @@ class TestLogPathIsNotFollowed:
         link = tmp_path / "calls.jsonl"
         link.symlink_to(target)
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
-            _append_row(str(link), {"tool": "x", "ok": True})
+            append_row(str(link), {"tool": "x", "ok": True})
         assert target.read_text(encoding="utf-8") == "not the log\n"
         assert stat.S_IMODE(target.stat().st_mode) == 0o644
         assert any("call log write failed" in r.getMessage() for r in caplog.records)
@@ -742,7 +782,7 @@ class TestLogPathIsNotFollowed:
             pytest.skip("no character device to stand in for a non-regular file")
         before = stat.S_IMODE(os.stat("/dev/null").st_mode)
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
-            _append_row("/dev/null", {"tool": "x", "ok": True})
+            append_row("/dev/null", {"tool": "x", "ok": True})
         # The descriptor opens fine; the S_ISREG check is what refuses it,
         # before any fchmod could change the device's mode.
         assert stat.S_IMODE(os.stat("/dev/null").st_mode) == before
@@ -781,7 +821,7 @@ class TestLogPathIsNotFollowed:
         finished: list[str] = []
 
         def write() -> None:
-            _append_row(str(fifo), {"tool": "x", "ok": True})
+            append_row(str(fifo), {"tool": "x", "ok": True})
             finished.append("write")
 
         def read() -> None:
@@ -1140,7 +1180,7 @@ class TestIntermediateSerialization:
         # preserves caller key order.
         assert list(json.loads(row["args"])) == ["z_key", "a_key"]
         log_file = tmp_path / "calls.jsonl"
-        _append_row(str(log_file), row)
+        append_row(str(log_file), row)
         raw = log_file.read_text(encoding="utf-8").strip()
         assert json.loads(raw)["args"] == row["args"]
         assert '"args"' in raw and raw.index('"args"') < raw.index('"error"')

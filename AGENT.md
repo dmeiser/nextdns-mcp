@@ -31,7 +31,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 ### Safety and logging
 
 - Verify the target profile ID before every write. Preserve `NEXTDNS_WRITABLE_PROFILES` and `NEXTDNS_READ_ONLY` enforcement as documented in `docs/safety.md`.
-- No log record at INFO or above may contain a query string or httpx's merged-URL exception text. Use `_redacted()` or `_log_safe_error()` from `src/nextdns_mcp/client.py`, and keep `httpx`/`httpcore` loggers at WARNING.
+- No log record at INFO or above may contain a query string or httpx's merged-URL exception text. Use `redacted()` or `log_safe_error()` from `src/nextdns_mcp/client.py`, and keep `httpx`/`httpcore` loggers at WARNING.
 
 ## Container channels and base-image pins
 

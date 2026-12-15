@@ -1755,7 +1755,7 @@ async def test_generate_ui_mid_read_oversize_is_a_typed_error():
         patch.object(
             generative_module,
             "_execute_within_budget",
-            new=AsyncMock(side_effect=sandbox_module._ResultTooLarge("result exceeds maximum size of 65536 bytes")),
+            new=AsyncMock(side_effect=sandbox_module.ResultTooLarge("result exceeds maximum size of 65536 bytes")),
         ),
     ):
         result = await gen_tool.fn(code="print(1)")

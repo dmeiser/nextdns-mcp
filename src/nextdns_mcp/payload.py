@@ -1,13 +1,18 @@
-"""Shape predicates for tool payloads shared across layers (issue #804).
+"""Shape predicates and shared helpers for tool payloads across layers (issue #804).
 
 SPDX-License-Identifier: MIT
 
 Testing whether a Python mapping carries an ``error`` field needs no client,
 transport or server runtime. Keeping the one copy here lets the call log's row
 builder and the E2E harness classify a payload without importing the network
-stack.
+stack. The digest of a call's submitted code lives here for the same reason:
+the call-log row and the Generative UI execution log line carry the same
+handle, so both compute it through this one helper, and neither the log
+package nor the generator has to import the other to say what ran.
 """
 
+from collections.abc import Mapping
+from hashlib import sha256
 from typing import Any
 
 
@@ -55,3 +60,16 @@ def typed_error_text(payload: Any) -> str | None:
     if isinstance(payload, dict) and "code" in payload and "data" not in payload:
         return error_field_text(payload)
     return None
+
+
+def code_sha256(arguments: Mapping[str, Any] | str) -> str:
+    """Digest of submitted code, '' when the call carried none. No code in the row.
+
+    Takes the call's arguments or the code string itself: the call-log row and
+    the generator's execution log line carry the same handle, so they compute
+    it through this one helper and cannot drift apart.
+    """
+    code = arguments if isinstance(arguments, str) else arguments.get("code")
+    if not isinstance(code, str):
+        return ""
+    return sha256(code.encode("utf-8")).hexdigest()

@@ -537,7 +537,7 @@ class TestConfigureLogging:
 
 
 class TestRunServer:
-    """_run_server wires validation to a typed exception and then runs."""
+    """run_server wires validation to a typed exception and then runs."""
 
     def test_run_server_raises_without_api_key(self, monkeypatch):
         """Missing API key raises MissingApiKeyError before the server runs."""
@@ -545,7 +545,7 @@ class TestRunServer:
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
         with pytest.raises(config.MissingApiKeyError):
-            server._run_server()
+            server.run_server()
 
     def test_run_server_validates_then_runs(self, monkeypatch, mock_api_key):
         """With a valid key, configuration is validated and the server runs."""
@@ -562,7 +562,7 @@ class TestRunServer:
             patch.object(server, "get_mcp_server") as mock_get_server,
         ):
             mock_get_server.return_value = SimpleNamespace(run=fake_run)
-            server._run_server()
+            server.run_server()
 
         mock_configure.assert_called_once()
         mock_validate.assert_called_once()
@@ -574,7 +574,7 @@ class TestRunServer:
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "invalid-timeout")
 
         with pytest.raises(config.ConfigurationError) as exc_info:
-            server._run_server()
+            server.run_server()
 
         assert "NEXTDNS_HTTP_TIMEOUT" in str(exc_info.value)
         assert "'invalid-timeout'" in str(exc_info.value)

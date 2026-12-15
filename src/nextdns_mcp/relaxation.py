@@ -199,7 +199,7 @@ def _annotate_structured_ignored(
     _merge_ignored_hints(structured, hint)
 
 
-def _sync_result_content(result: ToolResult) -> None:
+def sync_result_content(result: ToolResult) -> None:
     """Re-render the JSON wire content after mutating ``structured_content`` in place.
 
     FastMCP serializes ``structured_content`` into ``content`` only in
@@ -250,7 +250,7 @@ def _report_ignored_arguments(
         _annotate_content_only(result, ignored, hint)
         return
     _annotate_structured_ignored(structured, ignored, hint, hint_for)
-    _sync_result_content(result)
+    sync_result_content(result)
 
 
 def _rerender_owner_annotation(
@@ -282,7 +282,7 @@ def _merge_ignored_hints(structured: dict[str, Any], hint: str) -> None:
     _merge_result_hint(structured, hint)
 
 
-def _append_content_note(result: Any, text: str) -> None:
+def append_content_note(result: Any, text: str) -> None:
     """Append a text note to the result's content, best-effort.
 
     A middleware report whose payload cannot carry it - a Prefab wire
@@ -311,7 +311,7 @@ def _annotate_content_only(result: ToolResult, ignored: list[str], hint: str) ->
     """
     if not ignored:
         return
-    _append_content_note(result, f"Note: the server ignored argument(s) {', '.join(ignored)}; {hint}")
+    append_content_note(result, f"Note: the server ignored argument(s) {', '.join(ignored)}; {hint}")
 
 
 def _merge_result_hint(structured: dict[str, Any], hint: str) -> None:

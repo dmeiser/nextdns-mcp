@@ -121,10 +121,6 @@ def log_safe_error(error: Exception) -> str:
     return redacted(str(error))
 
 
-_redacted = redacted
-_log_safe_error = log_safe_error
-
-
 _PROFILE_PREFIX = re.compile(r"^/profiles/([^/]+)(?:/|$)", re.IGNORECASE)
 _PROFILE_ROOT = re.compile(r"^/profiles/", re.IGNORECASE)
 

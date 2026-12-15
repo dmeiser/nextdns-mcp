@@ -97,7 +97,7 @@ def get_call_log(path: str | None = None) -> list[dict[str, Any]]:
         return []
 
 
-def _append_row(path: str, row: dict[str, Any]) -> None:
+def append_row(path: str, row: dict[str, Any]) -> None:
     """Write one row to the log. Runs on a worker thread (``_record`` offloads here)."""
     line = json.dumps(row, sort_keys=True) + "\n"
     try:
@@ -116,7 +116,7 @@ def _open_log_file(path: str) -> Any:
     ``private_fs.open_private_file`` (issue #804) - including the symlink/FIFO and
     regular-file guard - ; this name stays because tests patch it here.
     A failure to enforce the mode propagates to
-    ``_append_row``'s except path, which drops the row and warns - the
+    ``append_row``'s except path, which drops the row and warns - the
     correct cost for a log that cannot be made private.
     """
     return open_private_file(path, "a")

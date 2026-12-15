@@ -562,7 +562,7 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
             break
 
 
-class _ResultTooLarge(ValueError):
+class ResultTooLarge(ValueError):
     """The worker's answer line exceeded the wire cap while it was being read.
 
     A ``ValueError`` subclass so existing handlers keep catching it, but a
@@ -605,7 +605,7 @@ class _BoundedStdout:
                 "Generative UI sandbox answer exceeded the %d byte wire cap; the worker was discarded", self._limit
             )
             self._on_overflow()
-            raise _ResultTooLarge(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
+            raise ResultTooLarge(f"result exceeds maximum size of {MAX_RESULT_BYTES} bytes")
         return b"".join(chunks)
 
 
@@ -979,10 +979,10 @@ def _check_response_depth(response: Any) -> None:
     ``generative`` imports this module at load time, so the shared depth walk
     is imported at call time rather than at module load.
     """
-    from .generative import _check_json_limits
+    from .generative import check_json_limits
 
     try:
-        _check_json_limits(response)
+        check_json_limits(response)
     except ValueError as exc:
         raise _WorkerGone("Invalid sandbox response") from exc
 

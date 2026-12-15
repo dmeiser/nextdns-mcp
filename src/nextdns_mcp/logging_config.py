@@ -27,12 +27,12 @@ class SanitizingFormatter(logging.Formatter):
     terminal as a formatting command (issue #767). Escaping the message at the
     formatter is the one choke point that covers every current and future log
     site, even ones that interpolate a value directly (issue #139's rule still
-    asks those sites to go through ``_redacted`` / ``_log_safe_error``).
+    asks those sites to go through ``redacted`` / ``log_safe_error``).
 
     Only the composed message is escaped. ``exc_info`` keeps its line breaks:
     a traceback's newlines are the artifact being printed, not caller data, and
     the exception strings this server composes itself already pass through
-    ``_log_safe_error`` before they reach a record.
+    ``log_safe_error`` before they reach a record.
     """
 
     def format(self, record: logging.LogRecord) -> str:

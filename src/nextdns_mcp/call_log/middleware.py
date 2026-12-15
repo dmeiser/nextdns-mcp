@@ -15,10 +15,9 @@ from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
-from ..constants import SYNTHETIC_TOOL_NAMES, is_write_operation
-from ..tool_search_shape import is_write_tool
+from ..constants import SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
 from .record import build_row, result_error
-from .store import _append_row, call_log_path
+from .store import append_row, call_log_path
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +46,15 @@ class CallLogMiddleware(Middleware):
         return bool(self._path) and name not in self._writes
 
     def _cache_endpoint_write(self, name: str) -> None:
-        """An endpoint-backed tool is answered by its route map outright."""
+        """A write route settles the flag; a read route leaves it to the tool.
+
+        A write method is a write whatever the tool claims; a read method is not:
+        ``downloadLogs`` is a GET annotated ``read_only_hint=False`` because it
+        writes a CSV, so caching a GET as a read logs a mutation as a read.
+        """
         endpoint = self._endpoints.get(name)
-        if endpoint is not None:
-            self._writes[name] = is_write_operation(endpoint[0])
+        if endpoint is not None and is_write_operation(endpoint[0]):
+            self._writes[name] = True
 
     async def _note_annotation_write(self, context: MiddlewareContext, name: str) -> None:
         """Resolve and cache the write flag for a tool with no endpoint.
@@ -112,7 +116,7 @@ class CallLogMiddleware(Middleware):
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
         """Build the row and append it; both off the event loop (``_record`` offloads here)."""
-        _append_row(path, self._record_row(tool, args, ok, error, result))
+        append_row(path, self._record_row(tool, args, ok, error, result))
 
     async def _record(self, tool: str, args: Any, ok: bool, error: str, result: Any = None) -> None:
         """Append one row off the event loop; a failed write never fails the call.

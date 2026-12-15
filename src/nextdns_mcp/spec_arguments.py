@@ -58,7 +58,7 @@ def split_arguments(route: HTTPRoute, arguments: dict[str, Any]) -> tuple[str, d
     rather than as an error the caller could correct.
     """
     parameter_map = route.parameter_map or {}
-    located = [(name, *_mapped_location(parameter_map, name)) for name in arguments]
+    located = [(name, *mapped_location(parameter_map, name)) for name in arguments]
     path = _rendered_path(route.path, located, arguments)
     query = _query_arguments(located, arguments)
     body = _split_body_arguments(located, arguments)
@@ -112,7 +112,7 @@ def _query_arguments(located: list[tuple[str, str, str]], arguments: dict[str, A
     query: dict[str, Any] = {}
     for name, openapi_name, location in located:
         if location == "query" and arguments[name] is not None:
-            query[openapi_name] = _query_value(openapi_name, arguments[name])
+            query[openapi_name] = query_value(openapi_name, arguments[name])
     return query
 
 
@@ -131,7 +131,7 @@ def _split_body_arguments(located: list[tuple[str, str, str]], arguments: dict[s
     return _request_body(whole_body, body_properties)
 
 
-def _mapped_location(parameter_map: dict[str, Any], name: str) -> tuple[str, Any]:
+def mapped_location(parameter_map: dict[str, Any], name: str) -> tuple[str, Any]:
     """The (OpenAPI name, location) a flattened argument was derived from.
 
     The parser flattened body properties into the tool's top-level schema, so an
@@ -142,7 +142,7 @@ def _mapped_location(parameter_map: dict[str, Any], name: str) -> tuple[str, Any
     return str(mapped.get("openapi_name") or name), mapped.get("location")
 
 
-def _query_value(openapi_name: str, value: Any) -> Any:
+def query_value(openapi_name: str, value: Any) -> Any:
     """Rewrite one query argument into the form the API reads, if it needs one."""
     normalize = _QUERY_NORMALIZERS.get(openapi_name)
     return normalize(value) if normalize else value

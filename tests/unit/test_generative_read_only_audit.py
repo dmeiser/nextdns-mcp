@@ -18,7 +18,7 @@ from fastmcp import Client
 
 from nextdns_mcp.call_log import CallLogMiddleware
 from nextdns_mcp.call_log.evidence import ACTIONS_MAX_ITEMS, COMPONENT_MAX_DEPTH, result_evidence
-from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text, code_sha256
+from nextdns_mcp.call_log.projection import ARGS_CHARS, args_text
 from nextdns_mcp.call_log.record import build_row
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
 from nextdns_mcp.errors import ErrorCode
@@ -32,6 +32,7 @@ from nextdns_mcp.generative import (
     _validated_payload,
 )
 from nextdns_mcp.generative_sandbox import DenoPyodideSandbox, _BoundedStdout, _reap_process
+from nextdns_mcp.payload import code_sha256
 from nextdns_mcp.server import build_mcp_server
 
 CODE = "app = PrefabApp(view=Label(text='hi'))"

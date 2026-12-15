@@ -153,7 +153,7 @@ def _write_one_warning_record_through(formatter: logging.Formatter, *, sanitized
     logger.setLevel(logging.WARNING)
     try:
         if sanitized_inputs:
-            logged_url, logged_error = client._redacted(url), client._log_safe_error(error)
+            logged_url, logged_error = client.redacted(url), client.log_safe_error(error)
         else:
             logged_url, logged_error = url, str(error)
         logger.warning("Access denied in %s %s: %s", "GET", logged_url, logged_error)
@@ -199,12 +199,12 @@ class TestExistingRedactionIsPreserved:
     """issue #139's contract survives the escaping layered on top of it."""
 
     def test_redacted_still_strips_the_query_string(self) -> None:
-        assert client._redacted("https://api.nextdns.io/profiles/abc123/logs?search=secret") == (
+        assert client.redacted("https://api.nextdns.io/profiles/abc123/logs?search=secret") == (
             "https://api.nextdns.io/profiles/abc123/logs"
         )
 
     def test_redacted_escapes_a_control_character_in_the_path(self) -> None:
-        out = client._redacted(f"https://api.nextdns.io/profiles/abc{_FORGED_LINE}?search=secret")
+        out = client.redacted(f"https://api.nextdns.io/profiles/abc{_FORGED_LINE}?search=secret")
 
         assert "secret" not in out
         assert not CONTROL_CHARS_PATTERN.search(out)
@@ -218,7 +218,7 @@ class TestExistingRedactionIsPreserved:
             response=response,
         )
 
-        out = client._log_safe_error(error)
+        out = client.log_safe_error(error)
 
         assert out == "403 Forbidden"
 
@@ -231,13 +231,13 @@ class TestExistingRedactionIsPreserved:
         response = httpx.Response(400, request=request, extensions={"reason_phrase": b"Bad\r\nCRITICAL - forged"})
         error = httpx.HTTPStatusError("upstream status line", request=request, response=response)
 
-        out = client._log_safe_error(error)
+        out = client.log_safe_error(error)
 
         assert not CONTROL_CHARS_PATTERN.search(out)
         assert out.startswith("400 ")
 
     def test_log_safe_error_still_names_a_non_status_failure(self) -> None:
-        out = client._log_safe_error(ValueError(f"ACL denied for https://api.nextdns.io/p/abc{_FORGED_LINE}"))
+        out = client.log_safe_error(ValueError(f"ACL denied for https://api.nextdns.io/p/abc{_FORGED_LINE}"))
 
         assert "ACL denied" in out
         assert not CONTROL_CHARS_PATTERN.search(out)

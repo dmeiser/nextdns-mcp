@@ -385,7 +385,7 @@ def _composite_tool_attr(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _run_server() -> None:
+def run_server() -> None:
     """Validate configuration and start the MCP server (blocking)."""
     configure_logging()
     logger.info("Starting NextDNS MCP Server...")
@@ -418,7 +418,7 @@ def _run_module_entrypoint() -> None:
     if not shell_exported_update_check:
         os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
         _reexec_through_package_entrypoint()
-    _run_server()
+    run_server()
 
 
 if __name__ == "__main__":  # pragma: no cover

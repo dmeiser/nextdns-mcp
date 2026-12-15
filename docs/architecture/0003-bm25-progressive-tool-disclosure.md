@@ -73,12 +73,13 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
      — so a name that only appears inside a longer identifier (`clearLogsBackup`,
      `previewClearLogs`) earns no exemption. Word-overlap matches, embedded names included,
      fill the remaining 6-entry / 8 KB ranked budget.
-- Read/write ordering in the fallback is a fact, not a name shape. Classification comes
-  from the endpoint map built from the shipped document's routes; a name the map does not
-  carry — the three composites and the generative-UI pair — is classified from its own
-  `readOnlyHint`. The name heuristic this replaced read every `list*` tool as a write, and
-  defaulting off-map names to `GET` let a loose match reach `generate_prefab_ui`, a tool
-  that executes code (`src/nextdns_mcp/tool_search_shape.py`).
+- Read/write ordering in the fallback is a fact, not a name shape. A route the
+  endpoint map marks as a write is a write; otherwise a tool's own `readOnlyHint`
+  decides — a GET route annotated non-read (`downloadLogs` writes a CSV) counts
+  as a write, and an off-map or read-annotated name reads. The name heuristic this
+  replaced read every `list*` tool as a write, and defaulting off-map names to
+  `GET` let a loose match reach `generate_prefab_ui`, a tool that executes code
+  (`src/nextdns_mcp/constants.py`, `is_write_tool`).
 - Byte budgets are part of the contract: 1,400 characters of description per result, 8 KB
   for a ranked answer, 128 KB for the fallback, top 6 ranked entries
   (`src/nextdns_mcp/tool_search_answer.py`, `src/nextdns_mcp/tool_search.py`).

@@ -160,7 +160,7 @@ def resolve_default_profile(profile_id: str | int | None = None) -> tuple[str, N
     return target, None
 
 
-def _truncate_at_boundary(text: str, limit: int, *, sentence: bool = False) -> str:
+def truncate_at_boundary(text: str, limit: int, *, sentence: bool = False) -> str:
     """Cut ``text`` to ``limit`` chars, preferring a boundary near the budget over a mid-word cut.
 
     Text at or below ``limit`` is returned unchanged. Otherwise the cut lands on

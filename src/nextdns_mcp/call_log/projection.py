@@ -12,7 +12,6 @@ caps and the omission key a call-log row applies.
 
 import json
 from collections.abc import Mapping
-from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 
@@ -80,26 +79,13 @@ def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
     """
     structured = getattr(result, "structured_content", None)
     if structured is not None:
-        # No sort_keys here: the row serializer in ``_append_row`` sorts the
+        # No sort_keys here: the row serializer in ``store.append_row`` sorts the
         # whole row once, so sorting this intermediate dump would serialize
         # twice for nothing (same reasoning as the ``args`` column).
         raw = json.dumps(project_result(structured), default=str, allow_nan=False)
         return _bounded_text(raw, cap)
     kinds = [getattr(b, "type", type(b).__name__) for b in getattr(result, "content", None) or []]
     return _bounded_text(json.dumps({"content": kinds}, sort_keys=True), cap)
-
-
-def code_sha256(arguments: Mapping[str, Any] | str) -> str:
-    """Digest of submitted code, '' when the call carried none. No code in the row.
-
-    Takes the call's arguments or the code string itself: the call-log row and
-    the generator's execution log line carry the same handle, so they compute
-    it through this one helper and cannot drift apart.
-    """
-    code = arguments if isinstance(arguments, str) else arguments.get("code")
-    if not isinstance(code, str):
-        return ""
-    return sha256(code.encode("utf-8")).hexdigest()
 
 
 def args_text(arguments: Mapping[str, Any], digest: str) -> str:

@@ -17,7 +17,7 @@ import jsonschema
 from fastmcp.utilities.openapi import HTTPRoute
 
 from .errors import ErrorCode, error_payload
-from .spec_arguments import _mapped_location, _query_value
+from .spec_arguments import mapped_location, query_value
 
 _SCHEMA_ERROR_LIMIT = 5
 
@@ -85,9 +85,9 @@ def normalized_for_validation(route: HTTPRoute, arguments: dict[str, Any]) -> di
     parameter_map = route.parameter_map or {}
     merged = dict(arguments)
     for name, value in arguments.items():
-        openapi_name, location = _mapped_location(parameter_map, name)
+        openapi_name, location = mapped_location(parameter_map, name)
         if location == "query":
-            merged[name] = _query_value(openapi_name, value)
+            merged[name] = query_value(openapi_name, value)
     return merged
 
 

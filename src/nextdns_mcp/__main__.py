@@ -26,9 +26,9 @@ def main() -> None:
     """Load the operator's .env, default the update check off, and run the server."""
     load_dotenv()
     os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
-    from nextdns_mcp.server import _run_server
+    from nextdns_mcp.server import run_server
 
-    _run_server()
+    run_server()
 
 
 if __name__ == "__main__":  # pragma: no cover

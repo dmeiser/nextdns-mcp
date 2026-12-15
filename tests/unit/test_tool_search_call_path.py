@@ -398,7 +398,7 @@ class TestUnknownNameReusesTheCatalogsWordData:
 
         counts: Counter[str] = Counter()
         for module, name in (
-            (rank, "_catalog_words_for"),
+            (rank, "catalog_words_for"),
             (rank, "_name_words"),
             (rank, "_vocabulary_words"),
             (rank, "_shared_word_sets"),
@@ -414,10 +414,10 @@ class TestUnknownNameReusesTheCatalogsWordData:
 
         normalized: list[str] = []
         for module, name in (
-            (rank, "_flat_key"),
+            (rank, "flat_key"),
             (rank, "comparable_words"),
-            (shape, "_flat_key"),
-            (shape, "_words"),
+            (shape, "flat_key"),
+            (shape, "comparable_words"),
         ):
             original = getattr(module, name)
 
@@ -450,7 +450,7 @@ class TestUnknownNameReusesTheCatalogsWordData:
         first = await self._resolve(middleware, "generate analytics plot")
         assert isinstance(first, ToolError)
         assert "plotAnalytics takes" in str(first)
-        assert counts["_catalog_words_for"] == 1
+        assert counts["catalog_words_for"] == 1
         assert set(normalized) == {"getDenylist", "plotAnalytics", "generate analytics plot"}
 
         normalized.clear()
@@ -479,7 +479,7 @@ class TestUnknownNameReusesTheCatalogsWordData:
         result = await self._resolve(middleware, [{"name": "plotAnalytics"}])
 
         assert result == "ran"
-        assert counts["_catalog_words_for"] == 0
+        assert counts["catalog_words_for"] == 0
         assert normalized == []
 
     def test_resolved_entry_leaves_exact_names_to_the_catalog_fast_path(self, tools):
@@ -503,7 +503,7 @@ class TestUnknownNameReusesTheCatalogsWordData:
 
         per_candidate = Counter(text for text in normalized if text in set(names))
         assert per_candidate == Counter({"getDenylist": 2, "plotAnalytics": 2})
-        assert counts["_catalog_words_for"] == 0
+        assert counts["catalog_words_for"] == 0
         assert counts["_name_words"] == 0
         assert counts["_vocabulary_words"] == 0
 
@@ -517,14 +517,14 @@ class TestUnknownNameReusesTheCatalogsWordData:
         import nextdns_mcp.tool_search_rank as rank
 
         builds = 0
-        original = rank._catalog_words_for
+        original = rank.catalog_words_for
 
         def count_build(tools):
             nonlocal builds
             builds += 1
             return original(tools)
 
-        monkeypatch.setattr(rank, "_catalog_words_for", count_build)
+        monkeypatch.setattr(rank, "catalog_words_for", count_build)
 
         async with Client(build_mcp_server()) as client:
             for _ in range(2):
@@ -1002,7 +1002,7 @@ class TestCallPathCatalogLookup:
     a tool re-registered under the same name (~11.5 us), and an unmemoized
     lookup cannot serve a replaced tool. What is memoized on this path is the
     catalog's word data (~1.9 ms to build), shared with the search path
-    through ``_catalog_words_memo`` and keyed so a warm catalog pays no sort.
+    through ``catalog_words_memo`` and keyed so a warm catalog pays no sort.
     """
 
     @staticmethod
@@ -1124,6 +1124,54 @@ class TestAWriteOffTheRouteMapIsStillAWrite:
         resolved, target = await middleware._resolve_tool_name("analytics_plot", [plot])
         assert resolved == "plotAnalytics"
         assert target is plot
+
+
+class TestAGetRouteAnnotatedAsAWriteIsStillAWrite:
+    """A GET route in the endpoint map whose tool declares ``read_only_hint=False`` is a write.
+
+    ``downloadLogs`` is a GET route that writes a CSV, so ``spec_tools`` sets
+    ``read_only_hint=False`` on it. Reading the endpoint map first and
+    returning on a GET hid that annotation from the loose-match gate.
+    """
+
+    @staticmethod
+    def _download_logs():
+        from fastmcp.tools.base import Tool, ToolAnnotations
+
+        return Tool.from_function(
+            lambda profile_id: None,
+            name="downloadLogs",
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True),
+        )
+
+    async def test_a_loosely_matched_name_for_it_is_refused_not_run(self):
+        from fastmcp.exceptions import ToolError
+
+        tool = self._download_logs()
+        middleware = ts.CallToolShapeMiddleware(endpoints={"downloadLogs": ("GET", "/profiles/{profile_id}/logs")})
+        with pytest.raises(ToolError, match="downloadLogs"):
+            await middleware._resolve_tool_name("logs_download", [tool])
+        resolved, target = await middleware._resolve_tool_name("downloadLogs", [tool])
+        assert resolved == "downloadLogs"
+        assert target is tool
+
+    def test_a_read_annotated_get_route_stays_a_read(self):
+        from fastmcp.tools.base import Tool, ToolAnnotations
+
+        from nextdns_mcp.constants import is_write_tool
+
+        tool = Tool.from_function(
+            lambda profile_id: None,
+            name="getLogs",
+            annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True),
+        )
+        assert is_write_tool("getLogs", {"getLogs": ("GET", "/profiles/{profile_id}/logs")}, tool) is False
+        assert (
+            is_write_tool(
+                "downloadLogs", {"downloadLogs": ("GET", "/profiles/{profile_id}/logs")}, self._download_logs()
+            )
+            is True
+        )
 
 
 def test_the_fallback_sorts_a_write_off_the_map_with_the_writes():
@@ -1570,7 +1618,7 @@ class TestSeparatedRankingBoosts:
         from nextdns_mcp import tool_search_rank as rank
         from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTIONS
 
-        catalog = rank._catalog_words_for(self._tools())
+        catalog = rank.catalog_words_for(self._tools())
         dashboard_boosts = catalog.boosts["overviewDashboard"]
         for section in DASHBOARD_SECTIONS:
             if section != "all":
@@ -1583,7 +1631,7 @@ class TestSeparatedRankingBoosts:
         from nextdns_mcp import tool_search_rank as rank
 
         tools = self._tools()
-        catalog = rank._catalog_words_for(tools)
+        catalog = rank.catalog_words_for(tools)
         assert catalog.names["getProfile"] == {"get", "profile"}
         assert catalog.names["getSettings"] == {"get", "setting"}
         assert catalog.names["overviewDashboard"] == {"overview", "dashboard"}
@@ -1594,7 +1642,7 @@ class TestSeparatedRankingBoosts:
         ranked = rank.rank_by_name_overlap(tools, "profile details")
         assert ranked[0].name == "getProfile"
         # And when a memoized catalog carries the boosts.
-        ranked = rank.rank_by_name_overlap(tools, "profile details", catalog=rank._catalog_words_for(tools))
+        ranked = rank.rank_by_name_overlap(tools, "profile details", catalog=rank.catalog_words_for(tools))
         assert ranked[0].name == "getProfile"
 
     def test_supplying_a_memoized_name_map_alone_keeps_the_boosts(self):
@@ -1622,7 +1670,7 @@ class TestSeparatedRankingBoosts:
         ranked = rank.rank_by_name_overlap(tools, "analytics reasons")
         assert [tool.name for tool in ranked] == ["getAnalyticsReasons", "overviewDashboard"]
         # One vocabulary hit, zero boost hits: a section word never doubles up.
-        catalog = rank._catalog_words_for(tools)
+        catalog = rank.catalog_words_for(tools)
         assert (
             rank._words_score(
                 {"reason"}, {"overview", "dashboard"}, {"reason"}, "overview", catalog, boost_words={"reason"}
@@ -1634,14 +1682,14 @@ class TestSeparatedRankingBoosts:
         from nextdns_mcp import tool_search_rank as rank
 
         tools = self._tools()
-        catalog = rank._catalog_words_for(tools)
+        catalog = rank.catalog_words_for(tools)
 
         def fail_build(*_args, **_kwargs):
             raise AssertionError("catalog rebuilt on warm path")
 
-        monkeypatch.setattr(rank, "_catalog_words_for", fail_build)
+        monkeypatch.setattr(rank, "catalog_words_for", fail_build)
         # Warm path: the catalog already carries its words, so no rebuild.
-        scorer = rank._word_scorer({"detail"}, catalog)
+        scorer = rank.word_scorer({"detail"}, catalog)
         assert scorer("getProfile") > 0
 
     @pytest.mark.parametrize(

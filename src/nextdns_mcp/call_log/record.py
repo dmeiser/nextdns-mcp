@@ -3,10 +3,10 @@
 SPDX-License-Identifier: MIT
 
 The row's columns and their semantics live here and nowhere else: the tool,
-the endpoint it executed, whether the call changed state (the endpoint's HTTP
-method, or the tool's own readOnlyHint when it has no endpoint), the bounded
-arguments and result, the digest of any submitted code, and the evidence
-column. Pure apart from ``time.time()``.
+the endpoint it executed, whether the call changed state (a write route, or a
+tool whose own readOnlyHint says it is not a read), the bounded arguments and
+result, the digest of any submitted code, and the evidence column. Pure apart
+from ``time.time()``.
 """
 
 import logging
@@ -15,9 +15,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..constants import is_write_operation
-from ..payload import typed_error_text
+from ..payload import code_sha256, typed_error_text
 from .evidence import EVIDENCE_MAX_ID_CHARS, result_evidence
-from .projection import ERROR_CHARS, args_text, code_sha256, result_text
+from .projection import ERROR_CHARS, args_text, result_text
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ def build_row(
     arguments = args if isinstance(args, dict) else {}
     endpoint = endpoints.get(tool)
     digest = code_sha256(arguments)
-    write = is_write_operation(endpoint[0]) if endpoint else annotation_write
+    write = annotation_write or (endpoint is not None and is_write_operation(endpoint[0]))
     row = {
         "ts": time.time(),
         "tool": tool,

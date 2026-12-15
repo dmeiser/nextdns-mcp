@@ -27,6 +27,7 @@ could only drift.
 """
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import TypeAdapter
@@ -141,3 +142,32 @@ def escape_control_chars(value: object) -> str:
 def is_write_operation(method: str) -> bool:
     """True when a request with this method changes server state."""
     return method.upper() in WRITE_METHODS
+
+
+def _annotation_says_write(tool: Any) -> bool:
+    """Whether a tool's own annotations state that calling it is not a read.
+
+    The route map can only speak for spec operations. A tool it does not carry
+    (``generate_prefab_ui``, the three composite operations) has no HTTP method
+    to read, and its annotations are the only place its side effects are
+    declared: ``readOnlyHint is False`` is the server saying the call does
+    something. An unset or read-only annotation keeps the traditional reading
+    that a name off the map reads, which is what the composites rely on.
+    """
+    return getattr(getattr(tool, "annotations", None), "read_only_hint", None) is False
+
+
+def is_write_tool(name: str, endpoints: Mapping[str, tuple[str, str]] | None, tool: Any = None) -> bool:
+    """Whether calling ``name`` changes something: a write route or a write-annotated tool.
+
+    A route the map marks as a write is a write. A GET route whose tool
+    declares ``read_only_hint=False`` (``downloadLogs`` writes a CSV) is a
+    write too: honouring only the map let a loose match dispatch it as a read.
+    Only when the map does not carry the name - or carries a read method -
+    does an unset or read-only annotation keep the traditional reading, which
+    is what the composites rely on.
+    """
+    endpoint = (endpoints or {}).get(name)
+    if endpoint is not None and is_write_operation(endpoint[0]):
+        return True
+    return _annotation_says_write(tool)

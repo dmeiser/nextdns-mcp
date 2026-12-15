@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 
-from ...client import _log_safe_error
+from ...client import log_safe_error
 from ...config import get_download_max_bytes
 from ...errors import BODY_SLICE_BYTES
 from ...state import current_server_config
@@ -37,7 +37,7 @@ from . import preview as _preview
 logger = logging.getLogger(__name__)
 
 
-def _current_download_cap() -> int:
+def current_download_cap() -> int:
     """The cap for this call: the serving server's snapshot if one exists."""
     config = current_server_config()
     return get_download_max_bytes() if config is None else config.download_max_bytes
@@ -115,7 +115,7 @@ async def _raise_for_streamed_status(response: httpx.Response) -> None:
             except (httpx.HTTPError, RuntimeError) as read_error:
                 logger.warning(
                     "Could not read upstream error body (%s); keeping HTTP status %d",
-                    _log_safe_error(read_error),
+                    log_safe_error(read_error),
                     e.response.status_code,
                 )
                 e.response = buffered_response(e.response.status_code, e.response.headers, b"", e.response.request)
@@ -276,7 +276,7 @@ async def _write_stream_to_tempfile(
     so a single download cannot fill the temp directory.
     """
     await _raise_for_streamed_status(response)
-    max_total = _current_download_cap()
+    max_total = current_download_cap()
     preview_lines: list[str] = []
     preview_bytes = 0
     row_count = 0
