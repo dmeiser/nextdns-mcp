@@ -217,21 +217,23 @@ A merge to `main` publishes tags only when the merged PR carries a release label
 
 #### Primary (`python:3.15-slim`) tags
 
-- `:latest`: Floating tag that tracks the most recent release merge on the `main` branch. It is refreshed when a release merge lands on `main` and by the nightly scheduled rebuild for base-image updates.
-- `:<major>`: Floating tag for the most recent release build in a given major series (e.g., `:2`). This tag is updated whenever a new release image for that major line is published.
-- `:<major>.<minor>`: Floating tag for the most recent release build in a given minor series (e.g., `:2.0`). Like `:<major>`, it is updated when new release images are built for that series.
+- `:latest`: The floating slim tag. It is refreshed when a release merge lands on `main` (building that release commit), by the nightly scheduled rebuild for base-image updates (building the current `main` HEAD, which may include unreleased commits merged after the last release), and by a manual rebuild dispatched from `refs/heads/main` — so the build it points at is not necessarily a release build. A `workflow_dispatch` from any other ref builds without publishing, so it cannot repoint this tag (ADR 0006 Decision 2).
+- `:nightly`: Floating tag published only by the nightly scheduled rebuild against the floating base channel (which also upgrades OS packages and installs the newest Deno), so it can advance between release merges.
+- `:<major>`: Floating tag for the most recent release build in a given major series (e.g., `:2`). It is updated when a release merge lands on `main` or when a manual rebuild runs from `refs/heads/main`, and is not rebuilt nightly.
+- `:<major>.<minor>`: Floating tag for the most recent release build in a given minor series (e.g., `:2.0`). Like `:<major>`, it is updated by release merges and manual rebuilds from `refs/heads/main`, and is not rebuilt nightly.
 - `:<major>.<minor>.<patch>`: Tags for specific application releases (e.g., `:2.0.3`). These are intended to be immutable once published via the release workflow. A manual rebuild publishes version tags only from `refs/heads/main`, so a feature-branch rebuild cannot overwrite them.
 
 #### Alpine tags
 
-- `:alpine`: Floating tag for the most recent Alpine release build from `main`.
+- `:alpine`: The floating Alpine tag, refreshed by the same three paths as `:latest` — release merges on `main`, nightly rebuilds of current `main` HEAD, and a manual rebuild dispatched from `refs/heads/main` — so the build it points at is not necessarily a release build.
+- `:nightly-alpine`: Floating Alpine tag published only by the nightly scheduled rebuild, matching `:nightly`.
 - `:<major>-alpine`: Floating tag for the most recent Alpine release build in a major series (e.g., `:2-alpine`).
 - `:<major>.<minor>-alpine`: Floating tag for the most recent Alpine release build in a minor series (e.g., `:2.0-alpine`).
 - `:<major>.<minor>.<patch>-alpine`: Specific Alpine release tag (e.g., `:2.0.3-alpine`).
 
 In addition to the tags above, each release merge on `main` also publishes a short-SHA tag (e.g., `:06fe963`, `:06fe963-alpine`) that identifies the exact tested image.
 
-All floating tags (`:latest`, `:<major>`, `:<major>.<minor>` and their `-alpine` counterparts) are rebuilt regularly to include the latest OS security updates and any application changes present in the source commit used for that build. Consumers who require strict version pinning should use the full `:<major>.<minor>.<patch>` or `:<major>.<minor>.<patch>-alpine` tags.
+Only the nightly floating tags (`:latest`, `:alpine`, `:nightly`, `:nightly-alpine`) are rebuilt regularly to include the latest OS security updates and floating-channel changes. The version-line floating tags (`:<major>`, `:<major>.<minor>` and their `-alpine` counterparts) are rebuilt only on release merges and manual rebuilds from `refs/heads/main`, using the pinned base channel without OS package upgrades. Consumers who require strict version pinning should use the full `:<major>.<minor>.<patch>` or `:<major>.<minor>.<patch>-alpine` tags.
 
 ## License
 

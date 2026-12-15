@@ -38,7 +38,7 @@ with `uv run python scripts/run_container_e2e.py --help` for its own options.
 
 ## Adding tests
 
-Follow the [testing strategy](../../AGENT.md#testing-strategy) and place coverage for this layer as follows:
+Follow the [development and quality rules](../../AGENT.md#development-and-quality-rules) and place coverage for this layer as follows:
 
 - New behaviour in the generated surface: add to `tests/unit/test_spec_tools.py` (or
   `test_error_contract.py` when the point is the payload shape). Use mocks; no live calls.
