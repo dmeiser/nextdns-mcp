@@ -28,16 +28,18 @@ under a public name, which is what ``tests/unit/test_error_boundaries.py`` enfor
 The recursive JSON bounder these modules delegate to is not part of this contract:
 it lives in ``nextdns_mcp.json_bounds``, shared with the call log.
 
+``codes`` and ``exceptions`` are imported eagerly because they are the lightweight
+surface every consumer needs; the body/http/upstream parser names resolve lazily
+(PEP 562) so importing ``ErrorCode`` (or any other lightweight name) does not
+execute the response-body slicing and header-parsing code, which is what keeps
+the package's import graph isolated.
+
 SPDX-License-Identifier: MIT
 """
 
-from .body import (
-    BODY_SLICE_BYTES,
-    MAX_RESPONSE_BODY_CHARS,
-    TRUNCATION_MARKER,
-    cap_with_marker,
-    response_body_text,
-)
+import importlib
+from typing import TYPE_CHECKING, Any
+
 from .codes import ErrorCode, error_payload
 from .exceptions import (
     ConfigurationError,
@@ -50,8 +52,17 @@ from .exceptions import (
     StateOwnershipAttributeError,
     StateOwnershipError,
 )
-from .http import http_error_payload
-from .upstream import upstream_error_codes, upstream_error_details
+
+if TYPE_CHECKING:
+    from .body import (
+        BODY_SLICE_BYTES,
+        MAX_RESPONSE_BODY_CHARS,
+        TRUNCATION_MARKER,
+        cap_with_marker,
+        response_body_text,
+    )
+    from .http import http_error_payload
+    from .upstream import upstream_error_codes, upstream_error_details
 
 __all__ = [
     "BODY_SLICE_BYTES",
@@ -74,3 +85,28 @@ __all__ = [
     "upstream_error_codes",
     "upstream_error_details",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve the parser surface on first access (PEP 562).
+
+    The body/upstream/http modules carry the response-body slicing and
+    header-parsing code; importing them eagerly would put that stack into every
+    process that only needs ``ErrorCode`` or an exception class. The package
+    surface is unchanged - ``from nextdns_mcp.errors import http_error_payload``
+    works exactly as before.
+    """
+    _LAZY_PARSERS = {
+        "BODY_SLICE_BYTES": "body",
+        "MAX_RESPONSE_BODY_CHARS": "body",
+        "TRUNCATION_MARKER": "body",
+        "cap_with_marker": "body",
+        "response_body_text": "body",
+        "http_error_payload": "http",
+        "upstream_error_codes": "upstream",
+        "upstream_error_details": "upstream",
+    }
+    module = _LAZY_PARSERS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(importlib.import_module(f".{module}", __name__), name)

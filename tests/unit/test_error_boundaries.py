@@ -14,6 +14,8 @@ SPDX-License-Identifier: MIT
 """
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 from nextdns_mcp import errors as errors_package
@@ -220,9 +222,16 @@ def test_every_published_name_is_defined_in_exactly_one_module():
 
 
 def test_package_root_publishes_names_and_defines_none():
-    """``__init__.py`` holds the surface, not a second copy of any behaviour."""
+    """``__init__.py`` holds the surface, not a second copy of any behaviour.
+
+    The one function it may define is the PEP 562 ``__getattr__`` that resolves
+    the parser names on first access, so reading ``ErrorCode`` no longer pulls
+    the body/http/upstream stack (issue #1036).
+    """
     defined = _defined_names(PACKAGE_DIR / "__init__.py")
-    assert defined == {"__all__"}, f"the package root defines {sorted(defined - {'__all__'})}"
+    assert defined == {"__all__", "__getattr__"}, (
+        f"the package root defines {sorted(defined - {'__all__', '__getattr__'})}"
+    )
 
 
 def test_published_surface_still_imports_from_the_package_root():
@@ -230,6 +239,41 @@ def test_published_surface_still_imports_from_the_package_root():
     for name in PUBLISHED_SURFACE:
         assert hasattr(errors_package, name), f"{name} is no longer reachable from nextdns_mcp.errors"
         assert name in errors_package.__all__, f"{name} is not in the package root's __all__"
+
+
+def _fresh_interpreter(code: str) -> str:
+    """Run ``code`` in an interpreter that has imported nothing of ours yet.
+
+    These probes need a process of their own: this test module has already
+    imported the whole package surface, so ``sys.modules`` here says nothing
+    about what one import pulls in.
+    """
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_lightweight_import_loads_no_parser_stack():
+    """``codes`` and ``exceptions`` cost nothing but themselves (issue #1036).
+
+    The package root used to import ``body``, ``http``, ``upstream`` and -
+    through the composer - ``rate_limit`` for every consumer, so a module that
+    only branches on ``ErrorCode`` executed the response-body slicing and
+    header-parsing code anyway. The parser names now resolve lazily, and the
+    published surface still lands in ``sys.modules`` when a consumer asks for
+    one.
+    """
+    code = "import sys\n"
+    code += "import nextdns_mcp.errors.codes\n"
+    code += "from nextdns_mcp.errors import ErrorCode, NextDNSError, error_payload\n"
+    code += "assert ErrorCode and NextDNSError and error_payload\n"
+    code += "parsers = ('body', 'http', 'rate_limit', 'upstream')\n"
+    code += "loaded = [p for p in parsers if f'nextdns_mcp.errors.{p}' in sys.modules]\n"
+    code += "assert not loaded, loaded\n"
+    code += "from nextdns_mcp.errors import http_error_payload\n"
+    code += "assert 'nextdns_mcp.errors.http' in sys.modules\n"
+    code += "print('ok')\n"
+    assert _fresh_interpreter(code) == "ok"
 
 
 def test_module_internal_helpers_are_not_reachable_from_the_package_root():

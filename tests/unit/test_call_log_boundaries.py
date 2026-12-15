@@ -11,6 +11,8 @@ SPDX-License-Identifier: MIT
 """
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,7 +24,7 @@ PACKAGE_DIR = REPO_ROOT / "src" / "nextdns_mcp" / "call_log"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 PACKAGE_MODULES = {
-    "__init__.py": 45,
+    "__init__.py": 70,
     "store.py": 125,
     "projection.py": 152,
     "evidence.py": 240,
@@ -96,7 +98,7 @@ def test_each_module_stays_inside_its_line_budget():
         lines = len(_source(name).splitlines())
         total += lines
         assert lines <= budget, f"{name} is {lines} lines, over its {budget}-line budget"
-    assert total <= 790, f"the package is {total} lines, over the 790-line total"
+    assert total <= 815, f"the package is {total} lines, over the 815-line total"
 
 
 def test_middleware_is_the_only_module_that_knows_fastmcp():
@@ -198,14 +200,38 @@ def test_no_module_outside_record_names_a_row_column():
         assert not found, f"{name} spells row columns again: {found}"
 
 
+def _is_type_checking_imports(node: ast.stmt) -> bool:
+    """Whether one module-level statement is an ``if TYPE_CHECKING:`` import block.
+
+    The lazy surface needs the type-only import so consumers still see the real
+    types statically, and an import block is still the surface, not behaviour.
+    """
+    return (
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "TYPE_CHECKING"
+        and all(isinstance(child, (ast.Import, ast.ImportFrom)) for child in node.body)
+        and not node.orelse
+    )
+
+
 def test_package_root_re_exports_and_holds_no_logic():
-    """`__init__.py` is the public surface, not a place behaviour can hide."""
+    """`__init__.py` is the public surface, not a place behaviour can hide.
+
+    The one function it may define is the PEP 562 `__getattr__` that resolves
+    `CallLogMiddleware` on first access, so the hook (and FastMCP behind it)
+    stays off the row-reader import path (issue #1036).
+    """
     tree = ast.parse(_source("__init__.py"), filename="__init__.py")
     stray: list[str] = []
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom, ast.Assign)):
             continue
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+            continue
+        if _is_type_checking_imports(node):
             continue
         stray.append(type(node).__name__)
     assert not stray, f"__init__.py contains logic again: {stray}"
@@ -225,6 +251,40 @@ def test_public_name_is_defined_in_its_own_module_and_reachable_from_the_package
     if hasattr(bound, "__module__"):
         assert bound.__module__ == f"nextdns_mcp.call_log.{module.removesuffix('.py')}"
     assert name in call_log.__all__, f"{name} is not in the package's public surface"
+
+
+def test_store_import_loads_no_middleware_and_no_fastmcp():
+    """Reading rows is plain Python: the FastMCP hook stays on the write side (issue #1036).
+
+    The package root imported ``middleware`` eagerly, so ``import
+    nextdns_mcp.call_log.store`` - what the e2e harness and every row reader
+    does - executed the FastMCP hook and through it ``fastmcp`` itself. The hook
+    now resolves lazily, and asking for it still loads it.
+    """
+    code = "import sys\n"
+    code += "import nextdns_mcp.call_log.store\n"
+    code += "from nextdns_mcp.call_log import CALL_LOG_ENV, read_call_log_rows, result_error\n"
+    code += "assert CALL_LOG_ENV and read_call_log_rows and result_error\n"
+    code += "assert 'nextdns_mcp.call_log.middleware' not in sys.modules\n"
+    code += "assert not any(m == 'fastmcp' or m.startswith('fastmcp.') for m in sys.modules)\n"
+    code += "from nextdns_mcp.call_log import CallLogMiddleware\n"
+    code += "assert CallLogMiddleware and 'nextdns_mcp.call_log.middleware' in sys.modules\n"
+    code += "print('ok')\n"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_package_root_reports_an_absent_name_as_absent():
+    """The lazy resolver honours the module ``AttributeError`` contract.
+
+    ``hasattr`` and ``getattr(..., default)`` stay usable on the package root,
+    so a typo is an absent attribute rather than an import attempt.
+    """
+    with pytest.raises(AttributeError, match="has no attribute 'CallLogMiddlewar'"):
+        _ = call_log.CallLogMiddlewar
+    assert not hasattr(call_log, "CallLogMiddlewar")
+    assert getattr(call_log, "CallLogMiddlewar", None) is None
 
 
 def _reader_import_forms() -> tuple[list[str], list[str]]:
