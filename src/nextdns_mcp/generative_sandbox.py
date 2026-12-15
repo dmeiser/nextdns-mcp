@@ -32,6 +32,7 @@ from uuid import uuid4
 from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
 
 from .constants import MAX_RESULT_BYTES
+from .generative_validation import WirePayload, check_json_limits
 
 logger = logging.getLogger(__name__)
 
@@ -618,35 +619,6 @@ class _WorkerGone(RuntimeError):
     """
 
 
-class WirePayload(dict[str, Any]):
-    """The parsed ``data`` payload carrying the JSON text already serialized for it.
-
-    ``generate_prefab_ui`` measures ``MAX_DATA_BYTES`` against a serialization of
-    the payload and then needs that same text again for the request frame, so the
-    payload carries it: the frame is assembled from the buffer the guard already
-    produced instead of walking the same object twice.
-
-    Subclassing ``dict`` keeps the ``dict[str, Any] | None`` value that
-    :func:`prefab_ui.generative.execute` forwards to :meth:`DenoPyodideSandbox.run`
-    inside its declared type, and it compares equal to the plain dict it wraps, so
-    nothing between the tool and the wire can tell the difference. Only
-    :func:`_request_frame` reads :attr:`json_text`; re-serializing an instance
-    yields the same JSON, so a payload that never reaches the wire costs nothing.
-
-    No-mutation contract: ``json_text`` is a snapshot of the dict at guard time,
-    and the shallow ``super().__init__(data)`` copy shares nested values with the
-    caller. The tool hands this payload straight to the sandbox without changing
-    it; a caller that mutates it between the guard and the frame must not expect
-    the spliced bytes to follow.
-    """
-
-    __slots__ = ("json_text",)
-
-    def __init__(self, data: dict[str, Any], json_text: str) -> None:
-        super().__init__(data)
-        self.json_text = json_text
-
-
 def _request_frame(request_id: str, code: str, data: dict[str, Any] | None) -> bytes:
     """Serialize one request frame, serializing the payload at most once.
 
@@ -976,11 +948,9 @@ def _frame_answers(response: Any, request_id: str) -> bool:
 def _check_response_depth(response: Any) -> None:
     """Refuse an answer frame nested past ``MAX_JSON_DEPTH``.
 
-    ``generative`` imports this module at load time, so the shared depth walk
-    is imported at call time rather than at module load.
+    The walk is the one the input guards use, so the worker's answer frame is
+    bounded by the same depth the request frame was accepted at.
     """
-    from .generative import check_json_limits
-
     try:
         check_json_limits(response)
     except ValueError as exc:

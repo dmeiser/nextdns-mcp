@@ -23,15 +23,14 @@ from nextdns_mcp.call_log.record import build_row
 from nextdns_mcp.catalog import enabled_generative_ui_tool_names, register_generative_ui_provider
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.generative import (
-    MAX_CODE_BYTES,
-    MAX_DATA_BYTES,
     MAX_RESULT_BYTES,
     PrefabGenerativeUI,
     _execute_within_budget,
     _run_guarded,
-    _validated_payload,
+    validated_payload,
 )
 from nextdns_mcp.generative_sandbox import DenoPyodideSandbox, _BoundedStdout, _reap_process
+from nextdns_mcp.generative_validation import MAX_CODE_BYTES, MAX_DATA_BYTES
 from nextdns_mcp.payload import code_sha256
 from nextdns_mcp.server import build_mcp_server
 
@@ -152,7 +151,7 @@ class TestExecutionAuditLogs:
             caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
             pytest.raises(ValueError, match="code exceeds"),
         ):
-            _validated_payload("x" * (MAX_CODE_BYTES + 1), None)
+            validated_payload("x" * (MAX_CODE_BYTES + 1), None)
         assert "refused the code argument" in caplog.text
 
     @pytest.mark.asyncio
@@ -160,7 +159,7 @@ class TestExecutionAuditLogs:
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"):
             for data in ('{"k": "' + "y" * (MAX_DATA_BYTES + 1) + '"}', {"blob": "y" * (MAX_DATA_BYTES + 1)}):
                 with pytest.raises(ValueError, match="data exceeds"):
-                    _validated_payload(CODE, data)
+                    validated_payload(CODE, data)
         assert caplog.text.count("refused the data argument") == 2
 
     @pytest.mark.asyncio

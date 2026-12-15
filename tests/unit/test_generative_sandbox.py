@@ -28,13 +28,9 @@ from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
-from nextdns_mcp.generative import (
-    MAX_CONCURRENT_SANDBOXES,
-    MAX_JSON_DEPTH,
-    PrefabGenerativeUI,
-    _result_size_bytes,
-)
+from nextdns_mcp.generative import MAX_CONCURRENT_SANDBOXES, PrefabGenerativeUI
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES
+from nextdns_mcp.generative_validation import MAX_JSON_DEPTH, result_size_bytes
 from tests.unit._generative_support import (
     passive_app as _passive_app,
 )
@@ -429,7 +425,7 @@ def _nested_result_answer(request: dict[str, Any], depth: int) -> bytes:
     """Answer frame whose innermost array sits at container level ``depth``.
 
     The frame root is container level 1 and ``result`` is level 2, matching
-    ``generative._check_json_limits``.
+    ``generative_validation.check_json_limits``.
     """
     value: Any = 1
     for _ in range(depth - 2):
@@ -665,7 +661,7 @@ async def test_result_size_bytes_model_dump_json():
         def model_dump_json(self):
             return '{"payload": "' + "x" * (MAX_RESULT_BYTES + 1) + '"}'
 
-    assert _result_size_bytes(DumpApp()) > MAX_RESULT_BYTES
+    assert result_size_bytes(DumpApp()) > MAX_RESULT_BYTES
 
 
 def test_result_size_bytes_counts_utf8_without_ascii_escaping():
@@ -679,7 +675,7 @@ def test_result_size_bytes_counts_utf8_without_ascii_escaping():
         def to_json(self):
             return {"text": text}
 
-    assert _result_size_bytes(UnicodeApp()) == expected
+    assert result_size_bytes(UnicodeApp()) == expected
 
 
 def test_result_size_bytes_serialization_failures_raise():
@@ -691,7 +687,7 @@ def test_result_size_bytes_serialization_failures_raise():
             return "small"
 
     with pytest.raises(ValueError, match="via to_json failed"):
-        _result_size_bytes(UnserializableApp())
+        result_size_bytes(UnserializableApp())
 
     class BrokenDumpApp:
         def model_dump_json(self):
@@ -701,12 +697,12 @@ def test_result_size_bytes_serialization_failures_raise():
             return "tiny"
 
     with pytest.raises(ValueError, match="via model_dump_json failed"):
-        _result_size_bytes(BrokenDumpApp())
+        result_size_bytes(BrokenDumpApp())
 
 
 def test_result_size_bytes_falls_back_to_str_without_serializers():
     """A result with neither serializer is measured by its string form."""
-    assert _result_size_bytes("fake_app") == len(b"fake_app")
+    assert result_size_bytes("fake_app") == len(b"fake_app")
 
 
 @pytest.mark.asyncio

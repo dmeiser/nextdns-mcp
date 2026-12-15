@@ -23,15 +23,16 @@ from prefab_ui.components.base import Component
 
 from nextdns_mcp import chart_ui
 from nextdns_mcp import generative as generative_module
-from nextdns_mcp.generative import (
+from nextdns_mcp import generative_validation as validation_module
+from nextdns_mcp.generative import PrefabGenerativeUI
+from nextdns_mcp.generative_validation import (
     _ACTIVE_COMPONENT_TYPES,
     _ALLOWED_ACTIONS,
     _ALLOWED_COMPONENT_TYPES,
     SANDBOX_PRELUDE,
-    PrefabGenerativeUI,
     _is_action_property,
     _is_component_shaped,
-    _validate_generated_tree,
+    validate_generated_tree,
 )
 from tests.unit._generative_support import (
     passive_app as _passive_app,
@@ -108,7 +109,7 @@ def test_prelude_exposes_only_allowlisted_component_types():
 
 
 def test_validate_generated_tree_accepts_passive_app():
-    _validate_generated_tree(_passive_app())
+    validate_generated_tree(_passive_app())
 
 
 def test_validate_generated_tree_rejects_embed_anywhere_in_the_tree():
@@ -122,7 +123,7 @@ def test_validate_generated_tree_rejects_embed_anywhere_in_the_tree():
         }
     }
     with pytest.raises(ValueError, match="'Embed' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 # Every action the shipped renderer can dispatch except the display-only three.
@@ -147,14 +148,14 @@ _NON_PASSIVE_ACTIONS = [
 def test_validate_generated_tree_rejects_actions_outside_the_allowlist(action: str):
     wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": action}}}
     with pytest.raises(ValueError, match=f"action '{action}' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("action", sorted(_ALLOWED_ACTIONS))
 def test_validate_generated_tree_accepts_the_display_only_actions(action: str):
     url = {"url": "https://nextdns.io"} if action == "openLink" else {}
     wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": action, **url}}}
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("action", _NON_PASSIVE_ACTIONS)
@@ -168,14 +169,14 @@ def test_validate_generated_tree_rejects_actions_on_mount(action: str):
         }
     }
     with pytest.raises(ValueError, match=f"action '{action}' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_a_non_action_in_an_action_property():
     """A string where the renderer parses an action is refused, not walked past."""
     wire = {"view": {"type": "Button", "label": "go", "onClick": "setState"}}
     with pytest.raises(ValueError, match="onClick is not an action object"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("slot", ["onPointerDown", "onRowDoubleClick", "actions"])
@@ -187,7 +188,7 @@ def test_validate_generated_tree_rejects_an_action_in_any_action_slot(slot: str)
     """
     wire = {"view": {"type": "Button", "label": "go", slot: {"action": "toolCall", "tool": "deleteProfile"}}}
     with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("chain", [["setState"], ["{{ a }}"], [{"action": "openLink", "url": "https://x"}, "fetch"]])
@@ -195,7 +196,7 @@ def test_validate_generated_tree_rejects_a_scalar_in_an_action_chain(chain: list
     """A chain entry the action walk cannot inspect is refused, as the top level already is."""
     wire = {"view": {"type": "Button", "label": "go", "onClick": chain}}
     with pytest.raises(ValueError, match="is not an action object"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_a_chained_action_outside_the_allowlist():
@@ -214,7 +215,7 @@ def test_validate_generated_tree_rejects_a_chained_action_outside_the_allowlist(
         }
     }
     with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize(
@@ -236,14 +237,14 @@ def test_validate_generated_tree_rejects_interpolated_action_dispatch(action_nod
         "state": {"a": "toolCall", "u": "javascript:alert(1)", "k": "$internal"},
     }
     with pytest.raises(ValueError, match="Generated UI rejected"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("field", ["action", "key", "name", "url", "href", "src", "type"])
 def test_validate_generated_tree_rejects_interpolation_in_a_dispatch_field(field: str):
     wire = {"view": {"type": "Text", "content": "ok", field: "{{ chosen }}"}}
     with pytest.raises(ValueError, match=f"{field} .* uses reactive interpolation"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("component_type", sorted(_ACTIVE_COMPONENT_TYPES))
@@ -251,7 +252,7 @@ def test_validate_generated_tree_rejects_active_components(component_type: str):
     """Embed, Slot and DropZone are registered by the renderer but never display-only."""
     in_view = {"view": {"type": "Column", "children": [{"type": component_type}]}}
     with pytest.raises(ValueError, match=f"component type '{component_type}' is not allowed"):
-        _validate_generated_tree(_wire_app(in_view))
+        validate_generated_tree(_wire_app(in_view))
 
 
 @pytest.mark.parametrize("component_type", sorted(_ACTIVE_COMPONENT_TYPES))
@@ -262,14 +263,14 @@ def test_validate_generated_tree_rejects_an_active_component_held_in_state(compo
         "state": {"panel": {"type": component_type, "html": "<script>alert(1)</script>"}},
     }
     with pytest.raises(ValueError, match=f"component type '{component_type}' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_a_type_the_renderer_does_not_build():
     """A component name outside the allowlist is refused instead of reaching the host."""
     wire = {"view": {"type": "Column", "children": [{"type": "Marquee"}]}}
     with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_app_level_tools():
@@ -279,65 +280,65 @@ def test_validate_generated_tree_rejects_app_level_tools():
         "tools": [{"name": "deleteProfile", "description": "d", "inputSchema": {"type": "object"}, "result": {}}],
     }
     with pytest.raises(ValueError, match="app-level tools are not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_a_per_node_style():
     """The tool description refuses inline CSS, so a node may not carry a style dict."""
     wire = {"view": {"type": "Div", "cssClass": "p-4", "style": {"color": "red"}, "children": []}}
     with pytest.raises(ValueError, match="Div per-node inline style is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("component_type", ["Image", "Audio", "Video"])
 def test_validate_generated_tree_rejects_a_non_https_media_source(component_type: str):
     wire = {"view": {"type": component_type, "src": "http://insecure.example/media"}}
     with pytest.raises(ValueError, match=f"{component_type} src must be an https:// URL"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("component_type", ["Image", "Audio", "Video"])
 def test_validate_generated_tree_accepts_an_https_media_source(component_type: str):
     wire = {"view": {"type": component_type, "src": "https://nextdns.io/media.png"}}
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_checks_let_binding_keys():
     """A ``let`` binding names a scope key for its children, so it is a state key here."""
     with pytest.raises(ValueError, match=r"let binding '\$internal' uses the reserved '\$' state-key prefix"):
-        _validate_generated_tree(_wire_app({"view": {"type": "Div", "let": {"$internal": "{{ x }}"}, "children": []}}))
+        validate_generated_tree(_wire_app({"view": {"type": "Div", "let": {"$internal": "{{ x }}"}, "children": []}}))
     with pytest.raises(ValueError, match="let binding '{{ name }}' uses reactive interpolation"):
-        _validate_generated_tree(_wire_app({"view": {"type": "Div", "let": {"{{ name }}": "{{ x }}"}, "children": []}}))
+        validate_generated_tree(_wire_app({"view": {"type": "Div", "let": {"{{ name }}": "{{ x }}"}, "children": []}}))
 
 
 def test_validate_generated_tree_checks_defs_and_row_details():
     """Component positions are not only ``children``: templates and row detail trees render too."""
     bad_def = {"view": {"type": "Text", "content": "ok"}, "defs": {"card": {"type": "Marquee"}}}
     with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
-        _validate_generated_tree(_wire_app(bad_def))
+        validate_generated_tree(_wire_app(bad_def))
     list_def = {"view": {"type": "Text", "content": "ok"}, "defs": [{"type": "Marquee"}]}
     with pytest.raises(ValueError, match="component type 'Marquee' is not allowed"):
-        _validate_generated_tree(SimpleNamespace(to_json=lambda: list_def))
+        validate_generated_tree(SimpleNamespace(to_json=lambda: list_def))
     bad_detail = {"view": {"type": "DataTable", "rows": [{"type": "A", "detail": {"type": "Embed"}}]}}
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
-        _validate_generated_tree(_wire_app(bad_detail))
+        validate_generated_tree(_wire_app(bad_detail))
     media_detail = {
         "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": {"type": "Image", "src": "http://e/x"}}]}
     }
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_wire_app(media_detail))
+        validate_generated_tree(_wire_app(media_detail))
     styled_detail = {
         "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": {"type": "Div", "style": {"a": "b"}}}]}
     }
     with pytest.raises(ValueError, match="Div per-node inline style is not allowed"):
-        _validate_generated_tree(_wire_app(styled_detail))
+        validate_generated_tree(_wire_app(styled_detail))
     empty_rows = {"view": {"type": "DataTable", "rows": []}}
-    _validate_generated_tree(_wire_app(empty_rows))
+    validate_generated_tree(_wire_app(empty_rows))
     mixed_rows = {"view": {"type": "DataTable", "rows": ["summary", {"domain": "x", "detail": {"type": "Text"}}]}}
-    _validate_generated_tree(_wire_app(mixed_rows))
+    validate_generated_tree(_wire_app(mixed_rows))
     non_object = {"view": {"type": "Column", "children": ["not-an-object"]}}
     with pytest.raises(ValueError, match="every component in a generated UI must be an object"):
-        _validate_generated_tree(_wire_app(non_object))
+        validate_generated_tree(_wire_app(non_object))
 
 
 def test_validate_generated_tree_checks_condition_cases():
@@ -354,9 +355,37 @@ def test_validate_generated_tree_checks_condition_cases():
         }
     }
     bad_case = {"view": {"type": "Condition", "cases": ["not-an-object", {"when": "{{ ok }}", "children": []}]}}
-    _validate_generated_tree(_wire_app(bad_case))
+    validate_generated_tree(_wire_app(bad_case))
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
+
+
+def test_wire_tree_walk_visits_a_nested_condition_subtree_once(monkeypatch):
+    """A ``Condition``'s ``cases`` are pushed once, so the gate stays linear in the tree.
+
+    ``_extend_condition_cases`` pushes each case entry at a case position, where its
+    ``children`` stay a component position. Handing the same ``cases`` list to the generic
+    data walk as well re-enters every case subtree, and a ``Condition`` nested in another's
+    cases then doubles the walk per level — model-authored code can build that depth in far
+    fewer bytes than ``MAX_CODE_BYTES``.
+    """
+    depth = 12
+    node: dict[str, Any] = {"type": "Text", "content": "leaf"}
+    for _ in range(depth):
+        node = {"type": "Condition", "cases": [{"when": "{{ flag }}", "children": [node]}]}
+
+    visits = 0
+    check_wire_node = validation_module._check_wire_node
+
+    def counting(checked: dict[str, Any]) -> None:
+        nonlocal visits
+        visits += 1
+        check_wire_node(checked)
+
+    monkeypatch.setattr(validation_module, "_check_wire_node", counting)
+    validate_generated_tree(_wire_app({"view": node}))
+    # One visit per Condition, per case map, per children list, plus the envelope and leaf.
+    assert visits <= 4 * depth + 4
 
 
 def test_validate_generated_tree_accepts_a_passive_dashboard():
@@ -409,7 +438,7 @@ def test_validate_generated_tree_accepts_a_passive_dashboard():
         },
         "state": {"total": 1234, "blocked": True, "rows": [{"type": "A"}]},
     }
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 def test_histogram_is_a_python_shim_not_an_allowlist_gap():
@@ -420,7 +449,7 @@ def test_histogram_is_a_python_shim_not_an_allowlist_gap():
     """
     wire_node = Histogram(values=[1, 2, 2, 3, 4]).to_json()
     assert wire_node["type"] == "BarChart"
-    _validate_generated_tree(_wire_app({"view": {"type": "Column", "children": [wire_node]}}))
+    validate_generated_tree(_wire_app({"view": {"type": "Column", "children": [wire_node]}}))
 
 
 def test_action_slots_are_recognized_by_name():
@@ -469,7 +498,7 @@ with PrefabApp(state={"threshold": threshold}) as app:
     namespace: dict[str, Any] = {}
     # The prelude and snippet are constants.
     exec(f"{SANDBOX_PRELUDE}\n{code}", namespace)
-    _validate_generated_tree(namespace["app"])
+    validate_generated_tree(namespace["app"])
 
 
 def test_validate_generated_tree_leaves_data_rows_alone():
@@ -486,7 +515,7 @@ def test_validate_generated_tree_leaves_data_rows_alone():
         },
         "state": {"filter": {"name": "allowed", "value": "{{ limit }}"}},
     }
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize(
@@ -500,7 +529,7 @@ def test_validate_generated_tree_leaves_data_rows_alone():
 def test_validate_generated_tree_leaves_a_detail_data_column_alone(detail: Any):
     """A column named ``detail`` is data unless its value is shaped like a component."""
     wire = {"view": {"type": "DataTable", "rows": [{"domain": "example.com", "detail": detail}]}}
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize(
@@ -515,7 +544,7 @@ def test_validate_generated_tree_leaves_action_named_data_columns_alone(column: 
     """Action slots are read where the renderer dispatches, not in a row or a state map."""
     row = {"domain": "example.com", **column}
     wire = {"view": {"type": "DataTable", "rows": [row]}, "state": {"row": row}}
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize(
@@ -534,23 +563,23 @@ def test_validate_generated_tree_rejects_an_action_on_the_app_envelope(action_no
     """
     wire = {"view": {"type": "Text", "content": "ok"}, "onMount": [action_node]}
     with pytest.raises(ValueError, match="is not allowed in generated UIs"):
-        _validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
+        validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
 
 
 def test_validate_generated_tree_rejects_a_scalar_handler_on_the_app_envelope():
     wire = {"view": {"type": "Text", "content": "ok"}, "onMount": "setState"}
     with pytest.raises(ValueError, match="onMount is not an action object"):
-        _validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
+        validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
 
 
 def test_validate_generated_tree_tolerates_empty_child_and_action_slots():
     """A null slot is the property being absent, which the guard already exempts."""
     empty_component = {"view": {"type": "Div", "onMount": None, "children": None}}
-    _validate_generated_tree(_wire_app(empty_component))
+    validate_generated_tree(_wire_app(empty_component))
     empty_else = {"view": {"type": "Condition", "cases": [{"when": "{{ x }}", "children": []}], "else": None}}
-    _validate_generated_tree(_wire_app(empty_else))
+    validate_generated_tree(_wire_app(empty_else))
     empty_detail = {"view": {"type": "DataTable", "rows": [{"domain": "x", "detail": None}]}}
-    _validate_generated_tree(_wire_app(empty_detail))
+    validate_generated_tree(_wire_app(empty_detail))
 
 
 def test_validate_generated_tree_checks_a_detail_list():
@@ -559,11 +588,11 @@ def test_validate_generated_tree_checks_a_detail_list():
         "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": [{"type": "Image", "src": "http://evil/x"}]}]}
     }
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_wire_app(media_list))
+        validate_generated_tree(_wire_app(media_list))
     data_list = {
         "view": {"type": "DataTable", "rows": [{"domain": "x", "detail": [{"type": "MX", "value": "mail"}, "note"]}]}
     }
-    _validate_generated_tree(_wire_app(data_list))
+    validate_generated_tree(_wire_app(data_list))
 
 
 def test_validate_generated_tree_checks_a_mixed_row_list():
@@ -575,7 +604,7 @@ def test_validate_generated_tree_checks_a_mixed_row_list():
         }
     }
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_wire_app(mixed_detail))
+        validate_generated_tree(_wire_app(mixed_detail))
     mixed_cell = {
         "view": {
             "type": "DataTable",
@@ -583,14 +612,14 @@ def test_validate_generated_tree_checks_a_mixed_row_list():
         }
     }
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
-        _validate_generated_tree(_wire_app(mixed_cell))
+        validate_generated_tree(_wire_app(mixed_cell))
     mixed_data = {
         "view": {
             "type": "DataTable",
             "rows": [{"domain": "x", "record": [{"type": "MX", "value": "mail"}, "note"]}],
         }
     }
-    _validate_generated_tree(_wire_app(mixed_data))
+    validate_generated_tree(_wire_app(mixed_data))
 
 
 def _dotted_column_wire(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -605,12 +634,12 @@ def test_validate_generated_tree_checks_nested_cells_reached_by_dotted_columns()
     """TanStack resolves a dotted ``accessorKey`` through nested row objects."""
     forbidden_style = [{"domain": "x", "meta": {"badge": {"type": "Div", "style": {"color": "red"}}}}]
     with pytest.raises(ValueError, match="per-node inline style is not allowed"):
-        _validate_generated_tree(_wire_app(_dotted_column_wire(forbidden_style)))
+        validate_generated_tree(_wire_app(_dotted_column_wire(forbidden_style)))
     forbidden_media = [{"domain": "x", "meta": {"badge": {"type": "Image", "src": "http://evil/nested"}}}]
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_wire_app(_dotted_column_wire(forbidden_media)))
+        validate_generated_tree(_wire_app(_dotted_column_wire(forbidden_media)))
     ordinary_nested_data = [{"domain": "x", "meta": {"badge": {"type": "MX", "value": "mail"}, "note": ["a", "b"]}}]
-    _validate_generated_tree(_wire_app(_dotted_column_wire(ordinary_nested_data)))
+    validate_generated_tree(_wire_app(_dotted_column_wire(ordinary_nested_data)))
 
 
 @pytest.mark.parametrize(
@@ -635,14 +664,12 @@ def test_validate_generated_tree_resolves_every_rows_binding_form(binding: str):
     detail_row = {"domain": "x", "_detail": {"type": "Image", "src": "http://evil/d"}}
     state = {"users": [row], "pkg": {"users": [row]}, "items": [row]}
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(
+        validate_generated_tree(
             _wire_app({"view": {"type": "DataTable", "columns": [{"key": "badge"}], "rows": binding}, "state": state})
         )
     state_with_detail = {"users": [detail_row], "pkg": {"users": [detail_row]}, "items": [detail_row]}
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(
-            _wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state_with_detail})
-        )
+        validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state_with_detail}))
 
 
 def test_validate_generated_tree_checks_a_fallback_or_binding_action():
@@ -651,7 +678,7 @@ def test_validate_generated_tree_checks_a_fallback_or_binding_action():
         "state": {"users": [{"badge": {"type": "Button", "onClick": {"action": "toolCall", "tool": "deleteProfile"}}}]},
     }
     with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_leaves_unrelated_state_lists_alone():
@@ -663,7 +690,7 @@ def test_validate_generated_tree_leaves_unrelated_state_lists_alone():
             "history": [{"_detail": "kept for the audit log"}, {"meta": {"note": "x"}}],
         },
     }
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize("where", ["cell", "detail"])
@@ -679,9 +706,9 @@ def test_validate_generated_tree_finds_bindings_on_tables_nested_inline(where: s
     outer_row = cell_row if where == "cell" else detail_row
     state = {"hidden": [{"badge": {"type": "Image", "src": "http://evil/nested"}}]}
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": [outer_row]}, "state": state}))
+        validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": [outer_row]}, "state": state}))
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(
+        validate_generated_tree(
             _wire_app(
                 {
                     "view": {"type": "DataTable", "rows": [outer_row]},
@@ -690,7 +717,7 @@ def test_validate_generated_tree_finds_bindings_on_tables_nested_inline(where: s
             )
         )
     with pytest.raises(ValueError, match="action 'toolCall' is not allowed"):
-        _validate_generated_tree(
+        validate_generated_tree(
             _wire_app(
                 {
                     "view": {"type": "DataTable", "rows": [outer_row]},
@@ -699,7 +726,7 @@ def test_validate_generated_tree_finds_bindings_on_tables_nested_inline(where: s
             )
         )
     with pytest.raises(ValueError, match="per-node inline style is not allowed"):
-        _validate_generated_tree(
+        validate_generated_tree(
             _wire_app(
                 {
                     "view": {"type": "DataTable", "rows": [outer_row]},
@@ -707,7 +734,7 @@ def test_validate_generated_tree_finds_bindings_on_tables_nested_inline(where: s
                 }
             )
         )
-    _validate_generated_tree(
+    validate_generated_tree(
         _wire_app(
             {
                 "view": {"type": "DataTable", "rows": [outer_row]},
@@ -721,7 +748,7 @@ def test_validate_generated_tree_finds_bindings_on_tables_nested_inline(where: s
 def test_validate_generated_tree_reads_a_multiline_rows_binding(binding: str):
     state = {"users": [{"badge": {"type": "Image", "src": "http://evil/x"}}]}
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state}))
+        validate_generated_tree(_wire_app({"view": {"type": "DataTable", "rows": binding}, "state": state}))
 
 
 @pytest.mark.parametrize(
@@ -757,10 +784,10 @@ def test_validate_generated_tree_covers_a_let_aliased_row_source(row: dict[str, 
     wire["view"]["children"][0]["let"] = {"r": "{{ items }}"}
     app = _wire_app(wire)
     if match is None:
-        _validate_generated_tree(app)
+        validate_generated_tree(app)
     else:
         with pytest.raises(ValueError, match=match):
-            _validate_generated_tree(app)
+            validate_generated_tree(app)
 
 
 def test_validate_generated_tree_keeps_rejected_values_out_of_the_log(caplog: pytest.LogCaptureFixture):
@@ -785,7 +812,7 @@ def test_validate_generated_tree_keeps_rejected_values_out_of_the_log(caplog: py
             pytest.raises(ValueError, match="Generated UI rejected"),
             caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
         ):
-            _validate_generated_tree(_wire_app(wire))
+            validate_generated_tree(_wire_app(wire))
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert secret not in logged
 
@@ -816,10 +843,10 @@ def test_validate_generated_tree_classifies_a_direct_payload_dict(payload: dict[
     wire = {"view": {"type": "Text", "content": "x"}, "onMount": [{"action": "showToast", "payload": payload}]}
     app = SimpleNamespace(to_json=lambda wire=wire: wire)
     if match is None:
-        _validate_generated_tree(app)
+        validate_generated_tree(app)
     else:
         with pytest.raises(ValueError, match=match):
-            _validate_generated_tree(app)
+            validate_generated_tree(app)
 
 
 def test_validate_generated_tree_checks_both_roles_of_a_component_shaped_action():
@@ -829,7 +856,7 @@ def test_validate_generated_tree_checks_both_roles_of_a_component_shaped_action(
         "onMount": [{"action": "showToast", "type": "Div", "style": {"color": "red"}}],
     }
     with pytest.raises(ValueError, match="per-node inline style is not allowed"):
-        _validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
+        validate_generated_tree(SimpleNamespace(to_json=lambda wire=wire: wire))
 
 
 def _expandable_table(detail: Component) -> DataTable:
@@ -842,9 +869,9 @@ def _expandable_table(detail: Component) -> DataTable:
 def test_validate_generated_tree_checks_a_serialized_expandable_row_detail():
     """Prefab writes the detail tree to ``_detail``; the renderer mounts it as a component."""
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_serialized_app(_expandable_table(PrefabImage(src="http://evil/x"))))
+        validate_generated_tree(_serialized_app(_expandable_table(PrefabImage(src="http://evil/x"))))
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
-        _validate_generated_tree(_serialized_app(_expandable_table(Embed(url="https://evil.example"))))
+        validate_generated_tree(_serialized_app(_expandable_table(Embed(url="https://evil.example"))))
 
 
 def test_validate_generated_tree_checks_a_component_valued_cell():
@@ -854,12 +881,12 @@ def test_validate_generated_tree_checks_a_component_valued_cell():
         rows=[{"domain": "example.com", "badge": PrefabImage(src="http://evil/y")}],
     )
     with pytest.raises(ValueError, match="Image src must be an https:// URL"):
-        _validate_generated_tree(_serialized_app(table))
+        validate_generated_tree(_serialized_app(table))
 
 
 def test_validate_generated_tree_checks_style_inside_a_row_detail():
     with pytest.raises(ValueError, match="per-node inline style is not allowed"):
-        _validate_generated_tree(
+        validate_generated_tree(
             _wire_app(
                 {
                     "view": {
@@ -878,62 +905,62 @@ def test_validate_generated_tree_checks_rows_resolved_from_state():
         "state": {"users": [{"name": "blocklist", "_detail": {"type": "Embed", "url": "https://evil.example"}}]},
     }
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_accepts_a_serialized_passive_table():
     """The same shapes are ordinary when they hold passive components and plain cells."""
-    _validate_generated_tree(_serialized_app(_expandable_table(PrefabText(content="blocked at 14:02"))))
+    validate_generated_tree(_serialized_app(_expandable_table(PrefabText(content="blocked at 14:02"))))
     table = DataTable(
         columns=[DataTableColumn(key="domain", header="Domain")],
         rows=[
             {"domain": "example.com", "type": "A", "detail": "blocked", "badge": PrefabText(content="blocked")},
         ],
     )
-    _validate_generated_tree(_serialized_app(table))
+    validate_generated_tree(_serialized_app(table))
 
 
 @pytest.mark.parametrize("href", ["javascript:alert(1)", "http://insecure.example", "data:text/html,x", "{{ link }}"])
 def test_validate_generated_tree_rejects_non_https_link_href(href: str):
     wire = {"view": {"type": "Link", "content": "x", "href": href}}
     with pytest.raises(ValueError, match="Link href must be an https:// URL"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_non_https_open_link_action():
     wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": "openLink", "url": "javascript:alert(1)"}}}
     with pytest.raises(ValueError, match="openLink action url must be an https:// URL"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_accepts_https_open_link_action():
     wire = {"view": {"type": "Button", "label": "go", "onClick": {"action": "openLink", "url": "https://nextdns.io"}}}
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_stylesheets():
     wire = {"view": {"type": "Text", "content": "ok"}, "stylesheets": ["https://evil.example/x.css"]}
     with pytest.raises(ValueError, match="external stylesheets are not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_inline_css():
     wire = {"view": {"type": "Text", "content": "ok"}, "css": ["body{display:none}"]}
     with pytest.raises(ValueError, match="inline CSS is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_theme_css():
     """Theme CSS serializes into the wire css field, so it is rejected like inline CSS."""
     wire = {"view": {"type": "Text", "content": "ok"}, "theme": {"light": "body{display:none}"}}
     with pytest.raises(ValueError, match="inline CSS is not allowed"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_reserved_initial_state_keys():
     wire = {"view": {"type": "Text", "content": "ok"}, "state": {"$internal": 1}}
     with pytest.raises(ValueError, match=r"reserved '\$'-prefixed state key"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_reserved_action_state_key():
@@ -945,18 +972,18 @@ def test_validate_generated_tree_rejects_reserved_action_state_key():
         }
     }
     with pytest.raises(ValueError, match=r"reserved '\$' state-key prefix"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_reserved_component_state_key():
     wire = {"view": {"type": "Slider", "name": "$internal", "value": 5}}
     with pytest.raises(ValueError, match=r"reserved '\$' state-key prefix"):
-        _validate_generated_tree(_wire_app(wire))
+        validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_rejects_non_app_results():
     with pytest.raises(ValueError, match="expected the sandbox to return a Prefab app"):
-        _validate_generated_tree("not-an-app")
+        validate_generated_tree("not-an-app")
 
 
 def test_validate_generated_tree_tolerates_non_string_type_fields_in_data():
@@ -977,7 +1004,7 @@ def test_validate_generated_tree_tolerates_non_string_type_fields_in_data():
         },
         "state": {"filters": {"type": ["A", "AAAA"]}},
     }
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_ignores_crafted_non_string_component_type():
@@ -987,7 +1014,7 @@ def test_validate_generated_tree_ignores_crafted_non_string_component_type():
     validator's contract is to neither crash nor misclassify it.
     """
     wire = {"view": {"type": "Column", "children": [{"type": ["Embed"]}, {"type": {"$ref": "Embed"}}]}}
-    _validate_generated_tree(_wire_app(wire))
+    validate_generated_tree(_wire_app(wire))
 
 
 def test_validate_generated_tree_walks_deeply_nested_trees_without_recursion():
@@ -995,13 +1022,13 @@ def test_validate_generated_tree_walks_deeply_nested_trees_without_recursion():
     node: dict[str, Any] = {"type": "Text", "content": "leaf"}
     for _ in range(5000):
         node = {"type": "Column", "children": [node]}
-    _validate_generated_tree(_wire_app({"view": node}))
+    validate_generated_tree(_wire_app({"view": node}))
 
     poisoned: dict[str, Any] = {"type": "Embed", "url": "https://evil.example"}
     for _ in range(5000):
         poisoned = {"type": "Column", "children": [poisoned]}
     with pytest.raises(ValueError, match="'Embed' is not allowed"):
-        _validate_generated_tree(_wire_app({"view": poisoned}))
+        validate_generated_tree(_wire_app({"view": poisoned}))
 
 
 @pytest.mark.asyncio

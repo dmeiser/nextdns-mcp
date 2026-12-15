@@ -2,7 +2,9 @@
 
 Covers UI-data parsing, chart placement validation, the sandbox prelude,
 renderer resources, the provider's published tools and lifespan, and the
-generate_ui size limits and typed errors. Generated-tree validation lives in
+generate_ui size limits and typed errors. The FastMCP-free guards, prelude, and
+documentation constants these assertions reach live in
+``nextdns_mcp.generative_validation``; generated-tree validation lives in
 ``test_generative_tree_validation.py`` and the owned Deno sandbox in
 ``test_generative_sandbox.py``.
 """
@@ -11,6 +13,8 @@ import ast
 import asyncio
 import inspect
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -23,22 +27,21 @@ from fastmcp import FastMCP
 from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
+from nextdns_mcp import generative_validation as validation_module
 from nextdns_mcp import lifespan as lifespan_module
 from nextdns_mcp.catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from nextdns_mcp.chart_placement import validate_chart_placement
 from nextdns_mcp.chart_ui import RenderedApp
 from nextdns_mcp.constants import RENDERER_RESOURCE_URI
-from nextdns_mcp.generative import (
+from nextdns_mcp.generative import WORKER_POOL_SIZE, PrefabGenerativeUI, _build_renderer_resource
+from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, DenoPyodideSandbox
+from nextdns_mcp.generative_validation import (
     MAX_CODE_BYTES,
     MAX_DATA_BYTES,
     MAX_JSON_DEPTH,
     SANDBOX_PRELUDE,
-    WORKER_POOL_SIZE,
-    PrefabGenerativeUI,
-    _build_renderer_resource,
     _parse_ui_data,
 )
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, DenoPyodideSandbox
 from tests.unit._generative_support import (
     passive_app as _passive_app,
 )
@@ -48,6 +51,29 @@ from tests.unit._generative_support import (
 from tests.unit._generative_support import (
     tool_map as _tool_map,
 )
+
+
+def test_pure_validation_module_loads_no_provider_stack():
+    """The split is a real dependency boundary, not just a file move (WORK-485).
+
+    The guards, constants, prelude and tool documentation used to sit in the provider
+    module, so testing one rule pulled in FastMCP and a provider instance. Probed in a
+    fresh interpreter because this test module has already imported the provider, and
+    probed at import time rather than over the import statements, because what a test
+    pays is the transitive graph: an eager import of the sandbox used to bring the
+    Prefab runtime in behind the guards.
+    """
+    code = (
+        "import sys\n"
+        "import nextdns_mcp.generative_validation as validation\n"
+        "assert validation.validate_generated_tree and validation.MAX_DATA_BYTES\n"
+        "loaded = {name.split('.')[0] for name in sys.modules}\n"
+        "assert not loaded & {'fastmcp', 'prefab_ui'}, sorted(loaded & {'fastmcp', 'prefab_ui'})\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 def test_parse_ui_data():
@@ -164,10 +190,10 @@ def test_decode_ui_json_reports_a_decoder_stack_blowout_as_a_validation_error():
     to a document length that only fails on some runners.
     """
     with (
-        patch("nextdns_mcp.generative.json.loads", side_effect=RecursionError("maximum recursion depth")),
+        patch("nextdns_mcp.generative_validation.json.loads", side_effect=RecursionError("maximum recursion depth")),
         pytest.raises(ValueError, match="maximum nesting depth") as raised,
     ):
-        generative_module._decode_ui_json('{"a": 1}')
+        validation_module._decode_ui_json('{"a": 1}')
     assert isinstance(raised.value.__cause__, RecursionError)
 
 
@@ -631,7 +657,7 @@ def test_chart_names_come_from_one_shared_constant():
         validate_chart_placement("with Tab('Charts'):\n    PieChart(data=[])")
 
     assert f"charts ({joined})" in generative_module.GENERATE_DOC
-    assert f"charts ({joined})" in generative_module._CHART_PLACEMENT_NOTE
+    assert f"charts ({joined})" in generative_module.CHART_PLACEMENT_NOTE
 
 
 def test_build_renderer_resource():
@@ -679,14 +705,15 @@ def _class_bases(module: Any) -> dict[str, list[str]]:
 def test_generative_code_touches_no_upstream_private():
     """WORK-283: composition, not inheritance — the reported coupling is gone.
 
-    Neither module may subclass or reach into FastMCP's ``GenerativeUI`` or
+    No module may subclass or reach into FastMCP's ``GenerativeUI`` or
     prefab-ui's ``PyodideSandbox``: their process, teardown, setup,
     registration and sandbox state are upstream privates whose rename would
     drop a guard at request time. Traced over the syntax tree of BOTH modules
-    (the maintainer's rebase condition) so docstrings and comments describing
+    (the maintainer's rebase condition, widened to the split's validation module) so
+    docstrings and comments describing
     what used to happen cannot satisfy the assertion.
     """
-    reached = _touched_names(generative_module) | _touched_names(sandbox_module)
+    reached = _touched_names(generative_module) | _touched_names(sandbox_module) | _touched_names(validation_module)
     forbidden = {
         "PyodideSandbox",
         "Sandbox",
@@ -1617,7 +1644,9 @@ async def test_generate_ui_oversized_code_skips_ast_parsing():
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     oversize = "a" * (MAX_CODE_BYTES + 1)
-    with patch("nextdns_mcp.generative.validate_chart_placement") as mock_validate:
+    # The byte limit lives in the pure guard, which returns before the placement check, so
+    # the seam that proves the skip is the placement call itself, not a json module alias.
+    with patch("nextdns_mcp.generative_validation.validate_chart_placement") as mock_validate:
         result = await gen_tool.fn(code=oversize)
     _assert_typed_generation_error(result, "invalid_argument", "code exceeds maximum size")
     mock_validate.assert_not_called()
@@ -1629,7 +1658,7 @@ async def test_generate_ui_rejects_invalid_data_type_before_serialization():
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     for bad in (123, ["a"], True):
-        with patch("nextdns_mcp.generative.json") as mock_json:
+        with patch("nextdns_mcp.generative_validation.json") as mock_json:
             result = await gen_tool.fn(code="print(1)", data=bad)
         _assert_typed_generation_error(
             result, "invalid_argument", "data parameter must be a dict or JSON object string"
@@ -1643,7 +1672,7 @@ async def test_generate_ui_oversized_dict_data():
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     oversized_dict = {"payload": "b" * (MAX_DATA_BYTES + 1)}
-    with patch("nextdns_mcp.generative.json") as mock_json:
+    with patch("nextdns_mcp.generative_validation.json") as mock_json:
         mock_json.dumps.side_effect = json.dumps
         result = await gen_tool.fn(code="print(1)", data=oversized_dict)
     _assert_typed_generation_error(result, "invalid_argument", "data exceeds maximum size")
@@ -1661,7 +1690,7 @@ async def test_generate_ui_serializes_valid_dict_data_once():
     with (
         patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
-        patch("nextdns_mcp.generative.json") as mock_json,
+        patch("nextdns_mcp.generative_validation.json") as mock_json,
     ):
         mock_json.dumps.side_effect = real_json.dumps
         fake_app = _passive_app()
@@ -1685,6 +1714,51 @@ async def test_generate_ui_data_size_limit():
     oversize_data = "b" * (MAX_DATA_BYTES + 1)
     result = await gen_tool.fn(code="print(1)", data=oversize_data)
     _assert_typed_generation_error(result, "invalid_argument", "data exceeds maximum size")
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_data_size_limit_is_charged_on_the_wire_form():
+    """JSON text is charged what the worker is handed, not what the argument cost.
+
+    The text is parsed and re-serialized for the request frame, and that
+    serialization escapes non-ASCII to ``\\uXXXX``: 60,000 accented characters arrive
+    as ~120 KB of UTF-8 and leave as ~360 KB of frame. Charging the input text let
+    that payload through the 128 KiB cap; the worker received a document three times
+    the cap, and the same document handed over as a dict was refused.
+    """
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    text = '{"k": "' + "é" * 60_000 + '"}'
+    assert len(text.encode("utf-8")) < MAX_DATA_BYTES
+    assert len(json.dumps(json.loads(text), allow_nan=False).encode("utf-8")) > MAX_DATA_BYTES
+    result = await gen_tool.fn(code="print(1)", data=text)
+    _assert_typed_generation_error(result, "invalid_argument", "data exceeds maximum size")
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_charges_the_two_data_forms_the_same_bytes():
+    """One document costs one answer, whether the host sent it as text or as a dict."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    document = {"k": "é" * 60_000}
+    from_text = await gen_tool.fn(code="print(1)", data='{"k": "' + "é" * 60_000 + '"}')
+    from_dict = await gen_tool.fn(code="print(1)", data=document)
+    assert from_text.structured_content == from_dict.structured_content
+    _assert_typed_generation_error(from_text, "invalid_argument", "data exceeds maximum size")
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_oversized_json_text_never_reaches_the_parser():
+    """The pre-check on the text as it arrived still refuses before parsing it."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    oversize_text = '{"k": "' + "y" * (MAX_DATA_BYTES + 1) + '"}'
+    with patch("nextdns_mcp.generative_validation.json") as mock_json:
+        mock_json.loads.side_effect = json.loads
+        mock_json.dumps.side_effect = json.dumps
+        result = await gen_tool.fn(code="print(1)", data=oversize_text)
+    _assert_typed_generation_error(result, "invalid_argument", "data exceeds maximum size")
+    mock_json.loads.assert_not_called()
 
 
 @pytest.mark.asyncio

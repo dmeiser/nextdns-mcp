@@ -1,7 +1,8 @@
 # ADR 0002 — Generative UI: an opt-in provider that runs model-written code
 
 Status: accepted (4.1.0, still opt-in beta). Applies to `src/nextdns_mcp/generative.py`,
-`src/nextdns_mcp/generative_sandbox.py`, the `NEXTDNS_GENERATIVE_UI` flag in
+`src/nextdns_mcp/generative_validation.py`, `src/nextdns_mcp/generative_sandbox.py`, the
+`NEXTDNS_GENERATIVE_UI` flag in
 `src/nextdns_mcp/config.py`, and the mount point in
 `src/nextdns_mcp/server.py`. What a host client owes the tree it renders is a separate
 record — [docs/generative-ui.md](../generative-ui.md) — and this one is why the
@@ -89,6 +90,9 @@ obligations down instead of assuming them.**
   budgeted — 32 KiB of code, 128 KiB of data, 256 KiB of result, 10 s of execution, and a
   separate 60 s cold-start budget so a Pyodide boot never eats the user-code timeout — and
   the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py`).
+  The data budget is charged on the JSON the worker is handed, not on the argument as it
+  arrived: the request frame escapes non-ASCII text, so charging the text let one document
+  pass as JSON text and fail as a dict (`src/nextdns_mcp/generative_validation.py`).
   The shared Deno/Pyodide dependency cache is populated once on first boot by a
   throwaway worker and then sealed read-only, each execution gets its own writable scratch directory removed
   in `finally`, and worker file writes are capped at 64 MiB (`RLIMIT_FSIZE`). Hosts without POSIX
@@ -105,7 +109,7 @@ obligations down instead of assuming them.**
   (`_renderer_csp()` at `src/nextdns_mcp/generative.py`). The tree the resource renders is
   held to a passive allowlist server-side: registered component types minus the active
   primitives, display-only actions only, no reactive name resolution, no inline or
-  external CSS (`_validate_generated_tree()` at `src/nextdns_mcp/generative.py`). What the
+  external CSS (`validate_generated_tree()` at `src/nextdns_mcp/generative_validation.py`). What the
   host must add around it is documented, not implied
   ([docs/generative-ui.md](../generative-ui.md)).
 - The subprocess belongs to the provider that started it. The provider's own FastMCP
