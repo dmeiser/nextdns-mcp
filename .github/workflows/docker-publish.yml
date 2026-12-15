@@ -690,44 +690,48 @@ jobs:
       - name: Generate image summary (${{ matrix.variant }})
         if: always()
         env:
+          VARIANT: ${{ matrix.variant }}
+          FLOATING_TAG: ${{ matrix.floating_tag }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          REPOSITORY: ${{ github.repository }}
           TAGS: ${{ steps.meta.outputs.tags }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           REF: ${{ github.ref }}
+          PLATFORMS: ${{ steps.platforms.outputs.list }}
         run: |
           {
             if [ "$BUILD_OUTCOME" = "success" ] && [ -n "$TAGS" ]; then
-              echo "## 🚀 Docker Images Published — ${{ matrix.variant }}"
-              echo ""
-              echo "### Docker Hub"
-              echo "**Registry:** docker.io/${{ secrets.DOCKERHUB_USERNAME }}/nextdns-mcp"
-              echo '```bash'
-              echo "docker pull ${{ secrets.DOCKERHUB_USERNAME }}/nextdns-mcp:${{ matrix.floating_tag }}"
-              echo '```'
-              echo ""
-              echo "### GitHub Container Registry"
-              echo "**Registry:** ghcr.io/${{ github.repository }}"
-              echo '```bash'
-              echo "docker pull ghcr.io/${{ github.repository }}:${{ matrix.floating_tag }}"
-              echo '```'
-              echo ""
-              echo "**Tags Applied:**"
-              echo '```'
-              echo "${TAGS}"
-              echo '```'
-              echo ""
+              printf '%s\n' "## 🚀 Docker Images Published — $VARIANT"
+              printf '%s\n' ""
+              printf '%s\n' "### Docker Hub"
+              printf '%s\n' "**Registry:** docker.io/$DOCKERHUB_USERNAME/nextdns-mcp"
+              printf '%s\n' '```bash'
+              printf '%s\n' "docker pull $DOCKERHUB_USERNAME/nextdns-mcp:$FLOATING_TAG"
+              printf '%s\n' '```'
+              printf '%s\n' ""
+              printf '%s\n' "### GitHub Container Registry"
+              printf '%s\n' "**Registry:** ghcr.io/$REPOSITORY"
+              printf '%s\n' '```bash'
+              printf '%s\n' "docker pull ghcr.io/$REPOSITORY:$FLOATING_TAG"
+              printf '%s\n' '```'
+              printf '%s\n' ""
+              printf '%s\n' "**Tags Applied:**"
+              printf '%s\n' '```'
+              printf '%s\n' "$TAGS"
+              printf '%s\n' '```'
+              printf '%s\n' ""
             elif [ "$BUILD_OUTCOME" = "success" ]; then
-              echo "## 🔨 Docker Image Built (Not Published) — ${{ matrix.variant }}"
-              echo ""
-              echo "Build-only run for \`$REF\`: no tags were pushed to Docker Hub or GHCR."
-              echo ""
+              printf '%s\n' "## 🔨 Docker Image Built (Not Published) — $VARIANT"
+              printf '%s\n' ""
+              printf 'Build-only run for `%s`: no tags were pushed to Docker Hub or GHCR.\n\n' "$REF"
             elif [ "$BUILD_OUTCOME" = "failure" ]; then
-              echo "## ❌ Docker Build Failed — ${{ matrix.variant }}"
-              echo ""
+              printf '%s\n' "## ❌ Docker Build Failed — $VARIANT"
+              printf '%s\n' ""
             else
-              echo "## ⚠️ Docker Build Did Not Complete (${BUILD_OUTCOME:-none}) — ${{ matrix.variant }}"
-              echo ""
+              printf '%s\n' "## ⚠️ Docker Build Did Not Complete (${BUILD_OUTCOME:-none}) — $VARIANT"
+              printf '%s\n' ""
             fi
-            echo "**Platforms:** ${{ steps.platforms.outputs.list }}"
+            printf '%s\n' "**Platforms:** $PLATFORMS"
           } >> "$GITHUB_STEP_SUMMARY"
 
   docker-build-only:
@@ -784,17 +788,17 @@ jobs:
       - name: Summarize build-only run
         if: always()
         env:
+          VARIANT: ${{ matrix.variant }}
           REF: ${{ github.ref }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
         run: |
           {
             if [ "$BUILD_OUTCOME" = "success" ]; then
-              echo "## 🔨 Docker Image Built (Not Published) — ${{ matrix.variant }}"
-              echo ""
-              echo "Build-only run for \`$REF\`: read-only token, no registry login, no tags pushed."
-              echo ""
+              printf '%s\n' "## 🔨 Docker Image Built (Not Published) — $VARIANT"
+              printf '%s\n' ""
+              printf 'Build-only run for `%s`: read-only token, no registry login, no tags pushed.\n\n' "$REF"
             else
-              echo "## ❌ Docker Build Failed — ${{ matrix.variant }}"
-              echo ""
+              printf '%s\n' "## ❌ Docker Build Failed — $VARIANT"
+              printf '%s\n' ""
             fi
           } >> "$GITHUB_STEP_SUMMARY"
