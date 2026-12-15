@@ -31,14 +31,20 @@ Options:
 `--health-only` and `--generative-ui-only` are mutually exclusive: passing both flags, or setting both `HEALTH_ONLY=true` and `GENERATIVE_UI_ONLY=true`, exits with an error.
 #### Live-run rate limits
 
-NextDNS enforces quotas per account. The `E2E Container` workflow serializes live runs with the
-`nextdns-live-api` concurrency group (`cancel-in-progress: false`) and serializes the slim and Alpine
-variants with `max-parallel: 1`.
+NextDNS enforces quotas per account. The `E2E Container` workflow serializes live runs across refs
+with the repo-wide `nextdns-live-api` concurrency group (`queue: max`, `cancel-in-progress: false`:
+up to 100 pending runs queue FIFO, so no ref's pending required check is superseded by another ref)
+and serializes the slim and Alpine variants with `max-parallel: 1`.
 
 The runner paces reads and writes (`READ_PACE_SECONDS`, `WRITE_PACE_SECONDS`), pauses before the write
 phase (`PHASE_COOLDOWN_SECONDS`), and increases pacing after a `429` up to `ADAPTIVE_PACE_CAP_SECONDS`.
 It retries a `429` up to `DEFAULT_MAX_RETRIES`, using the bounded `RATE_LIMIT_BACKOFF` table or the
-upstream `Retry-After` value capped by `MAX_ADVERTISED_RETRY_AFTER_SECONDS`.
+upstream `Retry-After` value capped by `MAX_ADVERTISED_RETRY_AFTER_SECONDS`, and every 429 wait in
+the suite draws on one shared `RATE_LIMIT_WAIT_BUDGET_SECONDS` ceiling. Teardown is the exception:
+`cleanup_profile` refills that ceiling and deletes with one attempt more than a suite call, so
+suite throttling cannot leave the delete with no wait at all. The allowance is still finite: a
+throttle that outlasts it lets the delete be logged and the profile left behind (recovering one
+is `WORK-421`).
 
 These are client-side safeguards only; the server never retries (see
 [docs/safety.md](../docs/safety.md), "Rate limiting").

@@ -19,7 +19,13 @@ from mcp import ClientSession
 
 from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
 from scripts import ai_e2e_common, validate_schema
-from scripts.container_e2e_config import log_error, log_info, log_success, log_warn
+from scripts.container_e2e_config import (
+    DEFAULT_MAX_RETRIES,
+    log_error,
+    log_info,
+    log_success,
+    log_warn,
+)
 from scripts.container_e2e_transport import open_session
 from scripts.container_e2e_validation import (
     GENERATIVE_UI_TOOLS,
@@ -451,8 +457,17 @@ async def cleanup_profile(runner: ContainerE2ERunner, created_profile_id: str) -
             # operator's account (CI accumulated 28 of them while a 429 on
             # this delete ended the run). Still bounded - a delete that
             # cannot outlast the window is logged, not retried forever.
+            # The attempt count rides one above the normal call's so the
+            # ladder's last (longest) entry is available here, and the 429
+            # wait budget is refilled first: a suite that already spent that
+            # budget is throttled, which is exactly when the delete needs to
+            # keep waiting.
+            runner.pacing.reset_rate_limit_wait_budget()
             await runner.execute_call(
-                cleanup_session, "deleteProfile", {"profile_id": created_profile_id}, max_retries=5
+                cleanup_session,
+                "deleteProfile",
+                {"profile_id": created_profile_id},
+                max_retries=DEFAULT_MAX_RETRIES + 1,
             )
     except Exception as e:  # noqa: BLE001
         log_warn(f"Failed to delete test profile {created_profile_id}: {e}")

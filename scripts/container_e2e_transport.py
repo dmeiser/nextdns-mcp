@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -114,6 +115,47 @@ async def check_endpoint_readiness(
         return await _poll_endpoint(own_client, endpoint, max_attempts)
 
 
+def _advertised_retry_delay(payload: dict[str, Any]) -> float | None:
+    """Return the capped Retry-After delay, or None when not advertised.
+
+    Non-finite and boolean values are rejected (not clamped): the producer
+    ``src/nextdns_mcp/errors/rate_limit.py`` already rejects them with
+    ``math.isfinite``, so a bogus header falls back to the backoff table
+    instead of becoming a maximum-length stall.
+    """
+    advertised = payload.get("retry_after")
+    if isinstance(advertised, bool) or not isinstance(advertised, (int, float)):
+        return None
+    if not math.isfinite(advertised):
+        return None
+    if advertised <= 0:
+        return None
+    return float(advertised)
+
+
+def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
+    """Return the seconds until a future ``rate_limit_reset`` epoch, or None.
+
+    Rejects non-finite epochs for the same reason as
+    ``_advertised_retry_delay``: an ``inf`` epoch would hold the repo-wide
+    queue for the whole advertised cap. A boolean epoch collapses to a
+    negative delay and is therefore rejected by the final guard.
+    """
+    reset = payload.get("rate_limit_reset")
+    if reset is None:
+        return None
+    try:
+        reset_ts = float(reset)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(reset_ts):
+        return None
+    delay = reset_ts - time.time()
+    if delay <= 0:
+        return None
+    return delay
+
+
 class PaceController:
     """Adaptive inter-call pacing and bounded upstream 429 backoff."""
 
@@ -121,6 +163,7 @@ class PaceController:
         self.config = config
         self.pace_seconds = config.read_delay
         self._has_executed_call = False
+        self._rate_limit_wait_spent = 0.0
 
     async def pace_call(self) -> None:
         """Space sequential tool calls after the first to avoid burst rate limits."""
@@ -140,36 +183,60 @@ class PaceController:
             log_info(f"Cooling down {self.config.phase_cooldown:.1f}s before write operations...")
             await asyncio.sleep(self.config.phase_cooldown)
 
+    def reset_rate_limit_wait_budget(self) -> None:
+        """Restore the full 429 wait budget for a call that must outlast the throttle.
+
+        The suite-wide ceiling exists so one throttled run cannot hold the
+        repo-wide concurrency group indefinitely, but teardown deletion is
+        exactly the call that has to survive a throttle window: a leaked test
+        profile is debris in the operator's account. A suite that spent the
+        budget reached that ceiling in the same throttled scenario that makes
+        the delete hard, so the spent counter must not leave the delete with
+        no wait at all.
+        """
+        self._rate_limit_wait_spent = 0.0
+
     def rate_limit_delay(self, payload: dict[str, Any], attempt: int) -> float:
         """Seconds to wait before retrying a rate-limited call.
 
-        A payload that advertises its own ``retry_after`` (in seconds) is
-        obeyed up to ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run holds
-        the repo-wide live-API concurrency lock while it sleeps, so an
-        extreme value is a stall, not a hint; otherwise the bounded
-        ``rate_limit_backoff`` table is walked, holding its last entry once
-        attempts outrun the table.
+        A payload that advertises its own ``retry_after`` (in seconds) or a
+        future ``rate_limit_reset`` epoch is obeyed up to
+        ``MAX_ADVERTISED_RETRY_AFTER_SECONDS`` - the run occupies the
+        repo-wide concurrency group while it sleeps, so an extreme value is
+        a stall, not a hint; otherwise the bounded ``rate_limit_backoff``
+        table is walked, holding its last entry once attempts outrun the
+        table. Either way the wait is clamped to the suite-wide
+        ``rate_limit_wait_budget_seconds``.
         """
-        advertised = payload.get("retry_after")
-        if isinstance(advertised, (int, float)) and advertised > 0:
-            return min(float(advertised), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
-        backoff = self.config.rate_limit_backoff
-        return backoff[min(attempt - 1, len(backoff) - 1)]
+        advertised_delay = _advertised_retry_delay(payload)
+        reset_delay = _rate_limit_reset_delay(payload)
+        candidates = [d for d in (advertised_delay, reset_delay) if d is not None and d > 0]
+        if candidates:
+            delay = min(max(candidates), MAX_ADVERTISED_RETRY_AFTER_SECONDS)
+        else:
+            backoff = self.config.rate_limit_backoff
+            delay = backoff[min(attempt - 1, len(backoff) - 1)]
+        remaining = self.config.rate_limit_wait_budget_seconds - self._rate_limit_wait_spent
+        return max(0.0, min(delay, remaining))
 
     async def retry_if_rate_limited(
         self, tool_name: str, content: ResponseContent, attempt: int, max_retries: int
     ) -> bool:
         """True when this result was an upstream 429 that the caller should retry.
 
-        Waits the advertised or tabulated delay before returning True. On the
-        last attempt it returns False and leaves the payload in place, so
-        ``_call_failure`` records the honest upstream message instead of a
-        retry loop that reports success it never got.
+        Waits the advertised or tabulated delay (clamped to the suite-wide
+        429 wait budget) before returning True. On the last attempt, or once
+        the budget is exhausted, it returns False and leaves the payload in
+        place, so ``_call_failure`` records the honest upstream message.
         """
         if not is_rate_limited(content.parsed) or attempt >= max_retries:
             return False
         self.bump_pace()
         delay = self.rate_limit_delay(content.parsed, attempt)
+        if delay <= 0 and self._rate_limit_wait_spent >= self.config.rate_limit_wait_budget_seconds:
+            log_warn(f"  {tool_name}: upstream 429 on attempt {attempt}/{max_retries}; suite 429 wait budget exhausted")
+            return False
+        self._rate_limit_wait_spent += delay
         log_warn(f"  {tool_name}: upstream 429 on attempt {attempt}/{max_retries}; waiting {delay:.0f}s...")
         await asyncio.sleep(delay)
         return True
