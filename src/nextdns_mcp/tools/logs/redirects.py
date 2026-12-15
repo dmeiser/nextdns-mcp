@@ -255,7 +255,7 @@ async def _stream_download_to_path(
     profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
 ) -> dict[str, Any]:
     """Stream the log download for ``profile_id`` into ``path`` and return the payload."""
-    async with client.get_api_client().stream(
+    async with (await client.get_api_client_async()).stream(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:
         if not initial.has_redirect_location or initial.is_error:
