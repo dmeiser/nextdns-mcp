@@ -10,7 +10,7 @@ import json
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from prefab_ui.app import PrefabApp
@@ -24,19 +24,15 @@ from nextdns_mcp.generative import (
     _validated_payload,
 )
 from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, WirePayload
+from tests.unit._generative_support import (
+    stub_worker as _stub_worker,
+)
+from tests.unit._generative_support import (
+    tool_map as _tool_map,
+)
 from tests.unit.test_generative_sandbox import _attach_worker, _StubProcess
 
 _WIRE_VIEW = {"type": "Text", "props": {"text": "hello"}}
-
-
-async def _tool_map(gen_ui: PrefabGenerativeUI) -> dict[str, Any]:
-    return {tool.name: tool for tool in await gen_ui.list_tools()}
-
-
-def _stub_worker() -> MagicMock:
-    worker = MagicMock(name="worker")
-    worker.start = AsyncMock()
-    return worker
 
 
 def _resolver_double() -> Callable[..., Any]:
