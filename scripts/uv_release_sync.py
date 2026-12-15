@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+if TYPE_CHECKING:
+    from scripts import release_json
+else:
+    import release_json  # type: ignore[import-not-found]
+
 RELEASE_FILENAME = ".uv-release.json"
 UV_IMAGE = re.compile(
     r"(?m)^ARG UV_IMAGE=ghcr\.io/astral-sh/uv:"
@@ -24,17 +33,6 @@ def validate_release(version: str, digest: str) -> None:
         raise ValueError(f"invalid uv digest: {digest!r}")
 
 
-def _load_release_metadata(release_file: Path) -> dict[str, object]:
-    """Load the manifest without surfacing a raw parser exception from CI."""
-    try:
-        metadata = json.loads(release_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise SystemExit(f"cannot read uv release metadata {release_file}: {error}") from error
-    if not isinstance(metadata, dict):
-        raise SystemExit(f"invalid uv release metadata in {release_file}: expected a JSON object")
-    return metadata
-
-
 def _validate_release_metadata(version: str, digest: str, release_file: Path) -> None:
     try:
         validate_release(version, digest)
@@ -44,7 +42,7 @@ def _validate_release_metadata(version: str, digest: str, release_file: Path) ->
 
 def read_release(release_file: Path) -> tuple[str, str]:
     """Return the ``(version, digest)`` pair selected by the uv release manifest."""
-    metadata = _load_release_metadata(release_file)
+    metadata = release_json.load_release_object(release_file, "uv")
     version = metadata.get("version")
     digest = metadata.get("digest")
     if version is None or digest is None:
@@ -109,8 +107,13 @@ def sync(check: bool, repo_root: Path | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="fail instead of rewriting build inputs")
+    parser.add_argument("--print-version", action="store_true", help="print the validated version instead of syncing")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="repository whose inputs to sync")
     args = parser.parse_args(argv)
+    if args.print_version:
+        version, _digest = read_release(args.repo_root / RELEASE_FILENAME)
+        print(version)
+        return 0
     return sync(args.check, args.repo_root)
 
 

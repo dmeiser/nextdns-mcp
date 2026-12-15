@@ -23,7 +23,7 @@ RUN uv export --frozen --no-dev --no-emit-project --output-file /tmp/requirement
     uv pip install --target /install --requirement /tmp/requirements.txt --require-hashes
 
 ARG FLOATING_CHANNEL
-COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py ./
+COPY .dvmrc .deno-release.json scripts/deno_release_metadata.py scripts/release_json.py ./
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && case "$(uname -m)" in \
          x86_64) DENO_ARCH=x86_64 ;; \
