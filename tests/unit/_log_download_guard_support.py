@@ -32,6 +32,7 @@ import httpx
 import pytest
 
 from nextdns_mcp import client as client_module
+from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard
 
 # example.com: an address Python's ipaddress module reports as globally routable.
@@ -235,6 +236,19 @@ def owned_fake_api_client(monkeypatch: pytest.MonkeyPatch):
         return client_module.api_client_owned(client_module.ApiClientOwner())
 
     return _owner_publishing
+
+
+@pytest.fixture
+def owned_registry():
+    """Bind an owning download registry, as ``_server_lifespan`` would.
+
+    A download with no owner is refused before any disk is touched, so a test
+    that wants the download to actually run has to publish one. Both the download
+    half and the lifecycle half of these suites ask for it (WORK-442), so it lives
+    here rather than being copied into each.
+    """
+    with logs_module.downloads_owned() as registry:
+        yield registry
 
 
 @pytest.fixture(autouse=True)

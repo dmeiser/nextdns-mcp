@@ -26,10 +26,16 @@ async def tool_map(gen_ui: PrefabGenerativeUI) -> dict[str, Any]:
     return {tool.name: tool for tool in await gen_ui.list_tools()}
 
 
-def stub_worker() -> MagicMock:
-    """A worker double exposing the lifecycle surface the provider calls."""
-    worker = MagicMock(name="worker")
+def stub_worker(name: str = "worker") -> MagicMock:
+    """A worker double exposing the lifecycle surface the provider calls.
+
+    The name is the double's own repr, which is how a pool test tells two workers
+    apart, and ``has_live_worker`` is part of the lifecycle the provider drives: a
+    pool test asserts on it, so the narrow copy cannot be the shared one.
+    """
+    worker = MagicMock(name=name)
     worker.start = AsyncMock()
+    worker.has_live_worker = MagicMock(return_value=True)
     return worker
 
 

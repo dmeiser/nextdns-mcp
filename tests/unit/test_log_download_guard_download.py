@@ -45,17 +45,6 @@ from tests.unit._log_download_guard_support import (
 )
 
 
-@pytest.fixture
-def owned_registry():
-    """Bind an owning download registry, as ``_server_lifespan`` would.
-
-    A download with no owner is refused before any disk is touched, so a test
-    that wants the download to actually run has to publish one.
-    """
-    with logs_module.downloads_owned() as registry:
-        yield registry
-
-
 class TestDownloadTool:
     """``downloadLogs`` answers with a payload and leaves nothing behind on failure."""
 
