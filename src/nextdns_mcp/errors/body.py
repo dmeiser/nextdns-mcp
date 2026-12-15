@@ -17,6 +17,7 @@ this module's own, which is what ``tests/unit/test_error_boundaries.py`` enforce
 SPDX-License-Identifier: MIT
 """
 
+import json
 from itertools import islice
 from typing import Any
 
@@ -24,9 +25,15 @@ from ..json_bounds import BoundSpec, bound_json, bound_key
 
 MAX_RESPONSE_BODY_CHARS = 2048
 
+MAX_ERROR_PAYLOAD_CHARS = 16 * 1024
+MAX_ESSENTIAL_PAYLOAD_CHARS = 4 * 1024
+
 TRUNCATION_MARKER = "... [truncated]"
 
-_UNBOUNDED_STRUCTURED_FIELDS = frozenset({"code", "error", "status_code"})
+_TYPED_STRUCTURED_FIELDS = frozenset({"code", "error", "status_code"})
+# Callers branch on the singular ``upstream_code`` (e.g. the 404 profile/entry
+# hint); the plural ``upstream_codes`` list is kept whenever it fits the cap.
+_ESSENTIAL_PAYLOAD_FIELDS = ("error", "code", "status_code", "upstream_code")
 
 MAX_BODY_DEPTH = 64
 MAX_BODY_KEYS = 50
@@ -36,6 +43,7 @@ BODY_OMITTED_ITEMS_KEY = "_omitted_items"
 
 _BODY_BOUNDS = BoundSpec(
     max_string_chars=MAX_RESPONSE_BODY_CHARS,
+    max_number_chars=MAX_RESPONSE_BODY_CHARS,
     string_marker=TRUNCATION_MARKER,
     max_items=MAX_BODY_ITEMS,
     omitted_key=BODY_OMITTED_ITEMS_KEY,
@@ -43,6 +51,43 @@ _BODY_BOUNDS = BoundSpec(
     max_depth=MAX_BODY_DEPTH,
     bound_keys=True,
 )
+
+# Applied only when the typed essentials alone still exceed the payload cap
+# (for example a nested document hidden under ``error``). Small enough that
+# even a worst-case container under each essential key fits the cap.
+_ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
+    max_string_chars=512,
+    max_number_chars=512,
+    string_marker=TRUNCATION_MARKER,
+    max_items=2,
+    omitted_key=BODY_OMITTED_ITEMS_KEY,
+    max_keys=len(_ESSENTIAL_PAYLOAD_FIELDS),
+    max_depth=2,
+    bound_keys=True,
+)
+
+# ASCII JSON escapes a control character to 6 characters and a non-BMP code
+# point to a 12-character surrogate pair (``\uXXXX\uXXXX``), so the essential
+# pass above can still serialize past the cap when keys or values hold them.
+# Applied per essential value at depth 1, so ``max_keys`` caps only nested
+# containers and never drops a root essential key; 32 characters per
+# key/string bounds even a fully surrogate-escaped result under the 4 KiB
+# essentials budget.
+_TIGHT_ESSENTIAL_PAYLOAD_BOUNDS = BoundSpec(
+    max_string_chars=32,
+    max_number_chars=32,
+    string_marker=TRUNCATION_MARKER,
+    max_items=1,
+    omitted_key=BODY_OMITTED_ITEMS_KEY,
+    max_keys=1,
+    max_depth=1,
+    bound_keys=True,
+)
+
+
+# Headroom reserved while fitting optional fields for the truncation metadata
+# added afterwards (``response_body_truncated`` and ``omitted_fields``).
+_TRUNCATION_METADATA_RESERVE = 64
 
 # A UTF-8 codepoint spans at most four bytes; this is the slack kept past the
 # character cap so a decode slice ends near a whole codepoint (a trailing
@@ -53,22 +98,23 @@ _UTF8_MAX_CODEPOINT_BYTES = 4
 BODY_SLICE_BYTES = MAX_RESPONSE_BODY_CHARS * _UTF8_MAX_CODEPOINT_BYTES + _UTF8_MAX_CODEPOINT_BYTES
 
 
-def _bound_value(value: Any) -> tuple[Any, bool]:
-    """Bound every free-form string in a JSON value, at any depth.
+def _bound_value(value: Any, spec: BoundSpec = _BODY_BOUNDS, depth: int = 1) -> tuple[Any, bool]:
+    """Bound every free-form string and oversized number in a JSON value.
 
-    Strings are capped at ``MAX_RESPONSE_BODY_CHARS`` and cut values carry
-    ``TRUNCATION_MARKER``; dicts and lists are rebuilt with their elements
-    bounded. Other scalars pass through unchanged.
+    Strings and numbers are capped at ``spec.max_string_chars`` (at most
+    ``MAX_RESPONSE_BODY_CHARS``) and cut values carry ``TRUNCATION_MARKER``;
+    dicts and lists are rebuilt with their elements bounded.
 
     Args:
         value: Any JSON-decoded value.
+        spec: The bounds to apply; defaults to the document field spec.
+        depth: The level of ``value`` in the document (1 by default: the value
+            sits one level below the document root).
 
     Returns:
         A ``(bounded_value, truncated)`` pair.
     """
-    # The value sits one level below the document root, so the walk starts at
-    # depth 1: the depth cap counts from the document, not from the field.
-    return bound_json(value, _BODY_BOUNDS, depth=1)
+    return bound_json(value, spec, depth=depth)
 
 
 def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -78,11 +124,10 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     and strings nested in dicts and lists too) and cut strings are flagged with
     ``TRUNCATION_MARKER``, so a multi-hundred-KB upstream ``details`` field
     cannot crowd the LLM context for a request that already failed (issue
-    #297), and neither can a field whose *name* is the blob (issue #600). The
-    typed string fields (``code``, ``error``) are exempt: the issue #148
-    contract has callers branch on them, so their text is surfaced verbatim.
-    A container under one of those keys is *not* exempt - a whole document can
-    be hidden there.
+    #297), and neither can a field whose *name* is the blob (issue #600).
+    Typed fields (``code``, ``error``, ``status_code``) are exempt from the
+    key-count cap because the issue #148 contract has callers branch on them,
+    but their string values and containers are bounded like every other field.
 
     Public by name because ``errors.http`` composes the payload this walk bounds.
 
@@ -91,9 +136,7 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     ``MAX_BODY_ITEMS`` items with the dropped ones named, and the document
     keeps its leading ``MAX_BODY_KEYS`` free-form keys, so no upstream
     document can stall or crash the failure handler with its shape alone
-    (issue #753). The typed string fields are exempt from the key cap exactly
-    as they are from the string cap - the issue #148 contract has callers
-    branch on them. Any key, item, or subtree the caps dropped flags the cut,
+    (issue #753). Any key, item, or subtree the caps dropped flags the cut,
     so the payload's ``response_body_truncated`` marker still names a
     shortened document.
 
@@ -112,11 +155,8 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     collisions: dict[str, int] = {}
     cuts: list[bool] = []
     for key, value in typed.items():
-        if isinstance(value, str):
-            bounded[key] = value
-        else:
-            bounded[key], value_cut = _bound_value(value)
-            cuts.append(value_cut)
+        bounded[key], value_cut = _bound_value(value)
+        cuts.append(value_cut)
     for key, value in islice(free.items(), _BODY_BOUNDS.max_keys):
         bounded_key, key_cut = bound_key(bounded, key, _BODY_BOUNDS, collisions)
         bounded[bounded_key], value_cut = _bound_value(value)
@@ -129,16 +169,15 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
 def _split_typed_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[Any, Any]]:
     """The typed fields of a structured error document, and the free-form rest.
 
-    The typed fields (``_UNBOUNDED_STRUCTURED_FIELDS``) survive the key cap
+    The typed fields (``_TYPED_STRUCTURED_FIELDS``) survive the key cap
     whatever their value type - the issue #148 contract has callers branch on
     them, and ``status_code`` is a number - so they are lifted out before the
-    cap counts. Only a *string* value additionally skips the value bound; a
-    container under a typed key is still bounded at every depth.
+    cap counts. Their values are still bounded at every depth and string length.
     """
     typed: dict[str, Any] = {}
     free: dict[Any, Any] = {}
     for key, value in payload.items():
-        if key in _UNBOUNDED_STRUCTURED_FIELDS:
+        if key in _TYPED_STRUCTURED_FIELDS:
             typed[key] = value
         else:
             free[key] = value
@@ -203,3 +242,67 @@ def cap_with_marker(text: str, limit: int, marker: str) -> tuple[str, bool]:
     ``utils.sanitize_label`` must reach the one cap without naming a private.
     """
     return bound_json(text, BoundSpec(max_string_chars=limit, string_marker=marker))
+
+
+def _payload_size(payload: dict[str, Any]) -> int:
+    """The caller-visible JSON character count of a composed error payload (ASCII-escaped)."""
+    return len(json.dumps(payload, default=str))
+
+
+def _bound_essentials(essential: dict[str, Any], spec: BoundSpec) -> dict[str, Any]:
+    """Bound each essential value separately so nested key caps keep every root essential key."""
+    return {key: _bound_value(value, spec)[0] for key, value in essential.items()}
+
+
+def _extract_essentials(payload: dict[str, Any]) -> dict[str, Any]:
+    """The typed fields callers branch on, present in ``payload``."""
+    result: dict[str, Any] = {}
+    for key in _ESSENTIAL_PAYLOAD_FIELDS:
+        if key in payload:
+            result[key] = payload[key]
+    return result
+
+
+def _essential_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """The typed fields callers branch on, verified by serialized size."""
+    essential = _extract_essentials(payload)
+    if _payload_size(essential) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
+        return essential
+    bounded = _bound_essentials(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
+    if _payload_size(bounded) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
+        return bounded
+    tightened = _bound_essentials(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
+    return tightened
+
+
+def _fit_payload_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """The essentials plus the leading remaining fields that fit the cap, and the drop count."""
+    kept = _essential_payload(payload)
+    dropped = 0
+    for key, value in payload.items():
+        if key in kept:
+            continue
+        candidate_size = _payload_size({**kept, key: value})
+        if candidate_size + _TRUNCATION_METADATA_RESERVE <= MAX_ERROR_PAYLOAD_CHARS:
+            kept[key] = value
+        else:
+            dropped += 1
+    return kept, dropped
+
+
+def bound_error_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Cap the total caller-visible error payload at ``MAX_ERROR_PAYLOAD_CHARS``.
+
+    Bounding each field and container separately still lets a wide or nested
+    upstream document add up to tens of kilobytes. When the composed payload
+    crosses the total cap, the typed fields callers branch on are kept and the
+    leading remaining fields that fit are kept; the dropped count is named in
+    ``omitted_fields`` and the cut is flagged with ``response_body_truncated``.
+    """
+    if _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS:
+        return payload
+    kept, dropped = _fit_payload_fields(payload)
+    kept["response_body_truncated"] = True
+    if dropped:
+        kept["omitted_fields"] = dropped
+    return kept

@@ -19,7 +19,9 @@ class NextDNSError(RuntimeError):
     where the status line says success and only the body says otherwise. It is
     a declared constructor argument rather than an attribute attached after
     construction so the error's contract (and a reader of this class) states
-    everything a typed failure can carry.
+    everything a typed failure can carry. ``parsed_body`` carries an error
+    document the transport already decoded (the 2xx case), so the payload
+    composer does not decode the same response a second time.
     """
 
     def __init__(
@@ -28,11 +30,13 @@ class NextDNSError(RuntimeError):
         status_code: int | None = None,
         response_body: str | None = None,
         response: Any = None,
+        parsed_body: Any = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.response_body = response_body
         self.response = response
+        self.parsed_body = parsed_body
 
 
 class NextDNSAuthError(NextDNSError):

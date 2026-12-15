@@ -14,6 +14,7 @@ generator's own path through the access-controlled client.
 SPDX-License-Identifier: MIT
 """
 
+import json
 from collections.abc import Callable, Iterator
 from datetime import UTC
 from types import SimpleNamespace
@@ -190,10 +191,10 @@ class TestErrorPayloadShape:
         assert payload["response_body_truncated"] is True
         assert "response_body" not in payload
 
-    def test_http_error_payload_structured_typed_fields_are_exempt(self):
-        # Issue #148 contract: callers branch on the typed fields, so ``code``,
-        # ``error`` and ``status_code`` are never bounded - only free-form
-        # upstream string fields are.
+    def test_http_error_payload_bounds_oversized_typed_error_and_code_strings(self):
+        # Issue #148 keeps the typed keys present for callers to branch on, but
+        # their string values are bounded just like free-form fields so a huge
+        # upstream ``error`` or ``code`` cannot flood the caller's context.
         big_error = "e" * (100 * 1024)
         big_code = "c" * (100 * 1024)
         exc = httpx.HTTPError("boom")
@@ -205,14 +206,13 @@ class TestErrorPayloadShape:
             "details": "d" * (100 * 1024),
         }
         payload = http_error_payload("msg", exc)
-        assert payload["error"] == big_error
-        assert payload["code"] == big_code
+        assert payload["error"] == "e" * MAX_RESPONSE_BODY_CHARS + TRUNCATION_MARKER
+        assert payload["code"] == "c" * MAX_RESPONSE_BODY_CHARS + TRUNCATION_MARKER
         assert payload["details"] == "d" * MAX_RESPONSE_BODY_CHARS + TRUNCATION_MARKER
         assert payload["response_body_truncated"] is True
 
     def test_http_error_payload_bounds_containers_under_typed_error_field(self):
-        # Issue #148 exempts a top-level error string, not a container; a nested
-        # document must stay bounded.
+        # A container under the typed ``error`` key must stay bounded at every depth.
         exc = httpx.HTTPError("boom")
         exc.response = MagicMock()
         exc.response.status_code = 400
@@ -687,6 +687,35 @@ class TestUpstreamErrorDocument:
         assert upstream_error_codes({"errors": "nope"}) == []
         assert upstream_error_codes(None) == []
 
+    def test_has_upstream_error_scans_past_the_diagnostic_cap(self):
+        from nextdns_mcp.errors import has_upstream_error
+
+        detail_only = {"errors": [{"detail": f"d{index}"} for index in range(25)]}
+        coded_after_cap = {"errors": [*detail_only["errors"], {"code": "duplicate"}]}
+        assert has_upstream_error(detail_only) is False
+        assert has_upstream_error(coded_after_cap) is True
+        assert has_upstream_error({"errors": []}) is False
+        assert has_upstream_error({"errors": "nope"}) is False
+        assert has_upstream_error(None) is False
+
+    @pytest.mark.asyncio
+    async def test_2xx_error_code_past_the_cap_is_not_returned_as_data(self, mock_api_client, spec_call):
+        """Error detection must not stop at the 20-entry diagnostic output cap."""
+        document = {"errors": [{"detail": f"d{index}"} for index in range(20)] + [{"code": "duplicate"}]}
+        response = httpx.Response(
+            200,
+            content=json.dumps(document).encode(),
+            request=httpx.Request("GET", "https://api.nextdns.io/profiles/abc123"),
+        )
+        mock_api_client.stream = MagicMock(return_value=_ResponseCM(response))
+
+        result = await spec_call("getProfile", profile_id="abc123")
+
+        _assert_error_contract(result)
+        assert is_error_payload(result) is True
+        assert result["code"] == ErrorCode.HTTP_ERROR
+        assert result["status_code"] == 200
+
     def test_http_error_payload_surfaces_codes(self):
         exc = httpx.HTTPError("dup")
         body = '{"errors":[{"code":"duplicate"}]}'
@@ -810,6 +839,282 @@ class TestUnreadableAndOversizedBodies:
         # The slice carries the multibyte margin, so the decode yields whole
         # codepoints well past the character cap it exists to serve.
         assert len(text) >= MAX_RESPONSE_BODY_CHARS
+
+
+class TestPreParseErrorBodyGuard:
+    """``http_error_payload`` inspects a bounded slice before ever calling ``response.json()``."""
+
+    @staticmethod
+    def _response_with_json_spy(status_code: int, content: bytes) -> MagicMock:
+        response = MagicMock()
+        response.status_code = status_code
+        response.content = content
+        response.headers = {}
+        return response
+
+    def test_html_error_page_is_never_json_decoded(self):
+        body = b"<html>" + (b"x" * (1024 * 1024)) + b"</html>"
+        response = self._response_with_json_spy(502, body)
+        exc = httpx.HTTPError("bad gateway")
+        exc.response = response
+
+        payload = http_error_payload("fallback", exc)
+
+        response.json.assert_not_called()
+        assert payload["response_body_truncated"] is True
+        assert payload["response_body"].startswith("<html>")
+        assert len(payload["response_body"]) <= MAX_RESPONSE_BODY_CHARS + len(TRUNCATION_MARKER)
+
+    def test_oversized_json_error_object_is_never_json_decoded(self):
+        from nextdns_mcp.errors.http import MAX_ERROR_JSON_BYTES
+
+        raw = json.dumps({"error": "e" * MAX_ERROR_JSON_BYTES}).encode()
+        assert len(raw) > MAX_ERROR_JSON_BYTES
+        response = self._response_with_json_spy(400, raw)
+        exc = httpx.HTTPError("bad request")
+        exc.response = response
+
+        payload = http_error_payload("fallback", exc)
+
+        response.json.assert_not_called()
+        assert payload["response_body_truncated"] is True
+        assert len(payload["response_body"]) <= MAX_RESPONSE_BODY_CHARS + len(TRUNCATION_MARKER)
+
+    @pytest.mark.parametrize("prefix", [b"[1, 2, 3]", b"plain text", b"  \n<html>oops</html>"])
+    def test_non_object_body_is_never_json_decoded(self, prefix: bytes):
+        response = self._response_with_json_spy(400, prefix)
+        exc = httpx.HTTPStatusError(
+            "bad request",
+            request=httpx.Request("GET", "https://api.nextdns.io/x"),
+            response=cast(httpx.Response, response),
+        )
+
+        payload = http_error_payload("fallback", exc)
+
+        response.json.assert_not_called()
+        assert payload["code"] == ErrorCode.HTTP_ERROR
+
+    def test_whitespace_padded_json_error_object_is_parsed(self):
+        document = {"error": "Read access denied for profile: abc123", "code": ErrorCode.READ_ACCESS_DENIED}
+        response = self._response_with_json_spy(403, b"  \n\t" + json.dumps(document).encode())
+        response.json.return_value = document
+        exc = httpx.HTTPError("forbidden")
+        exc.response = response
+
+        payload = http_error_payload("fallback", exc)
+
+        response.json.assert_called_once()
+        assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
+        assert payload["status_code"] == 403
+
+    def test_malformed_json_object_falls_back_to_bounded_prefix(self):
+        response = self._response_with_json_spy(400, b'{"error": "unterminated')
+        response.json.side_effect = ValueError("invalid json")
+        exc = httpx.HTTPError("bad request")
+        exc.response = response
+
+        payload = http_error_payload("fallback", exc)
+
+        response.json.assert_called_once()
+        assert payload["response_body"] == '{"error": "unterminated'
+        assert payload["response_body_truncated"] is False
+
+
+class TestUpstreamAndPayloadBounds:
+    """Upstream codes, summary sentences, and the final payload all stay bounded."""
+
+    def test_upstream_codes_count_and_length_are_bounded(self):
+        from nextdns_mcp.errors.upstream import MAX_UPSTREAM_CODE_CHARS, MAX_UPSTREAM_CODES
+
+        document = {"errors": [{"code": f"c{index}-" + "x" * 5000} for index in range(MAX_UPSTREAM_CODES + 5)]}
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"errors": []}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("HTTP error in GET /x", exc)
+
+        assert len(payload["upstream_codes"]) == MAX_UPSTREAM_CODES
+        for code in payload["upstream_codes"]:
+            assert len(code) == MAX_UPSTREAM_CODE_CHARS + len(TRUNCATION_MARKER)
+            assert code.endswith(TRUNCATION_MARKER)
+        assert payload["upstream_code"] == payload["upstream_codes"][0]
+        assert "x" * (MAX_UPSTREAM_CODE_CHARS + 1) not in payload["error"]
+
+    def test_upstream_detail_and_parameter_sentences_are_bounded(self):
+        from nextdns_mcp.errors.upstream import MAX_UPSTREAM_DETAIL_CHARS
+
+        document = {
+            "errors": [
+                {"code": "enum", "detail": "d" * 5000, "source": {"parameter": "p" * 5000}},
+                {"code": "type", "detail": "d" * 5000},
+            ]
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"errors": []}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("HTTP error in GET /x", exc)
+
+        capped = "d" * MAX_UPSTREAM_DETAIL_CHARS + TRUNCATION_MARKER
+        assert (
+            f"upstream: {capped} (parameter: {'p' * MAX_UPSTREAM_DETAIL_CHARS}{TRUNCATION_MARKER}); {capped}"
+            in payload["error"]
+        )
+        assert len(payload["error"]) < 2000
+
+    def test_wide_structured_document_is_capped_to_final_payload_budget(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS
+
+        wide = {f"field-{index}": "v" * MAX_RESPONSE_BODY_CHARS for index in range(50)}
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(
+            status_code=400, content=b'{"error": "bad"}', json=MagicMock(return_value={"error": "bad", **wide})
+        )
+
+        payload = http_error_payload("msg", exc)
+
+        assert len(json.dumps(payload)) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["error"] == "bad"
+        assert payload["code"] == ErrorCode.HTTP_ERROR
+        assert payload["status_code"] == 400
+        assert payload["response_body_truncated"] is True
+        assert payload["omitted_fields"] > 0
+
+    def test_final_payload_cap_reserves_room_for_truncation_metadata(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        # The fitter lands just under the cap before adding response_body_truncated
+        # and omitted_fields; without reserving room for those keys it exceeds it.
+        document = {
+            "error": "\x00" * 2048,
+            "code": "\x00" * 2048,
+            "a": "\x00" * 1685,
+            "b": "\x00" * 1685,
+            "c": "\x00" * 100,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":"bad"}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert payload["response_body_truncated"] is True
+        assert "omitted_fields" in payload
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+
+    def test_final_payload_cap_bounds_json_escaped_essential_containers(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        # Control characters in both keys and values serialize sixfold (\uXXXX),
+        # pushing the bounded essentials past the cap unless their serialized
+        # size is checked and tightened.
+        nested_error = {("\x00" * 511) + str(index): "\x00" * 512 for index in range(3)}
+        document = {
+            "error": nested_error,
+            "code": "\x00" * 2048,
+            "status_code": "\x00" * 2048,
+            "upstream_code": "\x00" * 2048,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":{}}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert payload["response_body_truncated"] is True
+        assert all(key in payload for key in ("error", "code", "status_code", "upstream_code"))
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+
+    def test_final_payload_cap_counts_non_ascii_as_escaped(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS
+
+        document = {"error": "\u00e9" * 1500, "code": "\u00e9" * 1500, **{f"f{i}": "\u00e9" * 1500 for i in range(5)}}
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":"bad"}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert payload["response_body_truncated"] is True
+        assert len(json.dumps(payload)) <= MAX_ERROR_PAYLOAD_CHARS
+
+    def test_final_payload_cap_keeps_two_kb_error_when_essentials_fit(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        document = {
+            "error": "e" * 1800,
+            "code": "c" * 1800,
+            **{f"f{i}": "v" * MAX_RESPONSE_BODY_CHARS for i in range(7)},
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":"bad"}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["error"] == "e" * 1800
+        assert payload["code"] == "c" * 1800
+        assert payload["status_code"] == 400
+        assert payload["omitted_fields"] > 0
+
+    def test_final_payload_cap_bounds_non_bmp_nested_essentials(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        # Non-BMP keys escape to 12 ASCII characters each. Every essential is a
+        # dict of four such keys whose values are themselves dicts, so the 512-
+        # character pass keeps all four keys (over cap) and only the tight
+        # per-value pass with a nested-key cap brings the result under it. At
+        # the pre-fix head this document serialized to ~25,000 characters.
+        emoji = "\U0001d400"
+        nested = {(emoji * 480) + str(index): {"z": "v"} for index in range(4)}
+        document = {
+            "error": nested,
+            "code": nested,
+            "status_code": nested,
+            "upstream_code": nested,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":{}}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert all(key in payload for key in ("error", "code", "status_code", "upstream_code"))
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["response_body_truncated"] is True
+
+    def test_final_payload_cap_bounds_wide_integer_essentials(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS, _payload_size
+
+        # 4200-digit integers stay within Python's default 4300-digit limit
+        # (no interpreter-wide state change); four of them serialize to
+        # ~16,800 characters, past the cap unless the number bounder cuts them.
+        huge = int("9" * 4200)
+        document = {
+            "error": huge,
+            "code": huge,
+            "status_code": huge,
+            "upstream_code": huge,
+        }
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(status_code=400, content=b'{"error":"bad"}', json=MagicMock(return_value=document))
+
+        payload = http_error_payload("msg", exc)
+
+        assert all(key in payload for key in ("error", "code", "status_code", "upstream_code"))
+        assert _payload_size(payload) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["response_body_truncated"] is True
+
+    def test_nested_container_under_typed_error_is_tightly_bounded_when_over_cap(self):
+        from nextdns_mcp.errors.body import MAX_ERROR_PAYLOAD_CHARS
+
+        # Every individual string fits MAX_RESPONSE_BODY_CHARS, so the field walk
+        # keeps all 50 keys under ``error`` (~100 KiB) until the final payload cap.
+        nested_error = {f"k{index}": "z" * MAX_RESPONSE_BODY_CHARS for index in range(50)}
+        exc = httpx.HTTPError("boom")
+        exc.response = MagicMock(
+            status_code=400, content=b'{"error": {}}', json=MagicMock(return_value={"error": nested_error})
+        )
+
+        payload = http_error_payload("msg", exc)
+
+        assert len(json.dumps(payload)) <= MAX_ERROR_PAYLOAD_CHARS
+        assert payload["response_body_truncated"] is True
+        assert "omitted_fields" not in payload
 
 
 class TestRateLimitHeaders:
