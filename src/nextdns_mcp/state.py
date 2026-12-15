@@ -45,7 +45,7 @@ from fastmcp.server.context import Context
 from fastmcp.server.dependencies import fastmcp_request_ctx, get_context
 
 from .config import ServerConfig, get_http_timeout
-from .errors import StateOwnershipError
+from .errors import StateOwnershipAttributeError, StateOwnershipError
 
 RESOURCES_LIFESPAN_KEY = "nextdns_resources"
 
@@ -275,3 +275,19 @@ def resolve_http_timeout(config: ServerConfig | None) -> float:
     environment at creation.
     """
     return config.http_timeout if config is not None else get_http_timeout()
+
+
+def resolve_state_attribute[ValueT](accessor: Callable[[], ValueT], name: str, module_name: str) -> ValueT:
+    """Resolve one owned-state compatibility attribute so the module stays introspectable.
+
+    ``accessor`` is the explicit ``get_*()`` accessor. With no active owner it
+    raises :class:`StateOwnershipError`, which a module ``__getattr__`` shim would
+    let escape ``hasattr()`` and ``getattr(module, name, default)``. Reporting that
+    failure as :class:`StateOwnershipAttributeError` keeps a plain attribute read
+    loud while a probe gets ``False`` or its default; nothing is constructed on
+    that path. The explicit accessor keeps its own exception type.
+    """
+    try:
+        return accessor()
+    except StateOwnershipError as err:
+        raise StateOwnershipAttributeError(f"module {module_name!r} has no attribute {name!r}: {err}") from err

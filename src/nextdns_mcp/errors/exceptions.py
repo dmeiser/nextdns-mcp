@@ -71,6 +71,18 @@ class StateOwnershipError(RuntimeError):
     """
 
 
+class StateOwnershipAttributeError(StateOwnershipError, AttributeError):
+    """An attribute lookup for explicitly owned state found no active owner.
+
+    Module ``__getattr__`` shims resolve their owned-state attributes through the
+    current owner, and module ``__getattr__`` is also what ``hasattr()`` and
+    ``getattr(module, name, default)`` call. A bare ``StateOwnershipError`` there
+    escapes an introspection probe instead of answering it, so the absent-owner
+    answer keeps ``AttributeError`` in its type: a probe gets ``False`` or its
+    default, and a plain attribute read still fails as a ``StateOwnershipError``.
+    """
+
+
 class ConfigurationError(ValueError):
     """Raised when configuration values are invalid or malformed."""
 

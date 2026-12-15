@@ -415,6 +415,81 @@ class TestLazyMcpServer:
             _ = server.does_not_exist_xyz
 
 
+class TestCompatibilityAttributeIntrospection:
+    """hasattr()/getattr(default) on the compat shims stay ordinary probes (issue #1049)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_active_owner(self):
+        client_token = client_module.api_client_owner.set(None)
+        server_token = server.mcp_server_owner.set(None)
+        try:
+            yield
+        finally:
+            server.mcp_server_owner.reset(server_token)
+            client_module.api_client_owner.reset(client_token)
+
+    @pytest.mark.parametrize(
+        ("module", "attribute"),
+        [
+            (client_module, "api_client"),
+            (server, "api_client"),
+            (server, "mcp_server"),
+            (server, "mcp"),
+        ],
+    )
+    def test_hasattr_is_false_without_an_owner(self, module, attribute):
+        assert not hasattr(module, attribute)
+
+    @pytest.mark.parametrize(
+        ("module", "attribute"),
+        [
+            (client_module, "api_client"),
+            (server, "api_client"),
+            (server, "mcp_server"),
+            (server, "mcp"),
+        ],
+    )
+    def test_getattr_returns_the_default_without_an_owner(self, module, attribute):
+        sentinel = object()
+        assert getattr(module, attribute, sentinel) is sentinel
+
+    def test_absent_owner_probe_constructs_nothing(self, monkeypatch):
+        """Neither the API client nor the MCP server is built to answer a probe."""
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("introspection constructed owned state")
+
+        monkeypatch.setattr(client_module, "create_nextdns_client", forbidden)
+        monkeypatch.setattr(server, "build_mcp_server", forbidden)
+
+        assert not hasattr(client_module, "api_client")
+        assert getattr(server, "mcp_server", None) is None
+        assert getattr(server, "mcp", None) is None
+        assert getattr(server, "api_client", None) is None
+
+    def test_direct_read_still_raises_a_state_ownership_error(self):
+        """The probe answer stays an ownership failure for a plain attribute read."""
+        with pytest.raises(StateOwnershipError) as excinfo:
+            _ = client_module.api_client
+        assert isinstance(excinfo.value, AttributeError)
+        assert "api_client_owned" in str(excinfo.value)
+
+        with pytest.raises(StateOwnershipError) as server_excinfo:
+            _ = server.mcp_server
+        assert isinstance(server_excinfo.value, AttributeError)
+        assert "server.configure()" in str(server_excinfo.value)
+
+    def test_explicit_accessor_keeps_its_plain_ownership_error(self):
+        """get_api_client() and get_mcp_server() are not attribute probes."""
+        with pytest.raises(StateOwnershipError) as client_excinfo:
+            client_module.get_api_client()
+        assert not isinstance(client_excinfo.value, AttributeError)
+
+        with pytest.raises(StateOwnershipError) as server_excinfo:
+            server.get_mcp_server()
+        assert not isinstance(server_excinfo.value, AttributeError)
+
+
 class TestImportHasNoSideEffects:
     """A fresh import of the modules must not construct the singletons (issue #150)."""
 
