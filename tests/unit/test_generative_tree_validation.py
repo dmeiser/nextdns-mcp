@@ -21,6 +21,7 @@ from prefab_ui.components import Image as PrefabImage
 from prefab_ui.components import Text as PrefabText
 from prefab_ui.components.base import Component
 
+from nextdns_mcp import chart_ui
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp.generative import (
     _ACTIVE_COMPONENT_TYPES,
@@ -1085,5 +1086,5 @@ async def test_generate_ui_returns_validated_passive_tree():
     ):
         mock_exec.return_value = passive
         rendered = await gen_tool.fn(code="print(1)")
-        assert isinstance(rendered, generative_module.RenderedApp)
+        assert isinstance(rendered, chart_ui.RenderedApp)
         assert rendered.to_json() == passive.to_json()

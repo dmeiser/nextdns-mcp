@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from prefab_ui.app import PrefabApp
 
+from nextdns_mcp import chart_ui
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp.constants import json_wire_bytes
@@ -123,7 +124,7 @@ async def test_generate_ui_serializes_the_response_payload_once():
         result = gen_tool.convert_result(rendered)
 
     assert len(calls) == 1, f"the response payload serialized {len(calls)} times"
-    assert isinstance(rendered, generative_module.RenderedApp)
+    assert isinstance(rendered, chart_ui.RenderedApp)
     assert result.structured_content == rendered.to_json()
     assert result.structured_content["view"]["children"][0]["type"] == "Text"
 
@@ -135,7 +136,7 @@ def test_wire_built_payload_ignores_the_tool_resolver():
         "tools": [{"name": "peer", "description": "d", "result": {"type": "string"}}],
     }
     untagged = PrefabApp.from_json(wire)
-    tagged = generative_module._rendered_app(PrefabApp.from_json(wire))
+    tagged = chart_ui.rendered_app(PrefabApp.from_json(wire))
     resolve = _resolver_double()
 
     # Ask Prefab's own serializer first: the premise is only pinned if the base
@@ -151,7 +152,7 @@ def test_wire_built_payload_ignores_the_tool_resolver():
 
 def test_tagged_app_forwards_the_resolver_before_the_cache_exists():
     """A resolver on a cache miss reaches Prefab's serializer and is not cached."""
-    app = generative_module._rendered_app(PrefabApp.from_json({"view": _WIRE_VIEW}))
+    app = chart_ui.rendered_app(PrefabApp.from_json({"view": _WIRE_VIEW}))
     resolve = _resolver_double()
     real_to_json = PrefabApp.to_json
     seen: list[Any] = []
@@ -171,7 +172,7 @@ def test_tagged_app_forwards_the_resolver_before_the_cache_exists():
 
 def test_cached_payload_is_copied_for_each_reader():
     """Metadata a consumer attaches to its payload cannot pollute a later reader."""
-    app = generative_module._rendered_app(PrefabApp.from_json({"view": _WIRE_VIEW}))
+    app = chart_ui.rendered_app(PrefabApp.from_json({"view": _WIRE_VIEW}))
 
     first = app.to_json()
     first["_meta"] = {"fastmcp": {"toolNames": {"x": "y"}}}
@@ -187,9 +188,9 @@ def test_rendered_app_copies_fields_without_mutating_the_input_and_hands_on_anyt
     app_dict_before = dict(app.__dict__)
     wire = app.to_json()
 
-    tagged = generative_module._rendered_app(app)
+    tagged = chart_ui.rendered_app(app)
 
-    assert isinstance(tagged, generative_module.RenderedApp)
+    assert isinstance(tagged, chart_ui.RenderedApp)
     assert tagged is not app
     assert type(app) is PrefabApp
     assert app.__dict__ == app_dict_before
@@ -198,9 +199,9 @@ def test_rendered_app_copies_fields_without_mutating_the_input_and_hands_on_anyt
     assert tagged.to_json() == wire
     assert "_wire_payload" not in tagged.__dict__, "the cached payload must live in Pydantic private state"
     assert tagged._wire_payload == wire
-    assert generative_module._rendered_app(tagged) is tagged
+    assert chart_ui.rendered_app(tagged) is tagged
     stub = object()
-    assert generative_module._rendered_app(stub) is stub  # type: ignore[arg-type]
+    assert chart_ui.rendered_app(stub) is stub  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -225,7 +226,7 @@ async def test_result_cap_boundary_holds_for_a_rendered_app(delta: int, accepted
         result = await gen_tool.fn(code="print(1)")
 
     if accepted:
-        assert isinstance(result, generative_module.RenderedApp)
+        assert isinstance(result, chart_ui.RenderedApp)
     else:
         assert result.is_error is True
         assert result.structured_content["code"] == "response_too_large"

@@ -25,6 +25,7 @@ from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp import lifespan as lifespan_module
 from nextdns_mcp.chart_placement import validate_chart_placement
+from nextdns_mcp.chart_ui import RenderedApp
 from nextdns_mcp.constants import RENDERER_RESOURCE_URI
 from nextdns_mcp.generative import (
     MAX_CODE_BYTES,
@@ -33,7 +34,6 @@ from nextdns_mcp.generative import (
     SANDBOX_PRELUDE,
     WORKER_POOL_SIZE,
     PrefabGenerativeUI,
-    RenderedApp,
     _build_renderer_resource,
     _parse_ui_data,
 )
