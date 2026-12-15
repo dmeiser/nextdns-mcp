@@ -327,9 +327,7 @@ def _analytics_params(metric: str, series: bool) -> dict[str, Any]:
     return params
 
 
-async def _verify_analytics_step(
-    m: Any, pid: str, step: Any, vd: dict[str, Any]
-) -> tuple[str, str, str, dict[str, Any]]:
+async def _verify_analytics_step(m: Any, pid: str, vd: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
     """analytics (aggregate + series)."""
     base_profile = _profile_base(pid)
     metric = vd["metric"]
@@ -482,11 +480,11 @@ _VERIFIER_FAMILIES = (
 )
 
 
-async def verify_step(m: Any, targets: Any, pid: str, step: Any, run: Any) -> tuple[str, str, str, dict[str, Any]]:
+async def verify_step(m: Any, targets: Any, pid: str, step: Any) -> tuple[str, str, str, dict[str, Any]]:
     """REST-verify one step. Returns (status, error, reason, rest_verification)."""
     vd = step.vdata
     if step.verify == "analytics":
-        return await _verify_analytics_step(m, pid, step, vd)
+        return await _verify_analytics_step(m, pid, vd)
     if step.verify == "tool_ok":
         # DoH resolution leaves no account state to read back, so REST cannot
         # decide this step at all. The server's call log does (see

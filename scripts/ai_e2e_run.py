@@ -216,7 +216,7 @@ async def _teardown_profiles(state: _RunState, m: Any) -> None:
         state.report.notes.append(note)
 
 
-async def _setup_test_profile(state: _RunState, m: Any) -> None:
+async def _setup_test_profile(state: _RunState) -> None:
     """Harness-owned provisioning for targeted runs that skip profiles.create."""
     if needs_harness_setup(state.selected):
         pid, note = await _harness_provision_profile(state.config, state.targets)
@@ -460,7 +460,7 @@ async def _attempt_step(
     # already retries transients, with the bookkeeping.
     run = await run_actor(state.step_cfg, prompt, state.workdir, retries=0)
     server_calls = _record_attempt(state, run, log_offset)
-    status, error, reason, rest_v = await verify_step(m, state.targets, state.pid, step, run)
+    status, error, reason, rest_v = await verify_step(m, state.targets, state.pid, step)
     call_ok, call_why = _expected_call_ok(
         server_calls,
         step.expect,
@@ -699,7 +699,7 @@ async def _run_steps_with_client(state: _RunState, api_key: str) -> None:
             # is now run-unique (common._resolve_profile_name), so an interrupted
             # earlier run cannot leave a name collision here either; everything
             # this run deletes it first proved it created (created_ids below).
-            await _setup_test_profile(state, m)
+            await _setup_test_profile(state)
             await _resolve_plot_profile(state, m)
             for i, step in state.selected:
                 await _run_one_step(state, m, i, step)
@@ -735,9 +735,7 @@ def _prepare_scratch_dir() -> Path:
     return scratch
 
 
-def _restore_temp_environment(
-    scratch: Path, had_tmpdir: bool, old_tmpdir: str | None, old_tempfile_tempdir: Any
-) -> None:
+def _restore_temp_environment(scratch: Path, old_tmpdir: str | None, old_tempfile_tempdir: Any) -> None:
     # The scratch dir is gone; a TMPDIR still pointing at it breaks every
     # later mktemp in this process (run-scoped tests drive run_harness
     # in-process). Restore the ambient value - but only if nothing else
@@ -818,7 +816,6 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     # reclaims it - atexit alone left a 500 MB log CSV behind on any path
     # that unwound without process exit (cancellation, Ctrl-C, a mid-run
     # exception).
-    had_tmpdir = "TMPDIR" in os.environ
     old_tmpdir = os.environ.get("TMPDIR")
     old_tempfile_tempdir = tempfile.tempdir
     scratch = _prepare_scratch_dir()
@@ -836,7 +833,7 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
 
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-        _restore_temp_environment(scratch, had_tmpdir, old_tmpdir, old_tempfile_tempdir)
+        _restore_temp_environment(scratch, old_tmpdir, old_tempfile_tempdir)
 
     report.actor_tool_calls = state.total_events
     report.actor_tools_used = state.tools_used

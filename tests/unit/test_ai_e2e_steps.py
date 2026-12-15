@@ -148,9 +148,7 @@ class TestVerifyStepVerdicts:
 
         targets = h.TaskTargets(profile_name="P", tag="tg")
         client = _FakeClient()
-        status, err, _, rest = asyncio.run(
-            h._verify_step(client, targets, "", self._step(h, "profile_gone"), self._run(h))
-        )
+        status, err, _, rest = asyncio.run(h._verify_step(client, targets, "", self._step(h, "profile_gone")))
         assert status == "failed"
         assert "no profile id" in err
         assert rest["verified_gone"] is False and rest["verdict"] == h.INDETERMINATE
@@ -169,20 +167,20 @@ class TestVerifyStepVerdicts:
             return _FakeClient(by_path={"/profiles/pid1/denylist": {"ok": True, "body": {"data": active_rows}}})
 
         status, err, _, rest = asyncio.run(
-            h._verify_step(client([{"id": "x.example.com", "active": False}]), targets, "pid1", step, self._run(h))
+            h._verify_step(client([{"id": "x.example.com", "active": False}]), targets, "pid1", step)
         )
         assert status == "passed" and rest["verified_inactive"] is True
         status, err, _, _ = asyncio.run(
-            h._verify_step(client([{"id": "x.example.com", "active": True}]), targets, "pid1", step, self._run(h))
+            h._verify_step(client([{"id": "x.example.com", "active": True}]), targets, "pid1", step)
         )
         assert status == "failed" and "active=True" in err
         status, _, _, rest = asyncio.run(
-            h._verify_step(client([{"id": "other.example.com", "active": False}]), targets, "pid1", step, self._run(h))
+            h._verify_step(client([{"id": "other.example.com", "active": False}]), targets, "pid1", step)
         )
         assert status == "failed" and rest["verdict"] == h.ENTRY_MISSING
         # A failed read proves nothing.
         broken = _FakeClient(by_path={"/profiles/pid1/denylist": {"status": 503, "ok": False, "body": "boom"}})
-        status, err, _, rest = asyncio.run(h._verify_step(broken, targets, "pid1", step, self._run(h)))
+        status, err, _, rest = asyncio.run(h._verify_step(broken, targets, "pid1", step))
         assert status == "failed" and h.INDETERMINATE in rest["verdict"]
 
     def test_logs_clear_reads_back_cleared_state_without_issuing_a_delete(self, h):
@@ -222,10 +220,10 @@ class TestVerifyStepVerdicts:
             {"name": "denylist", "spec": {"path": "/denylist"}, "values": ["x.example.com"]},
         )
         gone = _FakeClient(by_path={"/profiles/pid1/denylist": {"ok": True, "body": {"data": []}}})
-        status, _, _, rest = asyncio.run(h._verify_step(gone, targets, "pid1", step, self._run(h)))
+        status, _, _, rest = asyncio.run(h._verify_step(gone, targets, "pid1", step))
         assert status == "passed" and rest["verdict"] == h.ABSENT
         broken = _FakeClient(by_path={"/profiles/pid1/denylist": {"status": 503, "ok": False, "body": "boom"}})
-        status, err, _, rest = asyncio.run(h._verify_step(broken, targets, "pid1", step, self._run(h)))
+        status, err, _, rest = asyncio.run(h._verify_step(broken, targets, "pid1", step))
         assert status == "failed" and h.INDETERMINATE in rest["verdict"]
         assert "not confirmed" in err
         # Verification must not itself delete anything (the old _req helper
@@ -237,14 +235,14 @@ class TestVerifyStepVerdicts:
         targets = h.TaskTargets(profile_name="P", tag="tg")
         step = self._step(h, "rewrite_delete", {"record": {"name": "a.example.com", "content": "1.2.3.4"}})
         gone = _FakeClient(by_path={"/profiles/pid1/rewrites": {"ok": True, "body": {"data": []}}})
-        status, _, _, rest = asyncio.run(h._verify_step(gone, targets, "pid1", step, self._run(h)))
+        status, _, _, rest = asyncio.run(h._verify_step(gone, targets, "pid1", step))
         assert status == "passed" and rest["verdict"] == h.ABSENT
         four_oh_four = _FakeClient(by_path={"/profiles/pid1/rewrites": {"status": 404, "ok": False, "body": {}}})
-        status, _, _, _ = asyncio.run(h._verify_step(four_oh_four, targets, "pid1", step, self._run(h)))
+        status, _, _, _ = asyncio.run(h._verify_step(four_oh_four, targets, "pid1", step))
         assert status == "passed"
         # A malformed body is not proof the record is gone.
         malformed = _FakeClient(by_path={"/profiles/pid1/rewrites": {"ok": True, "body": {"data": "not-a-list"}}})
-        status, err, _, rest = asyncio.run(h._verify_step(malformed, targets, "pid1", step, self._run(h)))
+        status, err, _, rest = asyncio.run(h._verify_step(malformed, targets, "pid1", step))
         assert status == "failed" and h.INDETERMINATE in rest["verdict"]
         assert "not confirmed" in err
 
@@ -256,16 +254,14 @@ class TestVerifyStepVerdicts:
         no_data = _FakeClient(by_path={"/profiles/plotpid/analytics/status": {"ok": True, "body": {"data": []}}})
         no_data.plot_profile = "plotpid"
         status, _, _, rest = asyncio.run(
-            h._verify_step(no_data, targets, "pid1", self._step(h, "plots", {"metric": "status"}), self._run(h))
+            h._verify_step(no_data, targets, "pid1", self._step(h, "plots", {"metric": "status"}))
         )
         assert status == "skipped"
         assert rest["endpoint"] == "GET /profiles/plotpid/analytics/status"
 
         no_logs = _FakeClient(by_path={"/profiles/plotpid/logs": {"ok": True, "body": {"data": []}}})
         no_logs.plot_profile = "plotpid"
-        status, _, _, rest = asyncio.run(
-            h._verify_step(no_logs, targets, "pid1", self._step(h, "logs_download"), self._run(h))
-        )
+        status, _, _, rest = asyncio.run(h._verify_step(no_logs, targets, "pid1", self._step(h, "logs_download")))
         assert status == "skipped"
         assert rest["endpoint"] == "GET /profiles/plotpid/logs"
 
@@ -282,15 +278,13 @@ class TestVerifyStepVerdicts:
             by_path={"/profiles/pid1/analytics/status": {"ok": True, "body": {"data": [{"queries": 3}]}}}
         )
         status, _, _, rest = asyncio.run(
-            h._verify_step(plots, targets, "pid1", self._step(h, "plots", {"metric": "status"}), self._run(h))
+            h._verify_step(plots, targets, "pid1", self._step(h, "plots", {"metric": "status"}))
         )
         assert status == "passed"
         assert rest["endpoint"] == "GET /profiles/pid1/analytics/status"
 
         logs = _FakeClient(by_path={"/profiles/pid1/logs": {"ok": True, "body": {"data": [{"domain": "x"}]}}})
-        status, _, _, rest = asyncio.run(
-            h._verify_step(logs, targets, "pid1", self._step(h, "logs_download"), self._run(h))
-        )
+        status, _, _, rest = asyncio.run(h._verify_step(logs, targets, "pid1", self._step(h, "logs_download")))
         assert status == "passed"
         assert rest["endpoint"] == "GET /profiles/pid1/logs"
         assert [path for path, _ in plots.got + logs.got] == [
@@ -316,9 +310,7 @@ class TestVerifyStepVerdicts:
 
         targets = h.TaskTargets(profile_name="P", tag="tg")
         client = _FakeClient()
-        status, err, reason, rest = asyncio.run(
-            h._verify_step(client, targets, "pid1", self._step(h, verify), self._run(h))
-        )
+        status, err, reason, rest = asyncio.run(h._verify_step(client, targets, "pid1", self._step(h, verify)))
         assert status == "failed"
         assert err == f"unknown verifier {verify!r}"
         assert reason == "" and rest == {}
