@@ -32,6 +32,7 @@ from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
 from pydantic import AnyUrl
 
+from .catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .chart_ui import rendered_app
 from .config import is_read_only
@@ -990,6 +991,19 @@ async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker:
     return rendered_app(app)
 
 
+def _resolve_tool_names(tool_name: str | None, components_tool_name: str | None) -> tuple[str, str]:
+    """The names one provider registers: the caller's, or the catalog's.
+
+    ``catalog`` owns these names, so a default read from it cannot go stale when
+    the catalog is renamed, and the provider never publishes a name the catalog
+    does not. A caller that names a tool explicitly still chooses it.
+    """
+    return (
+        tool_name if tool_name is not None else generative_ui_content_tool_names()[0],
+        components_tool_name if components_tool_name is not None else generative_ui_data_tool_names()[0],
+    )
+
+
 class PrefabGenerativeUI(Provider):
     """Generative UI provider for this server: guarded Prefab tools plus the renderer resource.
 
@@ -1002,18 +1016,21 @@ class PrefabGenerativeUI(Provider):
 
     Tool names, descriptions, annotations, the renderer resource, the size and
     placement guards, the separate cold-start and execution timeouts, and the
-    per-server teardown are the contract this class owns.
+    per-server teardown are the contract this class owns. The default names it
+    registers come from ``catalog``, so a catalog rename cannot leave this
+    provider advertising a name the published catalog never carries.
     """
 
     def __init__(
         self,
         *,
-        tool_name: str = "generate_prefab_ui",
+        tool_name: str | None = None,
         include_components_tool: bool = True,
-        components_tool_name: str = "search_prefab_components",
+        components_tool_name: str | None = None,
         include_generate_tool: bool = True,
     ) -> None:
         super().__init__()
+        tool_name, components_tool_name = _resolve_tool_names(tool_name, components_tool_name)
         app_config = AppConfig(resource_uri=RENDERER_RESOURCE_URI)
         self._tools: list[Tool] = []
         if include_generate_tool:
