@@ -24,6 +24,7 @@ from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp import lifespan as lifespan_module
 from nextdns_mcp.chart_placement import validate_chart_placement
+from nextdns_mcp.constants import RENDERER_RESOURCE_URI
 from nextdns_mcp.generative import (
     MAX_CODE_BYTES,
     MAX_DATA_BYTES,
@@ -855,7 +856,9 @@ async def test_prefab_generative_ui_registers_renderer_resource():
 
     resources = await gen_ui.list_resources()
     uris = [str(r.uri) for r in resources]
-    assert "ui://prefab/generative.html" in uris
+    # Not upstream's ``ui://prefab/generative.html``: that second URI over the
+    # same bundled document is the transfer this card removes.
+    assert uris == [RENDERER_RESOURCE_URI]
 
 
 @pytest.mark.asyncio
