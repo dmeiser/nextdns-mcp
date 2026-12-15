@@ -8,16 +8,14 @@ carry account data, so the file is created ``0600`` and refuses to append
 when it cannot guarantee that mode.
 """
 
-import errno
 import json
 import logging
 import os
-import stat
 import threading
 from collections.abc import Mapping
 from typing import Any
 
-from ..private_fs import open_private_file
+from ..private_fs import open_private_file, open_private_reader
 
 logger = logging.getLogger(__name__)
 
@@ -43,23 +41,6 @@ def _parse_log_line(line: str) -> Any:
         return None
 
 
-def _checked_fd(path: str, flags: int) -> int:
-    """An fd on ``path`` (created ``0600``), refusing symlinks and non-regular files.
-
-    ``O_NOFOLLOW`` fails on a symlink (ELOOP), ``O_NONBLOCK`` refuses a FIFO
-    with no reader before the open can hang, and ``fstat`` refuses anything
-    not regular: no read, append or ``fchmod`` lands on a file the path names.
-    """
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "call log is not a regular file", path)
-    except OSError:
-        os.close(fd)
-        raise
-    return fd
-
-
 def read_call_log_rows(path: str, offset: int = 0) -> list[dict[str, Any]]:
     """The dict rows of a call-log file from ``offset`` on, skipping bad lines.
 
@@ -68,11 +49,13 @@ def read_call_log_rows(path: str, offset: int = 0) -> list[dict[str, Any]]:
     row is - a JSON object on its own line - so a malformed, non-UTF-8 or
     partial trailing line is skipped identically everywhere. ``offset`` supports
     reading only what a run appended after capturing the file's previous end.
+    The open delegates to ``private_fs.open_private_reader`` for the shared
+    symlink, FIFO and regular-file guard.
     """
     rows: list[dict[str, Any]] = []
     # surrogateescape keeps universal newlines (\r, \r\n, \n) and byte offsets;
     # a line holding escaped bytes fails strict re-encoding and is skipped.
-    with os.fdopen(_checked_fd(path, os.O_RDONLY), "r", encoding="utf-8", errors="surrogateescape") as fh:
+    with open_private_reader(path, errors="surrogateescape") as fh:
         fh.seek(offset)
         for line in fh:
             try:

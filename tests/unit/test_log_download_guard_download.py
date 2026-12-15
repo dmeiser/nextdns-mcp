@@ -733,3 +733,29 @@ class TestStreamedFailureStatusPreserved:
             payload = await logs_module._download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] == 503
+
+
+class TestStreamPrivateOpen:
+    """The CSV open fails closed before a byte is streamed."""
+
+    def test_open_private_creates_0600_and_refuses_existing_files_and_symlinks(self, tmp_path):
+        path = tmp_path / "download.csv"
+        handle = stream._open_private(str(path))
+        try:
+            assert os.stat(path).st_mode & 0o777 == 0o600
+            handle.write(b"a.com,blocked\n")
+        finally:
+            handle.close()
+        assert path.read_bytes() == b"a.com,blocked\n"
+
+        with pytest.raises(FileExistsError):
+            stream._open_private(str(path))
+        assert path.read_bytes() == b"a.com,blocked\n"
+
+        target = tmp_path / "target.csv"
+        target.write_text("keep\n", encoding="utf-8")
+        link = tmp_path / "link.csv"
+        link.symlink_to(target)
+        with pytest.raises(OSError):
+            stream._open_private(str(link))
+        assert target.read_text(encoding="utf-8") == "keep\n"

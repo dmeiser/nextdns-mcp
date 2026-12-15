@@ -33,7 +33,7 @@ from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
 )
 
-_REAL_FDOPEN = os.fdopen
+_REAL_OPEN_PRIVATE = stream._open_private
 _WRITE_START_SECONDS = 5.0
 _RELEASE_SECONDS = 10.0
 
@@ -244,7 +244,7 @@ class TestSuccessfulDownloadLifecycle:
             )
 
 
-_REAL_FDOPEN = os.fdopen
+_REAL_OPEN_PRIVATE = stream._open_private
 _WRITE_START_SECONDS = 5.0
 _RELEASE_SECONDS = 10.0
 
@@ -449,13 +449,13 @@ class TestOffloadedCallsSurviveCancellation:
         closed: list[bool] = []
 
         class _ParkingOpen:
-            """Stands in for ``os.fdopen`` and parks inside the opening worker thread."""
+            """Stands in for ``stream._open_private`` and parks inside the opening worker thread."""
 
             def __init__(self) -> None:
                 self._file: Any = None
 
-            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
-                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+            def __call__(self, path: str) -> Self:
+                self._file = _REAL_OPEN_PRIVATE(path)
                 entered.set()
                 release.wait(_RELEASE_SECONDS)
                 return self
@@ -468,7 +468,7 @@ class TestOffloadedCallsSurviveCancellation:
                 self._file.close()
 
         sink = _ParkingOpen()
-        monkeypatch.setattr(retention.os, "fdopen", sink)
+        monkeypatch.setattr(stream, "_open_private", sink)
         download = asyncio.create_task(
             stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
         )
@@ -715,8 +715,8 @@ class TestSettlingThroughCancellation:
             def __init__(self) -> None:
                 self._file: Any = None
 
-            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
-                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+            def __call__(self, path: str) -> Self:
+                self._file = _REAL_OPEN_PRIVATE(path)
                 entered.set()
                 release.wait(_RELEASE_SECONDS)
                 return self
@@ -729,7 +729,7 @@ class TestSettlingThroughCancellation:
                 self._file.close()
 
         sink = _ParkingOpen()
-        monkeypatch.setattr(retention.os, "fdopen", sink)
+        monkeypatch.setattr(stream, "_open_private", sink)
         download = asyncio.create_task(
             stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
         )
@@ -823,8 +823,8 @@ class TestSettlingThroughCancellation:
             def __init__(self) -> None:
                 self._file: Any = None
 
-            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
-                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+            def __call__(self, path: str) -> Self:
+                self._file = _REAL_OPEN_PRIVATE(path)
                 entered.set()
                 release.wait(_RELEASE_SECONDS)
                 return self
@@ -835,7 +835,7 @@ class TestSettlingThroughCancellation:
             def close(self) -> None:
                 raise OSError("close failed")
 
-        monkeypatch.setattr(retention.os, "fdopen", _ParkingOpen())
+        monkeypatch.setattr(stream, "_open_private", _ParkingOpen())
         download = asyncio.create_task(
             stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
         )
@@ -1011,13 +1011,13 @@ class TestCleanupNeverMasksCancellation:
         release = threading.Event()
 
         class _FailingOpen:
-            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Any:
-                _REAL_FDOPEN(fd, *args, **kwargs).close()
+            def __call__(self, path: str) -> Any:
+                _REAL_OPEN_PRIVATE(path).close()
                 entered.set()
                 release.wait(_RELEASE_SECONDS)
                 raise OSError("open failed")
 
-        monkeypatch.setattr(retention.os, "fdopen", _FailingOpen())
+        monkeypatch.setattr(stream, "_open_private", _FailingOpen())
         download = asyncio.create_task(
             tool._create_download_path_and_write("https://x/file.csv", str(tmp_path / "out.csv"))
             if hasattr(tool, "_create_download_path_and_write")

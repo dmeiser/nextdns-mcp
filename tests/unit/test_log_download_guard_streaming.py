@@ -74,7 +74,7 @@ class TestStreamingToDisk:
 
         monkeypatch.setattr(stream.codecs, "getincrementaldecoder", counting_incremental_decoder)
 
-        real_fdopen = stream.os.fdopen
+        real_open_private = stream._open_private
         writes: list[bytes] = []
 
         class CountingFile:
@@ -88,7 +88,7 @@ class TestStreamingToDisk:
             def __getattr__(self, name: str) -> Any:
                 return getattr(self._wrapped, name)
 
-        monkeypatch.setattr(stream.os, "fdopen", lambda fd, mode: CountingFile(real_fdopen(fd, mode)))
+        monkeypatch.setattr(stream, "_open_private", lambda path: CountingFile(real_open_private(path)))
 
         path = str(tmp_path / "download.csv")
         chunks = [f"row{i},host\n" for i in range(28)] + ["名前,値", "last"]
@@ -106,7 +106,7 @@ class TestStreamingToDisk:
     async def test_post_preview_chunks_flush_when_the_coalesce_buffer_fills(self, tmp_path, monkeypatch):
         """A full buffer lands immediately; only the remainder waits for EOF."""
         monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", 8)
-        real_fdopen = stream.os.fdopen
+        real_open_private = stream._open_private
         writes: list[bytes] = []
 
         class CountingFile:
@@ -120,7 +120,7 @@ class TestStreamingToDisk:
             def __getattr__(self, name: str) -> Any:
                 return getattr(self._wrapped, name)
 
-        monkeypatch.setattr(stream.os, "fdopen", lambda fd, mode: CountingFile(real_fdopen(fd, mode)))
+        monkeypatch.setattr(stream, "_open_private", lambda path: CountingFile(real_open_private(path)))
 
         path = str(tmp_path / "download.csv")
         chunks = [f"row{i}\n" for i in range(logs_module.DOWNLOAD_PREVIEW_MAX_LINES)] + [
@@ -288,9 +288,9 @@ class TestPreviewCarry:
         assert lines == ["real,row\n"]
 
 
-# The holding sink below still needs the real ``os.fdopen`` to build the file
+# The holding sink below still needs the real ``_open_private`` to build the file
 # behind it, so capture it before a test replaces the attribute.
-_REAL_FDOPEN = os.fdopen
+_REAL_OPEN_PRIVATE = stream._open_private
 
 # Both sides of the held write are bounded, so a frozen loop produces an
 # assertion failure rather than a CI job that hangs until its timeout.
@@ -312,8 +312,8 @@ class _HoldingSink:
         self.write_started = threading.Event()
         self._released = threading.Event()
 
-    def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
-        self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+    def __call__(self, path: str) -> Self:
+        self._file = _REAL_OPEN_PRIVATE(path)
         return self
 
     def write(self, raw: bytes) -> int:
@@ -375,7 +375,7 @@ class TestDiskWritesDoNotStallTheLoop:
         path = str(tmp_path / "download.csv")
         chunks = ["a.com,blocked\n", "b.com,blocked\n", "c.com,blocked\n"]
         sink = _HoldingSink()
-        monkeypatch.setattr(os, "fdopen", sink)
+        monkeypatch.setattr(stream, "_open_private", sink)
 
         progress = threading.Event()
         watcher = _LoopStallWatcher(sink, progress)
@@ -419,8 +419,8 @@ class _BlockingRawSink(io.RawIOBase):
         self.raw_write_started = threading.Event()
         self._released = threading.Event()
 
-    def open_over(self, fd: int, *args: Any, **kwargs: Any) -> io.BufferedWriter:
-        self._fd = fd
+    def open_over(self, path: str) -> io.BufferedWriter:
+        self._fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         return io.BufferedWriter(cast(Any, self), buffer_size=_SINK_BUFFER_BYTES)
 
     def writable(self) -> bool:
@@ -513,7 +513,7 @@ class TestCancellationDuringAWrite:
     async def test_cancelling_during_a_raw_write_keeps_the_loop_running(self, tmp_path, monkeypatch):
         path = str(tmp_path / "download.csv")
         sink = _BlockingRawSink()
-        monkeypatch.setattr(os, "fdopen", sink.open_over)
+        monkeypatch.setattr(stream, "_open_private", sink.open_over)
 
         loop = asyncio.get_running_loop()
         cancel_requested = threading.Event()
@@ -546,7 +546,7 @@ class TestCancellationDuringAWrite:
             return made
 
         sink = _BlockingRawSink()
-        monkeypatch.setattr(os, "fdopen", sink.open_over)
+        monkeypatch.setattr(stream, "_open_private", sink.open_over)
         monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")

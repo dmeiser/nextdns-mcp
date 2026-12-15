@@ -31,7 +31,7 @@ from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
 )
 from tests.unit.test_log_download_guard_retention import (
-    _REAL_FDOPEN,
+    _REAL_OPEN_PRIVATE,
     _RELEASE_SECONDS,
     _WRITE_START_SECONDS,
 )
@@ -219,8 +219,8 @@ class TestFinalCleanupAwaits:
             def __init__(self) -> None:
                 self._file: Any = None
 
-            def __call__(self, fd: int, *args: Any, **kwargs: Any) -> Self:
-                self._file = _REAL_FDOPEN(fd, *args, **kwargs)
+            def __call__(self, path: str) -> Self:
+                self._file = _REAL_OPEN_PRIVATE(path)
                 opened.set()
                 return self
 
@@ -233,7 +233,7 @@ class TestFinalCleanupAwaits:
                 closed.append(True)
                 self._file.close()
 
-        monkeypatch.setattr(retention.os, "fdopen", _ParkingOpen())
+        monkeypatch.setattr(stream, "_open_private", _ParkingOpen())
         download = asyncio.create_task(
             stream._write_stream_to_tempfile(
                 _FakeResponse("https://x/file.csv", chunks=["host,reason\na.com,blocked\n"]),

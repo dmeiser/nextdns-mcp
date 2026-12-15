@@ -21,7 +21,6 @@ SPDX-License-Identifier: MIT
 import asyncio
 import codecs
 import logging
-import os
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -30,6 +29,7 @@ import httpx
 from ...client import log_safe_error
 from ...config import get_download_max_bytes
 from ...errors import BODY_SLICE_BYTES
+from ...private_fs import open_private_binary
 from ...state import current_server_config
 from ...transport import buffered_response, iter_decoded_body_capped, read_body_capped
 from . import preview as _preview
@@ -189,15 +189,15 @@ async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | N
 
 
 def _open_private(path: str) -> Any:
-    """Open ``path`` for writing with 0o600, on the calling thread.
+    """Create ``path`` exclusively with 0600 for binary writing, on the calling thread.
 
-    ``os.open``, not ``open()``: 0o600 is the requested mode only at ``open()``
-    time, and builtin ``open()`` takes the system default, so a customer CSV
-    would land group- and world-readable. It is a separate function only so the
-    caller can hand it to a worker thread: opening the file is a filesystem
-    call, and the loop must not wait for it.
+    ``open_private_binary`` applies the fail-closed ``O_EXCL | O_NOFOLLOW``
+    open, regular-file validation and ``fchmod(0o600)`` before anything is
+    written. A separate function only so the caller can hand it to a worker
+    thread: opening the file is a filesystem call, and the loop must not wait
+    for it.
     """
-    return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb")
+    return open_private_binary(path)
 
 
 async def _close_abandoned_handle(opening: "asyncio.Future[Any]") -> None:
