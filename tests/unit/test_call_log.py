@@ -462,6 +462,76 @@ class TestBoundedProjection:
         assert projected == {f"key-{i:03d}": i for i in range(PROJECT_MAX_KEYS)}
         assert len(consumed) == PROJECT_MAX_KEYS
 
+    def test_non_finite_floats_serialize_as_strict_json_in_a_single_walk(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from nextdns_mcp.call_log.projection import result_text
+        from nextdns_mcp.json_bounds import bound_json
+
+        structured = {
+            "pos": float("inf"),
+            "neg": float("-inf"),
+            "nan": float("nan"),
+            "key": {float("inf"): 1},
+            "nested": [1.5, {"deep": float("nan")}],
+        }
+        with patch("nextdns_mcp.call_log.projection.bound_json", wraps=bound_json) as walk:
+            raw = result_text(SimpleNamespace(structured_content=structured))
+        assert walk.call_count == 1
+        assert json.dumps(json.loads(raw), allow_nan=False)
+        assert json.loads(raw) == {
+            "pos": "inf",
+            "neg": "-inf",
+            "nan": "nan",
+            "key": {"inf": 1},
+            "nested": [1.5, {"deep": "nan"}],
+        }
+
+    def test_a_wide_deep_tree_is_capped_by_the_global_node_budget(self):
+        from nextdns_mcp.call_log.projection import (
+            PROJECT_MAX_ITEMS,
+            PROJECT_MAX_KEYS,
+            PROJECT_MAX_NODES,
+            _project_value,
+        )
+
+        # Each level has 50 keys, each holding a 5-item list: the width/depth
+        # caps alone would visit 50 * 5 = 250 children per container across 64
+        # levels, far past the global node budget.
+        def branch(level: int) -> object:
+            if level == 0:
+                return "leaf"
+            return {f"k{i}": [branch(level - 1) for _ in range(PROJECT_MAX_ITEMS)] for i in range(PROJECT_MAX_KEYS)}
+
+        class CountingDict(dict):
+            def __init__(self) -> None:
+                super().__init__(
+                    {f"k{i}": [branch(2) for _ in range(PROJECT_MAX_ITEMS)] for i in range(PROJECT_MAX_KEYS)}
+                )
+                self.visited = 0
+
+            def items(self):
+                for item in dict.items(self):
+                    self.visited += 1
+                    yield item
+
+        root = CountingDict()
+        projected = _project_value(root)
+        # Without a global node budget every one of the 50 root keys would be visited.
+        assert 0 < root.visited < PROJECT_MAX_KEYS
+
+        def count_nodes(node: object) -> int:
+            if isinstance(node, dict):
+                return 1 + sum(count_nodes(v) + 1 for v in node.values())
+            if isinstance(node, list):
+                return 1 + sum(count_nodes(item) for item in node)
+            return 1
+
+        # Each open list may append a synthesized 3-node ``{"_omitted_items": n}``
+        # marker beyond the visited-node budget.
+        assert count_nodes(projected) <= PROJECT_MAX_NODES + 16
+
 
 class TestOffsetReader:
     """``read_call_log_rows`` reads from an offset, the shared row contract.

@@ -11,7 +11,6 @@ caps and the omission key a call-log row applies.
 """
 
 import json
-import math
 from collections.abc import Mapping
 from hashlib import sha256
 from types import SimpleNamespace
@@ -26,6 +25,7 @@ PROJECT_MAX_ITEMS = 5
 PROJECT_MAX_KEYS = 50
 PROJECT_MAX_STRING_CHARS = 200
 PROJECT_MAX_DEPTH = 64
+PROJECT_MAX_NODES = 2000
 OMITTED_ITEMS_KEY = "_omitted_items"
 _PROJECTION_BOUNDS = BoundSpec(
     max_string_chars=PROJECT_MAX_STRING_CHARS,
@@ -33,35 +33,13 @@ _PROJECTION_BOUNDS = BoundSpec(
     omitted_key=OMITTED_ITEMS_KEY,
     max_keys=PROJECT_MAX_KEYS,
     max_depth=PROJECT_MAX_DEPTH,
+    max_nodes=PROJECT_MAX_NODES,
 )
 
 
 def _project_value(value: Any, depth: int = 0) -> Any:
     """A size-bounded projection of one result value (see ``PROJECT_*``)."""
     return bound_json(value, _PROJECTION_BOUNDS, depth)[0]
-
-
-def _safe_float(value: Any) -> Any:
-    """A non-finite float becomes its JSON-safe string form."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    return value
-
-
-def _json_safe(value: Any) -> Any:
-    """Replace non-finite numbers so every column stays strict JSON.
-
-    A rejected call can carry a number outside the float range; the MCP SDK
-    decodes it as infinity, which ``json.dumps`` would write as a bare
-    ``Infinity`` token. Keeping the row and its digest matters more than that
-    token: the value becomes its JSON string form instead.
-    """
-    value = _safe_float(value)
-    if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    return value
 
 
 def project_result(structured: Any) -> Any:
@@ -105,7 +83,7 @@ def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
         # No sort_keys here: the row serializer in ``_append_row`` sorts the
         # whole row once, so sorting this intermediate dump would serialize
         # twice for nothing (same reasoning as the ``args`` column).
-        raw = json.dumps(_json_safe(project_result(structured)), default=str, allow_nan=False)
+        raw = json.dumps(project_result(structured), default=str, allow_nan=False)
         return _bounded_text(raw, cap)
     kinds = [getattr(b, "type", type(b).__name__) for b in getattr(result, "content", None) or []]
     return _bounded_text(json.dumps({"content": kinds}, sort_keys=True), cap)
