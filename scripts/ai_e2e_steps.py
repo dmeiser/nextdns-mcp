@@ -17,10 +17,7 @@ from typing import Any
 
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import (
-    _ANALYTICS_TOOLS,
-    _LIST_TOOLS,
     _PARENT_READ,
-    _SETTINGS_OPS,
     ANY_PROFILE,
     PLOT_PROFILE,
     Step,
@@ -30,7 +27,10 @@ from scripts.ai_e2e_checklist import (
     _step_prompt,
 )
 from scripts.ai_e2e_common import (
+    _ANALYTICS_TOOLS,
     _LIST_SPECS,
+    _LIST_TOOLS,
+    _SETTINGS_OPS,
     AGGREGATE_METRICS,
     PLOT_METRICS,
     SERIES_METRICS,

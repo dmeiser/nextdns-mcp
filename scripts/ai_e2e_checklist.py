@@ -2,9 +2,9 @@
 
 SPDX-License-Identifier: MIT
 
-The ``Step`` model and the expectation builders that fill it, the catalog data
-the checklist is generated from (settings operations, list specs, analytics
-tools, per-tool endpoints), the call-log readers that turn the actor's own MCP
+The ``Step`` model and the expectation builders that fill it, the per-tool
+endpoint resolution (the catalog tables the checklist is generated from live
+in ``ai_e2e_common``), the call-log readers that turn the actor's own MCP
 calls into evidence for a step, and targeted-run selection over the generated
 checklist. Building the catalog and judging a step's REST verdict are delegated
 to ``ai_e2e_steps`` and ``ai_e2e_verify``. Split out of ``ai_e2e_harness.py``.
@@ -130,75 +130,6 @@ def _expect_local(
 # intended one by REST could pass a step on the wrong profile's call.
 ANY_PROFILE = "*"
 PLOT_PROFILE = "{plot_profile}"
-
-
-_SETTINGS_OPS: dict[str, tuple[str, str]] = {
-    "general": ("getSettings", "updateSettings"),
-    "logs": ("getLogsSettings", "updateLogsSettings"),
-    "blockpage": ("getBlockPageSettings", "updateBlockPageSettings"),
-    "performance": ("getPerformanceSettings", "updatePerformanceSettings"),
-    "security": ("getSecuritySettings", "updateSecuritySettings"),
-    "privacy": ("getPrivacySettings", "updatePrivacySettings"),
-    "parental": ("getParentalControlSettings", "updateParentalControlSettings"),
-}
-
-_LIST_TOOLS: dict[str, dict[str, str]] = {
-    "allowlist": {
-        "get": "getAllowlist",
-        "replace": "replaceAllowlist",
-        "add": "addToAllowlist",
-        "update": "updateAllowlistEntry",
-        "remove": "removeFromAllowlist",
-    },
-    "denylist": {
-        "get": "getDenylist",
-        "replace": "replaceDenylist",
-        "add": "addToDenylist",
-        "update": "updateDenylistEntry",
-        "remove": "removeFromDenylist",
-    },
-    "privacy_blocklists": {
-        "get": "getPrivacyBlocklists",
-        "replace": "replacePrivacyBlocklists",
-        "remove": "removePrivacyBlocklist",
-    },
-    "privacy_natives": {
-        "get": "getPrivacyNatives",
-        "replace": "replacePrivacyNatives",
-        "remove": "removePrivacyNative",
-    },
-    "security_tlds": {
-        "get": "getSecurityTLDs",
-        "replace": "replaceSecurityTLDs",
-        "remove": "removeSecurityTLD",
-    },
-    "parental_categories": {
-        "get": "getParentalControlCategories",
-        "replace": "replaceParentalControlCategories",
-        "update": "updateParentalControlCategoryEntry",
-        "remove": "removeFromParentalControlCategories",
-    },
-    "parental_services": {
-        "get": "getParentalControlServices",
-        "replace": "replaceParentalControlServices",
-        "update": "updateParentalControlServiceEntry",
-        "remove": "removeFromParentalControlServices",
-    },
-}
-
-_ANALYTICS_TOOLS: dict[str, str] = {
-    "status": "getAnalyticsStatus",
-    "domains": "getAnalyticsDomains",
-    "queryTypes": "getAnalyticsQueryTypes",
-    "reasons": "getAnalyticsReasons",
-    "ips": "getAnalyticsIPs",
-    "dnssec": "getAnalyticsDNSSEC",
-    "encryption": "getAnalyticsEncryption",
-    "ipVersions": "getAnalyticsIPVersions",
-    "protocols": "getAnalyticsProtocols",
-    "devices": "getAnalyticsDevices",
-    "destinations": "getAnalyticsDestinations",
-}
 
 
 @lru_cache(maxsize=1)

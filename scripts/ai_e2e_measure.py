@@ -20,13 +20,16 @@ import sys
 from collections.abc import Mapping
 from typing import Any, Self, cast
 
+from nextdns_mcp.payload import error_field_text
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_checklist import _endpoint
 from scripts.ai_e2e_common import (
     ABSENT,
     INDETERMINATE,
     PRESENT,
+    _confirmed_gone,
     _content_texts,
+    _rest_ok,
     _unwrap_id,
 )
 from scripts.ai_e2e_config import (
@@ -100,30 +103,20 @@ class MeasureClient:
         return _profile_named(rows, name)
 
 
-def _response_ok(resp: Any) -> bool:
-    """Whether a REST answer came back ok."""
-    return isinstance(resp, dict) and bool(resp.get("ok"))
+def _answered_profile_id(resp: Any) -> str:
+    """The profile id a successful REST answer carries at ``body.data.id``, "" when it does not.
 
-
-def _response_data(payload: Any) -> Any:
-    """The ``data`` object a REST answer carries, or None."""
-    body = payload.get("body") if isinstance(payload, dict) else None
-    return body.get("data") if isinstance(body, dict) else None
-
-
-def _id_from_data(data: Any) -> str:
-    return str(data["id"]) if isinstance(data, dict) and data.get("id") else ""
-
-
-def _read_proves_absence(resp: Any) -> bool:
-    """Only a 404 on the id says the profile is not there."""
-    return isinstance(resp, dict) and resp.get("status") == 404
+    The one unwrap of the create/lookup answer's envelope: ``_ok_body`` already
+    refuses a failed or malformed read, so a caller never mistakes an error
+    answer for a profile id.
+    """
+    body = common._ok_body(resp)
+    data = body.get("data") if body is not None else None
+    return common._id_text(data.get("id")) if isinstance(data, dict) else ""
 
 
 def _by_id_still_present(by_id: Any) -> bool:
-    if not (isinstance(by_id, dict) and by_id.get("ok")):
-        return False
-    return bool(_id_from_data(_response_data(by_id)))
+    return bool(_answered_profile_id(by_id))
 
 
 def _read_proves_nothing(by_id: Any, pid: str) -> str:
@@ -169,9 +162,17 @@ async def _profile_gone(client: MeasureClient, pid: str, targets: TaskTargets) -
     # An ok answer that carried no id says nothing on its own, the same way a
     # 404 does: both leave the listing to settle it. Only an answer that is
     # neither — a 5xx, a transport failure — proves nothing at all.
-    if not _response_ok(by_id) and not _read_proves_absence(by_id):
+    if not _rest_ok(by_id) and not _confirmed_gone(by_id):
         return False, _read_proves_nothing(by_id, pid)
     return await _listing_confirms_absent(client, targets)
+
+
+async def _find_profile_or_rename(client: MeasureClient, targets: TaskTargets) -> dict[str, Any] | None:
+    """The profile under its original name, or under the name it was renamed to."""
+    prof = await client.find_profile(targets.profile_name)
+    if prof is None:
+        prof = await client.find_profile(targets.renamed_name)
+    return prof
 
 
 def _profile_named(rows: list[Any], name: str) -> dict[str, Any] | None:
@@ -476,7 +477,7 @@ def _self_heal_outcome(pid: str, created: Any) -> str:
     # Failing the self-heal honestly is the fail-closed answer; the run reports
     # the 404 cascade rather than writing to - and later deleting - a profile it
     # never proved it made.
-    new_id = _id_from_data(_response_data(created)) if _response_ok(created) else ""
+    new_id = _answered_profile_id(created)
     if new_id:
         _progress(f"self-heal: test profile {pid} was deleted mid-run; recreated as {new_id}")
         return new_id
@@ -508,9 +509,9 @@ async def _self_heal_profile(client: MeasureClient, pid: str, targets: TaskTarge
     if not pid:
         return pid
     resp = await client.rest_get(f"/profiles/{pid}")
-    if _response_ok(resp):
+    if _rest_ok(resp):
         return pid
-    if not _read_proves_absence(resp):
+    if not _confirmed_gone(resp):
         _progress(f"self-heal: read of test profile {pid} was indeterminate ({resp!r}); not recreating on a guess")
         return pid
     created = await client.rest_post("/profiles", {"name": targets.renamed_name})
@@ -543,10 +544,9 @@ def _mcp_result_data(res: Any) -> Any:
 
 
 def _mcp_result_error(res: Any, data: Any, text: str) -> str:
-    error = text or "tool call failed" if getattr(res, "is_error", False) else ""
-    if isinstance(data, dict) and data.get("error"):
-        return str(data["error"])
-    return error
+    # The structured payload's error field is the server's own error contract,
+    # read through the shared payload predicate rather than a second copy of it.
+    return error_field_text(data) or (text or "tool call failed" if getattr(res, "is_error", False) else "")
 
 
 def _mcp_verdict(res: Any) -> dict[str, Any]:
@@ -586,11 +586,6 @@ def _profile_lifecycle_call(action: str, pid: str = "", name: str = "") -> tuple
     return "deleteProfile", {"profile_id": pid}, "deleteProfile"
 
 
-def _provisioned_profile_id(data: Any) -> str:
-    body = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
-    return str(body.get("id", "")) if isinstance(body, dict) else ""
-
-
 async def _harness_provision_profile(config: HarnessConfig, targets: TaskTargets) -> tuple[str, str]:
     """Create the test profile through the MCP tool; returns (profile_id, note).
 
@@ -601,7 +596,7 @@ async def _harness_provision_profile(config: HarnessConfig, targets: TaskTargets
     tool, arguments, label = _profile_lifecycle_call("create", name=targets.profile_name)
     res = await _mcp_call(config, tool, arguments)
     data = res.get("data")
-    pid = _provisioned_profile_id(data)
+    pid = _unwrap_id(data)
     if not pid:
         return "", f"FAILED: {label} returned {res.get('error') or data!r}"
     return pid, f"test profile {targets.profile_name!r} provisioned by the harness via {label}"

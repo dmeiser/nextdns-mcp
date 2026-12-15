@@ -126,20 +126,39 @@ SETTINGS_CATEGORIES: dict[str, dict[str, Any]] = {
     },
 }
 
-# Analytics metrics (mirrors queryAnalytics' literal).
-AGGREGATE_METRICS = [
-    "status",
-    "domains",
-    "queryTypes",
-    "reasons",
-    "ips",
-    "dnssec",
-    "encryption",
-    "ipVersions",
-    "protocols",
-    "devices",
-    "destinations",
-]
+# The read/update tool pair for each settings category, keyed exactly like
+# ``SETTINGS_CATEGORIES`` above. The checklist builder pairs a category's
+# payload with these tool names, and the container runner exercises the write
+# half of the same pair, so the operation ids live here once (issue #1009).
+_SETTINGS_OPS: dict[str, tuple[str, str]] = {
+    "general": ("getSettings", "updateSettings"),
+    "logs": ("getLogsSettings", "updateLogsSettings"),
+    "blockpage": ("getBlockPageSettings", "updateBlockPageSettings"),
+    "performance": ("getPerformanceSettings", "updatePerformanceSettings"),
+    "security": ("getSecuritySettings", "updateSecuritySettings"),
+    "privacy": ("getPrivacySettings", "updatePrivacySettings"),
+    "parental": ("getParentalControlSettings", "updateParentalControlSettings"),
+}
+
+# Analytics metrics and the tool that answers each one, in one table: the
+# metric keys are the analytics list itself (mirrors queryAnalytics' literal)
+# and the values are the published tools, so the checklist and the metric
+# inventory cannot drift from each other.
+_ANALYTICS_TOOLS: dict[str, str] = {
+    "status": "getAnalyticsStatus",
+    "domains": "getAnalyticsDomains",
+    "queryTypes": "getAnalyticsQueryTypes",
+    "reasons": "getAnalyticsReasons",
+    "ips": "getAnalyticsIPs",
+    "dnssec": "getAnalyticsDNSSEC",
+    "encryption": "getAnalyticsEncryption",
+    "ipVersions": "getAnalyticsIPVersions",
+    "protocols": "getAnalyticsProtocols",
+    "devices": "getAnalyticsDevices",
+    "destinations": "getAnalyticsDestinations",
+}
+
+AGGREGATE_METRICS = list(_ANALYTICS_TOOLS)
 SERIES_METRICS = [metric for metric in AGGREGATE_METRICS if metric != "domains"]  # no series for domains
 # The nine chartable metrics, read from the server's own typed literal — the very
 # set ``plotAnalytics`` validates its argument against — so the checklist cannot
@@ -158,6 +177,53 @@ _LIST_SPECS: list[dict[str, Any]] = [
     {"name": "parental_categories", "path": "/parentalControl/categories", "updatable": True},
     {"name": "parental_services", "path": "/parentalControl/services", "updatable": True},
 ]
+
+# The published tool for each list operation, keyed by the list-type names of
+# ``_LIST_SPECS``. Closed-enums carry no add/update row because the API has no
+# such operation for them (see ``_list_added``).
+_LIST_TOOLS: dict[str, dict[str, str]] = {
+    "allowlist": {
+        "get": "getAllowlist",
+        "replace": "replaceAllowlist",
+        "add": "addToAllowlist",
+        "update": "updateAllowlistEntry",
+        "remove": "removeFromAllowlist",
+    },
+    "denylist": {
+        "get": "getDenylist",
+        "replace": "replaceDenylist",
+        "add": "addToDenylist",
+        "update": "updateDenylistEntry",
+        "remove": "removeFromDenylist",
+    },
+    "privacy_blocklists": {
+        "get": "getPrivacyBlocklists",
+        "replace": "replacePrivacyBlocklists",
+        "remove": "removePrivacyBlocklist",
+    },
+    "privacy_natives": {
+        "get": "getPrivacyNatives",
+        "replace": "replacePrivacyNatives",
+        "remove": "removePrivacyNative",
+    },
+    "security_tlds": {
+        "get": "getSecurityTLDs",
+        "replace": "replaceSecurityTLDs",
+        "remove": "removeSecurityTLD",
+    },
+    "parental_categories": {
+        "get": "getParentalControlCategories",
+        "replace": "replaceParentalControlCategories",
+        "update": "updateParentalControlCategoryEntry",
+        "remove": "removeFromParentalControlCategories",
+    },
+    "parental_services": {
+        "get": "getParentalControlServices",
+        "replace": "replaceParentalControlServices",
+        "update": "updateParentalControlServiceEntry",
+        "remove": "removeFromParentalControlServices",
+    },
+}
 
 
 LIST_ENTRIES: dict[str, str] = {
@@ -216,6 +282,27 @@ def write_private_text(path: Any, text: str) -> None:
     """
     with open_private_file(path, "w") as fh:
         fh.write(text)
+
+
+# The one status -> tag map both renderers use: the live per-step feedback
+# line and the text report print the same three-letter tags (issue #1009).
+STATUS_TAG: dict[str, str] = {"passed": "PASS", "skipped": "SKIP", "failed": "FAIL"}
+
+
+def _join_selection(steps: str, span: str) -> str:
+    """One selection string from the ``--steps`` entries and a ``start-end`` range."""
+    return ",".join(part for part in (steps, span) if part)
+
+
+# A selection longer than this is named by its endpoints instead of its ids.
+_SELECTION_INLINE_MAX = 12
+
+
+def _selection_ids_text(chosen: list[tuple[int, Any]]) -> str:
+    """How a targeted selection is named on a progress line: ids, or first .. last."""
+    if len(chosen) <= _SELECTION_INLINE_MAX:
+        return ", ".join(step.id for _, step in chosen)
+    return f"{chosen[0][1].id} .. {chosen[-1][1].id}"
 
 
 @dataclass
@@ -548,9 +635,14 @@ def _resp_status(resp: Any) -> Any:
     return resp.get("status") if isinstance(resp, dict) else None
 
 
+def _rest_ok(rest: Any) -> bool:
+    """Whether a REST read answered successfully — the one ok check every read-back uses."""
+    return bool(isinstance(rest, dict) and rest.get("ok"))
+
+
 def _ok_body(rest_resp: Any) -> dict[str, Any] | None:
     """The ``body`` of a successful REST read, or None when the read proves nothing."""
-    if not isinstance(rest_resp, dict) or not rest_resp.get("ok"):
+    if not _rest_ok(rest_resp):
         return None
     body = rest_resp.get("body")
     return body if isinstance(body, dict) else None
@@ -615,17 +707,9 @@ def _list_added(name: str, tag: str) -> str | None:
     return None
 
 
-def _row_ids(rows: Any) -> set[str]:
-    """The ``id`` of every row that carries one, as the string callers compare."""
-    return {str((row or {}).get("id", "")) for row in rows}
-
-
 def _list_contains(rest_resp: Any, values: list[str]) -> bool:
-    body = _ok_body(rest_resp)
-    if body is None:
-        return False
-    ids = _row_ids(body.get("data", []))
-    return all(str(value) in ids for value in values)
+    """Whether a successful list read carries every value, keyed by row ``id``."""
+    return _rows_contain(rest_resp, values, "id")
 
 
 # The three verdicts an absence check can reach. Only ``absent`` is a fact about
@@ -650,7 +734,7 @@ def _readable_rows(rest_resp: Any) -> list[Any] | None:
     difference between "nothing here" and "I could not look" is the whole of an
     absence verdict.
     """
-    if not isinstance(rest_resp, dict) or not rest_resp.get("ok"):
+    if not _rest_ok(rest_resp):
         return None
     body = rest_resp.get("body")
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
@@ -666,6 +750,20 @@ def _confirmed_gone(rest_resp: Any) -> bool:
 def _present_keys(rows: list[Any], key: str) -> set[str]:
     """The identifying value of every well-formed row of a list answer."""
     return {str((row or {}).get(key, "")) for row in rows if isinstance(row, dict)}
+
+
+def _rows_contain(rest_resp: Any, values: list[str], key: str) -> bool:
+    """Whether a successful list answer carries every value under ``key``.
+
+    The contains half of both presence checks: list entries are keyed by ``id``,
+    rewrite records by ``name`` — the same twin split ``_absent_verdict`` makes
+    on the absence side.
+    """
+    body = _ok_body(rest_resp)
+    if body is None:
+        return False
+    present = _present_keys(body.get("data", []), key)
+    return all(str(value) in present for value in values)
 
 
 def _absent_verdict(rest_resp: Any, wanted: list[str], key: str) -> tuple[bool, str]:
@@ -731,11 +829,8 @@ def _entry_ids(rest_resp: Any) -> list[str]:
 
 
 def _rewrites_contains(rest_resp: Any, names: list[str]) -> bool:
-    body = _ok_body(rest_resp)
-    if body is None:
-        return False
-    have = {(row or {}).get("name") for row in body.get("data", [])}
-    return all(name in have for name in names)
+    """Whether a successful rewrite read still carries every name."""
+    return _rows_contain(rest_resp, names, "name")
 
 
 def _row_has_count(row: dict[str, Any]) -> bool:

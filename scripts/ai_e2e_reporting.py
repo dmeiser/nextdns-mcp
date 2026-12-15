@@ -97,7 +97,7 @@ def _step_feedback(result: Any) -> list[str] | None:
 def _result_lines(report: Report) -> list[str]:
     lines = []
     for result in report.results:
-        lines.append(f"[{_STATUS_ICON[result.status]}] {result.id}  —  {result.description}")
+        lines.append(f"[{common.STATUS_TAG[result.status]}] {result.id}  —  {result.description}")
         lines.extend(_step_feedback(result) or _verdict_detail_lines(result))
     return lines
 
@@ -108,9 +108,6 @@ def _verdict_detail_lines(result: Any) -> list[str]:
     if result.status == "skipped" and result.reason:
         return [f"       reason: {result.reason}"]
     return []
-
-
-_STATUS_ICON = {"passed": "PASS", "skipped": "SKIP", "failed": "FAIL"}
 
 
 def _section_counts(report: Report) -> dict[str, dict[str, int]]:

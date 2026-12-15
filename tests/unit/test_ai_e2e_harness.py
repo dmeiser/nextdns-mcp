@@ -18,6 +18,16 @@ import sys
 
 import pytest
 
+from scripts import (
+    ai_e2e_checklist,
+    ai_e2e_cli,
+    ai_e2e_config,
+    ai_e2e_feedback,
+    ai_e2e_measure,
+    ai_e2e_reporting,
+    ai_e2e_run,
+    ai_e2e_verify,
+)
 from scripts import ai_e2e_run as run_mod
 from tests.unit._ai_e2e_support import install_probe_httpx_stub
 
@@ -960,3 +970,104 @@ class TestTaskTargets:
         t = harness.TaskTargets(profile_name="P", tag="abc")
         assert t.rewrite_name == "ai-e2e-a-abc.example.com"
         assert t.rewrite_content == "192.0.2.100"
+
+
+class TestConsolidatedHelpers:
+    """Issue #1009: the catalog tables, payload unwrappers, and selection
+    helpers have one home. These pins fail if a second copy reappears."""
+
+    def test_catalog_tables_have_one_home(self, harness):
+        for name in ("_SETTINGS_OPS", "_LIST_TOOLS", "_ANALYTICS_TOOLS"):
+            assert not hasattr(ai_e2e_checklist, name), f"ai_e2e_checklist re-declares {name}"
+            assert getattr(harness, name) is getattr(harness.common, name)
+        # The analytics tool table keys ARE the metric list; no parallel copy.
+        assert harness.AGGREGATE_METRICS == list(harness.common._ANALYTICS_TOOLS)
+        assert set(harness.common._SETTINGS_OPS) == set(harness.SETTINGS_CATEGORIES)
+
+    def test_payload_unwrappers_are_shared(self, harness):
+        assert ai_e2e_verify._rest_ok is harness.common._rest_ok
+        assert ai_e2e_measure._rest_ok is harness.common._rest_ok
+        assert ai_e2e_measure._confirmed_gone is harness.common._confirmed_gone
+        for copy in (
+            "_response_ok",
+            "_response_data",
+            "_id_from_data",
+            "_read_proves_absence",
+            "_provisioned_profile_id",
+        ):
+            assert not hasattr(ai_e2e_measure, copy), f"ai_e2e_measure re-declares {copy}"
+        assert ai_e2e_verify._find_profile_or_rename is ai_e2e_measure._find_profile_or_rename
+
+    def test_answered_profile_id_unwraps_the_envelope_once(self, harness):
+        assert ai_e2e_measure._answered_profile_id({"ok": True, "body": {"data": {"id": "abc123"}}}) == "abc123"
+        assert ai_e2e_measure._answered_profile_id({"ok": True, "body": {"data": {}}}) == ""
+        assert ai_e2e_measure._answered_profile_id({"ok": True, "body": {"data": {"id": None}}}) == ""
+        assert ai_e2e_measure._answered_profile_id({"ok": False, "body": {"data": {"id": "abc123"}}}) == ""
+        assert ai_e2e_measure._answered_profile_id({"ok": True, "body": "not json"}) == ""
+
+    def test_mcp_result_error_uses_the_shared_payload_predicate(self, harness):
+
+        class Res:
+            is_error = False
+
+        assert ai_e2e_measure._mcp_result_error(Res(), {"error": "boom"}, "") == "boom"
+        assert ai_e2e_measure._mcp_result_error(Res(), {"error": ""}, "") == ""
+        assert ai_e2e_measure._mcp_result_error(Res(), {}, "text answer") == ""
+
+    def test_presence_checks_share_the_row_keying(self, harness):
+        resp = {"ok": True, "body": {"data": [{"id": "a.com"}, {"id": "b.com"}]}}
+        assert harness._list_contains(resp, ["a.com", "b.com"])
+        assert not harness._list_contains(resp, ["c.com"])
+        assert not harness._list_contains({"ok": False, "body": {}}, ["a.com"])
+        rw = {"ok": True, "body": {"data": [{"name": "x.example"}, None]}}
+        assert harness._rewrites_contains(rw, ["x.example"])
+        assert not hasattr(harness.common, "_row_ids"), "the twin row reader reappeared"
+
+    def test_selection_helpers_have_one_definition(self, harness):
+        assert harness._join_selection is harness.common._join_selection
+        assert harness._selection_ids_text is harness.common._selection_ids_text
+        for copy in ("_join_selection", "_chosen_ids"):
+            assert not hasattr(ai_e2e_cli, copy), f"ai_e2e_cli re-declares {copy}"
+        assert not hasattr(ai_e2e_run, "_select_reported")
+
+    def test_join_selection_and_ids_text(self, harness):
+        from types import SimpleNamespace
+
+        assert harness._join_selection("a,b", "3-4") == "a,b,3-4"
+        assert harness._join_selection("21", "") == "21"
+        assert harness._join_selection("", "1-2") == "1-2"
+        small = [(i, SimpleNamespace(id=f"s{i}")) for i in range(1, 4)]
+        assert harness._selection_ids_text(small) == "s1, s2, s3"
+        big = [(i, SimpleNamespace(id=f"s{i}")) for i in range(1, 14)]
+        assert harness._selection_ids_text(big) == "s1 .. s13"
+
+    def test_config_step_selection_joins_through_the_shared_helper(self, harness):
+        cfg = ai_e2e_config.HarnessConfig(steps="2-3", start_step="10", end_step="12")
+        assert cfg.step_selection(50) == "2-3,10-12"
+        assert ai_e2e_config.HarnessConfig(start_step="10").step_selection(50) == "10-50"
+        assert ai_e2e_config.HarnessConfig().step_selection(50) == ""
+
+    def test_status_tag_and_synthetic_tools_are_shared(self, harness):
+        from nextdns_mcp.constants import SYNTHETIC_TOOL_NAMES
+
+        assert ai_e2e_feedback.STATUS_TAG is harness.common.STATUS_TAG
+        assert not hasattr(ai_e2e_feedback, "_STATUS_TAG")
+        assert not hasattr(ai_e2e_reporting, "_STATUS_ICON")
+        assert ai_e2e_feedback._DISCOVERY_TOOLS == SYNTHETIC_TOOL_NAMES
+        assert SYNTHETIC_TOOL_NAMES <= ai_e2e_config._BUILTIN_TOOLS
+
+    def test_run_plot_predicate(self, harness):
+        from types import SimpleNamespace
+
+        assert ai_e2e_run._targets_plot_profile(SimpleNamespace(section="plots", id="plots.bar"))
+        assert ai_e2e_run._targets_plot_profile(SimpleNamespace(section="dashboard", id="dashboard.devices"))
+        assert ai_e2e_run._targets_plot_profile(SimpleNamespace(section="logs", id="logs.download"))
+        assert not ai_e2e_run._targets_plot_profile(SimpleNamespace(section="logs", id="logs.get"))
+
+    async def test_find_profile_or_rename_falls_back_to_the_renamed_name(self, harness):
+        class M:
+            async def find_profile(self, name):
+                return {"id": "p2"} if name.endswith("-renamed") else None
+
+        targets = harness.TaskTargets(profile_name="P", tag="t")
+        assert await harness._find_profile_or_rename(M(), targets) == {"id": "p2"}

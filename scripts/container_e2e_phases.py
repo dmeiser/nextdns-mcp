@@ -27,7 +27,6 @@ from scripts.container_e2e_config import (
     log_success,
     log_warn,
 )
-from scripts.container_e2e_transport import open_session
 from scripts.container_e2e_validation import (
     GENERATIVE_UI_TOOLS,
     PREFAB_UI_TOOL,
@@ -452,7 +451,7 @@ async def cleanup_profile(runner: ContainerE2ERunner, created_profile_id: str) -
         return
     log_info(f"Cleaning up test profile {created_profile_id}...")
     try:
-        async with open_session(runner.endpoint) as cleanup_session:
+        async with runner._open_session() as cleanup_session:
             # Teardown gets more attempts than a normal call: a leaked test
             # profile is not a failed assertion, it is debris in the
             # operator's account (CI accumulated 28 of them while a 429 on

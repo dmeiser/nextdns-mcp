@@ -25,7 +25,7 @@ from __future__ import annotations
 from typing import Any
 
 from scripts import ai_e2e_common as common
-from scripts.ai_e2e_measure import _profile_gone
+from scripts.ai_e2e_measure import _find_profile_or_rename, _profile_gone
 
 _PLOT_VERIFIERS = ("plots", "dashboard")
 
@@ -47,9 +47,7 @@ def _outcome(ok: bool, reason: str, rest: dict[str, Any]) -> tuple[str, str, str
     return ("passed" if ok else "failed", "" if ok else reason, "", rest)
 
 
-def _rest_ok(rest: Any) -> bool:
-    """Whether a REST read answered successfully."""
-    return bool(isinstance(rest, dict) and rest.get("ok"))
+_rest_ok = common._rest_ok
 
 
 def _profile_base(pid: str) -> str | None:
@@ -58,14 +56,6 @@ def _profile_base(pid: str) -> str | None:
 
 def _rest_endpoint(base_profile: str | None, path: str) -> str:
     return f"GET {base_profile}{path}"
-
-
-async def _find_profile_or_rename(client: Any, targets: Any) -> Any:
-    """The profile under its original name, or under the name it was renamed to."""
-    prof = await client.find_profile(targets.profile_name)
-    if prof is None:
-        prof = await client.find_profile(targets.renamed_name)
-    return prof
 
 
 async def _profile_exists_check(client: Any, targets: Any, pid: str) -> tuple[str, str, str, dict[str, Any]]:

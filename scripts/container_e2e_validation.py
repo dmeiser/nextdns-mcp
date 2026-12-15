@@ -77,15 +77,10 @@ _SPEC_MEMO: tuple[Path, dict[str, Any]] | None = None
 
 READ_ARGUMENT_DEFAULTS: dict[str, Any] = {"from": "-1d", "to": "now", "limit": 10, "type": "countries"}
 
-_SETTINGS_WRITE_TOOLS: dict[str, str] = {
-    "general": "updateSettings",
-    "logs": "updateLogsSettings",
-    "blockpage": "updateBlockPageSettings",
-    "performance": "updatePerformanceSettings",
-    "privacy": "updatePrivacySettings",
-    "security": "updateSecuritySettings",
-    "parental": "updateParentalControlSettings",
-}
+# The settings write cases walk the categories in the container suite's own
+# order; the update operation ids come from the shared settings catalog
+# (``ai_e2e_common._SETTINGS_OPS``) and the payloads from SETTINGS_CATEGORIES
+# (issue #1009).
 _SETTINGS_WRITE_ORDER: tuple[str, ...] = (
     "general",
     "logs",
@@ -238,9 +233,12 @@ def expected_tools(spec: dict[str, Any]) -> list[str]:
 
 
 def _settings_write_cases() -> list[tuple[str, dict[str, Any]]]:
-    """The settings write cases, payloads taken from SETTINGS_CATEGORIES."""
+    """The settings write cases: the shared catalog's update tool and payload per category."""
     return [
-        (_SETTINGS_WRITE_TOOLS[cat], {"profile_id": "{profile}", **ai_e2e_common.SETTINGS_CATEGORIES[cat]["set"]})
+        (
+            ai_e2e_common._SETTINGS_OPS[cat][1],
+            {"profile_id": "{profile}", **ai_e2e_common.SETTINGS_CATEGORIES[cat]["set"]},
+        )
         for cat in _SETTINGS_WRITE_ORDER
     ]
 
