@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       no_release: ${{ steps.dispatched.outputs.no_release }}
@@ -57,8 +58,9 @@ jobs:
           RUN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          # This job has no actions/checkout, so gh has no git remote to infer
-          # the repository from; it goes in the path. The head filter is
+          # No actions/checkout has run before this step, so gh has no git
+          # remote to infer the repository from; it goes in the path. The head
+          # filter is
           # qualified with this repository's owner: an unqualified branch name
           # also matches a fork PR that reuses it, and that PR's labels would
           # then be validated as if they were the pin PR's. gh pr list cannot
@@ -141,6 +143,19 @@ jobs:
             echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Checkout main (baseline) for the label policy
+        if: github.event_name != 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The label decision is policy, so it is read from the baseline the
+          # same way Validate Versions reads version_sync.py: a PR must not be
+          # able to weaken the check that grades its own labels by editing the
+          # evaluator in its own tree. `main` is named literally, never the
+          # event ref.
+          ref: main
+          path: main
+          persist-credentials: false
+
       - name: Validate Labels
         id: validate
         if: github.event_name != 'merge_group'
@@ -216,42 +231,53 @@ jobs:
           fi
           echo "Current labels: $LABELS (label reads this step made: $attempts)"
 
-          # Label membership is decided by parsing the JSON array, not by
-          # grepping its serialized text: scripts/release_policy.py rejects a
-          # set that is not an array of strings, and this required check must
-          # not accept a set the shared evaluator would refuse. Same parse, so
-          # the two cannot disagree about which labels a PR carries.
-          if ! printf '%s' "$LABELS" | jq -e 'type == "array" and all(.[]; type == "string")' > /dev/null; then
-            echo "::error::could not read this PR's label set: '$LABELS'"
+          # The decision itself belongs to the baseline's copy of the shared
+          # evaluator, the only policy source both this check and auto-release
+          # use (issue #1059). Run only the baseline's copy so a PR cannot
+          # weaken the guard by editing its own scripts/release_policy.py; fail
+          # closed if the baseline checkout lacks it rather than executing PR
+          # code, and never fall back to an inline copy of the rule.
+          SCRIPT="main/scripts/release_policy.py"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::error::$SCRIPT is missing from the baseline checkout; refusing to run the PR's copy" >&2
             exit 1
           fi
-          HAS_BUMP_PATCH=$(printf '%s' "$LABELS" | jq -r 'index("bump-patch") != null')
-          HAS_BUMP_MINOR=$(printf '%s' "$LABELS" | jq -r 'index("bump-minor") != null')
-          HAS_BUMP_MAJOR=$(printf '%s' "$LABELS" | jq -r 'index("bump-major") != null')
-          HAS_NO_RELEASE=$(printf '%s' "$LABELS" | jq -r 'index("no-release") != null')
+          if ! policy=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS"); then
+            echo "::error::could not read this PR's label set: '$LABELS'" >&2
+            exit 1
+          fi
+          # An unreadable decision must not read as "no label found": that
+          # message tells an author to label a PR that is already labelled.
+          if ! printf '%s' "$policy" | jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array") and ((.bump | type) == "string" or .bump == null)' > /dev/null; then
+            echo "::error::release_policy.py returned an unreadable decision: '$policy'" >&2
+            exit 1
+          fi
 
-          BUMP_COUNT=0
-          [ "$HAS_BUMP_PATCH" = "true" ] && BUMP_COUNT=$((BUMP_COUNT + 1))
-          [ "$HAS_BUMP_MINOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT + 1))
-          [ "$HAS_BUMP_MAJOR" = "true" ] && BUMP_COUNT=$((BUMP_COUNT + 1))
-
-          if [ "$HAS_NO_RELEASE" = "true" ] && [ "$BUMP_COUNT" -gt 0 ]; then
+          # Each rule keeps its own message and this step's own priority order;
+          # the evaluator reports every violation, this step names the first one
+          # an author has to act on.
+          if printf '%s' "$policy" | jq -e '(.errors | index("no_release_with_bump")) != null' > /dev/null; then
             echo "❌ Error: 'no-release' and 'bump-*' labels are mutually exclusive. Please remove one."
             exit 1
           fi
 
-          if [ "$BUMP_COUNT" -gt 1 ]; then
+          if printf '%s' "$policy" | jq -e '(.errors | index("multiple_bumps")) != null' > /dev/null; then
             echo "❌ Error: Multiple 'bump-*' labels found. Please use only one."
             exit 1
           fi
 
-          if [ "$HAS_NO_RELEASE" = "false" ] && [ "$BUMP_COUNT" -eq 0 ]; then
+          if printf '%s' "$policy" | jq -e '(.errors | index("missing_release_label")) != null' > /dev/null; then
             echo "❌ Error: No release label found!"
             echo "Please add one of the following labels to this PR:"
             echo "- bump-patch"
             echo "- bump-minor"
             echo "- bump-major"
             echo "- no-release"
+            exit 1
+          fi
+
+          if [ "$(printf '%s' "$policy" | jq -r '.valid')" != "true" ]; then
+            echo "::error::the release-label policy rejected this label set: $(printf '%s' "$policy" | jq -c .errors)" >&2
             exit 1
           fi
 
