@@ -131,7 +131,9 @@ def resolve_profile_id(
 
 def _resolve_required_profile_id(profile_id: str | int | None) -> tuple[str | None, dict[str, Any] | None]:
     """Resolve a mandatory profile_id: no NEXTDNS_DEFAULT_PROFILE fallback."""
-    if not profile_id:
+    # Keep the explicit None check: _profile_id_missing returns bool, so mypy
+    # only narrows profile_id to str | int through `is None` (as at line 122).
+    if profile_id is None or _profile_id_missing(profile_id):
         return None, error_payload(
             ErrorCode.MISSING_PROFILE_ID,
             "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation",
