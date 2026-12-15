@@ -13,7 +13,7 @@ import os
 import stat
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -93,7 +93,7 @@ def _assert_all_closed(fds: list[int]) -> None:
 
 @pytest.mark.parametrize(("mode", "step"), [("w", "fchmod"), ("a", "fchmod"), ("w", "ftruncate")])
 def test_a_base_exception_during_write_setup_closes_the_descriptor(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, mode: str, step: str
+    tmp_path, monkeypatch: pytest.MonkeyPatch, mode: Literal["w", "a"], step: str
 ):
     opened = _track_opened_fds(monkeypatch)
 
