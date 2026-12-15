@@ -751,21 +751,20 @@ class TestEffectiveChildEnvironment:
         )
         cfg = h.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
-        # Simulate run one's plot resolution writing its answer into server.env.
-        h._protect_server_profile(cfg, "dataprofile")
-        cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] = "dataprofile"
+        # Run one's plot resolution writes through the journaled setter.
+        cfg_mod.set_run_plot_profile(cfg, "dataprofile")
         assert cfg.effective_env().get("NEXTDNS_PLOT_PROFILE") == "dataprofile"
         # Run two over the SAME config re-probes; its origin must be restored.
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.server["env"].get("NEXTDNS_PLOT_PROFILE") is None
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "dataprofile,keepme,newprofile"
         assert "newprofile" in cfg.auto_protected
-        # The operator's own declared plot profile is part of the origin and
-        # survives the rollover.
+        # A plot profile the operator declared survives: the run's own write is
+        # undone, and the declared value it replaced is put back.
         cfg2 = h.HarnessConfig()
         cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] = "operatorchosen"
         cfg_mod._profile_protection_probe(cfg2)
-        cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] = "runautopick"
+        cfg_mod.set_run_plot_profile(cfg2, "runautopick")
         cfg_mod._profile_protection_probe(cfg2)
         assert cfg2.server["env"]["NEXTDNS_PLOT_PROFILE"] == "operatorchosen"
         assert len(calls) == 4
@@ -1025,9 +1024,8 @@ class TestEffectiveChildEnvironment:
         cfg = h.HarnessConfig()
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-one"
         cfg_mod._profile_protection_probe(cfg)
-        # Run one's generated answers.
-        h._protect_server_profile(cfg, "one1")
-        cfg.server["env"]["NEXTDNS_PLOT_PROFILE"] = "one-data"
+        # Run one's generated answers (probe denylist + plot selection).
+        cfg_mod.set_run_plot_profile(cfg, "one-data")
         # The caller replaces the configured credential (and base) for the next run.
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-two"
         cfg.server["env"]["NEXTDNS_API_BASE"] = "https://account-two.example"
@@ -1038,6 +1036,83 @@ class TestEffectiveChildEnvironment:
         assert "one1" not in cfg.auto_protected
         # ... while run one's plot selection still expires.
         assert "NEXTDNS_PLOT_PROFILE" not in cfg.server["env"]
+        assert len(calls) == 2
+
+    def test_a_caller_acl_change_between_runs_survives_the_rollover(self, h, monkeypatch):
+        """A key list cannot tell a run-written value from a caller's.
+
+        Reverting every key in a static "generated" list rolled the denylist and
+        the tool-search switch back to run 1's values, so an id the operator
+        added before run two was dropped — leaving a profile they explicitly
+        protected writable under WRITABLE_PROFILES=ALL — and a tool-search change
+        was undone. The undo must be the inverse of what the run wrote.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        # Run two lists a different account: an id run one appended is stale the
+        # moment it is no longer listed, and the baseline must not mistake it for
+        # operator intent.
+        calls = _paging_pages(
+            monkeypatch,
+            [{"data": [{"id": "acct1"}]}, {"data": [{"id": "acct2"}]}],
+        )
+        cfg = h.HarnessConfig()
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1"
+        cfg.server["env"]["NEXTDNS_TOOL_SEARCH"] = "bm25"
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "op1,acct1"
+        # The caller edits their own input between the two runs.
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1,op2"
+        cfg.server["env"]["NEXTDNS_TOOL_SEARCH"] = "off"
+        cfg_mod._profile_protection_probe(cfg)
+        env = cfg.server["env"]
+        assert env["NEXTDNS_PROTECTED_PROFILES"] == "op1,op2,acct2"
+        assert env["NEXTDNS_TOOL_SEARCH"] == "off"
+        assert cfg.auto_protected == frozenset({"acct2"}), "the caller's ids are not probe-written"
+        assert len(calls) == 2
+
+    def test_a_reused_config_keeps_both_runs_and_the_caller_on_the_same_account(self, h, monkeypatch):
+        """The probe-29/32 shape: same account both runs, caller edits in between.
+
+        With one account listed twice, a static-list rollback is visible as a
+        dropped operator id (the snapshot restores run 1's value and the probe
+        re-appends its own), while an inverse-of-write revert keeps the caller's
+        added id and re-appends only what this run listed.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        account = [{"id": "acct1"}]
+        calls = _paging_pages(monkeypatch, [{"data": account}, {"data": account}])
+        cfg = h.HarnessConfig()
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1"
+        cfg_mod._profile_protection_probe(cfg)
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1,op2"
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "op1,op2,acct1"
+        assert cfg.auto_protected == frozenset({"acct1"})
+        assert len(calls) == 2
+
+    def test_a_caller_protected_id_survives_when_run_one_had_none(self, h, monkeypatch):
+        """The undeclared case: run 1 appended ids, run 2's caller adds one of their own.
+
+        Run 1 had no denylist at all, so a snapshot rollback popped the key and
+        the caller's freshly added protection id disappeared entirely.
+        """
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        calls = _paging_pages(
+            monkeypatch,
+            [{"data": [{"id": "acct1"}]}, {"data": [{"id": "acct2"}]}],
+        )
+        cfg = h.HarnessConfig()
+        cfg_mod._profile_protection_probe(cfg)
+        assert cfg.server["env"].get("NEXTDNS_PROTECTED_PROFILES") == "acct1"
+        cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op2"
+        cfg_mod._profile_protection_probe(cfg)
+        protected = {p.strip().lower() for p in cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"].split(",")}
+        assert protected == {"op2", "acct2"}, "run 1's appended id must not survive as a write guard"
+        assert "op2" in {p.strip().lower() for p in cfg.effective_env()["NEXTDNS_PROTECTED_PROFILES"].split(",")}
         assert len(calls) == 2
 
     def test_the_configured_api_base_reaches_the_child_actor(self, h, monkeypatch, tmp_path):

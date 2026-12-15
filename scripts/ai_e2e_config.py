@@ -386,7 +386,7 @@ class HarnessConfig:
     # Every mutation site swaps in a fresh dict (never mutates the one it was
     # handed), so restoring this snapshot at the next run's entry leaves nothing
     # generated behind.
-    run_origin_env: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    run_env_writes: dict[str, _RunEnvWrite] | None = field(default=None, repr=False, compare=False)
     # The credential and API base the fail-closed probe ANSWERED for, pinned for
     # the duration of one run (cleared by ``_begin_run`` at the next one). Every consumer — the measuring client, the
     # actor's child env, the lifecycle stdio server, cleanup's REST delete —
@@ -916,10 +916,34 @@ def _protected_id_parts(raw: str) -> tuple[list[str], set[str]]:
     return ids, {p.strip().lower() for p in ids}
 
 
-# Server-env keys a run WRITES: the protection probe's denylist, its auto-selected
-# plot profile, and the CLI's tool-search switch. None of them is an operator
-# input a run may inherit — they are this run's answers, and they expire with it.
-_GENERATED_SERVER_ENV_VARS = ("NEXTDNS_PROTECTED_PROFILES", "NEXTDNS_PLOT_PROFILE", "NEXTDNS_TOOL_SEARCH")
+# server.env keys a run may write, and how each reverts.
+#   NEXTDNS_PROTECTED_PROFILES  the run only ever APPENDS ids to it, so the
+#                               revert subtracts exactly the ids it appended.
+#   NEXTDNS_PLOT_PROFILE        the run SETS it to a profile it selected; the
+#                               revert restores what was there before, but only
+#                               while the value is still the one the run wrote.
+# NEXTDNS_TOOL_SEARCH and every other entry are caller/operator input (the ACL
+# passthrough, --tool-search, the operator denylist): a list of key names cannot
+# tell a run-written value from an operator one, so those keys are never touched.
+_PROTECTED_ENV_KEY = "NEXTDNS_PROTECTED_PROFILES"
+_PLOT_ENV_KEY = "NEXTDNS_PLOT_PROFILE"
+
+
+@dataclass
+class _RunEnvWrite:
+    """What one run wrote into ``server.env``, so the next run can undo exactly that.
+
+    ``added`` holds ids the run appended to an accumulate-only key; ``value`` and
+    ``previous`` describe a key the run overwrote. A revert that works from a
+    static list of key names would also undo whatever the caller changed between
+    the two runs — an added protection id, a switched tool-search, a replacement
+    credential — so the undo has to be expressed as the inverse of the write.
+    """
+
+    added: set[str] = field(default_factory=set)
+    value: str | None = None
+    previous: str | None = None
+    overwritten: bool = False
 
 
 def _run_local_env(config: HarnessConfig) -> dict[str, str]:
@@ -935,72 +959,113 @@ def _run_local_env(config: HarnessConfig) -> dict[str, str]:
     return env
 
 
-def _capture_run_origin(config: HarnessConfig) -> dict[str, str]:
-    """The generated keys as this config was GIVEN, remembered on its first run.
-
-    Only :data:`_GENERATED_SERVER_ENV_VARS` are compared against it, and never is
-    the map restored wholesale: an operator or caller may change the credential,
-    the base, an ACL or a tool-search setting between two runs of one config, and
-    that input is this run's, not a previous run's to undo. (Nothing here ever
-    holds a MATERIALIZED key either — ``effective_child_env`` resolves into its own
-    map, and ``_apply_server_env_defaults`` stores only the ``{env:NEXTDNS_API_KEY}``
-    reference — so a key entry in the snapshot is an operator declaration that a
-    later run must keep.)
-    """
-    if config.run_origin_env is None:
-        config.run_origin_env = {str(k): str(v) for k, v in (config.server.get("env") or {}).items()}
-    return config.run_origin_env
-
-
-def _generated_diverge(env: dict[str, str], origin: dict[str, str]) -> bool:
-    """Whether any generated key moved since the run origin was captured."""
-    return any(env.get(k, None) != origin.get(k, None) for k in _GENERATED_SERVER_ENV_VARS)
-
-
-def _roll_env_to_run_origin(config: HarnessConfig, origin: dict[str, str]) -> None:
-    """Drop the previous run's generated answers, keeping this run's caller input.
-
-    Only the generated keys are reverted — to the value the config was given, or
-    removed when it was never given one. Restoring the snapshot wholesale would
-    also undo whatever the caller changed between the two runs (a different
-    credential, base, ACL or tool-search setting), sending run two to the account
-    run one used despite the caller supplying a replacement. The comparison is on
-    the generated keys alone, so a fresh config that wrote nothing new leaves the
-    caller's map object untouched.
-    """
-    env = config.server.get("env") or {}
-    if not _generated_diverge(env, origin):
+def _note_run_append(config: HarnessConfig, key: str, ids: Iterable[str]) -> None:
+    """Record the ids this run appended to an accumulate-only key."""
+    journal = config.run_env_writes
+    if journal is None:
         return
-    rolled = dict(env)
-    for key in _GENERATED_SERVER_ENV_VARS:
-        if key in origin:
-            rolled[key] = origin[key]
-        else:
-            rolled.pop(key, None)
-    config.server["env"] = rolled
+    entry = journal.setdefault(key, _RunEnvWrite())
+    entry.added.update(i.strip().lower() for i in ids if i.strip())
+
+
+def _journal_set(config: HarnessConfig, key: str, value: str) -> None:
+    """Record that this run is about to set ``key`` to ``value``.
+
+    Call it BEFORE the write: what it captures as ``previous`` is the value that
+    stands now, and after the write that question can no longer be answered. The
+    first write of the run records the pre-run value; a later write by the same
+    run updates its own ``value`` and keeps that ``previous``.
+    """
+    journal = config.run_env_writes
+    if journal is None:
+        return
+    entry = journal.get(key)
+    if entry is None:
+        entry = _RunEnvWrite(previous=(config.server.get("env") or {}).get(key))
+        journal[key] = entry
+    entry.value = value
+    entry.overwritten = True
+
+
+def _without_ids(value: str, added: set[str]) -> str | None:
+    """The comma list minus the given ids; None when nothing of it is left.
+
+    None means the key held only this run's additions, so it goes away rather
+    than being written back as an empty value.
+    """
+    kept = [p for p in value.split(",") if p.strip() and p.strip().lower() not in added]
+    return ",".join(kept) if kept else None
+
+
+def _revert_run_id_additions(env: dict[str, str], key: str, added: set[str]) -> None:
+    """Subtract the ids a run appended, leaving anything the caller added standing."""
+    kept = _without_ids(env.get(key, ""), added)
+    if kept is None:
+        env.pop(key, None)
+    else:
+        env[key] = kept
+
+
+def _revert_run_overwrite(env: dict[str, str], key: str, entry: _RunEnvWrite) -> None:
+    """Undo a run's overwrite — but only while the value is still the run's.
+
+    If the caller changed the key after the run wrote it, that change is this
+    run's input and the stale value is left exactly where the caller put it.
+    """
+    if env.get(key) != entry.value:
+        return
+    if entry.previous is None:
+        env.pop(key, None)
+    else:
+        env[key] = entry.previous
+
+
+def _revert_run_env_writes(config: HarnessConfig) -> None:
+    """Undo only what a previous run wrote into ``server.env``.
+
+    A journal is None between runs (config loading writes are not run answers),
+    so the first run of a process reverts nothing. Every revert swaps in a fresh
+    map so the caller's own dict is never mutated underneath them.
+    """
+    journal = config.run_env_writes
+    if not journal:
+        return
+    env = dict(config.server.get("env") or {})
+    for key, entry in journal.items():
+        _revert_one_run_write(env, key, entry)
+    config.server["env"] = env
+
+
+def _revert_one_run_write(env: dict[str, str], key: str, entry: _RunEnvWrite) -> None:
+    """Undo one recorded write: subtract an append, restore an overwrite."""
+    if entry.added:
+        _revert_run_id_additions(env, key, entry.added)
+    if entry.overwritten:
+        _revert_run_overwrite(env, key, entry)
 
 
 def _begin_run(config: HarnessConfig) -> None:
-    """Start one run on this config: re-anchor it to the environment it was given.
+    """Start one run on this config: undo the previous run, keep the caller's input.
 
     Clears the previous run's answers — the pinned credential and base, the
-    ``auto_protected`` delta, and the generated ``server.env`` keys (protection
-    denylist, auto-selected plot profile, tool-search) — and takes the snapshot
-    on the FIRST run only, the one that sees the operator's map. A run two's
-    probe answer therefore cannot be seeded from run one's: neither its
-    baseline denylist nor its plot exclusion set inherits them, and a
-    NEXTDNS_PLOT_PROFILE the operator genuinely declared survives because it is
-    part of the captured origin.
+    ``auto_protected`` delta, and every ``server.env`` value that run wrote (the
+    ids it appended to the denylist, the plot profile it selected) — then opens a
+    fresh journal for this run. Run two's probe answer therefore cannot be seeded
+    from run one's, while anything the caller changed in between (a protection id,
+    a tool-search switch, a replacement credential or base) stands untouched,
+    because the undo is the inverse of a recorded write rather than a snapshot of
+    key names.
 
     Every consumer of the run's environment has to call this (or run the probe,
     which does) BEFORE reading ``server.env``: the credential check, the probe
     baseline and the plot selection all read that map, and reading it first
     answers for the previous run.
     """
+    _revert_run_env_writes(config)
+    config.run_env_writes = {}
     config.run_probe_api_key = None
     config.run_probe_api_base = ""
     config.auto_protected = frozenset()
-    _roll_env_to_run_origin(config, _capture_run_origin(config))
 
 
 def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) -> None:
@@ -1014,12 +1079,29 @@ def _protect_server_profiles(config: HarnessConfig, profile_ids: Iterable[str]) 
     the account's profile count.
     """
     env = _run_local_env(config)
-    ids, seen = _protected_id_parts(env.get("NEXTDNS_PROTECTED_PROFILES", ""))
+    ids, seen = _protected_id_parts(env.get(_PROTECTED_ENV_KEY, ""))
+    appended: list[str] = []
     for profile_id in profile_ids:
         if profile_id.lower() not in seen:
             seen.add(profile_id.lower())
             ids.append(profile_id)
-    env["NEXTDNS_PROTECTED_PROFILES"] = ",".join(ids)
+            appended.append(profile_id)
+    env[_PROTECTED_ENV_KEY] = ",".join(ids)
+    _note_run_append(config, _PROTECTED_ENV_KEY, appended)
+
+
+def set_run_plot_profile(config: HarnessConfig, profile_id: str) -> None:
+    """Record the plot profile this run selected, on the run's own server env.
+
+    The selection is a run answer: it must reach the child server for THIS run
+    and never become the next run's explicit selection (which would skip
+    discovery and query a profile from the previous account). Journaling it is
+    what lets the next run's ``_begin_run`` undo exactly this write.
+    """
+    _protect_server_profile(config, profile_id)
+    env = _run_local_env(config)
+    _journal_set(config, _PLOT_ENV_KEY, profile_id)
+    env[_PLOT_ENV_KEY] = profile_id
 
 
 def _protect_server_profile(config: HarnessConfig, profile_id: str) -> None:

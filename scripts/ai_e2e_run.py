@@ -38,7 +38,7 @@ from scripts.ai_e2e_common import CheckResult, Report
 from scripts.ai_e2e_config import (
     HarnessConfig,
     _profile_protection_probe,
-    _protect_server_profile,
+    set_run_plot_profile,
     write_mcp_config,
 )
 from scripts.ai_e2e_feedback import (
@@ -241,8 +241,9 @@ def _reprotect_plot_profile(state: _RunState) -> None:
     # Recording it on the run's own server env (never os.environ) keeps
     # later in-process runs from inheriting this run's plot profile.
     if state.plot_profile:
-        _protect_server_profile(state.config, state.plot_profile)
-        state.config.server["env"]["NEXTDNS_PLOT_PROFILE"] = state.plot_profile
+        # Journaled through the config, so the next run's _begin_run undoes this
+        # selection (and only this selection) instead of inheriting it.
+        set_run_plot_profile(state.config, state.plot_profile)
         write_mcp_config(state.config, state.workdir)
 
 
@@ -745,7 +746,7 @@ async def run_harness_scoped(api_key: str, config: Any) -> Any:
     ``_api_base``). ``_profile_protection_probe`` re-anchors the config to the
     environment it was given at the top of every entry, so a caller that reuses
     the config for a second run inherits none of them — see
-    ``HarnessConfig.run_origin_env``.
+    ``HarnessConfig.run_env_writes``.
     """
     tag = common._random_tag()
     resolved_profile_name = common._resolve_profile_name(config.profile_name or None)
