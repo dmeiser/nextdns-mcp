@@ -170,6 +170,7 @@ class ContainerE2ERunner:
 
         self.pacing = PaceController(config.pacing)
         self.stats = CallStats()
+        self._created_profile_id = ""
         self.tool_schemas: dict[str, dict[str, Any]] = {}
 
         self.spec: dict[str, Any] = {}
@@ -256,9 +257,10 @@ class ContainerE2ERunner:
         args: dict[str, Any],
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delay: float = 5.0,
+        retry_on_error: bool = True,
     ) -> tuple[bool, Any]:
         """Execute a single tool call with retries and schema validation."""
-        return await self.executor.execute_call(session, tool_name, args, max_retries, retry_delay)
+        return await self.executor.execute_call(session, tool_name, args, max_retries, retry_delay, retry_on_error)
 
     async def check_endpoint_readiness(self, max_attempts: int = 30, client: httpx.AsyncClient | None = None) -> bool:
         """Wait for MCP HTTP endpoint to become responsive."""
@@ -279,7 +281,7 @@ class ContainerE2ERunner:
         """Require the served tool catalog to match the shipped spec exactly."""
         return await preflight(self, session)
 
-    async def _provision_profile(self, session: ClientSession) -> tuple[str, str]:
+    async def _provision_profile(self, session: ClientSession) -> str:
         """Create (live writes) or fetch (read-only) the test profile."""
         return await provision_profile(self, session)
 
@@ -353,14 +355,14 @@ class ContainerE2ERunner:
                 return False
             return await self.check_health(client=client)
 
-    async def _run_suite(self, session: ClientSession) -> tuple[int, str]:
-        """Run the suite on an open session; returns (exit code, profile to clean up)."""
+    async def _run_suite(self, session: ClientSession) -> int:
+        """Run the suite on an open session; returns the exit code."""
         if not await self._preflight(session):
-            return 1, ""
+            return 1
 
-        profile_id, created_profile_id = await self._provision_profile(session)
+        profile_id = await self._provision_profile(session)
         if not profile_id:
-            return 1, created_profile_id
+            return 1
 
         plot_profile_id = self.plot_profile or profile_id
 
@@ -373,7 +375,7 @@ class ContainerE2ERunner:
             await verify_security_toggles(self, session, profile_id)
         else:
             log_info("Skipping write operations (allow_live_writes=False)")
-        return 0, created_profile_id
+        return 0
 
     def _finish(self) -> int:
         """Print the summary; fail when any call, skip, or schema check failed."""
@@ -403,14 +405,16 @@ class ContainerE2ERunner:
         if not await self._preflight_runtime():
             return 1
 
-        created_profile_id = ""
         try:
             async with self._open_session() as session:
-                code, created_profile_id = await self._run_suite(session)
+                code = await self._run_suite(session)
             if code:
                 return code
         finally:
-            await self._cleanup(created_profile_id)
+            # Read the create-site tracker, not a value that only a normal
+            # return produced: an exception after provisioning must still
+            # delete the profile (#973).
+            await self._cleanup(self._created_profile_id)
 
         return self._finish()
 

@@ -286,6 +286,42 @@ async def test_execute_call_retry_on_exception(runner: ContainerE2ERunner):
     assert session.call_tool.call_count == 2
 
 
+@pytest.mark.asyncio
+async def test_execute_call_does_not_retry_a_non_idempotent_create_on_exception(runner: ContainerE2ERunner):
+    """``retry_on_error=False`` makes a raised exception final for that call.
+
+    A raised exception is indeterminate: the upstream may already have executed
+    the create before the transport died, so a blind repeat leaves a second
+    profile whose id nothing tracks. The default-retry path above proves
+    retryable calls still retry; this proves the opt-out is honored.
+    """
+    session = AsyncMock()
+    session.call_tool.side_effect = RuntimeError("connection reset")
+
+    ok, _ = await runner.execute_call(
+        session, "createProfile", {"name": "E2E"}, max_retries=3, retry_delay=0.01, retry_on_error=False
+    )
+
+    assert ok is False
+    assert session.call_tool.call_count == 1
+    assert runner.failed_count == 1
+
+
+@pytest.mark.asyncio
+async def test_create_profile_is_not_retried_after_an_indeterminate_exception(runner: ContainerE2ERunner):
+    """#973: createProfile must never be blindly repeated after an exception."""
+    from scripts.container_e2e_phases import _create_profile
+
+    session = AsyncMock()
+    session.call_tool.side_effect = RuntimeError("connection reset mid-create")
+
+    created = await _create_profile(runner, session)
+
+    assert created == ""
+    assert runner._created_profile_id == ""
+    assert session.call_tool.call_count == 1
+
+
 def _tool_result(payload: dict) -> MagicMock:
     """Build a mock MCP tool result carrying a JSON payload, as the server returns it."""
     result = MagicMock()
@@ -1405,7 +1441,7 @@ async def test_run_stops_when_profile_provisioning_fails(runner: ContainerE2ERun
     """Failed provisioning returns 1 without running any check phase."""
     mock_session = AsyncMock()
     mock_preflight = AsyncMock(return_value=True)
-    mock_provision = AsyncMock(return_value=("", ""))
+    mock_provision = AsyncMock(return_value="")
 
     with (
         patch.object(runner, "check_endpoint_readiness", return_value=True),
@@ -1423,6 +1459,40 @@ async def test_run_stops_when_profile_provisioning_fails(runner: ContainerE2ERun
 
     assert exit_code == 1
     mock_read_checks.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_deletes_the_created_profile_when_the_suite_raises(tmp_path: Path):
+    """#973 oracle: an exception after provisioning used to reach cleanup with an empty id.
+
+    The created id travelled back only through ``_run_suite``'s return, so a
+    raise anywhere mid-suite left the id empty in ``finally`` and the profile
+    leaked in the account. The id is now recorded at the create site; this
+    drives the whole run and asserts the teardown actually issued the delete.
+    """
+    runner = ContainerE2ERunner(_make_config(tmp_path, allow_live_writes=True))
+    mock_session = AsyncMock()
+    mock_session.call_tool.side_effect = [
+        _tool_result({"data": {"id": "profile-created-then-raised"}}),
+        _tool_result({"data": {"id": "profile-created-then-raised"}}),
+    ]
+
+    with (
+        patch.object(runner, "check_endpoint_readiness", return_value=True),
+        patch.object(runner, "check_health", return_value=True),
+        patch("scripts.container_e2e_transport.streamable_http_client") as mock_client,
+        patch("scripts.container_e2e_transport.ClientSession") as mock_session_cls,
+        patch.object(runner, "_preflight", new=AsyncMock(return_value=True)),
+        patch.object(runner, "_run_read_checks", new=AsyncMock(side_effect=RuntimeError("suite died mid-run"))),
+    ):
+        mock_client.return_value.__aenter__.return_value = (AsyncMock(), AsyncMock())
+        mock_session_cls.return_value.__aenter__.return_value = mock_session
+
+        with pytest.raises(RuntimeError):
+            await runner.run()
+
+    deletes = [c for c in mock_session.call_tool.call_args_list if c.args[0] == "deleteProfile"]
+    assert [c.kwargs["arguments"] for c in deletes] == [{"profile_id": "profile-created-then-raised"}]
 
 
 def test_parse_args(monkeypatch):

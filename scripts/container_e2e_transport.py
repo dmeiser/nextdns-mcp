@@ -320,8 +320,14 @@ class ToolExecutor:
         args: dict[str, Any],
         max_retries: int,
         retry_delay: float,
+        retry_on_error: bool = True,
     ) -> tuple[float, str, Any, ResponseContent]:
         """Call the tool, retrying transient exceptions and upstream 429 results.
+
+        ``retry_on_error=False`` suppresses exception retries for non-idempotent
+        calls: an exception is indeterminate, so a blind repeat of
+        ``createProfile`` can duplicate the profile upstream (#973). A 429
+        payload stays retryable either way: it is a definite non-execution.
 
         Returns:
             A (duration, last_error, result, content) tuple; ``result`` is None
@@ -340,7 +346,7 @@ class ToolExecutor:
                 last_error = ""
             except Exception as e:
                 last_error = str(e)
-                if attempt < max_retries:
+                if self._can_retry_exception(retry_on_error, attempt, max_retries):
                     log_warn(f"  Error on attempt {attempt}/{max_retries}: {e}; retrying in {retry_delay}s...")
                     await asyncio.sleep(retry_delay)
                     attempt += 1
@@ -352,6 +358,11 @@ class ToolExecutor:
             attempt += 1
 
         return time.time() - start_time, last_error, result, content
+
+    @staticmethod
+    def _can_retry_exception(retry_on_error: bool, attempt: int, max_retries: int) -> bool:
+        """True when a raised call may be retried; non-idempotent calls opt out (#973)."""
+        return retry_on_error and attempt < max_retries
 
     def _call_failure(
         self, result: Any, tool_name: str, content: ResponseContent
@@ -420,6 +431,7 @@ class ToolExecutor:
         args: dict[str, Any],
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delay: float = 5.0,
+        retry_on_error: bool = True,
     ) -> tuple[bool, Any]:
         """Execute a single tool call with retries and schema validation."""
         args_str = " ".join(f"{k}={v}" for k, v in args.items())
@@ -427,7 +439,7 @@ class ToolExecutor:
 
         await self.pacing.pace_call()
         duration, last_error, result, content = await self._call_with_retries(
-            session, tool_name, args, max_retries, retry_delay
+            session, tool_name, args, max_retries, retry_delay, retry_on_error
         )
 
         if last_error or result is None:
