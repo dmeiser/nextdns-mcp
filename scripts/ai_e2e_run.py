@@ -561,7 +561,9 @@ async def _adopt_profile_id(state: _RunState, client: Any) -> None:
     # and its id is a created_ids member; when nobody in this run
     # created it, the lookup is ambiguity - it is not adopted, not
     # written to, and never deleted.
-    prof = await client.find_profile(state.targets.profile_name) or await client.find_profile(state.targets.renamed_name)
+    prof = await client.find_profile(state.targets.profile_name) or await client.find_profile(
+        state.targets.renamed_name
+    )
     pid = _proven_created_id(prof, state.created_ids)
     state.pid = pid
     if prof is not None and not pid:

@@ -133,18 +133,25 @@ async def _verify_profile_steps(
     return await check(client, targets, pid)
 
 
-async def _settings_read_check(client: Any, pid: str, verify_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _settings_read_check(
+    client: Any, pid: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     base_profile = _profile_base(pid)
     rest = await _get(client, f"{base_profile}{verify_data['spec']['path']}")
     ok = _rest_ok(rest)
     return _outcome(
         ok,
         f"REST GET settings/{verify_data['cat']} not ok",
-        {"endpoint": _rest_endpoint(base_profile, verify_data["spec"]["path"]), "rest_status": common._resp_status(rest)},
+        {
+            "endpoint": _rest_endpoint(base_profile, verify_data["spec"]["path"]),
+            "rest_status": common._resp_status(rest),
+        },
     )
 
 
-async def _settings_update_check(client: Any, pid: str, verify_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _settings_update_check(
+    client: Any, pid: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     base_profile = _profile_base(pid)
     rest = await _get(client, f"{base_profile}{verify_data['spec']['path']}")
     ok = common._verify_settings_assert(rest, verify_data["spec"]["assert"])
@@ -232,7 +239,9 @@ def _list_remove_check(rest: Any, verify_data: dict[str, Any], endpoint: str) ->
     )
 
 
-def _list_remove_added_check(rest: Any, verify_data: dict[str, Any], endpoint: str) -> tuple[str, str, str, dict[str, Any]]:
+def _list_remove_added_check(
+    rest: Any, verify_data: dict[str, Any], endpoint: str
+) -> tuple[str, str, str, dict[str, Any]]:
     absent, verdict = common._list_absent(rest, [verify_data["added"]])
     return _outcome(
         absent,
@@ -270,7 +279,9 @@ async def _verify_list_steps(
     return check(rest, verify_data, endpoint)
 
 
-async def _rewrite_list_check(client: Any, endpoint: str, verify_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _rewrite_list_check(
+    client: Any, endpoint: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     rest = await _get(client, endpoint)
     ok = _rest_ok(rest)
     return _outcome(
@@ -278,7 +289,9 @@ async def _rewrite_list_check(client: Any, endpoint: str, verify_data: dict[str,
     )
 
 
-async def _rewrite_add_check(client: Any, endpoint: str, verify_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _rewrite_add_check(
+    client: Any, endpoint: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     rest = await _get(client, endpoint)
     ok = common._rewrites_contains(rest, [verify_data["record"]["name"]])
     return _outcome(
@@ -288,7 +301,9 @@ async def _rewrite_add_check(client: Any, endpoint: str, verify_data: dict[str, 
     )
 
 
-async def _rewrite_delete_check(client: Any, endpoint: str, verify_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _rewrite_delete_check(
+    client: Any, endpoint: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     rest = await _get(client, endpoint)
     # `not _rewrites_contains(...)` used to make a failed or malformed read
     # of the rewrites a proof the record was gone; only a 404 or a readable
@@ -327,7 +342,9 @@ def _analytics_params(metric: str, series: bool) -> dict[str, Any]:
     return params
 
 
-async def _verify_analytics_step(client: Any, pid: str, verify_data: dict[str, Any]) -> tuple[str, str, str, dict[str, Any]]:
+async def _verify_analytics_step(
+    client: Any, pid: str, verify_data: dict[str, Any]
+) -> tuple[str, str, str, dict[str, Any]]:
     """analytics (aggregate + series)."""
     base_profile = _profile_base(pid)
     metric = verify_data["metric"]
