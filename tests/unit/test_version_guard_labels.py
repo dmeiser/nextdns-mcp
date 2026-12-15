@@ -1,16 +1,19 @@
-"""Tests for the version-guard label check and its agreement with the shared policy (issue #1059).
+"""Tests for the version-guard label check and the shared policy it now runs (issue #1059).
 
-`Verify Release Labels` is a required check and decides, from a PR's labels, whether a
-release is owed. ``scripts/release_policy.py`` is the evaluator the workflows are meant to
-share; the guard still evaluates the set in its own step body until the helper is on `main`
-(see PR #1176). These tests run that step body and pin its verdicts to the shared
-evaluator, so the two implementations cannot drift apart silently in the meantime, and so
-the swap to the helper has to keep them green.
+``Verify Release Labels`` is a required check and decides, from a PR's labels, whether a
+release is owed. Its decision comes from ``scripts/release_policy.py`` read out of the
+baseline ``main`` checkout, the same trusted-copy shape ``Verify Version Sync`` uses, so a
+PR cannot rewrite the rule that grades its own labels. These tests run the real step body:
+the label matrix against ``release_policy.evaluate()``, the fail-closed paths (no baseline
+copy, unreadable decision, unparseable label set), and the proof that a permissive copy in
+the PR tree changes nothing.
 """
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -68,6 +71,27 @@ def _run_body() -> str:
     return body
 
 
+def _stage_baseline(workspace: Path) -> Path:
+    """Lay the helper down where the baseline `main` checkout puts it."""
+    target = workspace / "main" / "scripts" / "release_policy.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO_ROOT / "scripts" / "release_policy.py", target)
+    return target
+
+
+def _stage_pr_tree_copy(workspace: Path) -> Path:
+    """A PR-authored evaluator that waves every label set through, at the PR-tree path."""
+    target = workspace / "scripts" / "release_policy.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "print(json.dumps({'valid': True, 'bump': None, 'no_release': True, 'errors': []}))\n"
+        "sys.exit(0)\n"
+    )
+    return target
+
+
 def _run(
     tmp_path: Path,
     *,
@@ -75,8 +99,14 @@ def _run(
     dispatched: str = "",
     pr_number: str = "",
     gh_labels: str | None = None,
+    baseline: bool = True,
+    pr_tree_copy: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     """Run the guard's Validate Labels body against one label state."""
+    if baseline:
+        _stage_baseline(tmp_path)
+    if pr_tree_copy:
+        _stage_pr_tree_copy(tmp_path)
     stub_dir = tmp_path / "bin"
     stub_dir.mkdir(exist_ok=True)
     gh = stub_dir / "gh"
@@ -209,12 +239,69 @@ def test_guard_reads_labels_live_only_when_the_payload_carries_none(tmp_path: Pa
     assert 'labels=["no-release"]' in published
 
 
-def test_guard_label_job_never_requests_repository_contents():
-    """The job has no checkout, so its token must not be able to read repository contents."""
+def test_guard_label_job_reads_policy_from_a_baseline_checkout_only():
+    """The job checks out `main` into `main/` and holds only what that needs."""
     doc = yaml.safe_load(VERSION_GUARD.read_text())
     permissions = doc["jobs"]["check-labels"]["permissions"]
-    assert "contents" not in permissions
-    assert permissions["pull-requests"] == "read"
+    assert permissions == {"contents": "read", "pull-requests": "read"}
+
+    checkout = _steps()["Checkout main (baseline) for the label policy"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["ref"] == "main"
+    assert checkout["with"]["path"] == "main"
+    assert checkout["with"]["sparse-checkout"] == "scripts", "the job needs only the scripts tree"
+    steps = [step.get("name") for step in doc["jobs"]["check-labels"]["steps"]]
+    assert steps.index("Checkout main (baseline) for the label policy") < steps.index(VALIDATE_STEP)
+    assert "${{ github.ref" not in yaml.safe_dump(checkout), "the baseline checkout must not follow the event ref"
+
+
+def test_guard_refuses_to_evaluate_without_the_baseline_copy(tmp_path: Path):
+    """A missing baseline evaluator fails the check instead of running PR code."""
+    result, _ = _run(tmp_path, payload=json.dumps(["bump-patch"]), baseline=False, pr_tree_copy=True)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "main/scripts/release_policy.py is missing from the baseline checkout" in output
+    assert "refusing to run the PR's copy" in output
+
+
+def test_guard_never_evaluates_the_pull_request_copy(tmp_path: Path):
+    """A PR-tree evaluator that accepts everything changes nothing while the baseline stands."""
+    result, _ = _run(tmp_path, payload=json.dumps([]), baseline=True, pr_tree_copy=True)
+    assert result.returncode == 1
+    assert "No release label found" in result.stdout + result.stderr
+
+    # The sabotaged copy really would have passed the check had it run.
+    bypass = subprocess.run(
+        [sys.executable, str(tmp_path / "scripts" / "release_policy.py"), "evaluate", "--labels-json", "[]"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert bypass.returncode == 0 and '"valid": true' in bypass.stdout
+
+
+def test_guard_blames_the_evaluator_when_the_evaluator_breaks(tmp_path: Path):
+    """A runner or evaluator failure is not reported as a labeling mistake."""
+    _stage_baseline(tmp_path).write_text(
+        "#!/usr/bin/env python3\nimport sys\nprint('Traceback: boom', file=sys.stderr)\nsys.exit(3)\n"
+    )
+    result, _ = _run(tmp_path, payload=json.dumps(["no-release"]), baseline=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "the baseline evaluator failed (exit 3)" in output
+    assert "Traceback: boom" in output
+    assert "could not read this PR's label set" not in output
+    assert "No release label found" not in output
+
+
+def test_guard_reports_an_unreadable_decision_instead_of_a_missing_label(tmp_path: Path):
+    """A baseline copy that prints garbage fails with its own message, not 'no label found'."""
+    _stage_baseline(tmp_path).write_text("#!/usr/bin/env python3\nprint('not a decision')\n")
+    result, _ = _run(tmp_path, payload=json.dumps(["bump-patch"]), baseline=False)
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    assert "returned an unreadable decision" in output
+    assert "No release label found" not in output
 
 
 def test_guard_label_step_runs_under_strict_shell_options():
@@ -239,5 +326,6 @@ def test_guard_rejects_a_label_set_the_helper_would_reject(tmp_path: Path):
 def test_guard_step_body_is_the_one_in_the_workflow():
     """The harness runs the real step, so a rewritten body cannot escape these tests."""
     body = _run_body()
-    assert 'jq -e \'type == "array" and all(.[]; type == "string")\'' in body
-    assert 'index("bump-patch")' in body
+    assert 'SCRIPT="main/scripts/release_policy.py"' in body
+    assert 'evaluate --labels-json "$LABELS"' in body
+    assert 'index("no_release_with_bump")' in body
