@@ -213,7 +213,7 @@ class _FakeRedirectResponse:
     def raise_for_status(self) -> None:
         return None
 
-    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+    async def aiter_raw(self) -> AsyncIterator[bytes]:
         yield b"a,b,c\n"
 
     async def __aenter__(self) -> Self:

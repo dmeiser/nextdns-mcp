@@ -20,7 +20,9 @@ from typing import Any, NamedTuple
 from fastmcp.utilities.openapi import HTTPRoute
 
 from .charts import current_time, resolve_time_point, series_budget_error
+from .config import get_rest_max_response_bytes
 from .errors import ErrorCode, error_payload
+from .state import current_server_config
 from .transport import MAX_SERIES_RESPONSE_BYTES, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE
 
 _UNINTERVALLED_FINEST_DEFAULT = 10800
@@ -127,11 +129,29 @@ def _transport_enforces_cap(request: Callable[..., Any]) -> bool:
     return bool(getattr(request, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, False))
 
 
+def _rest_ceiling() -> int:
+    """The serving server's configured REST ceiling, or the process-environment value."""
+    config = current_server_config()
+    return get_rest_max_response_bytes() if config is None else config.rest_max_response_bytes
+
+
 def capped_transport_kwargs(route: HTTPRoute, capabilities: TransportCapabilities) -> dict[str, Any]:
-    """The transport kwargs a call needs: the cap only for routes that want it and transports that take it."""
-    if ";series" in route.path and capabilities.accepts_cap:
+    """The transport kwargs a call needs: the series cap for ``;series``, the REST cap otherwise.
+
+    The ceiling is a guarantee about *this server's shipped transport*: a
+    legacy injected transport without the ``max_response_bytes`` parameter is
+    called with no cap kwargs at all, and an injected transport that accepts
+    the parameter but ignores it gets no second look either - the serialized
+    backstop prices ``;series`` answers only, because aggregate endpoints
+    legitimately answer with larger documents. A caller injecting its own
+    transport owns its memory bound; the shipped transport enforces both
+    ceilings on the wire.
+    """
+    if not capabilities.accepts_cap:
+        return {}
+    if ";series" in route.path:
         return {"max_response_bytes": MAX_SERIES_RESPONSE_BYTES}
-    return {}
+    return {"max_response_bytes": _rest_ceiling()}
 
 
 def ceiling_measured_on_the_wire(capabilities: TransportCapabilities, transport_kwargs: dict[str, Any]) -> bool:

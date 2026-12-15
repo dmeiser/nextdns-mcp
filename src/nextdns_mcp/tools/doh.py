@@ -22,12 +22,13 @@ from ..coercion import OptionalProfileId
 from ..config import (
     ProfileAccessControl,
     ServerConfig,
+    get_doh_max_response_bytes,
     load_profile_access_control,
 )
 from ..constants import DNS_STATUS_CODES, VALID_DNS_RECORD_TYPES, escape_control_chars
-from ..errors import ErrorCode, StateOwnershipError, error_payload, http_error_payload
-from ..state import LazyAsyncClientOwner, publish_owner, resolve_http_timeout, resolve_owner
-from ..transport import access_denied_payload
+from ..errors import ErrorCode, NextDNSResponseTooLargeError, StateOwnershipError, error_payload, http_error_payload
+from ..state import LazyAsyncClientOwner, current_server_config, publish_owner, resolve_http_timeout, resolve_owner
+from ..transport import access_denied_payload, stream_response_capped
 from ..utils import resolve_default_profile
 
 logger = logging.getLogger(__name__)
@@ -143,6 +144,22 @@ def _read_denied(target_profile: str) -> dict[str, Any]:
     )
 
 
+def _current_doh_max_response_bytes() -> int:
+    """The DoH ceiling for this call: the serving server's snapshot if one exists."""
+    config = current_server_config()
+    return get_doh_max_response_bytes() if config is None else config.doh_max_response_bytes
+
+
+def _doh_success_payload(
+    target_profile: str, domain: str, record_type: str, doh_url: str, result: dict[str, Any]
+) -> dict[str, Any]:
+    """Wrap a decoded DoH answer with its lookup metadata."""
+    metadata = _build_doh_metadata(target_profile, domain, record_type, doh_url, result.get("Status"))
+    if result.get("Status") is not None:
+        logger.debug(f"DoH lookup result: {domain} -> {metadata['status_description']}")
+    return {"data": result, "_metadata": metadata}
+
+
 async def doh_lookup(
     doh_url: str, domain: str, record_type: str, target_profile: str, access: ProfileAccessControl
 ) -> dict[str, Any]:
@@ -161,14 +178,24 @@ async def doh_lookup(
     headers = {"accept": "application/dns-json"}
 
     client = current_doh_client_owner().get()
+    max_response_bytes = _current_doh_max_response_bytes()
     try:
-        response = await client.get(doh_url, params=params, headers=headers)
+        response = await stream_response_capped(
+            client, "GET", doh_url, params=params, headers=headers, max_response_bytes=max_response_bytes
+        )
         response.raise_for_status()
         result: dict[str, Any] = response.json()
-        metadata = _build_doh_metadata(target_profile, domain, record_type, doh_url, result.get("Status"))
-        if result.get("Status") is not None:
-            logger.debug(f"DoH lookup result: {domain} -> {metadata['status_description']}")
-        return {"data": result, "_metadata": metadata}
+        return _doh_success_payload(target_profile, domain, record_type, doh_url, result)
+    except NextDNSResponseTooLargeError as e:
+        logger.warning("DoH response exceeded ceiling for profile %s", escape_control_chars(target_profile))
+        return error_payload(
+            ErrorCode.RESPONSE_TOO_LARGE,
+            str(e),
+            max_response_bytes=e.max_response_bytes,
+            profile_id=target_profile,
+            domain=domain,
+            type=record_type,
+        )
     except httpx.HTTPError as e:
         logger.error(f"HTTP error during DoH lookup: {_log_safe_error(e)}")
         logger.debug("HTTP error during DoH lookup for %s", domain)

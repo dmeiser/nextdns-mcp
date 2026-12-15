@@ -242,13 +242,17 @@ class SpecApiTool(Tool):
         """Send the request this route describes and wrap its payload.
 
         A ``;series`` route runs under ``MAX_SERIES_RESPONSE_BYTES`` *inside
-        the transport*: the response streams and the refusal fires while the
-        body is still arriving, so an over-wide answer never fills transport
-        memory and is never JSON-decoded. An injected transport predating the
-        cap keeps its legacy four-argument signature (see
-        :func:`nextdns_mcp.spec_series._transport_accepts_cap`) and is called
-        the old way; either way
-        ``series_refusal`` renders the ceiling as the typed series refusal.
+        the transport*, and other routes under the configured REST ceiling:
+        the response streams and the refusal fires while the body is still
+        arriving, so an over-wide answer never fills transport memory and is
+        never JSON-decoded. That ceiling is enforced by the shipped
+        transport: an injected transport predating the cap keeps its legacy
+        four-argument signature (see
+        :func:`nextdns_mcp.spec_series._transport_accepts_cap`) and is
+        called the old way with no cap, and the serialized backstop prices
+        only ``;series`` answers - an injected transport owns its own bound
+        (see :func:`capped_transport_kwargs`). Either way ``series_refusal``
+        renders the ``;series`` ceiling as the typed series refusal.
         """
         request = self._transport or api_request_payload
         capabilities = self._capabilities_for(request)

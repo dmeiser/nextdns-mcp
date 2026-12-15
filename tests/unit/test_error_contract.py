@@ -50,6 +50,19 @@ def mock_api_client(monkeypatch, request):
     return client
 
 
+class _ResponseCM:
+    """Minimal async context manager yielding a canned streaming response."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+
+    async def __aenter__(self) -> httpx.Response:
+        return self._response
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
 @pytest.fixture
 def spec_call() -> Callable[..., Any]:
     """Run one generated tool and return its payload, as a caller sees it."""
@@ -536,7 +549,7 @@ class TestAccessControlErrorContract:
     async def test_upstream_403_is_http_error_not_acl_denial(self, mock_api_client, spec_call):
         """A genuine upstream 403 (raise_for_status) must NOT be mapped to an
         ACL denial: it keeps the existing http_error path (issue #178)."""
-        mock_api_client.request.side_effect = _http_error(403)
+        mock_api_client.stream = MagicMock(side_effect=_http_error(403))
         result = await spec_call("getPrivacySettings", profile_id="abc123")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.HTTP_ERROR
@@ -549,7 +562,7 @@ class TestHttpErrorContract:
     @pytest.mark.asyncio
     async def test_get_tool_http_error_distinguishable(self, mock_api_client, spec_call):
         for status in (401, 403, 429, 500):
-            mock_api_client.request.side_effect = _http_error(status)
+            mock_api_client.stream = MagicMock(side_effect=_http_error(status))
             result = await spec_call("getPrivacySettings", profile_id="abc123")
             _assert_error_contract(result)
             assert result["code"] == ErrorCode.HTTP_ERROR
@@ -557,7 +570,7 @@ class TestHttpErrorContract:
 
     @pytest.mark.asyncio
     async def test_analytics_endpoint_http_error(self, mock_api_client, spec_call):
-        mock_api_client.request.side_effect = _http_error(429)
+        mock_api_client.stream = MagicMock(side_effect=_http_error(429))
         result = await spec_call("getAnalyticsStatus", profile_id="abc123", **{"from": "-1d"})
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.HTTP_ERROR
@@ -574,7 +587,7 @@ class TestHttpErrorContract:
 
     @pytest.mark.asyncio
     async def test_network_error_without_status(self, mock_api_client, spec_call):
-        mock_api_client.request.side_effect = httpx.ConnectError("network down")
+        mock_api_client.stream = MagicMock(side_effect=httpx.ConnectError("network down"))
         result = await spec_call("getPrivacySettings", profile_id="abc123")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.HTTP_ERROR
@@ -583,7 +596,7 @@ class TestHttpErrorContract:
 
     @pytest.mark.asyncio
     async def test_unexpected_error_is_internal(self, mock_api_client, spec_call):
-        mock_api_client.request.side_effect = RuntimeError("boom")
+        mock_api_client.stream = MagicMock(side_effect=RuntimeError("boom"))
         result = await spec_call("getPrivacySettings", profile_id="abc123")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.INTERNAL_ERROR
@@ -599,10 +612,10 @@ class TestEmptyResponseContract:
         Inventing ``{}`` would leave a caller unable to tell a deleted entry from an
         empty list, so the transport names the outcome.
         """
-        response = MagicMock()
-        response.status_code = 204
-        response.content = b""
-        mock_api_client.request.return_value = response
+        response = httpx.Response(
+            204, content=b"", request=httpx.Request("DELETE", "https://api.nextdns.io/rewrites/x")
+        )
+        mock_api_client.stream = MagicMock(return_value=_ResponseCM(response))
         result = await spec_call("deleteRewrite", profile_id="abc123", entry_id="example.com")
         assert result == {"success": True}
 
@@ -687,12 +700,12 @@ class TestUpstreamErrorDocument:
     @pytest.mark.asyncio
     async def test_2xx_error_document_becomes_a_typed_error(self, mock_api_client, spec_call):
         """An upstream 2xx carrying an error document must not look like data."""
-        response = MagicMock()
-        response.status_code = 200
-        response.content = b'{"errors":[{"code":"notFound"}]}'
-        response.json.return_value = {"errors": [{"code": "notFound"}]}
-        response.text = '{"errors":[{"code":"notFound"}]}'
-        mock_api_client.request.return_value = response
+        response = httpx.Response(
+            200,
+            content=b'{"errors":[{"code":"notFound"}]}',
+            request=httpx.Request("GET", "https://api.nextdns.io/profiles/abc123"),
+        )
+        mock_api_client.stream = MagicMock(return_value=_ResponseCM(response))
         result = await spec_call("getProfile", profile_id="abc123")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.HTTP_ERROR
@@ -707,7 +720,7 @@ class TestUpstreamErrorDocument:
             json={"error": "upstream failed", "data": {"partial": 1}},
             request=httpx.Request("GET", "https://api.nextdns.io/profiles/abc123"),
         )
-        mock_api_client.request.return_value = response
+        mock_api_client.stream = MagicMock(return_value=_ResponseCM(response))
         tool = spec_tools.SpecApiTool({route.operation_id: route for route in spec_tools.spec_routes()}["getProfile"])
         result = await tool.run({"profile_id": "abc123"})
         assert result.is_error is True
@@ -718,11 +731,10 @@ class TestUpstreamErrorDocument:
     @pytest.mark.asyncio
     async def test_2xx_data_payload_still_passes_through(self, mock_api_client, spec_call):
         """Normalization is limited to error documents: real data is untouched."""
-        response = MagicMock()
-        response.status_code = 200
-        response.content = b'{"data": [{"id": "x.com"}]}'
-        response.json.return_value = {"data": [{"id": "x.com"}]}
-        mock_api_client.request.return_value = response
+        response = httpx.Response(
+            200, content=b'{"data": [{"id": "x.com"}]}', request=httpx.Request("GET", "https://api.nextdns.io/profiles")
+        )
+        mock_api_client.stream = MagicMock(return_value=_ResponseCM(response))
         result = await spec_call("listProfiles")
         assert result == {"data": [{"id": "x.com"}]}
 

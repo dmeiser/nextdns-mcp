@@ -169,10 +169,11 @@ async def test_successful_upstream_response_is_unchanged(stub_nextdns_api):
 
 @pytest.mark.asyncio
 async def test_non_http_failure_raises_base_exception_without_status(stub_nextdns_api, monkeypatch):
-    async def boom(*args, **kwargs):
+    def boom(*args, **kwargs):
         raise RuntimeError("kaboom")
 
-    monkeypatch.setattr(client_module.get_api_client(), "request", boom)
+    api_client = await client_module.get_api_client_async()
+    monkeypatch.setattr(api_client, "stream", boom)
 
     with pytest.raises(NextDNSError) as excinfo:
         await transport._api_request("GET", "/profiles")
@@ -438,9 +439,10 @@ class TestSharedBufferedBodyHelpers:
                 return gen()
 
         response = httpx.Response(503, request=request)
-        response.aiter_bytes = lambda: _Chunks()  # type: ignore[method-assign]
+        response.is_stream_consumed = False
+        response.aiter_raw = lambda: _Chunks()  # type: ignore[method-assign]
         body = await transport.read_body_capped(response, 150)
-        assert body == b"a" * 100 + b"b" * 100
+        assert body == b"a" * 100 + b"b" * 51
 
     @pytest.mark.asyncio
     async def test_buffered_response_strips_stale_encoding_headers(self):

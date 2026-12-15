@@ -612,6 +612,8 @@ def now():
 class _StreamedResponse:
     """Async-CM stand-in for a streaming httpx response (the capped path)."""
 
+    is_stream_consumed = False
+
     def __init__(self, status_code: int, body: bytes, request: httpx.Request) -> None:
         self.status_code = status_code
         self.headers = httpx.Headers()
@@ -627,16 +629,17 @@ class _StreamedResponse:
     async def aiter_bytes(self):
         yield self._body
 
+    async def aiter_raw(self):
+        yield self._body
+
 
 @pytest.fixture
 def mock_api_client(monkeypatch, request):
     """Replace the module-level api_client with an AsyncMock.
 
-    The plot fetch routes through the payload wrapper (issue #183), which
-    issues uncapped requests via ``client.api_client.request``; the generated
-    ``;series`` tools run under the response cap and therefore STREAM - so
-    ``.stream`` returns a real async-CM over a canned body (``stream_state``)
-    and records the call. Tests drive the uncapped path through ``.request``.
+    Both the generated ``;series`` tools and ``plotAnalytics`` STREAM under a
+    response cap - so ``.stream`` returns a real async-CM over a canned body
+    (``stream_state``) and records the call.
     """
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()

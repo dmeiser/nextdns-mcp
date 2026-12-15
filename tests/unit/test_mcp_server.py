@@ -2,7 +2,7 @@
 
 import importlib
 import logging
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -435,6 +435,19 @@ class TestServerLifespan:
         assert resources_a.redirect_client._transport is None
 
 
+class _ResponseCM:
+    """Minimal async context manager yielding a canned response."""
+
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+
+    async def __aenter__(self) -> httpx.Response:
+        return self._response
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
 class TestCompositeErrorResultsAreFlagged:
     """The hand-written composites must surface typed failures as ``isError``.
 
@@ -615,13 +628,16 @@ class TestCompositeErrorResultsAreFlagged:
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_client = AsyncMock(spec=httpx.AsyncClient)
-        mock_response = Mock()
-        mock_response.json.return_value = {
-            "Status": 0,
-            "Question": [{"name": "example.com.", "type": 1}],
-            "Answer": [{"name": "example.com.", "type": 1, "TTL": 300, "data": "142.250.190.46"}],
-        }
-        mock_client.get.return_value = mock_response
+        mock_response = httpx.Response(
+            200,
+            request=httpx.Request("GET", "https://dns.nextdns.io/abc123/dns-query"),
+            json={
+                "Status": 0,
+                "Question": [{"name": "example.com.", "type": 1}],
+                "Answer": [{"name": "example.com.", "type": 1, "TTL": 300, "data": "142.250.190.46"}],
+            },
+        )
+        mock_client.stream = MagicMock(return_value=_ResponseCM(mock_response))
         monkeypatch.setattr(doh_module.DohClientOwner, "get", lambda self: mock_client)
 
         server = build_mcp_server()

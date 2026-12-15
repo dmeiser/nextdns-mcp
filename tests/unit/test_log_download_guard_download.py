@@ -12,6 +12,7 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
+import gzip
 import logging
 import os
 import socket
@@ -687,3 +688,48 @@ def test_download_error_details_url_raises():
     assert status == 500
     assert scheme is None
     assert host is None
+
+
+class TestStreamedFailureStatusPreserved:
+    """An unreadable diagnostic error body must not mask the upstream HTTP status.
+
+    The bounded error-body read inside ``_raise_for_streamed_status`` can
+    itself fail - a gzip error body truncated or inflated past the wire
+    allowance. That failure is diagnostic-only: the typed payload must keep
+    the original status (503/429/...) rather than degrading to
+    ``internal_error``.
+    """
+
+    async def test_a_truncated_gzip_error_body_keeps_the_upstream_status(
+        self, monkeypatch, unauthenticated, owned_fake_api_client, owned_registry
+    ):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        truncated_gzip = gzip.compress(b'{"errors":[{"code":"serverError"}]}')[:12]
+        error_response = _FakeResponse(signed, status_code=503, chunks=[truncated_gzip], content_type="")
+        error_response.headers["content-encoding"] = "gzip"
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+        ):
+            unauthenticated([error_response])
+            payload = await logs_module._download_logs_to_tempfile("abc123")
+        assert payload["code"] == ErrorCode.HTTP_ERROR
+        assert payload["status_code"] == 503
+
+    async def test_an_overbounded_gzip_error_body_keeps_the_upstream_status(
+        self, monkeypatch, unauthenticated, owned_fake_api_client, owned_registry
+    ):
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+        signed = "https://storage.example/file.csv?Signature=deadbeef"
+        bomb = gzip.compress(b"x" * 3_000_000)
+        error_response = _FakeResponse(signed, status_code=503, chunks=[bomb], content_type="")
+        error_response.headers["content-encoding"] = "gzip"
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
+        ):
+            unauthenticated([error_response])
+            payload = await logs_module._download_logs_to_tempfile("abc123")
+        assert payload["code"] == ErrorCode.HTTP_ERROR
+        assert payload["status_code"] == 503

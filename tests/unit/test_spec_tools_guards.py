@@ -493,11 +493,12 @@ class TestSeriesStreamCeilingWiring:
         await tool.run({"profile_id": "abc123", "from": "-1d"})
         assert calls[0]["max_response_bytes"] == spec_tools.MAX_SERIES_RESPONSE_BYTES
 
-    async def test_a_non_series_call_carries_no_cap(self, monkeypatch, calls):
+    async def test_a_non_series_call_carries_the_configured_rest_cap(self, monkeypatch, calls):
+        monkeypatch.setenv("NEXTDNS_REST_MAX_RESPONSE_BYTES", "8388608")
         monkeypatch.setattr(spec_tools, "api_request_payload", _fake_api({"data": []}, calls))
         tool = spec_tools.SpecApiTool({r.operation_id: r for r in spec_tools.spec_routes()}["getDenylist"])
         await tool.run({"profile_id": "abc123"})
-        assert "max_response_bytes" not in calls[0]
+        assert calls[0]["max_response_bytes"] == 8 * 1024 * 1024
 
     async def test_a_transport_ceiling_refusal_becomes_the_series_ceiling_payload(self, monkeypatch, calls):
         async def capped_transport(*args, **kwargs):
@@ -635,6 +636,30 @@ class TestLegacyInjectedTransportCompatibility:
         assert payload["code"] == ErrorCode.RESPONSE_TOO_LARGE
         assert "series response ceiling" in payload["error"]
         assert payload["response_bytes"] > spec_tools.MAX_SERIES_RESPONSE_BYTES
+
+    async def test_a_legacy_transport_on_a_non_series_route_gets_no_cap_kwargs(self):
+        """Pinned limitation: the REST ceiling is the shipped transport's wire bound only.
+
+        The serialized backstop prices ``;series`` answers only (aggregate
+        endpoints legitimately answer with larger documents), so a legacy
+        injected transport on a non-series route is called with no cap and
+        its answer passes through - an injected transport owns its own
+        memory bound. The shipped transport enforces both ceilings on the
+        wire (see the response-ceiling tests).
+        """
+        seen: list[dict[str, object]] = []
+
+        async def legacy_transport(method, url, params=None, json_body=None):
+            seen.append({"method": method, "url": url})
+            return {"data": [{"x": "wide-aggregate-answer", "i": i} for i in range(30_000)]}
+
+        route = next(r for r in spec_tools.spec_routes() if r.operation_id == "getDenylist")
+        tool = spec_tools.SpecApiTool(route, transport=legacy_transport)
+        result = await tool.run({"profile_id": "abc123"})
+
+        assert seen, "the legacy transport must be called with the legacy signature"
+        assert not result.is_error
+        assert result.structured_content["data"], "the aggregate answer passes through by design"
 
     def test_the_probe_reads_named_and_variadic_signatures(self):
         async def legacy(method, url, params=None, json_body=None): ...

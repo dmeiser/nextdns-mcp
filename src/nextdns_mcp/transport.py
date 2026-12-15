@@ -12,12 +12,15 @@ Call sites resolve helpers as module globals so tests can replace them.
 
 import logging
 import re
+import zlib
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 
 from . import client
 from .client import AccessDeniedError, log_safe_error, redacted
+from .config import get_rest_max_response_bytes
 from .errors import (
     ErrorCode,
     NextDNSAuthError,
@@ -31,6 +34,7 @@ from .errors import (
     upstream_error_codes,
 )
 from .payload import has_error_field
+from .state import current_server_config
 
 logger = logging.getLogger(__name__)
 
@@ -131,18 +135,15 @@ async def _api_request_json(
 ) -> dict[str, Any]:
     """Send the request and return its JSON document, raising typed errors on failure.
 
-    With ``max_response_bytes`` the response arrives through the client's
-    streaming path and the body is read only up to the cap; crossing it raises
+    The response arrives through the client's streaming path under
+    ``max_response_bytes`` (or the configured REST ceiling when omitted) and
+    the body is read only up to the cap; crossing it raises
     :class:`NextDNSResponseTooLargeError` with nothing oversized ever buffered
     or parsed. The capped body is then re-exposed as an ordinary buffered
     :class:`httpx.Response` so the status, empty-body and error-document
     handling below is the same on both paths.
     """
-    response = (
-        await (await client.get_api_client_async()).request(method, url, params=params, json=json_body)
-        if max_response_bytes is None
-        else await _request_capped(method, url, params, json_body, max_response_bytes)
-    )
+    response = await _request_capped(method, url, params, json_body, _rest_response_ceiling(max_response_bytes))
     response.raise_for_status()
     if _is_empty_success(response):
         return {"success": True}
@@ -151,25 +152,325 @@ async def _api_request_json(
     return data
 
 
-async def read_body_capped(response: httpx.Response, max_bytes: int) -> bytes:
-    """Read a (possibly streaming) response's decoded body until ``max_bytes`` is reached.
+def _rest_response_ceiling(max_response_bytes: int | None) -> int:
+    """The explicit cap when given, otherwise the serving server's configured REST ceiling."""
+    if max_response_bytes is not None:
+        return max_response_bytes
+    config = current_server_config()
+    return get_rest_max_response_bytes() if config is None else config.rest_max_response_bytes
 
-    ``aiter_bytes`` yields decoded bytes, so the result is what would be
-    parsed. The read stops after the whole chunk that reaches ``max_bytes``,
-    so the result exceeds ``max_bytes`` by up to one chunk, and is shorter
-    only at end-of-stream. The caller is the download guard's bounded
-    error-body read; its ``response_body_truncated`` flag is set either when
-    the returned body runs past the guard's byte slice or when the decoded
-    prefix exceeds ``MAX_RESPONSE_BODY_CHARS``.
+
+# Extra wire allowance for compressed bodies: the decoded cap plus gzip's slack.
+_WIRE_OVERHEAD_ALLOWANCE = 1 << 12
+#: Encodings the capped custom decoder supports; pinned so httpx cannot
+#: negotiate ``br``/``zstd`` (which its default ``Accept-Encoding`` offers).
+CAPPED_ACCEPT_ENCODING = "gzip, deflate"
+
+
+def _wire_ceiling(max_bytes: int) -> int:
+    """Wire-read allowance for a compressed body: the decoded cap plus encoding slack.
+
+    A compressed body's wire bytes always exceed its decoded bytes a little
+    (header, block framing, trailer). Cutting the wire read at the decoded cap
+    would truncate a valid body whose decoded size fits the cap. Legitimate
+    encoders add well under 0.1%; the allowance leaves room for them while
+    still bounding how much a hostile low-amplification stream can make this
+    reader read.
     """
-    parts: list[bytes] = []
+    return max_bytes + max(_WIRE_OVERHEAD_ALLOWANCE, max_bytes // 4)
+
+
+#: Bytes retained while deciding whether a ``deflate`` body is zlib-wrapped
+#: or raw. Framing is settled by the first bytes of the stream, so a small
+#: probe window is enough - and an unbounded window would let a hostile body
+#: that consumes input without emitting output (a run of empty stored
+#: blocks) retain and re-copy nearly the whole wire allowance.
+_FRAMING_PROBE_BYTES = 1 << 15
+
+
+class _DeflateDecoder:
+    """Zlib-wrapped deflate decoder with httpx's raw-deflate fallback.
+
+    Some servers send raw (headerless) deflate under ``Content-Encoding:
+    deflate``. Until the framing of the body is settled, a zlib header error
+    retries the accumulated head of the stream as raw deflate
+    (``-zlib.MAX_WBITS``): an empty or 1-byte first chunk is buffered by the
+    wrapped decoder without erroring, so the retry window only closes on
+    real output, never on an empty read.
+
+    Framing is settled by the stream's first bytes, so the decoder keeps at
+    most :data:`_FRAMING_PROBE_BYTES` of them and feeds the wrapped decoder
+    no more than that - an unbounded window would let a body that consumes
+    input while emitting output (a run of empty stored blocks) retain and
+    re-copy nearly the whole wire allowance. Whatever of the current chunk
+    exceeds the window is stashed and replayed through
+    :attr:`unconsumed_tail` once framing is settled, so a legitimate
+    body never depends on how the wire happened to be chunked. Once the
+    window is full with no error the body is wrapped, and after framing is
+    settled a zlib error is a corrupt body, never a second guess.
+    """
+
+    def __init__(self) -> None:
+        self._decoder: Any = zlib.decompressobj()
+        self._framing_open = True
+        self._probe = bytearray()
+        self._stashed = bytearray()
+
+    @property
+    def eof(self) -> bool:
+        return bool(self._decoder.eof) and not self._stashed
+
+    @property
+    def unconsumed_tail(self) -> bytes:
+        tail = self._decoder.unconsumed_tail
+        return tail + bytes(self._stashed) if self._stashed else tail
+
+    @property
+    def unused_data(self) -> bytes:
+        return self._decoder.unused_data
+
+    def _settle_wrapped(self) -> None:
+        """Commit to zlib-wrapped framing and stop retaining the head."""
+        self._framing_open = False
+        self._probe.clear()
+
+    def _retry_as_raw(self, max_length: int, original: zlib.error) -> bytes:
+        """Commit to raw deflate by re-reading the retained head that way."""
+        raw_decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+        try:
+            piece = raw_decoder.decompress(bytes(self._probe), max_length)
+        except zlib.error:
+            raise original from None
+        self._decoder = raw_decoder
+        self._framing_open = False
+        self._probe.clear()
+        return piece
+
+    def decompress(self, data: bytes, max_length: int) -> bytes:
+        if not self._framing_open:
+            # A settled call receives whatever was stashed inside ``data``,
+            # so the stash must not be exposed again - that would hand the
+            # same bytes to the decoder twice.
+            self._stashed.clear()
+            return self._decoder.decompress(data, max_length)
+        room = _FRAMING_PROBE_BYTES - len(self._probe)
+        head, excess = data[:room], data[room:]
+        self._probe += head
+        self._stashed += excess
+        try:
+            piece = self._decoder.decompress(head, max_length)
+        except zlib.error as e:
+            return self._retry_as_raw(max_length, e)
+        if piece or excess:
+            self._settle_wrapped()
+        return piece
+
+
+def _zlib_decoder_for(response: httpx.Response, *, require_identity: bool = False) -> Any:
+    """Build a bounded zlib decoder for the response encoding, None for identity, or refuse the rest.
+
+    ``require_identity`` is for callers that asked the upstream for an
+    uncompressed body (the log-download paths send ``Accept-Encoding:
+    identity``): any encoding header there is unexpected. Decoding it under
+    the download quota as the per-call output budget is how a small
+    compressed payload turns into a gigabyte-sized allocation, so it is
+    refused up front.
+    """
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding in ("", "identity"):
+        return None
+    if require_identity:
+        raise httpx.DecodingError(f"Unexpected response Content-Encoding: {encoding}", request=response.request)
+    if encoding in ("gzip", "x-gzip"):
+        return zlib.decompressobj(16 + zlib.MAX_WBITS)
+    if encoding == "deflate":
+        return _DeflateDecoder()
+    raise httpx.DecodingError(f"Unsupported response Content-Encoding: {encoding}", request=response.request)
+
+
+async def _raw_chunks_bounded(response: httpx.Response, limit: int, over: list[bool]) -> AsyncIterator[bytes]:
+    """Yield raw wire chunks, reading at most ``limit + 1`` bytes in total.
+
+    Whether the read crossed ``limit`` is appended to ``over`` rather than
+    raised here: for an identity body the limit *is* the caller's decoded
+    cap, and crossing it is the caller's truncation signal, not this helper's
+    error.
+    """
+    if response.is_stream_consumed:
+        content = response.content
+        over.append(len(content) > limit)
+        yield content[: limit + 1]
+        return
     total = 0
-    async for chunk in response.aiter_bytes():
-        parts.append(chunk)
+    async for raw in response.aiter_raw():
+        remaining = limit + 1 - total
+        chunk = raw[:remaining]
         total += len(chunk)
-        if total >= max_bytes:
+        yield chunk
+        if total > limit:
             break
-    return b"".join(parts)
+    over.append(total > limit)
+
+
+def _require_complete_stream(decoder: Any, response: httpx.Response, wire_over: bool, wire_limit: int) -> None:
+    """Fail closed when a compressed stream was cut short by its wire allowance or its upstream.
+
+    Per-member ``unused_data`` and trailing bytes are handled in
+    ``_inflate_chunks`` while streaming; by the time the wire is exhausted
+    the live decoder must simply have reached ``eof``.
+    """
+    if wire_over:
+        raise NextDNSResponseTooLargeError(
+            f"Compressed response body exceeded the {wire_limit}-byte wire ceiling", wire_limit
+        )
+    if not decoder.eof:
+        raise httpx.DecodingError("Response ended before the compressed stream was complete", request=response.request)
+
+
+def _next_member(state: dict[str, Any], response: httpx.Response, gzip_members: bool) -> None:
+    """Start a fresh member when the live decoder reached eof.
+
+    A gzip body may concatenate members (RFC 1952 §2.2), so parked bytes
+    after eof are the next member. A deflate stream has no member concept:
+    those bytes are unexpected trailing data.
+    """
+    if state["decoder"].eof:
+        if not gzip_members:
+            raise httpx.DecodingError(
+                "Compressed response ended with unexpected trailing data", request=response.request
+            )
+        state["decoder"] = zlib.decompressobj(16 + zlib.MAX_WBITS)
+
+
+def _decompress_into_state(state: dict[str, Any], max_bytes: int, response: httpx.Response) -> bytes:
+    """Inflate the parked bytes under the remaining budget, advancing ``state``."""
+    decoder = state["decoder"]
+    try:
+        piece = decoder.decompress(state["pending"], max_bytes + 1 - state["total"])
+    except zlib.error as e:
+        raise httpx.DecodingError("Failed to decompress response body", request=response.request) from e
+    state["total"] += len(piece)
+    state["pending"] = decoder.unconsumed_tail or decoder.unused_data
+    return piece
+
+
+async def _drain_members(
+    state: dict[str, Any], max_bytes: int, response: httpx.Response, gzip_members: bool
+) -> AsyncIterator[bytes]:
+    """Inflate everything parked in ``state`` under the shared output budget.
+
+    ``state`` carries the live ``decoder``, the ``pending`` bytes, and the
+    cumulative ``total``, so a member boundary can rebind the decoder
+    without losing the budget across calls. Draining continues while bytes
+    remain parked - an ``unconsumed_tail`` when the output budget limited a
+    call, or a follow-on member's bytes after ``eof``.
+    """
+    while state["pending"] and state["total"] <= max_bytes:
+        _next_member(state, response, gzip_members)
+        piece = _decompress_into_state(state, max_bytes, response)
+        if piece:
+            yield piece
+
+
+async def _inflate_chunks(
+    raw_chunks: AsyncIterator[bytes],
+    decoder: Any,
+    max_bytes: int,
+    response: httpx.Response,
+    wire_over: list[bool],
+    wire_limit: int,
+    *,
+    gzip_members: bool = False,
+) -> AsyncIterator[bytes]:
+    """Decompress raw chunks under a fixed output budget, yielding at most ``max_bytes + 1`` bytes.
+
+    A read that finishes under the budget must have carried a complete
+    compressed stream: a truncated one raises so no caller parses or keeps a
+    partial body. A wire read that crossed its own allowance raises the typed
+    too-large error naming that allowance. Every concatenated gzip member is
+    decoded under the same cumulative output budget.
+    """
+    state: dict[str, Any] = {"decoder": decoder, "pending": b"", "total": 0}
+    async for raw in raw_chunks:
+        state["pending"] += raw
+        async for piece in _drain_members(state, max_bytes, response, gzip_members):
+            yield piece
+        if state["total"] > max_bytes:
+            return
+    _require_complete_stream(state["decoder"], response, bool(wire_over and wire_over[-1]), wire_limit)
+
+
+def _capped_request_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    """Caller headers with the capped decoder's encodings pinned.
+
+    httpx's default ``Accept-Encoding`` also offers ``br``/``zstd``; the
+    bounded zlib decoder refuses those, so negotiation is pinned to what it
+    can decode before the request is made.
+    """
+    pinned = {k: v for k, v in (headers or {}).items() if k.lower() != "accept-encoding"}
+    pinned["Accept-Encoding"] = CAPPED_ACCEPT_ENCODING
+    return pinned
+
+
+def _decoder_for_response(response: httpx.Response, *, require_identity: bool = False) -> Any:
+    """The decoder for ``response``, or None when its bytes are already decoded.
+
+    An already-consumed httpx response carries decoded ``.content`` bytes,
+    so re-inflating them against ``content-encoding`` would fail; the
+    ``require_identity`` refusal is still enforced first so a consumed
+    compressed response cannot slip past a caller that demanded identity.
+    """
+    if response.is_stream_consumed:
+        encoding = response.headers.get("content-encoding", "identity").strip().lower()
+        if require_identity and encoding not in ("", "identity"):
+            raise httpx.DecodingError(f"Unexpected response Content-Encoding: {encoding}", request=response.request)
+        return None
+    return _zlib_decoder_for(response, require_identity=require_identity)
+
+
+async def iter_decoded_body_capped(
+    response: httpx.Response, max_bytes: int, *, require_identity: bool = False
+) -> AsyncIterator[bytes]:
+    """Yield decoded body chunks totaling at most ``max_bytes + 1`` bytes.
+
+    httpx's ``aiter_bytes`` decompresses each wire chunk without an output
+    bound, so a few KiB of gzip can expand into megabytes in memory before a
+    caller's cap check ever runs. Reading ``aiter_raw`` under a wire allowance
+    (the decoded cap for identity bodies, a slack-adjusted cap for compressed
+    ones) and inflating through ``zlib.decompressobj`` with a per-call output
+    budget keeps both the wire read and the decoded output bounded. At most
+    one byte past ``max_bytes`` is yielded, which is enough for a caller to
+    detect truncation. A compressed body that finishes under the budget must
+    have reached the end of its stream; a truncated one raises
+    ``httpx.DecodingError``. ``require_identity`` refuses any encoding header
+    other than ``identity`` instead of decoding it.
+    """
+    # A stream consumed via `aiter_raw()` raises `ResponseNotRead` on
+    # `.content`, as httpx itself does.
+    decoder = _decoder_for_response(response, require_identity=require_identity)
+    if decoder is None:
+        async for chunk in _raw_chunks_bounded(response, max_bytes, []):
+            yield chunk
+        return
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    wire_limit = _wire_ceiling(max_bytes)
+    wire_over: list[bool] = []
+    raw_chunks = _raw_chunks_bounded(response, wire_limit, wire_over)
+    async for chunk in _inflate_chunks(
+        raw_chunks, decoder, max_bytes, response, wire_over, wire_limit, gzip_members=encoding in ("gzip", "x-gzip")
+    ):
+        yield chunk
+
+
+async def read_body_capped(response: httpx.Response, max_bytes: int) -> bytes:
+    """Read a (possibly streaming) response's decoded body, bounded to ``max_bytes + 1`` bytes.
+
+    Decompression and chunk slicing share :func:`iter_decoded_body_capped`,
+    so a small gzip payload cannot expand past the caller's budget and an
+    oversized chunk is never appended whole. The extra byte preserves the
+    caller's truncation signal (``len(body) > max_bytes``).
+    """
+    return b"".join([chunk async for chunk in iter_decoded_body_capped(response, max_bytes)])
 
 
 def buffered_response(status_code: int, headers: httpx.Headers, body: bytes, request: httpx.Request) -> httpx.Response:
@@ -188,20 +489,29 @@ def buffered_response(status_code: int, headers: httpx.Headers, body: bytes, req
     return httpx.Response(status_code, headers=stripped, content=body, request=request)
 
 
-async def _request_capped(
-    method: str, url: str, params: dict[str, Any] | None, json_body: Any, max_response_bytes: int
+async def stream_response_capped(
+    http_client: Any,
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    json_body: Any = None,
+    max_response_bytes: int,
 ) -> httpx.Response:
-    """Stream the response, buffering it only while it stays under the cap.
+    """Stream a request through ``http_client.stream`` under an incremental decoded-byte ceiling.
 
     The cap counts *decoded* body bytes - the bytes that would be parsed and
-    returned - which ``aiter_bytes`` yields after undoing any content
-    encoding, and the boundary is exact: a body of exactly
-    ``max_response_bytes`` passes, and a longer one is refused before the
-    chunk that crosses the cap is ever appended.
+    returned - decompressed under a bounded output budget as they arrive. A
+    body of exactly ``max_response_bytes`` passes, and a longer one is refused
+    with :class:`NextDNSResponseTooLargeError` as soon as the crossing byte is
+    produced. The result is a buffered copy with stale encoding headers
+    stripped, so status and JSON handling read plain decoded bytes.
     """
-    async with (await client.get_api_client_async()).stream(method, url, params=params, json=json_body) as streamed:
+    request_headers = _capped_request_headers(headers)
+    async with http_client.stream(method, url, params=params, headers=request_headers, json=json_body) as streamed:
         body = bytearray()
-        async for chunk in streamed.aiter_bytes():
+        async for chunk in iter_decoded_body_capped(streamed, max_response_bytes):
             if len(body) + len(chunk) > max_response_bytes:
                 logger.warning(
                     "HTTP response to %s %s exceeded the %d-byte response ceiling",
@@ -215,6 +525,20 @@ async def _request_capped(
                 )
             body += chunk
         return buffered_response(streamed.status_code, streamed.headers, bytes(body), streamed.request)
+
+
+async def _request_capped(
+    method: str, url: str, params: dict[str, Any] | None, json_body: Any, max_response_bytes: int
+) -> httpx.Response:
+    """Stream a NextDNS API request under the caller's decoded-byte ceiling."""
+    return await stream_response_capped(
+        await client.get_api_client_async(),
+        method,
+        url,
+        params=params,
+        json_body=json_body,
+        max_response_bytes=max_response_bytes,
+    )
 
 
 def _http_error_parts(error: Exception) -> tuple[int | None, Any]:
@@ -334,7 +658,7 @@ async def fetch_analytics_payload(
     ``MAX_SERIES_RESPONSE_BYTES`` at every door, and the dashboard's bounded
     analytics endpoints under its own ``MAX_DASHBOARD_RESPONSE_BYTES``
     (``tools/dashboard/data.py``, issue #550). A caller that names no cap
-    gets no cap.
+    gets the configured REST ceiling (``NEXTDNS_REST_MAX_RESPONSE_BYTES``).
     """
     payload = await api_request_payload("GET", url, params=params, max_response_bytes=max_response_bytes)
     if is_error_payload(payload):
