@@ -118,9 +118,12 @@ async def _create_profile(runner: ContainerE2ERunner, session: ClientSession) ->
     """Create a test profile for live writes; empty when creation failed."""
     log_info("Step 1: Creating test profile for live writes...")
     p_name = _profile_name(runner.variant)
-    ok, res = await runner.execute_call(session, "createProfile", {"name": p_name})
+    ok, res = await runner.execute_call(session, "createProfile", {"name": p_name}, retry_on_error=False)
     created_profile_id = _unwrap_id(res) if ok else ""
     if created_profile_id:
+        # Record at the create site, not at the return: a mid-suite exception
+        # must still reach cleanup holding the id it created (#973).
+        runner._created_profile_id = created_profile_id
         with open_private_file(runner.artifacts_dir / "test_profile_id.txt", "w") as f:
             f.write(created_profile_id)
         log_success(f"Created test profile: {created_profile_id}")
@@ -141,19 +144,15 @@ async def _fetch_existing_profile(runner: ContainerE2ERunner, session: ClientSes
     return ""
 
 
-async def provision_profile(runner: ContainerE2ERunner, session: ClientSession) -> tuple[str, str]:
-    """Create (live writes) or fetch (read-only) the test profile.
+async def provision_profile(runner: ContainerE2ERunner, session: ClientSession) -> str:
+    """Create (live writes) or fetch (read-only) the test profile; empty when provisioning fails.
 
-    Returns:
-        A (profile_id, created_profile_id) pair; ``profile_id`` is empty when
-        provisioning failed. ``created_profile_id`` is non-empty only when this
-        run created the profile and must clean it up.
+    A profile this run created is recorded on ``runner._created_profile_id`` at
+    its create site, which is what the run's cleanup reads.
     """
     if runner.allow_live_writes:
-        created_profile_id = await _create_profile(runner, session)
-        return created_profile_id, created_profile_id
-    profile_id = await _fetch_existing_profile(runner, session)
-    return profile_id, ""
+        return await _create_profile(runner, session)
+    return await _fetch_existing_profile(runner, session)
 
 
 def read_arguments(
