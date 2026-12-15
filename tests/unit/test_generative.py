@@ -767,6 +767,16 @@ async def test_default_tool_names_derive_from_the_catalog():
 
 
 @pytest.mark.asyncio
+async def test_a_catalog_rename_reaches_the_default_registered_names(monkeypatch):
+    """The defaults are read from the catalog, not copied from it."""
+    monkeypatch.setattr(generative_module, "generative_ui_content_tool_names", lambda: ("renamed_view",), raising=False)
+    monkeypatch.setattr(generative_module, "generative_ui_data_tool_names", lambda: ("renamed_search",), raising=False)
+
+    tools = await _tool_map(PrefabGenerativeUI())
+    assert set(tools) == {"renamed_view", "renamed_search"}
+
+
+@pytest.mark.asyncio
 async def test_explicit_tool_names_override_the_catalog_defaults():
     gen_ui = PrefabGenerativeUI(tool_name="custom_generate", components_tool_name="custom_search")
 
