@@ -192,7 +192,10 @@ def _sum_query_bucket(values: Iterable[int | float]) -> int | float:
 
 def _bucket_validated_queries(queries: list[int | float], point_count: int, bucket_size: int) -> list[int | float]:
     """Sum already-validated query counts into chunks of ``bucket_size``."""
-    return [_sum_query_bucket(queries[start : min(start + bucket_size, point_count)]) for start in range(0, point_count, bucket_size)]
+    return [
+        _sum_query_bucket(queries[start : min(start + bucket_size, point_count)])
+        for start in range(0, point_count, bucket_size)
+    ]
 
 
 def _downsample_prepared(
@@ -206,7 +209,9 @@ def _downsample_prepared(
         return times, prepared
     bucket_size = math.ceil(point_count / max_points)
     new_times = [times[i] for i in range(0, point_count, bucket_size)]
-    new_series = [_with_queries(pair, _bucket_validated_queries(pair.queries, point_count, bucket_size)) for pair in prepared]
+    new_series = [
+        _with_queries(pair, _bucket_validated_queries(pair.queries, point_count, bucket_size)) for pair in prepared
+    ]
     return new_times, new_series
 
 

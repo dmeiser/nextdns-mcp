@@ -54,7 +54,9 @@ class _FakeClient:
 
 
 def _step(harness: Any, name: str, vdata: dict[str, Any] | None = None) -> Any:
-    return harness.Step(id=f"v.{name}", section="t", tool="t", description="d", prompt="p", verify=name, vdata=vdata or {})
+    return harness.Step(
+        id=f"v.{name}", section="t", tool="t", description="d", prompt="p", verify=name, vdata=vdata or {}
+    )
 
 
 def _run(harness: Any) -> Any:
@@ -127,7 +129,9 @@ def test_profile_renamed_requires_the_renamed_name_and_matching_id(harness: Any,
 )
 def test_profile_gone_requires_a_404_and_a_clean_listing(harness: Any, by_path: dict, expected: str, verdict: str):
     client = _FakeClient(by_path=by_path)
-    status, err, _, rest = asyncio.run(harness._verify_step(client, _targets(harness), "pid1", _step(harness, "profile_gone")))
+    status, err, _, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "profile_gone"))
+    )
     assert status == expected
     assert rest["verified_gone"] is (expected == "passed")
     assert verdict in rest["verdict"]
@@ -252,7 +256,9 @@ def test_list_remove_added_checks_only_the_added_entry(harness: Any, response: d
 @pytest.mark.parametrize("ok", [True, False])
 def test_rewrite_list_reports_the_rest_read(harness: Any, ok: bool):
     client = _FakeClient(by_path={"/profiles/pid1/rewrites": {"status": 200 if ok else 500, "ok": ok, "body": {}}})
-    status, _, _, rest = asyncio.run(harness._verify_step(client, _targets(harness), "pid1", _step(harness, "rewrite_list")))
+    status, _, _, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "rewrite_list"))
+    )
     assert status == ("passed" if ok else "failed")
     assert rest == {"endpoint": "GET /profiles/pid1/rewrites", "rest_status": 200 if ok else 500}
 
@@ -288,7 +294,9 @@ def test_rewrite_add_checks_the_record_name(harness: Any, rows: list, expected: 
 def test_analytics_queries_the_metric_with_expected_params(harness: Any, vdata: dict, path: str, params: dict):
     body_data = [{"queries": [3, 5]}] if vdata.get("series") else []
     client = _FakeClient(by_path={path: {"status": 200, "ok": True, "body": {"data": body_data}}})
-    status, _, _, rest = asyncio.run(harness._verify_step(client, _targets(harness), "pid1", _step(harness, "analytics", vdata)))
+    status, _, _, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "analytics", vdata))
+    )
     assert status == "passed"
     assert client.got == [(path, params)]
     assert rest["endpoint"] == f"GET {path}" and rest["params"] == params
@@ -305,7 +313,9 @@ def test_analytics_failure_reports_not_ok(harness: Any):
 
 def test_tool_ok_passes_without_a_rest_call(harness: Any):
     client = _FakeClient()
-    status, err, reason, rest = asyncio.run(harness._verify_step(client, _targets(harness), "pid1", _step(harness, "tool_ok")))
+    status, err, reason, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "tool_ok"))
+    )
     assert (status, err, reason) == ("passed", "", "")
     assert "call log" in rest["note"]
     assert client.got == [] and client.deleted == []
@@ -338,7 +348,9 @@ def test_plot_verifier_reads_the_configured_plot_profile(harness: Any, monkeypat
 @pytest.mark.parametrize("ok", [True, False])
 def test_logs_get_reads_ten_recent_logs(harness: Any, ok: bool):
     client = _FakeClient(by_path={"/profiles/pid1/logs": {"status": 200 if ok else 500, "ok": ok, "body": {}}})
-    status, _, _, rest = asyncio.run(harness._verify_step(client, _targets(harness), "pid1", _step(harness, "logs_get")))
+    status, _, _, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "logs_get"))
+    )
     assert status == ("passed" if ok else "failed")
     assert client.got == [("/profiles/pid1/logs", {"limit": 10})]
     assert rest == {"endpoint": "GET /profiles/pid1/logs", "rest_status": 200 if ok else 500}
@@ -366,6 +378,8 @@ def test_logs_download_passes_with_retained_logs_on_the_target_profile(harness: 
             }
         }
     )
-    status, _, _, rest = asyncio.run(harness._verify_step(client, _targets(harness), "pid1", _step(harness, "logs_download")))
+    status, _, _, rest = asyncio.run(
+        harness._verify_step(client, _targets(harness), "pid1", _step(harness, "logs_download"))
+    )
     assert status == "passed" and rest["has_logs"] is True
     assert rest["endpoint"] == "GET /profiles/pid1/logs"

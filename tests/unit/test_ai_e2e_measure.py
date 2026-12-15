@@ -291,7 +291,9 @@ class TestRateLimitIsNotAVerdict:
     def test_a_refused_call_is_retried_with_a_pause(self, harness):
         """Observed: six allowlist/denylist write steps failed this way in one run."""
         run = harness.ActorRun(command=["x"], final_text="The request failed because the rate limit was reached.")
-        run.tool_calls = [harness.ToolCall(name="nextdns_call_tool", args={"name": "removeFromAllowlist"}, is_error=True)]
+        run.tool_calls = [
+            harness.ToolCall(name="nextdns_call_tool", args={"name": "removeFromAllowlist"}, is_error=True)
+        ]
         run.tool_calls[0].result_text = self.FOUR29
         assert harness._transient_actor_failure(run, self.FOUR29.lower()) == (
             "rate-limited",
@@ -594,7 +596,11 @@ class TestStepEndpointExpectations:
         died with `Unknown tool: 'manageProfiles'` after the steps had all
         passed.
         """
-        assert harness._profile_lifecycle_call("create", name="PN") == ("createProfile", {"name": "PN"}, "createProfile")
+        assert harness._profile_lifecycle_call("create", name="PN") == (
+            "createProfile",
+            {"name": "PN"},
+            "createProfile",
+        )
         assert harness._profile_lifecycle_call("delete", pid="abc123") == (
             "deleteProfile",
             {"profile_id": "abc123"},
@@ -608,7 +614,9 @@ class TestTransientActorFailure:
     def test_lazy_tool_registration_is_retried(self, harness):
         run = harness.ActorRun(command=["x"])
         run.tool_calls = [
-            harness.ToolCall(name="nextdns.foo", args={}, is_error=True, result_text="failed with unknown tool 'nextdns.foo'")
+            harness.ToolCall(
+                name="nextdns.foo", args={}, is_error=True, result_text="failed with unknown tool 'nextdns.foo'"
+            )
         ]
         assert harness._transient_actor_failure(run, "failed with unknown tool 'nextdns.foo'") == (
             "unknown-tool",

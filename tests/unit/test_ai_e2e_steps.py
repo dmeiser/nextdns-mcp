@@ -83,7 +83,9 @@ class TestProfileScopedCallMatching:
             description="d",
             prompt="p",
             verify="plots",
-            expect=harness._expect_local("plotAnalytics", args=("status",), result=("image",), profile=harness.PLOT_PROFILE),
+            expect=harness._expect_local(
+                "plotAnalytics", args=("status",), result=("image",), profile=harness.PLOT_PROFILE
+            ),
         )
         label = harness._expect_label(step)
         assert "plotAnalytics" in label
@@ -148,7 +150,9 @@ class TestVerifyStepVerdicts:
 
         targets = harness.TaskTargets(profile_name="P", tag="tg")
         client = _FakeClient()
-        status, err, _, rest = asyncio.run(harness._verify_step(client, targets, "", self._step(harness, "profile_gone")))
+        status, err, _, rest = asyncio.run(
+            harness._verify_step(client, targets, "", self._step(harness, "profile_gone"))
+        )
         assert status == "failed"
         assert "no profile id" in err
         assert rest["verified_gone"] is False and rest["verdict"] == harness.INDETERMINATE
@@ -261,7 +265,9 @@ class TestVerifyStepVerdicts:
 
         no_logs = _FakeClient(by_path={"/profiles/plotpid/logs": {"ok": True, "body": {"data": []}}})
         no_logs.plot_profile = "plotpid"
-        status, _, _, rest = asyncio.run(harness._verify_step(no_logs, targets, "pid1", self._step(harness, "logs_download")))
+        status, _, _, rest = asyncio.run(
+            harness._verify_step(no_logs, targets, "pid1", self._step(harness, "logs_download"))
+        )
         assert status == "skipped"
         assert rest["endpoint"] == "GET /profiles/plotpid/logs"
 
@@ -284,7 +290,9 @@ class TestVerifyStepVerdicts:
         assert rest["endpoint"] == "GET /profiles/pid1/analytics/status"
 
         logs = _FakeClient(by_path={"/profiles/pid1/logs": {"ok": True, "body": {"data": [{"domain": "x"}]}}})
-        status, _, _, rest = asyncio.run(harness._verify_step(logs, targets, "pid1", self._step(harness, "logs_download")))
+        status, _, _, rest = asyncio.run(
+            harness._verify_step(logs, targets, "pid1", self._step(harness, "logs_download"))
+        )
         assert status == "passed"
         assert rest["endpoint"] == "GET /profiles/pid1/logs"
         assert [path for path, _ in plots.got + logs.got] == [
@@ -310,7 +318,9 @@ class TestVerifyStepVerdicts:
 
         targets = harness.TaskTargets(profile_name="P", tag="tg")
         client = _FakeClient()
-        status, err, reason, rest = asyncio.run(harness._verify_step(client, targets, "pid1", self._step(harness, verify)))
+        status, err, reason, rest = asyncio.run(
+            harness._verify_step(client, targets, "pid1", self._step(harness, verify))
+        )
         assert status == "failed"
         assert err == f"unknown verifier {verify!r}"
         assert reason == "" and rest == {}
@@ -355,7 +365,9 @@ class TestMissingProfileIdNeverLaunchesTheActor:
 
     def test_delete_step_is_skipped_before_the_actor_runs(self, harness, tmp_path, monkeypatch):
 
-        step = next(s for s in harness.build_steps(harness.TaskTargets(profile_name="P", tag="t0")) if s.id == "profiles.delete")
+        step = next(
+            s for s in harness.build_steps(harness.TaskTargets(profile_name="P", tag="t0")) if s.id == "profiles.delete"
+        )
         state = self._state(harness, tmp_path, step)
         assert state.pid == ""
 
@@ -370,7 +382,9 @@ class TestMissingProfileIdNeverLaunchesTheActor:
     def test_create_step_is_not_caught_by_the_skip(self, harness, tmp_path, monkeypatch):
         """profiles.create names no {profile_id}: it must still reach the actor."""
 
-        step = next(s for s in harness.build_steps(harness.TaskTargets(profile_name="P", tag="t0")) if s.id == "profiles.create")
+        step = next(
+            s for s in harness.build_steps(harness.TaskTargets(profile_name="P", tag="t0")) if s.id == "profiles.create"
+        )
         state = self._state(harness, tmp_path, step)
 
         class _Reached(Exception):
@@ -591,7 +605,9 @@ class TestServerCallEvidence:
             "d",
             "p",
             "chart",
-            expect=harness._expect_local("plotAnalytics", args=("status",), result=("AreaChart",), profile=harness.PLOT_PROFILE),
+            expect=harness._expect_local(
+                "plotAnalytics", args=("status",), result=("AreaChart",), profile=harness.PLOT_PROFILE
+            ),
         )
         base = {
             "tool": "plotAnalytics",

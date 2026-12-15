@@ -915,7 +915,9 @@ class TestEffectiveChildEnvironment:
         assert second["NEXTDNS_API_KEY"] == "sk-run-account"
         assert get_api_key(second) == "sk-run-account"
 
-    def test_the_generated_actor_config_drops_a_key_file_the_run_has_no_credential_for(self, harness, monkeypatch, tmp_path):
+    def test_the_generated_actor_config_drops_a_key_file_the_run_has_no_credential_for(
+        self, harness, monkeypatch, tmp_path
+    ):
         """opencode launches the actor's server from the SERIALIZED env, not the pinned map.
 
         A config that declares only NEXTDNS_API_KEY_FILE, whose file is absent when
@@ -1634,7 +1636,9 @@ class TestAbnormalExitKillsTheProcessGroup:
             pytest.skip("directory permissions do not block root")
         workdir.chmod(0o500)
         try:
-            cfg = harness.HarnessConfig(command=["sh", "-c", f"echo $$ > {marker}; echo hello; sleep 30 >/dev/null 2>&1 &"])
+            cfg = harness.HarnessConfig(
+                command=["sh", "-c", f"echo $$ > {marker}; echo hello; sleep 30 >/dev/null 2>&1 &"]
+            )
             run = asyncio.run(harness.run_actor(cfg, "p", workdir, retries=0))
         finally:
             workdir.chmod(0o700)

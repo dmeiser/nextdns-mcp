@@ -139,7 +139,9 @@ class TestStepRangeCli:
         )
         assert seen == {"steps": "20-21,profiles.delete", "start": "logs.get", "end": "99"}
 
-    def test_tool_search_flag_reaches_the_server_env_without_leaking_into_process_env(self, harness, monkeypatch, tmp_path):
+    def test_tool_search_flag_reaches_the_server_env_without_leaking_into_process_env(
+        self, harness, monkeypatch, tmp_path
+    ):
         """--tool-search used to write os.environ without restoring it."""
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
         monkeypatch.delenv("NEXTDNS_TOOL_SEARCH", raising=False)
