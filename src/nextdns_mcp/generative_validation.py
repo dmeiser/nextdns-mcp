@@ -507,7 +507,8 @@ def _is_action_property(key: Any) -> bool:
 _MEDIA_COMPONENT_TYPES = frozenset({"Image", "Audio", "Video"})
 
 # Where a serialized component keeps its children: ``children``, and the ``else`` branch
-# of an If/Elif/Else chain (its cases are pushed by ``_extend_condition_cases``).
+# of an If/Elif/Else chain (whose ``cases`` entries are pushed by ``_extend_condition_cases``
+# and keep their own bodies in ``children``).
 _COMPONENT_CHILD_KEYS = ("children", "else")
 _LINK_COMPONENT_TYPE = "Link"
 _RESERVED_STATE_PREFIX = "$"
@@ -642,7 +643,11 @@ def _check_action_property_values(node: dict[str, Any]) -> None:
 _POS_ENVELOPE = "envelope"
 _POS_COMPONENT = "component"
 _POS_ACTION = "action"
+_POS_CASE = "case"
 _POS_DATA = "data"
+# Positions that hold no component of their own: a component-shaped object anywhere in one
+# of them is still a component the renderer can reach (see ``_effective_position``).
+_DATA_LIKE_POSITIONS = (_POS_DATA, _POS_CASE)
 
 
 def _is_component_shaped(value: Any) -> bool:
@@ -721,6 +726,7 @@ _CHILD_POSITIONS: dict[str, Callable[[Any, Any], str]] = {
     _POS_ENVELOPE: lambda key, value: _envelope_child_position(key),
     _POS_COMPONENT: lambda key, value: _component_child_position(key),
     _POS_ACTION: _action_child_position,
+    _POS_CASE: lambda key, value: _case_child_position(key),
     _POS_DATA: lambda key, value: _POS_DATA,
 }
 
@@ -738,31 +744,41 @@ def _extend_envelope_defs(stack: list[tuple[Any, str]], position: str, key: Any,
     return True
 
 
+def _case_child_position(key: Any) -> str:
+    """A serialized case map renders its body from ``children``; its other keys are data."""
+    return _POS_COMPONENT if key == "children" else _POS_DATA
+
+
+def _extend_condition_cases(stack: list[tuple[Any, str]], position: str, key: Any, value: Any) -> bool:
+    """An If/Elif/Else chain serializes to a ``Condition`` node whose bodies sit in ``cases``.
+
+    Each case entry is a map holding its rendered body in ``children``, so the entries go on
+    the stack at ``_POS_CASE``, where ``children`` is a component position and everything
+    else is data. Taking the key here is also what keeps the subtree walked once: pushing
+    ``cases`` again as an ordinary child re-enters every case as data, and a ``Condition``
+    nested in another's cases then doubles the walk per level.
+    """
+    if position != _POS_COMPONENT or key != "cases" or not isinstance(value, list):
+        return False
+    stack.extend((case, _POS_CASE) for case in value)
+    return True
+
+
 def _extend_wire_stack(stack: list[tuple[Any, str]], node: dict[str, Any], position: str) -> None:
     for key, value in node.items():
-        if _extend_envelope_defs(stack, position, key, value):
+        if _extend_envelope_defs(stack, position, key, value) or _extend_condition_cases(stack, position, key, value):
             continue
         stack.append((value, _child_position(key, value, position)))
 
 
-def _extend_condition_cases(stack: list[tuple[Any, str]], node: dict[str, Any]) -> None:
-    """An If/Elif/Else chain serializes to a ``Condition`` node whose bodies sit in ``cases``."""
-    cases = node.get("cases")
-    if not isinstance(cases, list):
-        return
-    for case in cases:
-        children = case.get("children") if isinstance(case, dict) else None
-        if children is not None:
-            stack.append((children, _POS_COMPONENT))
-
-
 def _effective_position(node: dict[str, Any], position: str) -> str:
-    """A component-shaped object in data position is a component wherever it sits.
+    """A component-shaped object in a data-like position is a component wherever it sits.
 
     Classifying at the visit — rather than only when a parent pushes a child — covers
-    a payload dictionary directly inside an action as well as a table cell or a list.
+    a payload dictionary directly inside an action as well as a table cell, a list, or a
+    serialized condition's ``cases`` entry.
     """
-    if position == _POS_DATA and _is_component_shaped(node):
+    if position in _DATA_LIKE_POSITIONS and _is_component_shaped(node):
         return _POS_COMPONENT
     return position
 
@@ -773,8 +789,6 @@ def _visit_wire_node(stack: list[tuple[Any, str]], node: Any, position: str) -> 
         position = _effective_position(node, position)
         _check_wire_node(node)
         _check_positioned_node(node, position)
-        if position == _POS_COMPONENT:
-            _extend_condition_cases(stack, node)
         _extend_wire_stack(stack, node, position)
     elif isinstance(node, (list, tuple)):
         stack.extend((child, position) for child in node)

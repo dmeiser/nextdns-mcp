@@ -23,6 +23,7 @@ from prefab_ui.components.base import Component
 
 from nextdns_mcp import chart_ui
 from nextdns_mcp import generative as generative_module
+from nextdns_mcp import generative_validation as validation_module
 from nextdns_mcp.generative import PrefabGenerativeUI
 from nextdns_mcp.generative_validation import (
     _ACTIVE_COMPONENT_TYPES,
@@ -357,6 +358,34 @@ def test_validate_generated_tree_checks_condition_cases():
     validate_generated_tree(_wire_app(bad_case))
     with pytest.raises(ValueError, match="component type 'Embed' is not allowed"):
         validate_generated_tree(_wire_app(wire))
+
+
+def test_wire_tree_walk_visits_a_nested_condition_subtree_once(monkeypatch):
+    """A ``Condition``'s ``cases`` are pushed once, so the gate stays linear in the tree.
+
+    ``_extend_condition_cases`` pushes each case entry at a case position, where its
+    ``children`` stay a component position. Handing the same ``cases`` list to the generic
+    data walk as well re-enters every case subtree, and a ``Condition`` nested in another's
+    cases then doubles the walk per level — model-authored code can build that depth in far
+    fewer bytes than ``MAX_CODE_BYTES``.
+    """
+    depth = 12
+    node: dict[str, Any] = {"type": "Text", "content": "leaf"}
+    for _ in range(depth):
+        node = {"type": "Condition", "cases": [{"when": "{{ flag }}", "children": [node]}]}
+
+    visits = 0
+    check_wire_node = validation_module._check_wire_node
+
+    def counting(checked: dict[str, Any]) -> None:
+        nonlocal visits
+        visits += 1
+        check_wire_node(checked)
+
+    monkeypatch.setattr(validation_module, "_check_wire_node", counting)
+    validate_generated_tree(_wire_app({"view": node}))
+    # One visit per Condition, per case map, per children list, plus the envelope and leaf.
+    assert visits <= 4 * depth + 4
 
 
 def test_validate_generated_tree_accepts_a_passive_dashboard():
