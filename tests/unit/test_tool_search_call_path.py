@@ -1485,7 +1485,7 @@ def test_the_fallback_reads_a_name_off_the_map_like_the_composites():
 class TestQueryLengthCap:
     """Regression: the scope-strip regex backtracks quadratically on unbounded
     queries (measured: 8 KB ~1.4 s, 64 KB ~88 s, synchronously on every search).
-    The query is capped at 512 characters before any scoring runs."""
+    The query is capped at ``MAX_SEARCH_QUERY_CHARS`` before any scoring runs."""
 
     @pytest.mark.asyncio
     async def test_a_huge_query_scores_like_its_capped_prefix(self, monkeypatch):
@@ -1499,7 +1499,9 @@ class TestQueryLengthCap:
         huge = "profiles settings privacy " + "z" * 100_000
         async with Client(server) as client:
             big = await client.call_tool("search_tools", {"query": huge}, raise_on_error=False)
-            capped = await client.call_tool("search_tools", {"query": huge[:512]}, raise_on_error=False)
+            capped = await client.call_tool(
+                "search_tools", {"query": huge[: ts.MAX_SEARCH_QUERY_CHARS]}, raise_on_error=False
+            )
         assert [t.get("name") for t in big.data] == [t.get("name") for t in capped.data]
 
 

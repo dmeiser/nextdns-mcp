@@ -21,18 +21,15 @@ rendered ``PrefabApp`` they answer with - is guarded here too, by
 SPDX-License-Identifier: MIT
 """
 
-import json
 from typing import Any
 
 from fastmcp.tools.base import ToolResult
 from prefab_ui.app import PrefabApp, Theme
 from prefab_ui.components.charts import AreaChart, ChartSeries
 
+from .constants import MAX_RESULT_BYTES, json_wire_bytes
 from .errors import ErrorCode, error_payload
 from .utils import sanitize_label
-
-MAX_RESULT_BYTES = 256 * 1024
-
 
 DASHBOARD_THEME = Theme(
     accent=220,
@@ -129,12 +126,13 @@ def rendered_app_bytes(app: PrefabApp) -> int:
     """UTF-8 size of a rendered app as the MCP wire carries it.
 
     Measured on ``PrefabApp.to_json`` - the document ``structured_content``
-    holds once the tool result is built - serialized exactly as the stdio server
-    writes it: compact JSON with raw UTF-8, no ``\\uXXXX`` escapes. Escaping
-    non-ASCII labels charges up to six bytes per character and overstates the
-    ceiling decision; the MCP wire does not pay those bytes.
+    holds once the tool result is built - with :func:`json_wire_bytes`, the one
+    measure every result ceiling in this package uses: compact JSON with raw
+    UTF-8, no ``\\uXXXX`` escapes. Escaping non-ASCII labels charges up to six
+    bytes per character and overstates the ceiling decision; the MCP wire does
+    not pay those bytes.
     """
-    return len(json.dumps(app.to_json(), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return json_wire_bytes(app.to_json())
 
 
 def bounded_app_result(app: PrefabApp, summary: str, surface: str) -> ToolResult | dict[str, Any]:

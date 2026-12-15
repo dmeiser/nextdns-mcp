@@ -45,6 +45,12 @@ from .tool_search_shape import is_write_tool
 
 CATALOG_MAX_RESULTS = 6
 
+# How many leading characters of a caller's query take part in scoring. The
+# scope-mention walk backtracks quadratically on query length (measured: 8 KB
+# ~1.4 s, 64 KB ~88 s, synchronously on every search), so the query is cut
+# before any scoring runs.
+MAX_SEARCH_QUERY_CHARS = 512
+
 _SEARCH_TOOL_DESCRIPTION = """Search this server's tools with the words of the task.
 
 Takes one argument object, {"query": "<words of the task>"}. The answer is an
@@ -151,7 +157,7 @@ class FallbackBM25SearchTransform(BM25SearchTransform):
         the search-and-render pair in it. Outside a scope the task's mode is
         left untouched, so a search that never renders leaks nothing.
         """
-        query = query[:512] if isinstance(query, str) else query
+        query = query[:MAX_SEARCH_QUERY_CHARS] if isinstance(query, str) else query
         catalog = self._catalog_words(tools)
         stripped = strip_scope_mentions(query, catalog.scope)
         # Name matching must use the caller's words, not the widened scoring query.

@@ -30,16 +30,15 @@ from fastmcp.tools.base import ToolAnnotations, ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from prefab_ui.app import PrefabApp
 from prefab_ui.renderer import get_generative_renderer_html
-from pydantic import PrivateAttr
+from pydantic import AnyUrl, PrivateAttr
 
 from .call_log.projection import code_sha256
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
 from .config import is_read_only
-from .constants import RENDERER_RESOURCE_URI
+from .constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI, json_wire_bytes
 from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
     EXECUTION_TIMEOUT,
-    MAX_RESULT_BYTES,
     SANDBOX_START_TIMEOUT,
     DenoPyodideSandbox,
     WirePayload,
@@ -356,6 +355,10 @@ def _result_size_bytes(result: Any) -> int:
     falling back to ``str(result)`` let short representations sneak an
     otherwise unserializable result past the size guard.
 
+    A payload with a ``to_json`` goes through :func:`json_wire_bytes`, the one
+    measure every result ceiling in this package uses, so this cap and the
+    chart surface's ceiling count the same bytes for the same document.
+
     The app a render returns is a :class:`RenderedApp`, so the payload measured
     here is the same payload FastMCP's Prefab conversion hands to the client: the
     response is serialized once per render, not once per reader.
@@ -363,7 +366,7 @@ def _result_size_bytes(result: Any) -> int:
     to_json = getattr(result, "to_json", None)
     if callable(to_json):
         try:
-            return len(json.dumps(to_json(), ensure_ascii=False).encode("utf-8"))
+            return json_wire_bytes(to_json())
         except (TypeError, ValueError) as exc:
             raise ValueError(f"result serialization via to_json failed: {exc}") from exc
     dump_json = getattr(result, "model_dump_json", None)
@@ -993,7 +996,11 @@ def _build_renderer_resource(csp: Any) -> TextResource:
     """
     resource_config = AppConfig(csp=csp)
     return TextResource(
-        uri=RENDERER_RESOURCE_URI,  # type: ignore[arg-type]
+        # RENDERER_RESOURCE_URI is the bare string this package's provider declares, and
+        # TextResource.uri is typed AnyUrl; pydantic coerces the string, so the
+        # constructor would accept it as-is. Written as AnyUrl to keep that
+        # coercion in the source instead of suppressing the report for it.
+        uri=AnyUrl(RENDERER_RESOURCE_URI),
         name="Prefab Generative Renderer",
         text=_renderer_html(),
         mime_type=UI_MIME_TYPE,
