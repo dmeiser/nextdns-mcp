@@ -30,7 +30,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import contextvars
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
@@ -209,7 +209,9 @@ async def close_redirect_client() -> None:
     await current_redirect_client_owner().aclose()
 
 
-async def _follow_redirects_to_tempfile(next_url: httpx.URL, path: str) -> dict[str, Any]:
+async def _follow_redirects_to_tempfile(
+    next_url: httpx.URL, path: str, account_bytes: Callable[[int], None] | None = None
+) -> dict[str, Any]:
     """Follow a redirect chain to the final CSV, streaming it to ``path``.
 
     The ``Location`` chain is fetched with a per-chain unauthenticated client
@@ -246,15 +248,17 @@ async def _follow_redirects_to_tempfile(next_url: httpx.URL, path: str) -> dict[
                             )
                         next_url = response.request.url.join(response.headers["location"])
                         continue
-                    return await stream._write_stream_to_tempfile(response, path)
+                    return await stream._write_stream_to_tempfile(response, path, account_bytes)
 
 
-async def _stream_download_to_path(profile_id: str, path: str) -> dict[str, Any]:
+async def _stream_download_to_path(
+    profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
+) -> dict[str, Any]:
     """Stream the log download for ``profile_id`` into ``path`` and return the payload."""
     async with client.get_api_client().stream(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:
         if not initial.has_redirect_location or initial.is_error:
-            return await stream._write_stream_to_tempfile(initial, path)
+            return await stream._write_stream_to_tempfile(initial, path, account_bytes)
         redirect_url = initial.request.url.join(initial.headers["location"])
-    return await _follow_redirects_to_tempfile(redirect_url, path)
+    return await _follow_redirects_to_tempfile(redirect_url, path, account_bytes)
