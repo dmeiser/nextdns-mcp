@@ -186,102 +186,113 @@ def _scan_out_of_quotes(
     return i, carried, lengths, False, field_start
 
 
-def _scan_in_quotes(chunk: str, start: int, carried: int) -> tuple[int, int, bool]:
+def _quote_at_chunk_end(size: int, quote: int, carried: int, at_eof: bool) -> tuple[int, int, bool, str]:
+    """Decide a quote sitting at the last position of the chunk.
+
+    With input still to read it is carried: only the next character says whether
+    it closes the field or opens an escaped pair. At end of input nothing follows,
+    so it closes the field - or leaves it open to the end - and counts as one
+    character either way, because no record break can hide behind it.
+    """
+    if at_eof:
+        return size, carried + 1, True, ""
+    return quote, carried, False, '"'
+
+
+def _scan_in_quotes(chunk: str, start: int, carried: int, at_eof: bool = False) -> tuple[int, int, bool, str]:
     """Scan ``chunk`` from ``start`` while inside a quoted field.
 
-    Returns the position reached, the carried length and whether the field ended
-    inside this chunk. A doubled ``""`` is an escaped quote, not an end, and no
-    break ends a record here, so a quote is the only character that can change
-    state - which is what makes this a ``str.find`` jump rather than a walk.
+    Returns the position reached, the carried length, whether the field ended,
+    and a quote held back for the next chunk. A doubled ``""`` is an escaped
+    quote, not an end, and no break ends a record here, so a quote is the only
+    character that can change state - which is what makes this a ``str.find``
+    jump rather than a walk.
 
-    ``_csv_scan_chunks`` never leaves an unpaired quote at a chunk end, so a
-    doubled quote here is always seen as a pair; a chunk may end on a complete
-    pair, which the doubled branch consumes and resumes still inside the field.
+    A quote at the chunk's last character is not decided here. It is either the
+    field's closer or the first half of an escaped pair, and only the next
+    character says which; no rule over the chunk's own text can tell, because
+    whether a trailing run pairs from the left or leaves one over depends on how
+    the run began - inside the field, at the field's opening quote, or as plain
+    data in an unquoted field. So it is carried, one character, and read again
+    with the lookahead it needs.
     """
     n = len(chunk)
     i = start
     while True:
         quote = chunk.find('"', i)
         if quote < 0:
-            return n, carried + (n - i), False
+            return n, carried + (n - i), False, ""
         carried += quote - i
-        if quote + 1 < n and chunk[quote + 1] == '"':
+        if quote + 1 == n:
+            return _quote_at_chunk_end(n, quote, carried, at_eof)
+        if chunk[quote + 1] == '"':
             carried += 2
             i = quote + 2
             continue
-        return quote + 1, carried + 1, True
+        return quote + 1, carried + 1, True, ""
 
 
-def _scan_csv_chunk(chunk: str, in_quotes: bool, carried: int, field_start: bool) -> tuple[bool, int, list[int], bool]:
-    """Scan one chunk; return the quote state, field-start flag, partial record length and completed records."""
+def _scan_csv_chunk(
+    chunk: str, in_quotes: bool, carried: int, field_start: bool, at_eof: bool = False
+) -> tuple[bool, int, list[int], bool, str]:
+    """Scan one chunk.
+
+    Returns the quote state, field-start flag, partial record length, completed
+    records and any quote carried for the next chunk.
+    """
     lengths: list[int] = []
     i = 0
     n = len(chunk)
+    held = ""
     while i < n:
+        before = i
         if in_quotes:
-            i, carried, exited = _scan_in_quotes(chunk, i, carried)
-            if exited:
-                in_quotes = False
+            i, carried, exited, held = _scan_in_quotes(chunk, i, carried, at_eof)
+            in_quotes = not exited
         else:
             i, carried, chunk_lengths, entered, field_start = _scan_out_of_quotes(chunk, i, carried, field_start)
             lengths.extend(chunk_lengths)
-            if entered:
-                in_quotes = True
-    return in_quotes, carried, lengths, field_start
-
-
-def _csv_yield_pending(pending: str) -> Iterator[str]:
-    """Yield a carried trailing fragment, if any."""
-    if pending:
-        yield pending
-
-
-def _trailing_quotes_are_unpaired(chunk: str) -> bool:
-    """Whether the run of quotes ending ``chunk`` leaves one quote unpaired.
-
-    Only that last quote can pair with the next chunk. Holding back a quote from
-    a complete pair is what breaks the pair: the chunk then ends on a lone quote
-    that reads as closing the field, the held-back quote resumes outside it, and
-    a record ends early - which hides a real over-ceiling record from the guard
-    instead of protecting it.
-    """
-    return (len(chunk) - len(chunk.rstrip('"'))) % 2 == 1
-
-
-def _hold_back_for_next_chunk(chunk: str) -> tuple[str, str]:
-    """Split off the one trailing character that cannot be judged alone.
-
-    Returns the character to carry and the chunk to scan. A chunk must not end
-    between the CR and the LF of a CRLF, or one record break reads as two. A
-    chunk must not end between the two quotes of a ``\"\"``, or the pair reads as a
-    field that closed and a field that opened again: the rest of the file is
-    re-segmented, a record ends early, and an over-ceiling record hides from the
-    guard while another read boundary merges records the parser saw as short
-    ones. So a quote is carried only when the trailing run is odd, and none when
-    it is a whole number of pairs - carrying a quote from a complete pair is what
-    would split it. Only the last occurrence can pair with what follows, so at
-    most one character is carried: a body made entirely of CRs stays bounded
-    instead of growing one held-back string to the size of the file.
-    """
-    if chunk[-1:] == "\r":
-        return chunk[-1:], chunk[:-1]
-    if _trailing_quotes_are_unpaired(chunk):
-        return '"', chunk[:-1]
-    return "", chunk
-
-
-def _csv_scan_chunks(src: io.TextIOWrapper) -> Iterator[str]:
-    """Yield the file in scan chunks, each ending where the scan can judge it."""
-    pending = ""
-    while True:
-        piece = src.read(_STREAM_WRITE_COALESCE_BYTES)
-        if not piece:
+            in_quotes = entered
+        if i == before:
+            # The quote that ends this run is the one ``held`` carries: rescanning
+            # it here would decide it without its lookahead.
             break
-        held, chunk = _hold_back_for_next_chunk(pending + piece)
-        pending = held
-        if chunk:
-            yield chunk
-    yield from _csv_yield_pending(pending)
+    return in_quotes, carried, lengths, field_start, held
+
+
+def _split_scan_chunk(text: str) -> tuple[str, str]:
+    """Carry a trailing CR so a CRLF is never read as two record breaks.
+
+    Returns the character to carry and the chunk to scan. Only the last CR can
+    pair with a following LF, so at most one character is carried: a body made of
+    CRs alone stays bounded instead of growing one held-back string to the size of
+    the file. Quotes are not decided here - see :func:`_scan_in_quotes` for why
+    the scanner carries them instead.
+    """
+    if text[-1:] == "\r":
+        return "\r", text[:-1]
+    return "", text
+
+
+def _csv_flush(carried: int) -> Iterator[int]:
+    """Yield the record the file ends on, when it has content and no final break."""
+    if carried:
+        yield carried
+
+
+def _csv_finish(carried: int, in_quotes: bool, field_start: bool, held: str) -> Iterator[int]:
+    """Re-scan what was held for lookahead, then flush the record the file ends on.
+
+    With end of input reached there is nothing left to pair with, so the held
+    characters are read with that decision forced: a quote closes its field, and a
+    CR outside a quoted field breaks the record instead of joining it. Reading them
+    back through the scanner, rather than counting them here, is what keeps one
+    rule for both cases.
+    """
+    if held:
+        in_quotes, carried, lengths, field_start, _ = _scan_csv_chunk(held, in_quotes, carried, field_start, True)
+        yield from lengths
+    yield from _csv_flush(carried)
 
 
 def _csv_record_lengths(src: io.TextIOWrapper) -> Iterator[int]:
@@ -291,18 +302,34 @@ def _csv_record_lengths(src: io.TextIOWrapper) -> Iterator[int]:
     quoted field, where a bare CR or LF is data. This is the quote-aware scan
     the line scan could not be: a quoted field carrying embedded breaks keeps
     every line short and still makes one record as long as the file, which is
-    the case the previous guard missed. The scan runs in bounded chunks and
-    stops at the first record over the ceiling, so a hostile body fails before
-    the reader is handed anything to materialise.
+    the case the previous guard missed. The scan runs in bounded chunks and stops
+    at the first record over the ceiling, so a hostile body fails before the
+    reader is handed anything to materialise.
+
+    The read boundary is decided jointly by the chunk split and the scan state:
+    the split carries a CR for its LF, and the scan carries a quote whose meaning
+    needs the next character. Carrying at most one character each keeps the scan
+    bounded, and record lengths stop depending on where the reads happened to
+    land - which is what makes the ceiling enforceable at all.
     """
     carried = 0
     in_quotes = False
     field_start = True
-    for chunk in _csv_scan_chunks(src):
-        in_quotes, carried, lengths, field_start = _scan_csv_chunk(chunk, in_quotes, carried, field_start)
-        yield from lengths
-    if carried:
-        yield carried
+    held = ""
+    while True:
+        piece = src.read(_STREAM_WRITE_COALESCE_BYTES)
+        if not piece:
+            break
+        held_cr, chunk = _split_scan_chunk(held + piece)
+        if chunk:
+            in_quotes, carried, lengths, field_start, quote = _scan_csv_chunk(chunk, in_quotes, carried, field_start)
+            # Both can be waiting at once, and the quote is earlier in the file:
+            # the split took the CR after it, the scan refused the quote before it.
+            held = quote + held_cr
+            yield from lengths
+        else:
+            held = held_cr
+    yield from _csv_finish(carried, in_quotes, field_start, held)
 
 
 def _csv_record_too_long(src: io.TextIOWrapper) -> bool:

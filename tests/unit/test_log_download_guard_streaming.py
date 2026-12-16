@@ -724,10 +724,30 @@ class TestCsvRecordScanner:
         """Holding back every trailing CR would grow one string to the size of the file."""
         monkeypatch.setattr(stream, "_STREAM_WRITE_COALESCE_BYTES", 8)
         body = "\r" * 5000
-        chunks = list(stream._csv_scan_chunks(cast("io.TextIOWrapper", StringIO(body))))
-        assert max(len(chunk) for chunk in chunks) <= 9
-        assert sum(len(chunk) for chunk in chunks) == 5000
         assert self._lengths(body) == [0] * 5000
+        assert stream._split_scan_chunk("\r" * 9) == ("\r", "\r" * 8)
+        assert stream._split_scan_chunk('a""') == ("", 'a""')
+
+    def test_a_chunk_edge_after_an_opening_quote_pair_keeps_the_field_open(self):
+        """A read may land inside a pair whose first quote opened the field.
+
+        A field opened with a doubled quote is not a run of escaped quotes: its
+        first quote is the field's opening quote, so the quote after it is
+        unpaired and the chunk boundary sits between the pair. Parity over the
+        chunk's text inverts that,
+        the field closes early, the embedded break ends a record, and one record
+        becomes several short ones - which is how an over-ceiling record escapes
+        the guard. The scanner has the state, so it holds the quote for the next
+        read instead of guessing from the chunk.
+        """
+        body = 'x,"""a\nb"\n'
+        whole = self._lengths_at(body, len(body) + 1)
+        assert whole == [9], whole
+        with StringIO(body, newline="") as handle:
+            assert len(list(csv.reader(handle))) == 1
+        for size in (1, 2, 3, 4, 5, 8, 16):
+            got = self._lengths_at(body, size)
+            assert got == whole, f"size {size}: {got} != {whole}"
 
     @staticmethod
     def _reference_lengths(text: str) -> list[int]:
@@ -907,6 +927,28 @@ class TestSpreadsheetSafeExport:
         )
         assert Path(path).read_bytes() == FORMULA_TRIGGER_ROW.encode()
         assert payload["size"] == len(FORMULA_TRIGGER_ROW.encode())
+
+    async def test_safe_export_refuses_a_record_whose_opening_quote_straddles_a_chunk(self, tmp_path):
+        """The documented ceiling holds at the production read size, not only in the scanner.
+
+        The quoted field's opening quote pair lands on the 64 KiB read boundary,
+        so the first chunk ends one quote into the field. A scanner that guesses
+        the pairing from chunk text closes the field there, reads the 26,000
+        embedded newlines as record breaks, and rewrites a 1.12 M-character
+        record it was built to refuse - after ``csv.reader`` materialised it.
+        """
+        field0 = "A" * 65533
+        field1 = '"""' + "a\n" * 26_000 + '"'
+        rest = ",".join("b" * 100_000 for _ in range(10))
+        body = f"{field0},{field1},{rest}\n"
+        assert len(body) > stream._FORMULA_ESCAPE_MAX_LINE_CHARS
+        path = str(tmp_path / "safe.csv")
+        with pytest.raises(logs_module.DownloadTooLargeError) as exc_info:
+            await logs_module._write_stream_to_tempfile(
+                _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
+            )
+        assert "record over" in str(exc_info.value)
+        assert not os.path.exists(path + ".escaped"), "a staged copy outlived the refusal"
 
     async def test_setting_selects_the_safe_export_for_an_ordinary_download(self, tmp_path, monkeypatch):
         """The opt-in is reachable from the environment, not only from a caller."""
