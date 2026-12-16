@@ -33,7 +33,6 @@ from tests.unit.test_generative_sandbox import _attach_worker, _StubProcess
 _WIRE_VIEW = {"type": "Text", "props": {"text": "hello"}}
 
 
-
 def _resolver_double() -> Callable[..., Any]:
     """A tool_resolver double that records every reference it was asked about."""
 

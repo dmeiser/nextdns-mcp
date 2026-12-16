@@ -95,6 +95,29 @@ async def _start_within_budget(worker: DenoPyodideSandbox) -> None:
         raise TimeoutError(f"Pyodide sandbox cold start exceeded {SANDBOX_START_TIMEOUT}s") from None
 
 
+def _worker_stop_task(worker: DenoPyodideSandbox) -> asyncio.Task[None] | None:
+    """Start one blocking reap off the event loop, or ``None`` when the worker is fully stopped.
+
+    A closed sandbox whose reap already finished has nothing left to take, which
+    is the state ``DenoPyodideSandbox.run`` leaves behind in its ``finally`` — a
+    second offload there would only re-take an empty slot. A closed sandbox with
+    a reap still in flight must still be stopped: ``stop()`` is what waits on the
+    in-flight reap, so skipping it returns teardown over a live subprocess (#996).
+    """
+    if worker.closed and worker.reap_finished:
+        return None
+    return asyncio.create_task(asyncio.to_thread(worker.stop))
+
+
+async def _await_worker_stop(stop_task: asyncio.Task[None]) -> bool:
+    """Wait uninterruptibly for one stop task and log any failure; return whether cancelled."""
+    cancelled = await _await_uninterruptibly(stop_task)
+    error = stop_task.exception()
+    if error is not None:
+        logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)
+    return cancelled
+
+
 async def _await_uninterruptibly(task: asyncio.Future[Any]) -> bool:
     """Wait for ``task`` to finish even if this caller is cancelled repeatedly.
 
@@ -259,8 +282,8 @@ class PrefabGenerativeUI(Provider):
         rather than allowed to replace that cancellation; on an uncancelled
         render it still propagates to the caller's typed error contract (#996).
         """
-        if worker.closed:
-            # `DenoPyodideSandbox.run` stopped and closed this worker in its
+        if worker.closed and worker.reap_finished:
+            # `DenoPyodideSandbox.run` stopped and reaped this worker in its
             # own finally; a second offload would only re-take an empty slot.
             self._active_workers.discard(worker)
             return
@@ -321,17 +344,11 @@ class PrefabGenerativeUI(Provider):
 
     async def _stop_active_workers(self, workers: set[DenoPyodideSandbox]) -> bool:
         """Stop each worker uninterruptibly and concurrently; ``True`` when a cancel reached us."""
-        stop_tasks = {
-            worker: asyncio.create_task(asyncio.to_thread(worker.stop)) for worker in workers if not worker.closed
-        }
+        stop_tasks = [task for worker in workers if (task := _worker_stop_task(worker)) is not None]
         cancelled = False
-        for stop_task in stop_tasks.values():
-            if await _await_uninterruptibly(stop_task):
+        for stop_task in stop_tasks:
+            if await _await_worker_stop(stop_task):
                 cancelled = True
-        for stop_task in stop_tasks.values():
-            error = stop_task.exception()
-            if error is not None:
-                logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)
         return cancelled
 
     async def _run_in_sandbox(self, code: str, data: dict[str, Any] | None) -> PrefabApp:

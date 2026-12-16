@@ -24,7 +24,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.apps.config import ResourceCSP
-from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
@@ -44,6 +43,7 @@ from nextdns_mcp.generative_validation import (
     SANDBOX_PRELUDE,
     _parse_ui_data,
 )
+from nextdns_mcp.renderer_resource import bundled_renderer_csp, bundled_renderer_html
 from tests.unit._generative_support import (
     passive_app as _passive_app,
 )
@@ -76,10 +76,6 @@ def test_pure_validation_module_loads_no_provider_stack():
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
-=======
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES
-from nextdns_mcp.renderer_resource import bundled_renderer_csp, bundled_renderer_html
->>>>>>> a8b26688 (refactor: memoize bundled renderer and deduplicate sandbox teardown (WORK-446))
 
 
 def test_parse_ui_data():
@@ -767,7 +763,6 @@ def test_new_worker_is_fresh_per_render_and_registered_for_teardown():
     assert gen_ui._active_workers == {first, second}
 
 
-
 @pytest.mark.asyncio
 async def test_prefab_generative_ui_publishes_its_tools():
     gen_ui = PrefabGenerativeUI()
@@ -978,7 +973,7 @@ async def test_lifespan_publishes_tools_while_it_runs():
 @pytest.mark.asyncio
 async def test_lifespan_stops_its_own_worker_on_exit():
     gen_ui = PrefabGenerativeUI()
-    worker = MagicMock(name="worker", closed=False)
+    worker = _stub_worker()
     gen_ui._active_workers = {worker}
 
     async with gen_ui.lifespan():
@@ -996,7 +991,7 @@ async def test_lifespan_stops_every_worker_in_flight():
     workers are only reclaimed if the provider tracks the whole set.
     """
     gen_ui = PrefabGenerativeUI()
-    workers = [MagicMock(name=f"worker-{index}", closed=False) for index in range(3)]
+    workers = [_stub_worker(f"worker-{index}") for index in range(3)]
     gen_ui._active_workers = set(workers)
 
     async with gen_ui.lifespan():
@@ -1026,7 +1021,7 @@ async def test_lifespan_stops_the_worker_off_the_event_loop():
         stopped_on.append(threading.current_thread())
 
     gen_ui = PrefabGenerativeUI()
-    worker = MagicMock(name="worker", closed=False)
+    worker = _stub_worker()
     worker.stop.side_effect = blocking_stop
     gen_ui._active_workers = {worker}
 
@@ -1045,7 +1040,7 @@ async def test_lifespan_teardown_survives_a_failing_stop(caplog):
         raise RuntimeError("terminate failed")
 
     gen_ui = PrefabGenerativeUI()
-    worker = MagicMock(name="worker", closed=False)
+    worker = _stub_worker()
     worker.stop.side_effect = exploding_stop
     gen_ui._active_workers = {worker}
 
@@ -1629,7 +1624,7 @@ async def test_a_real_server_shutdown_stops_the_providers_worker():
     server = FastMCP("NextDNS MCP Test")
     gen_ui = PrefabGenerativeUI()
     server.add_provider(gen_ui)
-    worker = MagicMock(name="worker", closed=False)
+    worker = _stub_worker()
     gen_ui._active_workers = {worker}
 
     async with server._lifespan_manager():
@@ -2018,7 +2013,8 @@ async def test_run_in_sandbox_skips_redundant_stop_after_run_closes_worker():
     ):
         result = await gen_ui._run_in_sandbox("print(1)", None)
 
-    assert result is fake_app
+    assert isinstance(result, RenderedApp)
+    assert result.view == fake_app.view
     worker.stop.assert_called_once()
 
 
@@ -2031,9 +2027,11 @@ async def test_stop_workers_reaps_in_flight_workers_concurrently():
     def _blocking_stop() -> None:
         entered.wait()
 
-    workers = [
-        MagicMock(name=f"worker-{i}", closed=False, stop=MagicMock(side_effect=_blocking_stop)) for i in range(3)
-    ]
+    workers = []
+    for index in range(3):
+        worker = _stub_worker(f"worker-{index}")
+        worker.stop.side_effect = _blocking_stop
+        workers.append(worker)
     gen_ui._active_workers = set(workers)
 
     async with asyncio.timeout(2), gen_ui.lifespan():
@@ -2047,8 +2045,10 @@ async def test_stop_workers_reaps_in_flight_workers_concurrently():
 @pytest.mark.asyncio
 async def test_stop_workers_skips_already_closed_workers():
     gen_ui = PrefabGenerativeUI()
-    closed_worker = MagicMock(name="closed-worker", closed=True)
-    open_worker = _stub_worker()
+    closed_worker = _stub_worker("closed-worker")
+    closed_worker.closed = True
+    closed_worker.reap_finished = True
+    open_worker = _stub_worker("open-worker")
     gen_ui._active_workers = {closed_worker, open_worker}
 
     async with gen_ui.lifespan():
@@ -2056,3 +2056,18 @@ async def test_stop_workers_skips_already_closed_workers():
 
     closed_worker.stop.assert_not_called()
     open_worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_waits_a_worker_closed_mid_reap():
+    """A worker a render closed but has not finished reaping is still stopped (#996)."""
+    gen_ui = PrefabGenerativeUI()
+    mid_reap = _stub_worker("mid-reap")
+    mid_reap.closed = True
+    mid_reap.reap_finished = False
+    gen_ui._active_workers = {mid_reap}
+
+    async with gen_ui.lifespan():
+        pass
+
+    mid_reap.stop.assert_called_once()
