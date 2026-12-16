@@ -7,6 +7,7 @@ unsupported tool-search mode.
 """
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar, Self, cast
 
@@ -148,6 +149,7 @@ def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch
     assert snapshot.api_key == "secret-file-key"
     assert snapshot.http_timeout == 7.5
     assert snapshot.download_max_bytes == 40
+    assert snapshot.download_escape_formulas is False
     assert snapshot.request_max_bytes == 2048
     assert snapshot.default_profile == "aaa111"
     assert snapshot.generative_ui_enabled is True
@@ -567,3 +569,30 @@ async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_
             cast(httpx.Response, _FakeResponse("https://api.nextdns.io/file.csv", chunks=[b"abcdefghij"])),
             str(tmp_path / "outside.csv"),
         )
+
+
+async def test_log_download_applies_the_snapshot_escape_formulas_setting(monkeypatch, tmp_path) -> None:
+    """The serving server's snapshot selects the spreadsheet-safe export for a real download."""
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "true")
+    snapshot = ServerConfig.from_env()
+    assert snapshot.download_escape_formulas is True
+    # The live environment flips back: the snapshot, not the process, decides.
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "off")
+
+    mcp = create_mcp_server(config=snapshot)
+    body = b'"domain","device"\n"=cmd|\' /C calc\'!A0","laptop"\n'
+    redirect = _RecordingRedirectClient([_FakeResponse("https://storage.example/file.csv", chunks=[body])])
+
+    def fake_async_client(*args: Any, **kwargs: Any) -> _RecordingRedirectClient:
+        return redirect
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+
+    async with server_lifespan(mcp):
+        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
+            payload = await redirects._follow_redirects_to_tempfile(
+                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+            )
+
+    written = Path(payload["file_path"]).read_bytes()
+    assert b"'=cmd|" in written, f"the opted-in snapshot left the export raw: {written!r}"

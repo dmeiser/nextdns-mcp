@@ -20,14 +20,17 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import codecs
+import csv
+import io
 import logging
-from collections.abc import AsyncIterator, Callable
+import os
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import httpx
 
 from ...client import log_safe_error
-from ...config import get_download_max_bytes
+from ...config import get_download_max_bytes, is_download_escape_formulas_enabled
 from ...errors import BODY_SLICE_BYTES
 from ...private_fs import open_private_binary
 from ...state import current_server_config
@@ -50,6 +53,483 @@ class DownloadTooLargeError(Exception):
 _ERROR_BODY_READ_BYTES = BODY_SLICE_BYTES
 
 _STREAM_WRITE_COALESCE_BYTES = 64 * 1024
+
+# Cells whose first character is one of these make spreadsheet software evaluate
+# the cell as a formula on import (CWE-1236). The safe export prefixes such a
+# cell so the original text survives without being evaluated.
+_FORMULA_TRIGGER_CHARS = frozenset(("=", "+", "-", "@", "\t", "\r"))
+_FORMULA_ESCAPE_PREFIX = "'"
+
+# The ceiling on one record of the finished file. ``_csv_record_lengths`` walks
+# the file ahead of the parser and refuses a record over this size, so the
+# refusal happens while the input is being read: ``csv`` never gets handed a
+# record large enough to materialise, and a body of up to the total-size cap
+# never becomes a whole-file string in this pass.
+_FORMULA_ESCAPE_MAX_LINE_CHARS = 1024 * 1024
+
+# How often the rewrite re-checks its byte budget. Every row would be one write
+# syscall and one lseek per record; a stride bounds the staged file just as
+# tightly against a cap measured in bytes.
+_FORMULA_ESCAPE_BUDGET_CHECK_ROWS = 256
+
+
+def _escape_formula_cell(value: str) -> str:
+    """Prefix one cell when a spreadsheet would read it as a formula."""
+    return f"{_FORMULA_ESCAPE_PREFIX}{value}" if value[:1] in _FORMULA_TRIGGER_CHARS else value
+
+
+def _unlink_if_present(path: str) -> None:
+    """Remove ``path`` when it exists; a removal failure never replaces the caller's.
+
+    A missing file is the success case (a published rewrite leaves nothing
+    staged). A failed unlink is logged the way ``retention._remove_temp_file``
+    logs one: the caller owns the download's own error or cancellation, and an
+    unrelated unlink failure must not take its place.
+    """
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning(f"Failed to remove an abandoned log CSV copy: {path}")
+
+
+def _csv_terminate_record(carried: int, index: int, chunk: str) -> tuple[int, int, int]:
+    """Record a break at ``index`` and consume a following LF. Return ``(carried, index, length)``."""
+    length = carried
+    carried = 0
+    if chunk[index] == "\r" and index + 1 < len(chunk) and chunk[index + 1] == "\n":
+        index += 2
+    else:
+        index += 1
+    return carried, index, length
+
+
+# Characters that end a field or a record outside a quoted field: the delimiter
+# and the three breaks ``csv`` ends a record on. A quote is not one of them,
+# because only a quote at a field start opens a field; every other quote is
+# ordinary text, so the jump never stops on one.
+_CSV_STATE_CHARS = (",", "\r", "\n")
+
+
+def _next_csv_state_char(chunk: str, start: int) -> int:
+    """First position at or after ``start`` holding a character that ends a field or a record.
+
+    Everything between two of those characters is ordinary text, so the scan
+    jumps the run with ``str.find`` rather than stepping it a character at a
+    time: the body can be a gigabyte, and a per-character Python loop over it is
+    a billion iterations of work nobody asked for.
+    """
+    best = len(chunk)
+    for marker in _CSV_STATE_CHARS:
+        found = chunk.find(marker, start)
+        if 0 <= found < best:
+            best = found
+    return best
+
+
+def _opens_a_quoted_field(chunk: str, index: int, field_start: bool) -> bool:
+    """Whether the quote at ``index`` opens a quoted field.
+
+    Only a quote at a field start - a record start or just after the delimiter -
+    is the quoting character, which is what ``csv`` does (START_FIELD,
+    strict=False). Anywhere else it is ordinary data: a device name carrying one
+    must not put the scan into a quote state the reader never enters, or every
+    break after it reads as field content, the rest of the file becomes one
+    record, and a body that parses into short rows is refused.
+    """
+    return field_start and chunk[index] == '"'
+
+
+def _scan_out_of_quotes(
+    chunk: str, start: int, carried: int, field_start: bool
+) -> tuple[int, int, list[int], bool, bool]:
+    """Scan ``chunk`` from ``start`` while outside a quoted field.
+
+    Returns the position reached, the carried length, the records completed in
+    this run, whether a quoted field was entered, and whether the scan stopped
+    at a field start. A record break is CRLF, a bare CR or a bare LF.
+
+    A quote opens a field only where a field starts - at a record start or just
+    after the delimiter - which is what ``csv`` does (START_FIELD, strict=False).
+    Anywhere else it is ordinary data: a device name carrying one must not put
+    the scan into a quote state the reader never enters, or every break after it
+    reads as field content, the rest of the file becomes one record, and a body
+    that parses into short rows is refused.
+    """
+    lengths: list[int] = []
+    i = start
+    n = len(chunk)
+    while i < n:
+        if _opens_a_quoted_field(chunk, i, field_start):
+            return i + 1, carried + 1, lengths, True, False
+        stop = _next_csv_state_char(chunk, i)
+        char = chunk[stop : stop + 1]
+        if char == ",":
+            carried += stop - i + 1
+            i = stop + 1
+            field_start = True
+        else:
+            if char:
+                carried += stop - i
+                carried, i, length = _csv_terminate_record(carried, stop, chunk)
+                lengths.append(length)
+                field_start = True
+            else:
+                # No field end left in this chunk: the rest is ordinary text, so
+                # the chunk ends mid-field. Leaving the flag set would make a
+                # quote at the next chunk's first character look like a field
+                # start, and every break after it would read as field content.
+                carried += n - i
+                field_start = False
+                i = n
+    return i, carried, lengths, False, field_start
+
+
+def _quote_at_chunk_end(size: int, quote: int, carried: int, at_eof: bool) -> tuple[int, int, bool, str]:
+    """Decide a quote sitting at the last position of the chunk.
+
+    With input still to read it is carried: only the next character says whether
+    it closes the field or opens an escaped pair. At end of input nothing follows,
+    so it closes the field - or leaves it open to the end - and counts as one
+    character either way, because no record break can hide behind it.
+    """
+    if at_eof:
+        return size, carried + 1, True, ""
+    return quote, carried, False, '"'
+
+
+def _scan_in_quotes(chunk: str, start: int, carried: int, at_eof: bool = False) -> tuple[int, int, bool, str]:
+    """Scan ``chunk`` from ``start`` while inside a quoted field.
+
+    Returns the position reached, the carried length, whether the field ended,
+    and a quote held back for the next chunk. A doubled ``""`` is an escaped
+    quote, not an end, and no break ends a record here, so a quote is the only
+    character that can change state - which is what makes this a ``str.find``
+    jump rather than a walk.
+
+    A quote at the chunk's last character is not decided here. It is either the
+    field's closer or the first half of an escaped pair, and only the next
+    character says which; no rule over the chunk's own text can tell, because
+    whether a trailing run pairs from the left or leaves one over depends on how
+    the run began - inside the field, at the field's opening quote, or as plain
+    data in an unquoted field. So it is carried, one character, and read again
+    with the lookahead it needs.
+    """
+    n = len(chunk)
+    i = start
+    while True:
+        quote = chunk.find('"', i)
+        if quote < 0:
+            return n, carried + (n - i), False, ""
+        carried += quote - i
+        if quote + 1 == n:
+            return _quote_at_chunk_end(n, quote, carried, at_eof)
+        if chunk[quote + 1] == '"':
+            carried += 2
+            i = quote + 2
+            continue
+        return quote + 1, carried + 1, True, ""
+
+
+def _scan_csv_chunk(
+    chunk: str, in_quotes: bool, carried: int, field_start: bool, at_eof: bool = False
+) -> tuple[bool, int, list[int], bool, str]:
+    """Scan one chunk.
+
+    Returns the quote state, field-start flag, partial record length, completed
+    records and any quote carried for the next chunk.
+    """
+    lengths: list[int] = []
+    i = 0
+    n = len(chunk)
+    held = ""
+    while i < n:
+        before = i
+        if in_quotes:
+            i, carried, exited, held = _scan_in_quotes(chunk, i, carried, at_eof)
+            in_quotes = not exited
+        else:
+            i, carried, chunk_lengths, entered, field_start = _scan_out_of_quotes(chunk, i, carried, field_start)
+            lengths.extend(chunk_lengths)
+            in_quotes = entered
+        if i == before:
+            # The quote that ends this run is the one ``held`` carries: rescanning
+            # it here would decide it without its lookahead.
+            break
+    return in_quotes, carried, lengths, field_start, held
+
+
+def _split_scan_chunk(text: str) -> tuple[str, str]:
+    """Carry a trailing CR so a CRLF is never read as two record breaks.
+
+    Returns the character to carry and the chunk to scan. Only the last CR can
+    pair with a following LF, so at most one character is carried: a body made of
+    CRs alone stays bounded instead of growing one held-back string to the size of
+    the file. Quotes are not decided here - see :func:`_scan_in_quotes` for why
+    the scanner carries them instead.
+    """
+    if text[-1:] == "\r":
+        return "\r", text[:-1]
+    return "", text
+
+
+def _csv_flush(carried: int) -> Iterator[int]:
+    """Yield the record the file ends on, when it has content and no final break."""
+    if carried:
+        yield carried
+
+
+def _csv_finish(carried: int, in_quotes: bool, field_start: bool, held: str) -> Iterator[int]:
+    """Re-scan what was held for lookahead, then flush the record the file ends on.
+
+    With end of input reached there is nothing left to pair with, so the held
+    characters are read with that decision forced: a quote closes its field, and a
+    CR outside a quoted field breaks the record instead of joining it. Reading them
+    back through the scanner, rather than counting them here, is what keeps one
+    rule for both cases.
+    """
+    if held:
+        in_quotes, carried, lengths, field_start, _ = _scan_csv_chunk(held, in_quotes, carried, field_start, True)
+        yield from lengths
+    yield from _csv_flush(carried)
+
+
+def _csv_record_lengths(src: io.TextIOWrapper) -> Iterator[int]:
+    """Yield the length of every record of ``src`` as ``csv`` would read it.
+
+    ``csv`` ends a record on CRLF, a bare CR or a bare LF, but only outside a
+    quoted field, where a bare CR or LF is data. This is the quote-aware scan
+    the line scan could not be: a quoted field carrying embedded breaks keeps
+    every line short and still makes one record as long as the file, which is
+    the case the previous guard missed. The scan runs in bounded chunks and stops
+    at the first record over the ceiling, so a hostile body fails before the
+    reader is handed anything to materialise.
+
+    The read boundary is decided jointly by the chunk split and the scan state:
+    the split carries a CR for its LF, and the scan carries a quote whose meaning
+    needs the next character. Carrying at most one character each keeps the scan
+    bounded, and record lengths stop depending on where the reads happened to
+    land - which is what makes the ceiling enforceable at all.
+    """
+    carried = 0
+    in_quotes = False
+    field_start = True
+    held = ""
+    while True:
+        piece = src.read(_STREAM_WRITE_COALESCE_BYTES)
+        if not piece:
+            break
+        held_cr, chunk = _split_scan_chunk(held + piece)
+        if chunk:
+            in_quotes, carried, lengths, field_start, quote = _scan_csv_chunk(chunk, in_quotes, carried, field_start)
+            # Both can be waiting at once, and the quote is earlier in the file:
+            # the split took the CR after it, the scan refused the quote before it.
+            held = quote + held_cr
+            yield from lengths
+        else:
+            held = held_cr
+    yield from _csv_finish(carried, in_quotes, field_start, held)
+
+
+def _csv_record_too_long(src: io.TextIOWrapper) -> bool:
+    """Whether ``src`` holds a single record over the escape pass's ceiling."""
+    return any(length > _FORMULA_ESCAPE_MAX_LINE_CHARS for length in _csv_record_lengths(src))
+
+
+def _escaped_rows(src: io.TextIOWrapper) -> Iterator[list[str]]:
+    """Yield the escaped rows of ``src``.
+
+    The record ceiling is refused by :func:`_csv_record_too_long` before this
+    generator runs, and a row's cells are shorter than the record they came
+    from, so no per-row re-check is possible here - a second test would be
+    unreachable by construction.
+    """
+    for row in csv.reader(src):
+        yield [_escape_formula_cell(cell) for cell in row]
+
+
+def _staged_bytes(dst: io.TextIOWrapper, raw_dst: Any) -> int:
+    """Bytes staged so far: flush the text layer, then ask the buffered writer where it is."""
+    dst.flush()
+    return raw_dst.tell()
+
+
+def _check_staged_budget(
+    dst: io.TextIOWrapper, raw_dst: Any, max_total: int, charge: "Callable[[int], None] | None"
+) -> None:
+    """Charge what is staged and refuse the copy once it is over the byte budget.
+
+    The charge goes in before the refusal so the aggregate in-flight budget sees
+    the peak that caused it: during this pass the raw download and the staged
+    copy both exist, and the caller's charge covers both. Checking every row
+    would be a write syscall and an lseek per record - hundreds of thousands of
+    them for a gigabyte export - so the caller checks on a stride instead, and
+    the slack is a stride's worth of rows against a cap measured in bytes.
+    """
+    written = _staged_bytes(dst, raw_dst)
+    if charge is not None:
+        charge(written)
+    if written > max_total:
+        raise DownloadTooLargeError(
+            f"Rewritten CSV exceeds the {max_total}-byte budget "
+            f"(NEXTDNS_DOWNLOAD_MAX_BYTES); aborted after {written} bytes."
+        )
+
+
+def _write_escaped_rows(
+    writer: Any,
+    dst: io.TextIOWrapper,
+    raw_dst: Any,
+    src: io.TextIOWrapper,
+    max_total: int,
+    charge: "Callable[[int], None] | None",
+) -> None:
+    """Stream escaped rows into the staged copy, checking the byte budget on a stride."""
+    for index, row in enumerate(_escaped_rows(src), 1):
+        writer.writerow(row)
+        if index % _FORMULA_ESCAPE_BUDGET_CHECK_ROWS == 0:
+            _check_staged_budget(dst, raw_dst, max_total, charge)
+    _check_staged_budget(dst, raw_dst, max_total, charge)
+
+
+def _write_escaped_copy(path: str, staged: str, charge: "Callable[[int], None] | None" = None) -> None:
+    """Write an escaped copy of ``path`` to ``staged``, then publish it in one replace.
+
+    ``surrogateescape`` on both sides, because the body is raw HTTP bytes the
+    streaming path never validated as UTF-8: an undecodable byte round-trips to
+    the same byte instead of failing a download that already succeeded (the same
+    convention ``call_log/store.py`` uses). ``lineterminator="\\r\\n"`` is not
+    cosmetic: ``csv`` quotes a field holding a bare CR only when the line
+    terminator contains one, and an unquoted CR splits the record on re-parse,
+    which would hand the next reader a cell starting with ``=`` again.
+
+    ``utf-8-sig`` on the read: a leading BOM would otherwise sit inside the first
+    cell as ``\\ufeff``, hiding a trigger character from the escape (a spreadsheet
+    strips the BOM on open and evaluates the cell anyway), and it would move the
+    first field's opening quote off the field start ``csv`` quoting depends on.
+    The safe pass therefore drops the BOM instead of carrying it into the
+    rewritten file; the raw export keeps the upstream bytes exactly.
+
+    Raises:
+        DownloadTooLargeError: When the body is one the pass cannot rewrite
+            within its bounds - a record over the ceiling, a field over the
+            ``csv`` reader's own limit, or a rewritten file over the byte budget
+            (``NEXTDNS_DOWNLOAD_MAX_BYTES``). The raw file is left untouched
+            rather than reporting a safe export that never escaped anything.
+    """
+    with open(path, newline="", encoding="utf-8-sig", errors="surrogateescape") as src:
+        if _csv_record_too_long(src):
+            raise DownloadTooLargeError(
+                f"Downloaded CSV holds a record over {_FORMULA_ESCAPE_MAX_LINE_CHARS} characters; "
+                "the spreadsheet-safe export cannot rewrite it."
+            )
+        src.seek(0)
+        # Private mode for the staged copy too: 0o600 is the requested mode only
+        # at open() time, and this copy holds the same customer log rows.
+        max_total = current_download_cap()
+        with (
+            _open_private(staged) as raw_dst,
+            io.TextIOWrapper(raw_dst, encoding="utf-8", errors="surrogateescape", newline="") as dst,
+        ):
+            writer = csv.writer(dst, lineterminator="\r\n")
+            _write_escaped_rows(writer, dst, raw_dst, src, max_total, charge)
+    os.replace(staged, path)
+
+
+def _escape_csv_formulas(path: str, charge: "Callable[[int], None] | None" = None) -> int:
+    """Rewrite ``path`` so no cell opens with a formula trigger; return the new size.
+
+    The rewritten file is staged next to the download and published with
+    ``os.replace``, so a failure mid-pass leaves the raw file rather than a
+    half-written CSV, and the staged copy is removed on every failure: the
+    caller's cleanup unlinks only the download path, so a left-behind
+    ``.escaped`` copy would survive it with the same log rows in it.
+    """
+    staged = f"{path}.escaped"
+    try:
+        _write_escaped_copy(path, staged, charge)
+    except csv.Error as e:
+        raise DownloadTooLargeError(
+            f"Downloaded CSV has a field the csv reader cannot parse ({e}); "
+            "the spreadsheet-safe export cannot rewrite it."
+        ) from e
+    finally:
+        # After a published rewrite there is nothing to remove; after any
+        # failure this is what keeps a copy of the customer's log rows from
+        # outliving the download that the caller already cleaned up.
+        _unlink_if_present(staged)
+    return os.path.getsize(path)
+
+
+def _escape_formulas_requested(escape_formulas: bool | None) -> bool:
+    """This call's spreadsheet-safe decision: an explicit caller wins, else the snapshot.
+
+    An explicit argument is what a caller that already resolved the setting
+    passes; ``None`` means the serving server's snapshot decides, with the
+    process environment behind it, exactly like ``current_download_cap``.
+    """
+    if escape_formulas is not None:
+        return escape_formulas
+    config = current_server_config()
+    return is_download_escape_formulas_enabled() if config is None else config.download_escape_formulas
+
+
+async def _discard_abandoned_escape(escaping: "asyncio.Future[Any]", path: str) -> None:
+    """Wait out an escape pass whose awaiter was cancelled, then remove what it wrote.
+
+    The worker thread cannot be cancelled, so the rewritten file either exists
+    by the time the task finishes or never will. Returning before it does lets
+    the pass land ``os.replace`` after the caller's cleanup already unlinked the
+    download, which recreates a CSV that nothing reclaims.
+    """
+    try:
+        await settle_task(escaping)
+    except Exception:
+        logger.debug("Abandoned log CSV escape pass failed", exc_info=True)
+    for stale in (f"{path}.escaped", path):
+        # Offloaded like every other filesystem call in this module: this runs
+        # on the cancellation path, where the loop is exactly what must not
+        # wait on an unlink. ``_unlink_if_present`` owns its own failures.
+        await settle_task(asyncio.ensure_future(asyncio.to_thread(_unlink_if_present, stale)))
+
+
+async def _escape_csv_formulas_on_pool(path: str, charge: "Callable[[int], None] | None" = None) -> int:
+    """Run the escape pass on the worker pool; a cancellation cannot leave a file behind.
+
+    The same shape as ``_open_private_on_pool``: the offload is shielded, and a
+    cancellation settles it and unlinks what it made before re-raising.
+    """
+    escaping = asyncio.ensure_future(asyncio.to_thread(_escape_csv_formulas, path, charge))
+    try:
+        return await asyncio.shield(escaping)
+    except asyncio.CancelledError:
+        await _discard_abandoned_escape(escaping, path)
+        raise
+
+
+async def _escaped_size(
+    path: str,
+    escape_requested: bool,
+    written_bytes: int,
+    account_bytes: "Callable[[int], None] | None" = None,
+) -> int:
+    """The file's final size: escaped when this call asks for it, else the streamed bytes.
+
+    ``account_bytes`` is the registry's aggregate in-flight charge, which saw the
+    raw chunks as they streamed. The staged copy is a second file on disk, so it
+    is charged on top of the raw size as it is written, not only once the pass
+    ends: otherwise the documented in-flight ceiling is exceeded by the size of
+    every safe-mode download that happens to be rewriting.
+    """
+    if not escape_requested:
+        return written_bytes
+
+    def charge(staged_bytes: int) -> None:
+        if account_bytes is not None:
+            account_bytes(written_bytes + staged_bytes)
+
+    return await _escape_csv_formulas_on_pool(path, charge)
 
 
 def _decode_piece(decoder: codecs.IncrementalDecoder, raw: bytes, needs_text: Callable[[], bool]) -> str:
@@ -255,7 +735,11 @@ def _check_chunk_budget(
 
 
 async def _write_stream_to_tempfile(
-    response: httpx.Response, path: str, account_bytes: Callable[[int], None] | None = None
+    response: httpx.Response,
+    path: str,
+    account_bytes: Callable[[int], None] | None = None,
+    *,
+    escape_formulas: bool | None = None,
 ) -> dict[str, Any]:
     """Write a streaming response body to ``path`` without double-buffering.
 
@@ -274,9 +758,29 @@ async def _write_stream_to_tempfile(
     :class:`DownloadTooLargeError`
     is raised immediately — while streaming, not after the body is in hand —
     so a single download cannot fill the temp directory.
+
+    ``escape_formulas`` selects the spreadsheet-safe export (see
+    :func:`_escape_csv_formulas`): the streaming above is unchanged - the size
+    cap, preview decoding and write coalescing still measure raw chunk bytes -
+    and a separate pass then rewrites the finished file so no cell opens with a
+    formula trigger character (``= + - @ TAB CR``). The escape prefix is a
+    leading apostrophe, so the original text is preserved, never dropped: it is
+    prefixed, not removed. Unset, the serving server's snapshot decides, and the
+    default there is off (``NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS``), so the raw
+    bytes are the file.
+
+    The ``preview`` is built while streaming, so in safe mode its text is the
+    raw leading lines: it is a display excerpt of what upstream sent, not a copy
+    of the escaped file, and only the file at ``file_path`` is the one meant for
+    a spreadsheet.
     """
     await _raise_for_streamed_status(response)
     max_total = current_download_cap()
+    # Resolved here, before a byte is read, exactly like the cap above: with an
+    # unrecognized ``NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS`` token this raises
+    # ConfigurationError now rather than after a body up to the cap has been
+    # streamed to disk and only then failed.
+    escape_requested = _escape_formulas_requested(escape_formulas)
     preview_lines: list[str] = []
     preview_bytes = 0
     row_count = 0
@@ -320,7 +824,15 @@ async def _write_stream_to_tempfile(
         preview_lines, preview_bytes, preview_carry, open_line, dropping_record
     )
     row_count += extra_rows
-    size = written_bytes
+    # ``size`` is what is on disk, which the escape pass can grow; the preview
+    # accounting stays against the bytes that were streamed, or a fully
+    # previewed body would be reported as truncated just because cells grew.
+    size = await _escaped_size(path, escape_requested, written_bytes, account_bytes)
+    # Chunks charged the aggregate in-flight budget as they landed; the rewritten
+    # copy can be slightly larger, so re-charge the size that is really on disk
+    # (reserve_bytes takes a per-path total, so this adjusts rather than adds).
+    if account_bytes is not None:
+        account_bytes(size)
     text_preview = "".join(preview_lines)
     return {
         "content_type": response.headers.get("content-type"),
@@ -331,7 +843,7 @@ async def _write_stream_to_tempfile(
             "text": text_preview,
             "line_count": len(preview_lines),
             "bytes": preview_bytes,
-            "truncated": preview_bytes < size,
+            "truncated": preview_bytes < written_bytes,
         },
     }
 
