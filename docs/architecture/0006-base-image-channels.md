@@ -95,9 +95,9 @@ merge, not the nightly, promotes those bytes to the stable channel.**
    Hub's `library/` namespace away, so `docker.io/library/python`, `library/python`
    and `python` are one reference and one build record; without that the same
    base would key two records depending on how a Dockerfile spells it, and the
-   drift report would go quiet. A test drives one reference table through both
-   paths, because the two sides disagreeing about a host is the one way this
-   pipeline can be wrong about a base.
+   drift report would go quiet. The build step and the notifier must agree on
+   that canonicalization, because the two sides disagreeing about a host is
+   the one way this pipeline can be wrong about a base.
 3. **The same job notifies the stable channel.** It resolves the floating
    tags' digests from Docker Hub and compares them with the pinned defaults.
    When they differ it opens one `deps(docker)` PR that bumps the pins, labelled

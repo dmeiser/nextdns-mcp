@@ -31,9 +31,9 @@ from typing import Any
 # is what lets every sibling import its peers as ``scripts.ai_e2e_*``.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+    sys.path.insert(0, str(_REPO_ROOT))  # pragma: no cover  # repo root is on sys.path under pytest
 if str(_REPO_ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "src"))
+    sys.path.insert(0, str(_REPO_ROOT / "src"))  # pragma: no cover  # src/ is on sys.path under pytest
 
 from scripts import ai_e2e_cli as _cli
 from scripts import ai_e2e_common as common
@@ -281,5 +281,5 @@ def main(argv: list[str] | None = None) -> int:
     return _cli.main(argv)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover  # script entry point; main() is tested in-process
     raise SystemExit(main())

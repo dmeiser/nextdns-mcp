@@ -36,7 +36,7 @@ from referencing.jsonschema import DRAFT202012
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "src"))
+    sys.path.insert(0, str(_REPO_ROOT / "src"))  # pragma: no cover  # src/ is on sys.path under pytest
 
 from nextdns_mcp.server import (
     generative_ui_content_tool_names,
@@ -637,5 +637,5 @@ def main() -> None:
     _report_verdict(tool_name, status, errors)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover  # script entry point; main() is tested in-process
     main()

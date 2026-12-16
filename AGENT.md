@@ -51,7 +51,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
   - `tests/unit/test_repo_hygiene.py` — `.gitignore`, ruff `extend-exclude`, and `.env.example` rules that no validator checks.
   - `TestE2EWorkflowReadinessWait` and `TestE2EWorkflowLiveSerialization` in `tests/unit/test_run_container_e2e.py` — project-specific workflow invariants (the shared readiness script and `WORK-381` per-ref concurrency) that actionlint cannot express.
 - Workflow security invariants are now enforced in CI by the `unit-tests` job steps `Lint GitHub Actions workflows` (pinned, checksum-verified actionlint with `.github/actionlint.yaml`) and `Check workflow security invariants` (40-hex `uses:` pinning, top-level `permissions:` without `write-all`, and the `docker-publish.yml` fork gate); do not duplicate them in pytest.
-- All tests must pass with 100% statement and branch coverage, project-wide and per file. Check that `Miss` and `BrPart` are both zero.
+- All tests must pass with 100% statement and branch coverage, project-wide and per file, across `src/nextdns_mcp/` and `scripts/`. Check that `Miss` and `BrPart` are both zero.
 - Coverage exclusions require `# pragma: no cover` plus a why-comment, or `# pragma: no branch` for an impossible branch.
 - Every Python block, module, and the project average in `src/` and `scripts/` must have xenon grade A (cyclomatic complexity at most 5). Refactor violations and never narrow the gate's paths.
 - Add type hints to function signatures. Ruff, mypy, coverage, and complexity configuration belongs in `pyproject.toml` and CI, not duplicated here.
@@ -61,7 +61,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 uv run ruff check --fix src/ tests/ scripts/
 uv run ruff format src/ tests/ scripts/
 uv run mypy src scripts tests
-uv run pytest tests/unit --cov=src/nextdns_mcp --cov-report=term-missing --cov-report=html
+uv run pytest tests/unit --cov=src/nextdns_mcp --cov=scripts --cov-report=term-missing --cov-report=html
 uv run xenon --max-absolute A --max-modules A --max-average A src/ scripts/
 ```
 

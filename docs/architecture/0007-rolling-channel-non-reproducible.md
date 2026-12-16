@@ -59,8 +59,8 @@ Dockerfile separates them: `ARG FLOATING_CHANNEL=false`.
    a release revision stays byte-identical, and the premerge check that the
    shipped Deno equals `.dvmrc` keeps covering every PR build.
 3. **The gate is the only way drift enters.** An upgrade or floating install
-   must live inside a `FLOATING_CHANNEL`-gated `RUN`; the contract tests
-   reject an ungated one. The workflow passes the gate explicitly on every
+   must live inside a `FLOATING_CHANNEL`-gated `RUN` in the Dockerfile.
+   The workflow passes the gate explicitly on every
    trigger, and `schedule` remains the only trigger whose value is `true`
    (issue #903's scope, unchanged). Python dependencies do not float in
    either channel: both install from `uv.lock --frozen`. The rolling channel
