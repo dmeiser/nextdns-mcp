@@ -9,8 +9,8 @@ failure-mode summarization.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,22 +20,22 @@ import pytest
 
 
 def _mod(name: str) -> Any:
-    return sys.modules[name]
+    return importlib.import_module(f"scripts.{name}")
 
 
 # --- ai_e2e_actor ---------------------------------------------------------
 
 
-def test_actor_tools_used_and_flatten_text(h: Any) -> None:
+def test_actor_tools_used_and_flatten_text(harness: Any) -> None:
     actor = _mod("ai_e2e_actor")
-    assert h.ActorRun().tools_used() == []
-    run = h.ActorRun(tool_calls=[h.ToolCall("b"), h.ToolCall("a"), h.ToolCall("b")])
+    assert harness.ActorRun().tools_used() == []
+    run = harness.ActorRun(tool_calls=[harness.ToolCall("b"), harness.ToolCall("a"), harness.ToolCall("b")])
     assert run.tools_used() == ["b", "a"]
     assert actor._flatten_text({"content": [{"type": "text", "text": "hi"}]}) == "hi"
     assert actor._flatten_text(123) == "123"
     assert actor._event_code({"state": "not-a-dict"}) == ""
     assert actor._tool_event_name({"tool": "execute", "state": None}) == "execute"
-    assert list(actor._iter_events(["[1, 2]", "null", '{"type": "text"}'])) == [{"type": "text"}]
+    assert actor.parse_actor_events(["[1, 2]", "null", '{"type": "text"}']) == ([], "")
     assert actor._block_text({"type": "image"}) == ""
     assert list(actor._content_blocks(["bad", {"type": "text", "text": "x"}])) == [{"type": "text", "text": "x"}]
     assert actor._handler_for(123) is actor._no_event
@@ -64,11 +64,13 @@ def test_actor_kill_group_permission_fallback_and_stream_none() -> None:
 
     with pytest.MonkeyPatch.context() as m:
         m.setattr("os.killpg", lambda pid, sig: None)
-        out, err, timed_out = asyncio.run(actor._collect_streams(_Proc(), timeout_s=1.0))
-    assert out == [] and err == [] and timed_out is False
+        capture, timed_out = asyncio.run(actor._collect_streams(_Proc(), timeout_s=1.0))
+    assert capture.parser.tool_calls == [] and capture.parser.final_text == "" and timed_out is False
 
 
-async def test_run_actor_retries_and_spawn_failure(h: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_run_actor_retries_and_spawn_failure(
+    harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     actor = _mod("ai_e2e_actor")
     sleeps: list[float] = []
     real_sleep = asyncio.sleep
@@ -79,14 +81,14 @@ async def test_run_actor_retries_and_spawn_failure(h: Any, tmp_path: Path, monke
 
     monkeypatch.setattr(actor.asyncio, "sleep", _sleep)
     real_attempt = actor._actor_attempt
-    outcomes = [(h.ActorRun(ok=False, error="ECONNRESET"), True), (h.ActorRun(ok=True), False)]
+    outcomes = [(harness.ActorRun(ok=False, error="ECONNRESET"), True), (harness.ActorRun(ok=True), False)]
     monkeypatch.setattr(actor, "_actor_attempt", AsyncMock(side_effect=outcomes))
-    cfg = h.HarnessConfig()
+    cfg = harness.HarnessConfig()
     run = await actor.run_actor(cfg, "hi", tmp_path, retries=2)
     assert run.ok is True and sleeps == [2]
 
     # Every attempt retryable exhausts the loop and returns a fresh ActorRun.
-    monkeypatch.setattr(actor, "_actor_attempt", AsyncMock(return_value=(h.ActorRun(ok=False), True)))
+    monkeypatch.setattr(actor, "_actor_attempt", AsyncMock(return_value=(harness.ActorRun(ok=False), True)))
     exhausted = await actor.run_actor(cfg, "hi", tmp_path, retries=1)
     assert exhausted.ok is False and exhausted.exit_code is None
 
@@ -97,14 +99,14 @@ async def test_run_actor_retries_and_spawn_failure(h: Any, tmp_path: Path, monke
     assert result.exit_code is None and retryable is True
 
     monkeypatch.setattr(actor.asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError("exec format error")))
-    spawned = await actor._spawn_actor(["bad-bin"], {}, tmp_path, h.ActorRun(), 1.0)
+    spawned = await actor._spawn_actor(["bad-bin"], {}, tmp_path, harness.ActorRun(), 1.0)
     assert spawned is None
 
 
 # --- ai_e2e_checklist -----------------------------------------------------
 
 
-def test_checklist_answered_identities_and_payloads(h: Any) -> None:
+def test_checklist_answered_identities_and_payloads(harness: Any) -> None:
     checklist = _mod("ai_e2e_checklist")
     assert checklist._answered("not json but non-empty") is True
     assert checklist._answered("   ") is False
@@ -134,15 +136,15 @@ def test_checklist_answered_identities_and_payloads(h: Any) -> None:
     assert checklist._answer_payload({"result": None}) is None
 
     assert checklist._server_calls_text([]) == "(no tool call reached the server)"
-    step = h.Step(id="s", section="s", tool="t", description="d", prompt="", verify="tool_ok")
+    step = harness.Step(id="s", section="s", tool="t", description="d", prompt="", verify="tool_ok")
     assert checklist._expect_label(step) == "(no call expectation)"
 
 
 # --- ai_e2e_common --------------------------------------------------------
 
 
-def test_common_skip_unsupported_and_unwrap(h: Any) -> None:
-    common = h.common
+def test_common_skip_unsupported_and_unwrap(harness: Any) -> None:
+    common = harness.common
     # Structured dict with none of the skip/unsupported flags falls through.
     res = {"structured": {"other": 1}}
     assert common._structured_skip_reason(res["structured"], res) == ""
@@ -163,9 +165,9 @@ def test_common_skip_unsupported_and_unwrap(h: Any) -> None:
 # --- ai_e2e_config --------------------------------------------------------
 
 
-def test_config_file_and_env_overrides(h: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_config_file_and_env_overrides(harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_mod = _mod("ai_e2e_config")
-    cfg = h.HarnessConfig()
+    cfg = harness.HarnessConfig()
     cfg_mod._apply_server_env_field(cfg, {"env": "not-a-dict"})
     cfg_mod._apply_config_file(
         cfg, {"server": {"command": "python3", "args": ["-m", "srv"], "cwd": "/tmp", "env": {1: 2}}}
@@ -189,16 +191,16 @@ def test_config_file_and_env_overrides(h: Any, tmp_path: Path, monkeypatch: pyte
         return real_import(name, *args, **kw)
 
     monkeypatch.setattr(builtins, "__import__", _no_httpx)
-    with pytest.raises(h.HarnessAbortError, match="requires httpx"):
+    with pytest.raises(harness.HarnessAbortError, match="requires httpx"):
         cfg_mod._probe_httpx()
 
 
 # --- ai_e2e_measure -------------------------------------------------------
 
 
-async def test_measure_client_requests_and_self_heal(h: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_measure_client_requests_and_self_heal(harness: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     measure = _mod("ai_e2e_measure")
-    client = h.MeasureClient("sk-test")
+    client = harness.MeasureClient("sk-test")
     client.http = SimpleNamespace(
         request=AsyncMock(
             side_effect=[
@@ -222,7 +224,7 @@ async def test_measure_client_requests_and_self_heal(h: Any, monkeypatch: pytest
     monkeypatch.setattr(measure, "_all_profile_rows", AsyncMock(return_value=[{"id": "p1", "name": "P"}]))
     assert await client.find_profile("P") == {"id": "p1", "name": "P"}
 
-    assert await measure._self_heal_profile(None, "", h.TaskTargets("P", "t")) == ""
+    assert await measure._self_heal_profile(None, "", harness.TaskTargets("P", "t")) == ""
     res = SimpleNamespace(data=None, structured_content={"data": {"id": "p1"}})
     assert measure._mcp_result_data(res) == {"data": {"id": "p1"}}
 
@@ -230,31 +232,32 @@ async def test_measure_client_requests_and_self_heal(h: Any, monkeypatch: pytest
 # --- ai_e2e_feedback ------------------------------------------------------
 
 
-def test_feedback_lines_and_attempt_overflow(h: Any) -> None:
+def test_feedback_lines_and_attempt_overflow(harness: Any) -> None:
     fb = _mod("ai_e2e_feedback")
     assert fb._error_message_from_line("{not-json") == ""
-    run = h.ActorRun(tool_calls=[h.ToolCall("listProfiles", {"a": 1}, result_text="ok")])
+    run = harness.ActorRun(tool_calls=[harness.ToolCall("listProfiles", {"a": 1}, result_text="ok")])
     assert fb._summarize_calls(run)[0]["result"] == "ok"
 
-    with_err = h.ActorRun(raw_lines=[json.dumps({"type": "error", "error": {"message": "boom"}})])
+    with_err = harness.ActorRun(raw_lines=[json.dumps({"type": "error", "error": {"message": "boom"}})])
     assert "boom" in fb._no_call_lines(with_err)[0]
-    assert "exited code 2" in fb._no_call_lines(h.ActorRun(exit_code=2, stderr="bad"))[0]
+    assert "exited code 2" in fb._no_call_lines(harness.ActorRun(exit_code=2, stderr="bad"))[0]
 
-    many = h.ActorRun(tool_calls=[h.ToolCall("listProfiles", {"i": i}) for i in range(6)])
-    lines, _shown = fb._actor_lines(many)
-    assert any("... 2 more MCP call(s)" in ln for ln in lines)
+    catalog = frozenset({"listProfiles"})
+    many = harness.ActorRun(tool_calls=[harness.ToolCall("listProfiles", {"i": i}) for i in range(6)])
+    lines, _shown = fb._actor_lines(many, catalog)
+    assert any("... 2 more call(s)" in ln for ln in lines)
 
-    hidden = h.ActorRun(tool_calls=[h.ToolCall(f"unknown_{i}", {}, is_error=True) for i in range(6)])
-    attempt_lines = fb._attempt_lines(hidden, set())
+    hidden = harness.ActorRun(tool_calls=[harness.ToolCall(f"unknown_{i}", {}, is_error=True) for i in range(6)])
+    attempt_lines = fb._attempt_lines(hidden, set(), catalog)
     assert attempt_lines[-1] == "  ATTEMPT : ... 2 more attempt(s)"
 
 
 # --- ai_e2e_reporting -----------------------------------------------------
 
 
-def test_reporting_render_write_and_summarize(h: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_reporting_render_write_and_summarize(harness: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     reporting = _mod("ai_e2e_reporting")
-    rep = h.Report(
+    rep = harness.Report(
         started_at=1.0,
         finished_at=2.0,
         profile_id="pid1",
@@ -263,8 +266,10 @@ def test_reporting_render_write_and_summarize(h: Any, tmp_path: Path, capsys: py
         skipped_sections=["analytics"],
         actor_raw_lines=["raw-line"],
     )
-    rep.results.append(h.CheckResult(id="p1", section="profiles", description="ok", status="passed"))
-    rep.results.append(h.CheckResult(id="s1", section="lists", description="skip", status="skipped", reason="no data"))
+    rep.results.append(harness.CheckResult(id="p1", section="profiles", description="ok", status="passed"))
+    rep.results.append(
+        harness.CheckResult(id="s1", section="lists", description="skip", status="skipped", reason="no data")
+    )
 
     # Stdout report includes the raw actor stream on stderr.
     reporting.write_report(rep, "-")
@@ -307,20 +312,22 @@ def test_reporting_render_write_and_summarize(h: Any, tmp_path: Path, capsys: py
     assert "server error: Internal Server Error" in out
 
 
-async def test_actor_empty_retry_loop_and_spawn_error(h: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_actor_empty_retry_loop_and_spawn_error(
+    harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     actor = _mod("ai_e2e_actor")
-    cfg = h.HarnessConfig()
+    cfg = harness.HarnessConfig()
     # A negative retry count skips the attempt loop entirely and returns a fresh run.
     fresh = await actor.run_actor(cfg, "hi", tmp_path, retries=-1)
     assert fresh.ok is False and fresh.command == cfg.render_argv(actor._argv_values(cfg, "hi", tmp_path))
 
     monkeypatch.setattr(actor.asyncio, "create_subprocess_exec", AsyncMock(side_effect=RuntimeError("boom")))
-    run = h.ActorRun()
+    run = harness.ActorRun()
     assert await actor._spawn_actor(["bin"], {}, tmp_path, run, 0.0) is None
     assert "failed to spawn actor harness: RuntimeError: boom" in run.error
 
 
-def test_remaining_helper_edges(h: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_remaining_helper_edges(harness: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     checklist = _mod("ai_e2e_checklist")
     out: dict[str, list[str]] = {}
     checklist._add_identity(out, "site.example", "id-1")
@@ -328,20 +335,20 @@ def test_remaining_helper_edges(h: Any, monkeypatch: pytest.MonkeyPatch) -> None
     assert out == {"site.example": ["id-1"]}
 
     monkeypatch.delenv("NEXTDNS_E2E_PROFILE_NAME", raising=False)
-    assert h.common._resolve_profile_name(None).startswith("TEST_PROFILE_")
-    assert h.common._resolve_profile_name("explicit") == "explicit"
+    assert harness.common._resolve_profile_name(None).startswith("TEST_PROFILE_")
+    assert harness.common._resolve_profile_name("explicit") == "explicit"
 
     cfg_mod = _mod("ai_e2e_config")
-    cfg = h.HarnessConfig()
+    cfg = harness.HarnessConfig()
     cfg_mod._apply_config_file(cfg, {"server": {}})
     cfg_mod._apply_config_file(cfg, {"server": "not-a-dict"})
 
     measure = _mod("ai_e2e_measure")
-    client = h.MeasureClient("sk-test")
+    client = harness.MeasureClient("sk-test")
     asyncio.run(client.__aexit__())
     with pytest.MonkeyPatch.context() as m:
         m.setattr(measure, "_all_profile_rows", AsyncMock(return_value=[{}]))
-        assert asyncio.run(measure._all_profile_ids(h.MeasureClient("sk-test"))) == {}
+        assert asyncio.run(measure._all_profile_ids(harness.MeasureClient("sk-test"))) == {}
 
     from scripts import validate_schema as vs
 
