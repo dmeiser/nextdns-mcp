@@ -14,7 +14,7 @@ from functools import wraps
 from typing import Any, NamedTuple
 
 from fastmcp import FastMCP
-from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
+from fastmcp.apps.config import AppConfig, app_config_to_meta_dict
 from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from mcp.types import ToolAnnotations
@@ -38,6 +38,7 @@ from .config import (
 )
 from .constants import RENDERER_RESOURCE_URI
 from .errors import StateOwnershipError
+from .renderer_resource import bundled_renderer_csp, bundled_renderer_html
 from .run_options import (  # noqa: F401
     _is_loopback_host,
     _parse_port,
@@ -98,20 +99,10 @@ def _register_composite_renderer(server: FastMCP) -> None:
         RENDERER_RESOURCE_URI,
         name="NextDNS Prefab Renderer",
         mime_type=UI_MIME_TYPE,
-        app=AppConfig(
-            csp=ResourceCSP(
-                resource_domains=[],
-                connect_domains=[],
-                frame_domains=[],
-                base_uri_domains=[],
-            )
-        ),
+        app=AppConfig(csp=bundled_renderer_csp()),
     )
     def _bundled_renderer() -> str:
-        # Keep this import lazy so catalog-only processes do not load the Prefab UI tree (issue #780).
-        from prefab_ui.renderer import get_renderer_html
-
-        return get_renderer_html(mode="bundled")
+        return bundled_renderer_html()
 
 
 class CompositeTool(TypedArgumentTool):

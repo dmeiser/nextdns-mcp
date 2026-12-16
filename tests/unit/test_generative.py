@@ -22,7 +22,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastmcp import FastMCP
+from fastmcp import Client, FastMCP
+from fastmcp.apps.config import ResourceCSP
 
 from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
@@ -42,6 +43,7 @@ from nextdns_mcp.generative_validation import (
     SANDBOX_PRELUDE,
     _parse_ui_data,
 )
+from nextdns_mcp.renderer_resource import bundled_renderer_csp, bundled_renderer_html
 from tests.unit._generative_support import (
     passive_app as _passive_app,
 )
@@ -661,14 +663,24 @@ def test_chart_names_come_from_one_shared_constant():
 
 
 def test_build_renderer_resource():
-    resource = _build_renderer_resource({"resourceDomains": ["example.com"]})
+    resource = _build_renderer_resource(ResourceCSP(resource_domains=["example.com"]))
     assert resource.name == "Prefab Generative Renderer"
     assert resource.mime_type == "text/html;profile=mcp-app"
+    assert resource.meta is not None
+    assert resource.meta["ui"]["csp"]["resourceDomains"] == ["example.com"]
+
+
+def test_bundled_renderer_matches_upstream_generative_renderer():
+    """One shared cache serves both surfaces only while upstream's two getters agree (ADR 0008)."""
+    from prefab_ui.renderer import get_generative_renderer_html
+
+    bundled_renderer_html.cache_clear()
+    assert get_generative_renderer_html(mode="bundled") == bundled_renderer_html()
 
 
 def test_renderer_csp_admits_no_external_origins():
     """The bundled renderer needs no CDN: generated Python runs in the server sandbox."""
-    csp = generative_module._renderer_csp()
+    csp = bundled_renderer_csp()
     assert csp.resource_domains == []
     assert csp.connect_domains == []
     assert csp.frame_domains == []
@@ -961,7 +973,7 @@ async def test_lifespan_publishes_tools_while_it_runs():
 @pytest.mark.asyncio
 async def test_lifespan_stops_its_own_worker_on_exit():
     gen_ui = PrefabGenerativeUI()
-    worker = MagicMock(name="worker")
+    worker = _stub_worker()
     gen_ui._active_workers = {worker}
 
     async with gen_ui.lifespan():
@@ -979,7 +991,7 @@ async def test_lifespan_stops_every_worker_in_flight():
     workers are only reclaimed if the provider tracks the whole set.
     """
     gen_ui = PrefabGenerativeUI()
-    workers = [MagicMock(name=f"worker-{index}") for index in range(3)]
+    workers = [_stub_worker(f"worker-{index}") for index in range(3)]
     gen_ui._active_workers = set(workers)
 
     async with gen_ui.lifespan():
@@ -1009,7 +1021,7 @@ async def test_lifespan_stops_the_worker_off_the_event_loop():
         stopped_on.append(threading.current_thread())
 
     gen_ui = PrefabGenerativeUI()
-    worker = MagicMock(name="worker")
+    worker = _stub_worker()
     worker.stop.side_effect = blocking_stop
     gen_ui._active_workers = {worker}
 
@@ -1028,7 +1040,7 @@ async def test_lifespan_teardown_survives_a_failing_stop(caplog):
         raise RuntimeError("terminate failed")
 
     gen_ui = PrefabGenerativeUI()
-    worker = MagicMock(name="worker")
+    worker = _stub_worker()
     worker.stop.side_effect = exploding_stop
     gen_ui._active_workers = {worker}
 
@@ -1612,7 +1624,7 @@ async def test_a_real_server_shutdown_stops_the_providers_worker():
     server = FastMCP("NextDNS MCP Test")
     gen_ui = PrefabGenerativeUI()
     server.add_provider(gen_ui)
-    worker = MagicMock(name="worker")
+    worker = _stub_worker()
     gen_ui._active_workers = {worker}
 
     async with server._lifespan_manager():
@@ -1944,16 +1956,17 @@ def test_node_visits_are_iterators_not_per_node_lists(code: str) -> None:
         assert iter(visits) is visits, f"{type(node).__name__} child visits are materialized"
 
 
-def test_renderer_html_is_read_once_per_process(monkeypatch) -> None:
-    """Two providers in one process share one bundled-renderer file read.
+@pytest.mark.asyncio
+async def test_renderer_html_is_read_lazily_and_once_per_process(monkeypatch) -> None:
+    """Building providers reads nothing; the first read across both UI surfaces reads once.
 
-    Every renderer resource serves the same packaged document; re-reading it
-    per ``PrefabGenerativeUI`` charges each extra provider a full file read at
-    construction. ``cache_clear`` makes the count independent of test order.
+    ``cache_clear`` makes the count independent of test order.
     """
     import prefab_ui.renderer as prefab_renderer
 
-    generative_module._renderer_html.cache_clear()
+    from nextdns_mcp.server import build_mcp_server
+
+    bundled_renderer_html.cache_clear()
     reads = {"n": 0}
     original = prefab_renderer._get_bundled_html
 
@@ -1965,7 +1978,121 @@ def test_renderer_html_is_read_once_per_process(monkeypatch) -> None:
 
     first = PrefabGenerativeUI()
     second = PrefabGenerativeUI()
+    server = build_mcp_server()
+
+    assert reads["n"] == 0
+    assert first._resources[0] is not second._resources[0]
+
+    first_read = await first._resources[0].read()
+    second_read = await second._resources[0].read()
+    assert isinstance(first_read, str)
+    assert isinstance(second_read, str)
+    first_html = first_read
+    second_html = second_read
+    async with Client(server) as client:
+        composite_html = (await client.read_resource("ui://nextdns/renderer.html"))[0].text
 
     assert reads["n"] == 1
-    assert first._resources[0].text == second._resources[0].text == generative_module._renderer_html()
-    assert first._resources[0] is not second._resources[0]
+    assert first_html == second_html == composite_html == bundled_renderer_html()
+
+
+@pytest.mark.asyncio
+async def test_run_in_sandbox_skips_redundant_stop_after_run_closes_worker():
+    """``DenoPyodideSandbox.run`` already stops its worker; the render's finally must not offload it again."""
+    gen_ui = PrefabGenerativeUI()
+    worker = _stub_worker()
+    fake_app = _passive_app()
+
+    async def _run_and_close(code, *, data=None, sandbox=None):
+        await asyncio.to_thread(sandbox.stop)
+        return fake_app
+
+    with (
+        patch.object(generative_module.prefab_generative, "execute", side_effect=_run_and_close),
+        patch.object(gen_ui, "_new_worker", return_value=worker),
+    ):
+        result = await gen_ui._run_in_sandbox("print(1)", None)
+
+    assert isinstance(result, RenderedApp)
+    assert result.view == fake_app.view
+    worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_reaps_in_flight_workers_concurrently():
+    """Shutdown reaps live workers together instead of waiting up to 5s per worker in series."""
+    gen_ui = PrefabGenerativeUI()
+    entered = threading.Barrier(3, timeout=10)
+
+    def _blocking_stop() -> None:
+        entered.wait()
+
+    workers = []
+    for index in range(3):
+        worker = _stub_worker(f"worker-{index}")
+        worker.stop.side_effect = _blocking_stop
+        workers.append(worker)
+    gen_ui._active_workers = set(workers)
+
+    async with asyncio.timeout(2), gen_ui.lifespan():
+        pass
+
+    for worker in workers:
+        worker.stop.assert_called_once()
+    assert gen_ui._active_workers == set()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_skips_already_closed_workers():
+    gen_ui = PrefabGenerativeUI()
+    closed_worker = _stub_worker("closed-worker")
+    closed_worker.closed = True
+    closed_worker.reap_finished = True
+    open_worker = _stub_worker("open-worker")
+    gen_ui._active_workers = {closed_worker, open_worker}
+
+    async with gen_ui.lifespan():
+        pass
+
+    closed_worker.stop.assert_not_called()
+    open_worker.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_waits_a_worker_closed_mid_reap():
+    """A worker a render closed but has not finished reaping is still stopped (#996)."""
+    gen_ui = PrefabGenerativeUI()
+    mid_reap = _stub_worker("mid-reap")
+    mid_reap.closed = True
+    mid_reap.reap_finished = False
+    gen_ui._active_workers = {mid_reap}
+
+    async with gen_ui.lifespan():
+        pass
+
+    mid_reap.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_survives_a_cancelled_stop_task():
+    """A stop task cancelled under loop shutdown cannot abandon the remaining reaps (#996).
+
+    ``Task.exception()`` raises for a cancelled task, so reading it unguarded
+    aborts the sweep part-way and leaves the reaps already started unawaited.
+    """
+    gen_ui = PrefabGenerativeUI()
+    cancelled_worker = _stub_worker("cancelled-worker")
+    live_worker = _stub_worker("live-worker")
+    real_stop_task = generative_module._worker_stop_task
+
+    def _cancel_one(worker: DenoPyodideSandbox) -> asyncio.Task[None] | None:
+        task = real_stop_task(worker)
+        if task is not None and worker is cancelled_worker:
+            task.cancel()
+        return task
+
+    with patch.object(generative_module, "_worker_stop_task", side_effect=_cancel_one):
+        cancelled = await gen_ui._stop_active_workers({cancelled_worker, live_worker})
+
+    assert cancelled
+    live_worker.stop.assert_called_once()

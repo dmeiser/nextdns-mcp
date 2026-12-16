@@ -692,6 +692,23 @@ class DenoPyodideSandbox:
         self._stopped_reap_done = threading.Event()
         self._stopped_reap_done.set()
 
+    @property
+    def closed(self) -> bool:
+        """Whether this sandbox has been stopped and cannot start another worker."""
+        with self._state_lock:
+            return self._closed
+
+    @property
+    def reap_finished(self) -> bool:
+        """Whether no ``stop()``-owned reap is still in flight.
+
+        ``closed`` alone cannot tell a finished teardown from one whose blocking
+        reap is still running in another thread, and a caller that skips
+        ``stop()`` in that state returns over a live subprocess. Callers that
+        want to skip a redundant reap need both: closed *and* reaped.
+        """
+        return self._stopped_reap_done.is_set()
+
     async def start(self) -> None:
         """Cold-start the worker, outside the user-code execution timeout."""
         async with self._lock:

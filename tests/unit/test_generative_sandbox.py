@@ -51,8 +51,7 @@ def _assert_typed_generation_error(result: Any, code: str, message_part: str) ->
 
 def _blocking_worker(name: str, entered: threading.Event, release: threading.Event) -> MagicMock:
     """A worker double whose reap blocks until released, as the real ~5s reap does."""
-    worker = MagicMock(name=name)
-    worker.start = AsyncMock()
+    worker = _stub_worker(name)
 
     def blocking_stop() -> None:
         entered.set()
@@ -954,6 +953,8 @@ def test_stop_is_locked_and_idempotent():
     proc = _StubProcess()
     sandbox = sandbox_module.DenoPyodideSandbox()
     _attach_worker(sandbox, proc)
+    assert not sandbox.closed
+    assert sandbox.reap_finished
 
     sandbox.stop()
     sandbox.stop()
@@ -962,6 +963,8 @@ def test_stop_is_locked_and_idempotent():
     assert proc.terminate_calls == 1
     assert sandbox._worker is None
     assert sandbox._closed
+    assert sandbox.closed
+    assert sandbox.reap_finished
 
 
 def test_concurrent_stop_waits_for_an_in_flight_reap(monkeypatch):
@@ -2517,7 +2520,8 @@ async def test_generate_ui_cold_start_timeout_is_distinct():
     async def never_started():
         await asyncio.sleep(9999)
 
-    worker = MagicMock(start=AsyncMock(side_effect=never_started))
+    worker = _stub_worker()
+    worker.start = AsyncMock(side_effect=never_started)
     with (
         patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=worker),
