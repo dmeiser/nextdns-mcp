@@ -125,3 +125,9 @@ def test_sync_uses_default_repo_root_when_none_given(tmp_path: Path, monkeypatch
     monkeypatch.setattr(uv_release_sync, "REPO_ROOT", tmp_path)
     assert uv_release_sync.sync(check=False) == 0
     assert uv_release_sync.main(["--check"]) == 0
+
+
+def test_print_version_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write_repo(tmp_path, version="0.13.9")
+    assert uv_release_sync.main(["--print-version", "--repo-root", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.strip() == "0.13.9"

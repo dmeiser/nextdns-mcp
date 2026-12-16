@@ -42,7 +42,7 @@ def test_iter_path_items_and_duplicate_operation_ids() -> None:
 def test_validation_errors_handles_non_dict_unresolvable_and_recursion(monkeypatch: pytest.MonkeyPatch) -> None:
     spec: dict[str, Any] = {"components": {"schemas": {}}}
     non_dict_schema: Any = "not-a-dict"
-    assert vs._validation_errors(spec, non_dict_schema, {}) == []
+    assert vs._validation_errors(spec, "nonDict", non_dict_schema, {}) == []
 
     class _UnresolvableValidator:
         def __init__(self, *a: Any, **kw: Any) -> None:
@@ -52,7 +52,7 @@ def test_validation_errors_handles_non_dict_unresolvable_and_recursion(monkeypat
             raise Unresolvable("missing target")
 
     monkeypatch.setattr(vs.jsonschema, "Draft202012Validator", _UnresolvableValidator)
-    assert vs._validation_errors(spec, {"$ref": "#/missing"}, {}) == [
+    assert vs._validation_errors(spec, "unresolvable", {"$ref": "#/missing"}, {}) == [
         "$: unresolvable schema reference: missing target"
     ]
 
@@ -64,7 +64,7 @@ def test_validation_errors_handles_non_dict_unresolvable_and_recursion(monkeypat
             raise RecursionError("cycle")
 
     monkeypatch.setattr(vs.jsonschema, "Draft202012Validator", _RecursiveValidator)
-    assert vs._validation_errors(spec, {"type": "object"}, {}) == [
+    assert vs._validation_errors(spec, "recursive", {"type": "object"}, {}) == [
         "$: schema reference recurses back to itself without descending into the instance"
     ]
 

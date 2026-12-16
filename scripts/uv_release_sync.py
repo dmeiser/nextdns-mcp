@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+    sys.path.insert(0, str(_SCRIPTS_DIR))  # pragma: no cover  # scripts/ is on sys.path under pytest
 
 if TYPE_CHECKING:
     from scripts import release_json
