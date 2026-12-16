@@ -203,6 +203,16 @@ def _sandbox_cache_populate_lock() -> asyncio.Lock:
     return _sandbox_cache_lock
 
 
+def _cache_owner_uid() -> int | None:
+    """This process's uid, or ``None`` on a host with no uid concept.
+
+    The module is imported on Windows and its cache seal runs there under test,
+    where ``os.getuid`` does not exist. ``None`` compares unequal to every
+    ``st_uid``, so both ownership checks read "not owned" on such a host.
+    """
+    return os.getuid() if _IS_POSIX else None
+
+
 def _seal_would_reach_outside_the_cache(entry: Path, info: os.stat_result) -> bool:
     """True when chmod on this entry would rewrite an inode outside the cache tree.
 
@@ -212,7 +222,9 @@ def _seal_would_reach_outside_the_cache(entry: Path, info: os.stat_result) -> bo
     whenever this user owns the inode. Directories are excluded from the link
     count test: a directory's link count always counts its own ``.``.
     """
-    return entry.is_symlink() or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1 and info.st_uid == os.getuid())
+    return entry.is_symlink() or (
+        stat.S_ISREG(info.st_mode) and info.st_nlink > 1 and info.st_uid == _cache_owner_uid()
+    )
 
 
 def _unowned_entry_is_already_sealed(entry: Path) -> bool:
@@ -224,7 +236,7 @@ def _unowned_entry_is_already_sealed(entry: Path) -> bool:
     the link's own. An entry this user cannot chmod but can still write would
     stay mutable, so the seal must fail closed instead of publishing it.
     """
-    return entry.stat().st_uid != os.getuid() and not os.access(entry, os.W_OK)
+    return entry.stat().st_uid != _cache_owner_uid() and not os.access(entry, os.W_OK)
 
 
 def _seal_sandbox_cache_entry(entry: Path) -> None:

@@ -1615,6 +1615,31 @@ def test_seal_leaves_a_symlink_to_an_outside_binary_alone(isolated_sandbox_deno_
     assert stat.S_IMODE(cache.stat().st_mode) == 0o555
 
 
+def test_seal_walks_normally_on_a_host_without_a_uid(isolated_sandbox_deno_dir, monkeypatch):
+    """A host with no uid concept still seals the cache instead of failing on a missing ``os.getuid``.
+
+    The module is imported on Windows and the cache seal is exercised there, so
+    the ownership checks must not call ``os.getuid`` directly.
+    """
+    from nextdns_mcp import generative_sandbox
+
+    cache = generative_sandbox._sandbox_deno_dir()
+    binary = isolated_sandbox_deno_dir / "deno-binary"
+    binary.write_bytes(b"\x7fELF")
+    node_dir = cache / "node_compat_bin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.hardlink_to(binary)
+
+    monkeypatch.setattr(generative_sandbox, "_IS_POSIX", False)
+    monkeypatch.delattr(os, "getuid")
+    assert generative_sandbox._cache_owner_uid() is None
+    generative_sandbox._seal_sandbox_cache(cache)
+
+    assert stat.S_IMODE(node.stat().st_mode) == 0o444
+    assert (cache / generative_sandbox._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
 def test_drop_sandbox_deno_dir_without_a_created_cache_is_a_noop(isolated_sandbox_deno_dir):
     """The exit hook must tolerate a cache that was never created (e.g. no sandbox ran)."""
     from nextdns_mcp import generative_sandbox
