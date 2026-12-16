@@ -176,8 +176,12 @@ def _scan_out_of_quotes(
                 lengths.append(length)
                 field_start = True
             else:
-                # No field end left in this chunk: the rest is ordinary text.
+                # No field end left in this chunk: the rest is ordinary text, so
+                # the chunk ends mid-field. Leaving the flag set would make a
+                # quote at the next chunk's first character look like a field
+                # start, and every break after it would read as field content.
                 carried += n - i
+                field_start = False
                 i = n
     return i, carried, lengths, False, field_start
 
@@ -190,9 +194,9 @@ def _scan_in_quotes(chunk: str, start: int, carried: int) -> tuple[int, int, boo
     break ends a record here, so a quote is the only character that can change
     state - which is what makes this a ``str.find`` jump rather than a walk.
 
-    ``_csv_scan_chunks`` never hands a chunk ending in a quote, so a doubled
-    quote is always seen as a pair; the closing-quote branch below is what a
-    chunk that runs out mid-field returns through.
+    ``_csv_scan_chunks`` never leaves an unpaired quote at a chunk end, so a
+    doubled quote here is always seen as a pair; a chunk may end on a complete
+    pair, which the doubled branch consumes and resumes still inside the field.
     """
     n = len(chunk)
     i = start
@@ -232,32 +236,49 @@ def _csv_yield_pending(pending: str) -> Iterator[str]:
         yield pending
 
 
-_CSV_HELD_CHARS = ("\r", '"')
+def _trailing_quotes_are_unpaired(chunk: str) -> bool:
+    """Whether the run of quotes ending ``chunk`` leaves one quote unpaired.
+
+    Only that last quote can pair with the next chunk. Holding back a quote from
+    a complete pair is what breaks the pair: the chunk then ends on a lone quote
+    that reads as closing the field, the held-back quote resumes outside it, and
+    a record ends early - which hides a real over-ceiling record from the guard
+    instead of protecting it.
+    """
+    return (len(chunk) - len(chunk.rstrip('"'))) % 2 == 1
+
+
+def _hold_back_for_next_chunk(chunk: str) -> tuple[str, str]:
+    """Split off the one trailing character that cannot be judged alone.
+
+    Returns the character to carry and the chunk to scan. A chunk must not end
+    between the CR and the LF of a CRLF, or one record break reads as two. A
+    chunk must not end between the two quotes of a ``\"\"``, or the pair reads as a
+    field that closed and a field that opened again: the rest of the file is
+    re-segmented, a record ends early, and an over-ceiling record hides from the
+    guard while another read boundary merges records the parser saw as short
+    ones. So a quote is carried only when the trailing run is odd, and none when
+    it is a whole number of pairs - carrying a quote from a complete pair is what
+    would split it. Only the last occurrence can pair with what follows, so at
+    most one character is carried: a body made entirely of CRs stays bounded
+    instead of growing one held-back string to the size of the file.
+    """
+    if chunk[-1:] == "\r":
+        return chunk[-1:], chunk[:-1]
+    if _trailing_quotes_are_unpaired(chunk):
+        return '"', chunk[:-1]
+    return "", chunk
 
 
 def _csv_scan_chunks(src: io.TextIOWrapper) -> Iterator[str]:
-    """Yield the file in scan chunks, holding back one trailing CR or quote.
-
-    Neither character can be judged from the chunk alone. A chunk must not end
-    between the CR and the LF of a CRLF, or one record break reads as two. A
-    chunk must not end between the two quotes of a ``""``, or the pair reads as a
-    field that closed and a field that opened again: that re-segments the rest of
-    the file and can merge text into one record longer than the parser sees,
-    which would refuse a body that parses into short rows. Only the last
-    occurrence can pair with what follows, so exactly one character is carried -
-    a body made entirely of CRs stays bounded instead of growing one held-back
-    string to the size of the file.
-    """
+    """Yield the file in scan chunks, each ending where the scan can judge it."""
     pending = ""
     while True:
         piece = src.read(_STREAM_WRITE_COALESCE_BYTES)
         if not piece:
             break
-        chunk = pending + piece
-        if chunk[-1:] in _CSV_HELD_CHARS:
-            pending, chunk = chunk[-1:], chunk[:-1]
-        else:
-            pending = ""
+        held, chunk = _hold_back_for_next_chunk(pending + piece)
+        pending = held
         if chunk:
             yield chunk
     yield from _csv_yield_pending(pending)

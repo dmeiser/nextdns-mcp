@@ -804,6 +804,39 @@ class TestCsvRecordScanner:
                 got = self._lengths_at(body, size)
                 assert self._no_double_counting(body, got), f"size {size}: {body!r}"
 
+    def test_a_long_field_then_a_quote_at_a_chunk_edge_stays_data(self):
+        """Ordinary text consumed to a chunk end ends the field-start state.
+
+        A field longer than the read chunk must not leave the next chunk parked
+        at a field start: a quote landing on the boundary is then read as opening
+        a quoted field, every break after it becomes field content, and records
+        merge into one the parser never saw.
+        """
+        body = "x" * 10 + '",y\nzz\n'
+        whole = self._lengths_at(body, len(body) + 1)
+        assert whole == [13, 2], whole
+        for size in (3, 5, 10):
+            got = self._lengths_at(body, size)
+            assert got == whole, f"size {size}: {got} != {whole}"
+
+    def test_a_doubled_quote_ending_a_chunk_stays_an_escaped_quote(self):
+        """A ``""`` pair is only split if it is broken in the middle.
+
+        A read that ends right after a pair is complete: holding back its last
+        quote is what breaks it, because the chunk then ends on a lone quote that
+        closes the field and the held-back quote resumes outside it. A pair is
+        held back only when the trailing run of quotes is odd.
+        """
+        body = '"aa""b\nc",d\n'
+        whole = self._lengths_at(body, len(body) + 1)
+        assert whole == [11], whole
+        with StringIO(body, newline="") as handle:
+            parsed_rows = len(list(csv.reader(handle)))
+        assert len(whole) == parsed_rows, f"{whole} vs {parsed_rows} rows"
+        for size in range(1, 13):
+            got = self._lengths_at(body, size)
+            assert got == whole, f"size {size}: {got} != {whole}"
+
     def test_wellformed_csv_never_merges_a_record_at_any_chunk_size(self, monkeypatch):
         """On CSV a writer would actually emit, chunking can split but never merge.
 
@@ -834,8 +867,7 @@ class TestCsvRecordScanner:
             assert len(whole) == parsed_rows, f"{body!r}: {whole} vs {parsed_rows} rows"
             for size in (1, 2, 7, 64):
                 got = self._lengths_at(body, size)
-                assert max(got or [0]) <= max(whole or [0]), f"size {size}: {body!r} merged"
-                assert self._no_double_counting(body, got), f"size {size}: {body!r}"
+                assert got == whole, f"size {size}: {body!r}: {got} != {whole}"
 
 
 class TestSpreadsheetSafeExport:
