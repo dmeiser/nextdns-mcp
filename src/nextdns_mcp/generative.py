@@ -110,8 +110,15 @@ def _worker_stop_task(worker: DenoPyodideSandbox) -> asyncio.Task[None] | None:
 
 
 async def _await_worker_stop(stop_task: asyncio.Task[None]) -> bool:
-    """Wait uninterruptibly for one stop task and log any failure; return whether cancelled."""
+    """Wait uninterruptibly for one stop task and log any failure; return whether cancelled.
+
+    A task the loop cancelled on shutdown counts as cancelled rather than
+    failed: ``Task.exception()`` raises for it, and letting that escape would
+    abort the sweep part-way and abandon the reaps already started (#996).
+    """
     cancelled = await _await_uninterruptibly(stop_task)
+    if stop_task.cancelled():
+        return True
     error = stop_task.exception()
     if error is not None:
         logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)
@@ -282,12 +289,12 @@ class PrefabGenerativeUI(Provider):
         rather than allowed to replace that cancellation; on an uncancelled
         render it still propagates to the caller's typed error contract (#996).
         """
-        if worker.closed and worker.reap_finished:
+        stop_task = _worker_stop_task(worker)
+        if stop_task is None:
             # `DenoPyodideSandbox.run` stopped and reaped this worker in its
             # own finally; a second offload would only re-take an empty slot.
             self._active_workers.discard(worker)
             return
-        stop_task = asyncio.create_task(asyncio.to_thread(worker.stop))
         cancelled = await _await_uninterruptibly(stop_task)
         self._active_workers.discard(worker)
         if not cancelled:

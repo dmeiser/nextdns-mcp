@@ -2071,3 +2071,28 @@ async def test_stop_workers_waits_a_worker_closed_mid_reap():
         pass
 
     mid_reap.stop.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_workers_survives_a_cancelled_stop_task():
+    """A stop task cancelled under loop shutdown cannot abandon the remaining reaps (#996).
+
+    ``Task.exception()`` raises for a cancelled task, so reading it unguarded
+    aborts the sweep part-way and leaves the reaps already started unawaited.
+    """
+    gen_ui = PrefabGenerativeUI()
+    cancelled_worker = _stub_worker("cancelled-worker")
+    live_worker = _stub_worker("live-worker")
+    real_stop_task = generative_module._worker_stop_task
+
+    def _cancel_one(worker: DenoPyodideSandbox) -> asyncio.Task[None] | None:
+        task = real_stop_task(worker)
+        if task is not None and worker is cancelled_worker:
+            task.cancel()
+        return task
+
+    with patch.object(generative_module, "_worker_stop_task", side_effect=_cancel_one):
+        cancelled = await gen_ui._stop_active_workers({cancelled_worker, live_worker})
+
+    assert cancelled
+    live_worker.stop.assert_called_once()
