@@ -38,6 +38,7 @@ This is the canonical contributor and agent guide. Coding conventions and develo
 
 - `:latest`, `:alpine`, `:nightly`, `:nightly-alpine`, and short-sha tags are the unstable channel. The scheduled float updates their base; `FLOATING_CHANNEL=true` also upgrades OS packages and installs the newest Deno.
 - Version tags must be reproducible: digest-pin every `FROM`, run no package upgrades, and use the Deno pins. Change a base tag only in the Dockerfile's `ARG` default.
+- A base-image pin move is one change: the same pull request must move any dependency pin the new base invalidates (a package version the new distribution release no longer serves, such as the Alpine `deno` revision behind `Dockerfile.alpine`) and prove the combined pin set in CI.
 - Do not remove the scheduled float, re-pin `:latest`, build the nightly from the release pin, re-add the `docker` ecosystem to Dependabot, run `apt-get upgrade`/`apk upgrade` or float Deno outside the floating gate, or pin rolling Deno back to `.dvmrc`.
 - Different channel semantics require superseding ADRs 0006 and 0007, which own the incident rationale and channel design. See `docs/architecture/0006-base-image-channels.md` and `docs/architecture/0007-rolling-channel-non-reproducible.md`.
 

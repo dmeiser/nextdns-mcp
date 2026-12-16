@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -202,6 +203,54 @@ def _sandbox_cache_populate_lock() -> asyncio.Lock:
     return _sandbox_cache_lock
 
 
+def _cache_owner_uid() -> int | None:
+    """This process's uid, or ``None`` on a host with no uid concept.
+
+    The module is imported on Windows and its cache seal runs there under test,
+    where ``os.getuid`` does not exist. ``None`` compares unequal to every
+    ``st_uid``, so both ownership checks read "not owned" on such a host.
+    """
+    return os.getuid() if _IS_POSIX else None
+
+
+def _seal_would_reach_outside_the_cache(entry: Path, info: os.stat_result) -> bool:
+    """True when chmod on this entry would rewrite an inode outside the cache tree.
+
+    Deno 2.9 links ``$DENO_DIR/node_compat_bin/node`` to the Deno binary itself
+    — a hardlink on one filesystem, a symlink across filesystems. Following
+    either with ``chmod`` rewrites the binary's mode, stripping its execute bit
+    whenever this user owns the inode. Directories are excluded from the link
+    count test: a directory's link count always counts its own ``.``.
+    """
+    return entry.is_symlink() or (
+        stat.S_ISREG(info.st_mode) and info.st_nlink > 1 and info.st_uid == _cache_owner_uid()
+    )
+
+
+def _unowned_entry_is_already_sealed(entry: Path) -> bool:
+    """True when a ``chmod`` refusal is harmless because the target inode is unwritable.
+
+    In the images the Deno binary is root-owned while the server runs as
+    ``appuser``, so ``chmod`` raises ``EPERM`` on an entry that is already
+    unwritable. Ownership is judged on the inode ``chmod`` would change, not
+    the link's own. An entry this user cannot chmod but can still write would
+    stay mutable, so the seal must fail closed instead of publishing it.
+    """
+    return entry.stat().st_uid != _cache_owner_uid() and not os.access(entry, os.W_OK)
+
+
+def _seal_sandbox_cache_entry(entry: Path) -> None:
+    """Seal one cache entry read-only, sparing an inode this process may not rewrite."""
+    info = entry.lstat()
+    if _seal_would_reach_outside_the_cache(entry, info):
+        return
+    try:
+        entry.chmod(0o555 if entry.is_dir() else 0o444)
+    except PermissionError:
+        if not _unowned_entry_is_already_sealed(entry):
+            raise
+
+
 def _seal_sandbox_cache(cache_dir: Path) -> None:
     """Mark the populated dependency cache read-only so no later worker can mutate it.
 
@@ -209,7 +258,7 @@ def _seal_sandbox_cache(cache_dir: Path) -> None:
     last so an interrupted seal is never mistaken for a populated cache.
     """
     for entry in cache_dir.rglob("*"):
-        entry.chmod(0o555 if entry.is_dir() else 0o444)
+        _seal_sandbox_cache_entry(entry)
     marker = cache_dir / _SANDBOX_CACHE_READY_MARKER
     marker.write_text("populated\n")
     marker.chmod(0o444)

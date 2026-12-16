@@ -1,10 +1,10 @@
 {
   "releases": {
-    "2.7.4": {
-      "alpine_revision": "r2",
+    "2.9.8": {
+      "alpine_revision": "r0",
       "sha256": {
-        "x86_64": "aef56590931e785af10bdab2077a2a01344b620c78b7086b88ebca73962ef25d",
-        "aarch64": "d2b99d1c072cab6ec8ececda1a1bd5889a9ea5217fafd9a9a9f5b0e56ef5e9cd"
+        "x86_64": "e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609",
+        "aarch64": "d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905"
       }
     }
   }

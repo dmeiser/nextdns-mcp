@@ -1501,6 +1501,145 @@ def test_sandbox_deno_dir_does_not_accumulate_across_restarts(isolated_sandbox_d
     assert not sandbox_dir.exists()
 
 
+def _chmod_raises_eperm_for(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``chmod`` fail with EPERM for one path, as it does for an inode this user does not own."""
+    real_chmod = Path.chmod
+    target = str(path)
+
+    def fake_chmod(entry: Path, mode: int, **kwargs: bool) -> None:
+        if str(entry) == target:
+            raise PermissionError(errno.EPERM, "Operation not permitted", target)
+        real_chmod(entry, mode, **kwargs)
+
+    monkeypatch.setattr(Path, "chmod", fake_chmod)
+
+
+def test_seal_skips_an_unowned_read_only_entry(isolated_sandbox_deno_dir, monkeypatch):
+    """An entry that cannot be chmodded and cannot be written is already sealed, so the walk continues.
+
+    In the images, Deno 2.9 hardlinks ``node_compat_bin/node`` to the root-owned
+    Deno binary while the server runs as ``appuser``: ``chmod`` there raised
+    EPERM and failed the whole seal, so ``generate_prefab_ui`` could not start.
+    """
+    from nextdns_mcp import generative_sandbox
+
+    cache = generative_sandbox._sandbox_deno_dir()
+    node_dir = cache / "node_compat_bin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.write_bytes(b"\x7fELF")
+    node.chmod(0o555)
+
+    _chmod_raises_eperm_for(node, monkeypatch)
+    other_uid = os.getuid() + 1
+    monkeypatch.setattr(os, "getuid", lambda: other_uid)
+
+    generative_sandbox._seal_sandbox_cache(cache)
+
+    assert stat.S_IMODE(node.stat().st_mode) == 0o555
+    assert stat.S_IMODE(node_dir.stat().st_mode) == 0o555
+    assert (cache / generative_sandbox._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+def test_seal_fails_closed_on_an_unowned_writable_entry(isolated_sandbox_deno_dir, monkeypatch):
+    """An entry this user cannot chmod but can still write stays mutable, so no cache is published.
+
+    Skipping every refused ``chmod`` would seal a cache whose entry is still
+    writable, which is the mutation the read-only cache exists to prevent.
+    """
+    from nextdns_mcp import generative_sandbox
+
+    cache = generative_sandbox._sandbox_deno_dir()
+    node_dir = cache / "node_compat_bin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.write_bytes(b"\x7fELF")
+    node.chmod(0o755)
+
+    _chmod_raises_eperm_for(node, monkeypatch)
+    other_uid = os.getuid() + 1
+    monkeypatch.setattr(os, "getuid", lambda: other_uid)
+
+    with pytest.raises(PermissionError):
+        generative_sandbox._seal_sandbox_cache(cache)
+
+    assert not (cache / generative_sandbox._SANDBOX_CACHE_READY_MARKER).exists()
+
+
+def test_seal_leaves_an_owned_hardlink_unsealed(isolated_sandbox_deno_dir):
+    """Sealing a hardlinked binary rewrites the mode of the inode outside the cache, so it is skipped.
+
+    On a host the Deno binary is user-owned, so no EPERM fires and the seal
+    would strip the execute bit from the real binary through Deno 2.9's
+    ``node_compat_bin/node`` hardlink — while the cache's own directories still
+    seal normally.
+    """
+    from nextdns_mcp import generative_sandbox
+
+    cache = generative_sandbox._sandbox_deno_dir()
+    binary = isolated_sandbox_deno_dir / "deno-binary"
+    binary.write_bytes(b"\x7fELF")
+    binary.chmod(0o755)
+    node_dir = cache / "node_compat_bin"
+    node_dir.mkdir()
+    (node_dir / "node").hardlink_to(binary)
+
+    generative_sandbox._seal_sandbox_cache(cache)
+
+    assert stat.S_IMODE(binary.stat().st_mode) == 0o755
+    assert stat.S_IMODE(node_dir.stat().st_mode) == 0o555
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o555
+
+
+def test_seal_leaves_a_symlink_to_an_outside_binary_alone(isolated_sandbox_deno_dir):
+    """A symlink's own mode is meaningless, so chmod would reach the target binary outside the cache.
+
+    When the cache and the Deno binary sit on different filesystems (as in both
+    images), Deno 2.9 symlinks ``node_compat_bin/node`` to the binary instead of
+    hardlinking. Sealing the link must leave the binary's execute bit alone.
+    """
+    from nextdns_mcp import generative_sandbox
+
+    cache = generative_sandbox._sandbox_deno_dir()
+    binary = isolated_sandbox_deno_dir / "deno-binary"
+    binary.write_bytes(b"\x7fELF")
+    binary.chmod(0o755)
+    node_dir = cache / "node_compat_bin"
+    node_dir.mkdir()
+    (node_dir / "node").symlink_to(binary)
+
+    generative_sandbox._seal_sandbox_cache(cache)
+
+    assert stat.S_IMODE(binary.stat().st_mode) == 0o755
+    assert stat.S_IMODE(node_dir.stat().st_mode) == 0o555
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o555
+
+
+def test_seal_walks_normally_on_a_host_without_a_uid(isolated_sandbox_deno_dir, monkeypatch):
+    """A host with no uid concept still seals the cache instead of failing on a missing ``os.getuid``.
+
+    The module is imported on Windows and the cache seal is exercised there, so
+    the ownership checks must not call ``os.getuid`` directly.
+    """
+    from nextdns_mcp import generative_sandbox
+
+    cache = generative_sandbox._sandbox_deno_dir()
+    binary = isolated_sandbox_deno_dir / "deno-binary"
+    binary.write_bytes(b"\x7fELF")
+    node_dir = cache / "node_compat_bin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.hardlink_to(binary)
+
+    monkeypatch.setattr(generative_sandbox, "_IS_POSIX", False)
+    monkeypatch.delattr(os, "getuid")
+    assert generative_sandbox._cache_owner_uid() is None
+    generative_sandbox._seal_sandbox_cache(cache)
+
+    assert stat.S_IMODE(node.stat().st_mode) == 0o444
+    assert (cache / generative_sandbox._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
 def test_drop_sandbox_deno_dir_without_a_created_cache_is_a_noop(isolated_sandbox_deno_dir):
     """The exit hook must tolerate a cache that was never created (e.g. no sandbox ran)."""
     from nextdns_mcp import generative_sandbox
