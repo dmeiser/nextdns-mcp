@@ -193,12 +193,26 @@ def get_api_base(environ: Mapping[str, str] | None = None) -> str:
     return base_url
 
 
+def _read_api_key_file(key_file: str) -> str | None:
+    """Read a Docker-secret API key file; an empty/blank file reads as unset."""
+    try:
+        logger.debug(f"Reading API key from file: {key_file}")
+        with open(key_file, "r") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        logger.error(f"API key file not found: {key_file}")
+    except (OSError, UnicodeDecodeError) as e:
+        logger.error(f"Failed to read API key file: {e}")
+    return None
+
+
 def get_api_key(environ: Mapping[str, str] | None = None) -> str | None:
     """Get API key from ``environ`` (the process environment by default).
 
-    A whitespace-only ``NEXTDNS_API_KEY`` is treated as unset. The
-    ``NEXTDNS_API_KEY_FILE`` fallback is unchanged: a Docker secret is
-    still read from the path the environment names.
+    A whitespace-only ``NEXTDNS_API_KEY`` is treated as unset. An empty
+    or whitespace-only ``NEXTDNS_API_KEY_FILE`` is likewise treated as
+    unset (returns ``None``); otherwise the Docker secret is read from
+    the path the environment names.
     """
     env = _effective_environ(environ)
     key = env.get("NEXTDNS_API_KEY", "").strip()
@@ -207,14 +221,7 @@ def get_api_key(environ: Mapping[str, str] | None = None) -> str | None:
 
     key_file = env.get("NEXTDNS_API_KEY_FILE")
     if key_file:
-        try:
-            logger.debug(f"Reading API key from file: {key_file}")
-            with open(key_file, "r") as f:
-                return f.read().strip()
-        except FileNotFoundError:
-            logger.error(f"API key file not found: {key_file}")
-        except (OSError, UnicodeDecodeError) as e:
-            logger.error(f"Failed to read API key file: {e}")
+        return _read_api_key_file(key_file)
 
     return None
 
