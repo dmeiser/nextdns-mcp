@@ -2,6 +2,7 @@
 
 import gc
 import json
+import logging
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -345,6 +346,91 @@ class TestStripExtraFieldsMiddleware:
         assert coerced["entries"][0]["enabled"] == "true"
 
         assert middleware._coerce_value(["7"], {"type": "array", "items": {"type": "integer"}}) == [7]
+
+    def test_coerce_list_with_no_changed_element_reuses_the_input_list(self, middleware):
+        """An already-typed array comes back as the caller's own list.
+
+        Tracking change during coercion is what lets the call path skip its
+        copy for an unchanged array body: identity, not equality, is the
+        assertion - an equal-but-rebuilt list would still force the copy.
+        """
+        body = ["a.example", "b.example"]
+
+        coerced = middleware._coerce_value(body, {"type": "array", "items": {"type": "string"}})
+
+        assert coerced is body
+
+    def test_coerce_list_with_a_changed_element_returns_a_new_list(self, middleware):
+        """One coerced element rebuilds the list; the caller's list keeps its values."""
+        body = ["1", "2"]
+
+        coerced = middleware._coerce_value(body, {"type": "array", "items": {"type": "integer"}})
+
+        assert coerced == [1, 2]
+        assert coerced is not body
+        assert body == ["1", "2"]
+
+    @pytest.mark.asyncio
+    async def test_unchanged_call_reaches_downstream_on_the_original_context(self, middleware, mock_tool, mock_context):
+        """Nothing stripped or coerced: no model_copy/context.copy is allocated.
+
+        The downstream link must receive the very context the middleware was
+        handed - identity, since an equal copy would prove nothing was saved.
+        """
+        mock_tool.parameters = {
+            "properties": {
+                "domain": {"type": "string"},
+                "body": {"type": "array", "items": {"type": "string"}},
+            }
+        }
+        body = ["a.example", "b.example"]
+        mock_context.message.arguments = {"domain": "example.com", "body": body}
+        call_next = AsyncMock(return_value=MagicMock())
+
+        await middleware.on_call_tool(mock_context, call_next)
+
+        assert call_next.call_args.args[0] is mock_context
+        assert _downstream_arguments(call_next)["body"] is body
+
+    @pytest.mark.asyncio
+    async def test_call_with_a_coerced_list_element_still_goes_downstream_on_a_copy(
+        self, middleware, mock_tool, mock_context
+    ):
+        """A changed element keeps copy-on-write: downstream sees coerced args on a copy.
+
+        The incoming message keeps the caller's original values, exactly as
+        the stripped-fields path already behaved.
+        """
+        mock_tool.parameters = {
+            "properties": {"body": {"type": "array", "items": {"type": "integer"}}},
+        }
+        mock_context.message.arguments = {"body": ["1", "2"]}
+        call_next = AsyncMock(return_value=MagicMock())
+
+        await middleware.on_call_tool(mock_context, call_next)
+
+        assert call_next.call_args.args[0] is not mock_context
+        assert _downstream_arguments(call_next) == {"body": [1, 2]}
+        assert mock_context.message.arguments == {"body": ["1", "2"]}
+
+    @pytest.mark.asyncio
+    async def test_coercion_debug_line_follows_whether_anything_changed(
+        self, middleware, mock_tool, mock_context, caplog: pytest.LogCaptureFixture
+    ):
+        """DEBUG names the coercion only when a value actually changed."""
+        mock_tool.parameters = {"properties": {"enabled": {"type": "boolean"}}}
+        call_next = AsyncMock(return_value=MagicMock())
+
+        mock_context.message.arguments = {"enabled": True}
+        with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.relaxation"):
+            await middleware.on_call_tool(mock_context, call_next)
+        assert not any("Coerced types in arguments" in record.getMessage() for record in caplog.records)
+
+        caplog.clear()
+        mock_context.message.arguments = {"enabled": "true"}
+        with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.relaxation"):
+            await middleware.on_call_tool(mock_context, call_next)
+        assert any("Coerced types in arguments" in record.getMessage() for record in caplog.records)
 
     def test_coerce_value_passes_a_non_string_scalar_through_untouched(self, middleware):
         """A value already at its wire type is not re-parsed on the way to the tool."""
