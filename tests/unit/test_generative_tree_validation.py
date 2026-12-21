@@ -1103,6 +1103,27 @@ async def test_search_prefab_components_wrong_type_is_a_typed_error_over_mcp(arg
 
 
 @pytest.mark.asyncio
+async def test_search_prefab_components_success_keeps_structured_payload_over_mcp():
+    """The ``-> str`` annotation pins the ``{"result": ...}`` wrapper; a union return dropped it (#1258 round 2)."""
+    server = FastMCP("NextDNS MCP Test")
+    server.add_provider(PrefabGenerativeUI())
+
+    async with Client(server) as client:
+        result = await client.call_tool("search_prefab_components", {"query": "chart", "limit": 3})
+        refused = await client.call_tool(
+            "search_prefab_components", {"query": "chart", "limit": -1}, raise_on_error=False
+        )
+
+    assert result.is_error is False
+    assert result.structured_content is not None
+    assert "chart" in result.structured_content["result"].lower()
+    assert refused.is_error is True
+    assert refused.structured_content is not None
+    assert refused.structured_content["code"] == "invalid_argument"
+    assert "limit" in refused.structured_content["error"]
+
+
+@pytest.mark.asyncio
 async def test_generate_ui_returns_validated_passive_tree():
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]

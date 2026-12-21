@@ -12,7 +12,7 @@ import logging
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import prefab_ui.generative as prefab_generative
 from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
@@ -496,15 +496,20 @@ def _build_components_tool(name: str) -> Tool:
     actually runs in.
     """
 
-    def search_prefab_components(
-        query: str = "", detail: bool | None = None, limit: int | None = None
-    ) -> str | ToolResult:
+    # The ``-> str`` annotation is load-bearing: it makes FastMCP wrap the
+    # markdown answer as the structured ``{"result": ...}`` payload the
+    # catalog pins. A ``str | ToolResult`` union drops that wrapper. The
+    # error branch returns a ToolResult, which FastMCP passes through
+    # unchanged regardless of the declared output type.
+    def search_prefab_components(query: str = "", detail: bool | None = None, limit: int | None = None) -> str:
         """Search the Prefab component library (see the tool description)."""
         # Upstream slices ``matches[:limit]`` unchecked: a negative limit
         # bypasses its default 8-item cap and dumps nearly the whole catalog,
         # and an unbounded positive limit does the same. Bound it here.
         if limit is not None and not (1 <= limit <= 50):
-            return _generation_error(ErrorCode.INVALID_ARGUMENT, f"limit must be between 1 and 50, got {limit}")
+            return cast(
+                str, _generation_error(ErrorCode.INVALID_ARGUMENT, f"limit must be between 1 and 50, got {limit}")
+            )
         return prefab_generative.search_components(query, detail=detail, limit=limit)
 
     doc = (prefab_generative.search_components.__doc__ or "") + CHART_PLACEMENT_NOTE

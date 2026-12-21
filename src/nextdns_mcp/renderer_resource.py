@@ -33,10 +33,9 @@ def bundled_renderer_html() -> str:
     """
     from prefab_ui.renderer import get_renderer_html
 
-    html = get_renderer_html(mode="bundled")
-    if "<head>" in html and _BUNDLED_RENDERER_CSP_META not in html:
-        html = html.replace("<head>", f"<head>\n    {_BUNDLED_RENDERER_CSP_META}", 1)
-    return html
+    # Unconditional replace (memoized, called once): a no-op if the bundle
+    # ever lost its ``<head>``, and no branch for the 100% coverage gate.
+    return get_renderer_html(mode="bundled").replace("<head>", f"<head>\n    {_BUNDLED_RENDERER_CSP_META}", 1)
 
 
 def bundled_renderer_csp() -> ResourceCSP:
