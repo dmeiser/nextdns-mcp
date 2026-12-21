@@ -42,11 +42,20 @@ class TestTimeValues:
             ("now - 1\td", "-1d"),
             ("now - 1\n d", "-1d"),
             ("NOW-30m", "-30m"),
+            ("NOW-1d", "-1d"),
+            ("NOW", "now"),
             ("now", "now"),
         ],
     )
     def test_a_shape_the_api_refuses_is_rewritten(self, given, expected):
         assert normalize_time_value(given) == expected
+
+    @pytest.mark.parametrize(
+        "given",
+        ["NOW-1D", "now-1M", "now-1D", "Now-2H"],
+    )
+    def test_uppercase_unit_letters_are_not_rewritten(self, given):
+        assert normalize_time_value(given) == given
 
     @pytest.mark.parametrize(
         "given",
