@@ -15,6 +15,7 @@ SPDX-License-Identifier: MIT
 import json
 import logging
 import math
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -108,12 +109,13 @@ GENERATE_DOC = (
     "server-side, and anything outside it is rejected. Rejected: `Embed`, `Slot` and "
     "`DropZone` components; every action except `openLink`, `showToast` and `closeOverlay` "
     "(so no MCP bridge call, file picker, handler call or `setState`); `{{ ... }}` "
-    "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `type` or `let` "
+    "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `poster`, `type` or `let` "
     "binding; those three components anywhere in the tree, including inside `state`; "
     "any object naming a component type in `state` or table rows is checked as that "
-    "component too; non-`https://` link and media `src` "
-    "URLs; `style` dicts on any node; external stylesheets, inline CSS and app-level "
-    "`tools`; and state keys starting with '$'. The prelude exports only the display-only "
+    "component too; non-`https://` link, media `src`/`poster`, and Markdown link/image "
+    "URLs (or `{{ ... }}` inside Markdown link/image targets); `style` dicts on any node; "
+    "external stylesheets, inline CSS and app-level `tools`; and state keys with a "
+    "'$'-prefixed segment (including dotted or whitespace-padded segments). The prelude exports only the display-only "
     "actions `OpenLink`, `ShowToast` and `CloseOverlay`.\n\n"
     "Charts live in `prefab_ui.components.charts`. Import and build them with their own "
     "`data` and `series` arguments, e.g. `BarChart(data=[...], "
@@ -526,7 +528,7 @@ _ACTIVE_COMPONENT_TYPES = frozenset({"Embed", "Slot", "DropZone"})
 # so these are the fields whose value it reads as an action name, a state key, a
 # component type, or a navigation and media target.
 _INTERPOLATION_MARKERS = ("{{", "}}")
-_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href", "src", "type"})
+_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href", "src", "poster", "type"})
 
 # Display-only actions. Every state mutation (``setState``, ``toggleState``,
 # ``appendState``, ``popState``), every MCP bridge action (``toolCall``, ``sendMessage``,
@@ -561,6 +563,11 @@ _MEDIA_COMPONENT_TYPES = frozenset({"Image", "Audio", "Video"})
 # and keep their own bodies in ``children``).
 _COMPONENT_CHILD_KEYS = ("children", "else")
 _LINK_COMPONENT_TYPE = "Link"
+_MARKDOWN_COMPONENT_TYPE = "Markdown"
+_MARKDOWN_REF_DEF_RE = re.compile(
+    r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
+    re.MULTILINE,
+)
 _RESERVED_STATE_PREFIX = "$"
 
 
@@ -583,7 +590,7 @@ def _has_interpolation(value: str) -> bool:
 
 
 def _is_reserved_state_key(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(_RESERVED_STATE_PREFIX)
+    return isinstance(value, str) and any(part.strip().startswith(_RESERVED_STATE_PREFIX) for part in value.split("."))
 
 
 def _require_https_url(value: Any, context: str) -> None:
@@ -859,9 +866,56 @@ def _walk_wire_tree(wire: dict[str, Any]) -> None:
         _visit_wire_node(stack, node, position)
 
 
+_PAREN_DELTAS = {"(": 1, ")": -1}
+
+
+def _scan_balanced_markdown_dest(content: str) -> str:
+    depth = 0
+    for idx, ch in enumerate(content):
+        depth += _PAREN_DELTAS.get(ch, 0)
+        if depth < 0 or (depth == 0 and ch.isspace()):
+            return content[:idx]
+    return content
+
+
+def _extract_inline_markdown_dest(content: str, start: int) -> str:
+    rest = content[start:].lstrip()
+    if rest.startswith("<"):
+        end = rest.find(">", 1)
+        return rest[1:end] if end != -1 else rest[1:]
+    return _scan_balanced_markdown_dest(rest)
+
+
+def _iter_markdown_destinations(content: str) -> Iterable[str]:
+    pos = 0
+    while (idx := content.find("](", pos)) != -1:
+        yield _extract_inline_markdown_dest(content, idx + 2)
+        pos = idx + 2
+    for match in _MARKDOWN_REF_DEF_RE.finditer(content):
+        raw = match.group(1)
+        yield raw[1:-1] if raw.startswith("<") and raw.endswith(">") else raw
+
+
+def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
+    if node_type != _MARKDOWN_COMPONENT_TYPE:
+        return
+    content = node.get("content")
+    if not isinstance(content, str):
+        return
+    for target in _iter_markdown_destinations(content):
+        if _has_interpolation(target):
+            _reject_tree(
+                "Markdown link target uses reactive interpolation",
+                f"Markdown target {target!r} uses reactive interpolation",
+            )
+        _require_https_url(target, "Markdown target")
+
+
 def _check_media_src(node: dict[str, Any], node_type: str) -> None:
     if node_type in _MEDIA_COMPONENT_TYPES and node.get("src") is not None:
         _require_https_url(node.get("src"), f"{node_type} src")
+    if node_type == "Video" and node.get("poster") is not None:
+        _require_https_url(node.get("poster"), "Video poster")
 
 
 def _check_node_style(node: dict[str, Any], node_type: str) -> None:
@@ -886,6 +940,7 @@ def _check_component_node(node: dict[str, Any]) -> None:
             f"component type {node_type!r} is not allowed in generated UIs",
         )
     _check_media_src(node, node_type)
+    _check_markdown_targets(node, node_type)
     _check_node_style(node, node_type)
 
 
@@ -916,8 +971,9 @@ def validate_generated_tree(result: Any) -> None:
     what the shipped renderer may show: component types from ``_ALLOWED_COMPONENT_TYPES``
     in component position, with ``Embed``/``Slot``/``DropZone`` refused everywhere; actions
     from ``_ALLOWED_ACTIONS`` under an action property; no ``{{ }}`` in a dispatch name,
-    state key, component type, target or ``let`` binding; no ``$``-prefixed state or
-    ``let`` key; no per-node ``style``; HTTPS-only link and media targets; no injected
+    state key, component type, target, Markdown link/image destination or ``let`` binding;
+    no ``$``-prefixed segment in a state or ``let`` key; no per-node ``style``; HTTPS-only
+    link, media ``src``/``poster``, and Markdown link/image targets; no injected
     stylesheets or CSS (including theme CSS, which serializes into ``css``); and no
     app-level ``tools``.
     """
