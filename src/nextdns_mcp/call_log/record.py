@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from ..constants import is_write_operation
+from ..constants import COMPOSITE_TOOL_NAMES, GENERATIVE_UI_CONTENT_TOOL_NAMES, is_write_operation
 from ..payload import code_sha256, typed_error_text
 from .evidence import EVIDENCE_MAX_ID_CHARS, result_evidence
 from .projection import ERROR_CHARS, args_text, result_text
@@ -66,10 +66,22 @@ def _attach_derived_fields(
         row["evidence"] = evidence
 
 
-def _bounded_profile_id(arguments: Mapping[str, Any]) -> str:
+def _is_missing_profile_id(raw: Any) -> bool:
+    """True when a profile id is omitted or blank (``0`` is present, not missing)."""
+    return raw is None or (isinstance(raw, str) and not raw.strip())
+
+
+def _bounded_profile_id(arguments: Mapping[str, Any], tool: str = "", default_profile: str = "") -> str:
     """An unbounded profile_id must not land in the log whole (#766)."""
     raw = arguments.get("profile_id")
+    if _is_missing_profile_id(raw) and tool in COMPOSITE_TOOL_NAMES and default_profile:
+        raw = default_profile
     return "" if raw is None else str(raw)[:EVIDENCE_MAX_ID_CHARS]
+
+
+def _code_digest(tool: str, arguments: Mapping[str, Any]) -> str:
+    """Hash ``code`` only for generative-UI content tools that execute it."""
+    return code_sha256(arguments) if tool in GENERATIVE_UI_CONTENT_TOOL_NAMES else ""
 
 
 def build_row(
@@ -81,16 +93,17 @@ def build_row(
     endpoints: Mapping[str, tuple[str, str]],
     *,
     annotation_write: bool = False,
+    default_profile: str = "",
 ) -> dict[str, Any]:
     """The one JSON row describing this call (``endpoints`` is the middleware's map)."""
     arguments = args if isinstance(args, dict) else {}
     endpoint = endpoints.get(tool)
-    digest = code_sha256(arguments)
+    digest = _code_digest(tool, arguments)
     write = annotation_write or (endpoint is not None and is_write_operation(endpoint[0]))
     row = {
         "ts": time.time(),
         "tool": tool,
-        "profile_id": _bounded_profile_id(arguments),
+        "profile_id": _bounded_profile_id(arguments, tool, default_profile),
         "args": args_text(arguments, digest),
         "ok": ok,
         "error": error[:ERROR_CHARS],

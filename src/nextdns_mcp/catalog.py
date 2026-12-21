@@ -25,10 +25,9 @@ no longer branches on ``is_generative_ui_enabled()`` itself.
 from fastmcp import FastMCP
 
 from .config import is_generative_ui_enabled, is_read_only
+from .constants import COMPOSITE_TOOL_NAMES as _COMPOSITE_TOOL_NAMES
+from .constants import GENERATIVE_UI_CONTENT_TOOL_NAMES as _GENERATIVE_UI_CONTENT_TOOLS
 
-_COMPOSITE_TOOL_NAMES = ("plotAnalytics", "dohLookup", "overviewDashboard")
-
-_GENERATIVE_UI_CONTENT_TOOLS = ("generate_prefab_ui",)
 _GENERATIVE_UI_DATA_TOOLS = ("search_prefab_components",)
 _GENERATIVE_UI_TOOLS = (*_GENERATIVE_UI_CONTENT_TOOLS, *_GENERATIVE_UI_DATA_TOOLS)
 

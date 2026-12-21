@@ -34,11 +34,13 @@ class CallLogMiddleware(Middleware):
         self,
         path: str | None = None,
         endpoints: Mapping[str, tuple[str, str]] | None = None,
+        default_profile: str | None = None,
     ) -> None:
         self._path = call_log_path() if path is None else path
         self._endpoints: dict[str, tuple[str, str]] = {
             name: (method.upper(), template) for name, (method, template) in (endpoints or {}).items()
         }
+        self._default_profile = default_profile or ""
         self._writes: dict[str, bool] = {}
 
     def _needs_write_lookup(self, name: str) -> bool:
@@ -112,7 +114,16 @@ class CallLogMiddleware(Middleware):
 
     def _record_row(self, tool: str, args: Any, ok: bool, error: str, result: Any) -> dict[str, Any]:
         """Bind this middleware's endpoint map to ``record.build_row`` (row construction lives there)."""
-        return build_row(tool, args, ok, error, result, self._endpoints, annotation_write=self._writes.get(tool, False))
+        return build_row(
+            tool,
+            args,
+            ok,
+            error,
+            result,
+            self._endpoints,
+            annotation_write=self._writes.get(tool, False),
+            default_profile=self._default_profile,
+        )
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
         """Build the row and append it; both off the event loop (``_record`` offloads here)."""

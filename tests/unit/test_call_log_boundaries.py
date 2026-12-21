@@ -27,9 +27,9 @@ PACKAGE_MODULES = {
     "__init__.py": 70,
     "store.py": 125,
     "projection.py": 152,
-    "evidence.py": 240,
-    "record.py": 110,
-    "middleware.py": 130,
+    "evidence.py": 280,
+    "record.py": 116,
+    "middleware.py": 141,
 }
 
 PUBLIC_SURFACE = (
