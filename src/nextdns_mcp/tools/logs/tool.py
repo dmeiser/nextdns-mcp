@@ -263,8 +263,7 @@ async def _register_or_reject(
         committed = await asyncio.shield(committing)
     except asyncio.CancelledError:
         abort.set()
-        result, _ = await stream.settle_task(committing)
-        commits.append(bool(result))
+        await stream.settle_task(committing)
         raise
     commits.append(bool(committed))
     return None
