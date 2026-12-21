@@ -1338,3 +1338,35 @@ class TestArch3CallLogFixes:
         assert "WHEN_DATA_TYPE" not in ev["components"]
         assert "whenIgnored" not in ev["actions"]
         assert "A" not in ev["components"]
+
+    def test_prefab_evidence_tolerates_malformed_cases_and_datatable_rows(self):
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "view": {
+                "type": "Column",
+                "children": [
+                    {
+                        "type": "Condition",
+                        "cases": [
+                            "bogus-case",
+                            {"when": {}},
+                            {"children": "not-components"},
+                            {"children": [{"type": "Badge", "onClick": {"action": "caseAction"}}]},
+                        ],
+                    },
+                    {
+                        "type": "DataTable",
+                        "rows": [
+                            "not-a-row",
+                            {"status": {"type": "Pill", "onClick": {"action": "cellAction"}}},
+                        ],
+                    },
+                    {"type": "DataTable", "rows": {"not": "a-list"}},
+                ],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        ev = row["evidence"]
+        assert ev["components"] == ["Badge", "Column", "Condition", "DataTable", "Pill"]
+        assert ev["actions"] == ["caseAction", "cellAction"]
