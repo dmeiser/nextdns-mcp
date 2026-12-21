@@ -573,10 +573,11 @@ _MARKDOWN_REF_DEF_RE = re.compile(
 )
 _MARKDOWN_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>")
 _MARKDOWN_BARE_AUTOLINK_RE = re.compile(
-    r"(?<![\w@./-])((?:https?|ftp)://[^\s<>)\]]+|www\.[^\s<>)\]]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+    r"(?<![\w@./-])((?:https?|ftp)://[^\s<>)\]]+|www\.[^\s<>)\]]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
 )
 _MARKDOWN_HTML_ATTR_RE = re.compile(
-    r"<[^>]*\b(?:href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    r"\b(?:href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
     re.IGNORECASE,
 )
 _MARKDOWN_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,./:;<=>?@\[\]\\^`{|}~-])")

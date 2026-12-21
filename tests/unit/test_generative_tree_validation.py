@@ -381,6 +381,11 @@ def test_validate_generated_tree_accepts_https_video_poster():
         '[a](https://nextdns.io "t )](http://insecure.example")',
         "[a](<https://nextdns.io/[b](http://insecure.example)>)",
         "[unclosed](<http://insecure.example",
+        '<a href="http://insecure.example" href="https://nextdns.io">x</a>',
+        '<a href="https://nextdns.io" href="http://insecure.example">x</a>',
+        "HTTP://insecure.example",
+        "WWW.example.com",
+        "FTP://insecure.example/file",
     ],
 )
 def test_validate_generated_tree_rejects_non_https_markdown_targets(content: str):
@@ -433,6 +438,8 @@ def test_validate_generated_tree_rejects_interpolated_markdown_targets(content: 
         "[x](https\\://nextdns.io)",
         "[x][r]\r\r[r]: https://nextdns.io/ref",
         "[unclosed](<https://nextdns.io",
+        '<a href="https://nextdns.io" href="https://nextdns.io">x</a>',
+        "HTTPS://nextdns.io/docs",
         "[![img](https://nextdns.io/a.png)](https://nextdns.io/b)",
     ],
 )
