@@ -335,6 +335,16 @@ def _schema_declared_types(schema: dict[str, Any]) -> set[str]:
     return set()
 
 
+def _items_schema(prop_schema: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The ``items`` schema declared directly or inside an ``anyOf``/``oneOf`` subschema."""
+    if not isinstance(prop_schema, dict):
+        return None
+    items: dict[str, Any] | None = prop_schema.get("items")
+    if items is not None:
+        return items
+    return _subschema_items_schema(prop_schema)
+
+
 def _subschema_items_schema(prop_schema: dict[str, Any]) -> dict[str, Any] | None:
     """The ``items`` schema of the first array ``anyOf``/``oneOf`` subschema, if any.
 
@@ -543,9 +553,7 @@ class StripExtraFieldsMiddleware(Middleware):
         is returned as the caller's own list, so callers can tell "unchanged"
         from "rebuilt" by identity instead of re-walking the elements.
         """
-        items_schema = prop_schema.get("items") if isinstance(prop_schema, dict) else None
-        if items_schema is None and isinstance(prop_schema, dict):
-            items_schema = _subschema_items_schema(prop_schema)
+        items_schema = _items_schema(prop_schema)
         items_types = self._get_schema_property_types(items_schema)
         coerced_items: list[Any] = []
         changed = False
