@@ -97,20 +97,6 @@ def _previewable(carry: PreviewCarry, text: str) -> str:
     return whole
 
 
-def _skip_dropped_record_tail(piece: str, dropping: bool) -> tuple[str, bool]:
-    """Cut the leading fragment of a record already dropped from the preview.
-
-    ``piece`` is whole lines, so a non-empty piece always ends with a newline:
-    its first line is the dropped record's tail (or several lines of it), and
-    only what follows the first newline is a record of its own and previewable.
-    Without this, a record longer than the preview cap would re-surface in the
-    preview as a fresh record every time its tail crossed a chunk boundary.
-    """
-    if not dropping or not piece:
-        return piece, dropping
-    return piece[piece.find("\n") + 1 :], False
-
-
 def _flush_tail(
     preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, dropping_record: bool
 ) -> tuple[int, int, bool]:

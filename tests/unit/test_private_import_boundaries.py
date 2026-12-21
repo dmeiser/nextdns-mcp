@@ -181,9 +181,7 @@ LEGACY_CROSS_MODULE_PRIVATES: dict[str, dict[str, frozenset[str]]] = {
         "tools.logs.stream": frozenset({"_write_stream_to_tempfile"}),
     },
     "tools/logs/stream.py": {
-        "tools.logs.preview": frozenset(
-            {"_append_preview", "_flush_tail", "_preview_full", "_previewable", "_skip_dropped_record_tail"}
-        )
+        "tools.logs.preview": frozenset({"_append_preview", "_flush_tail", "_preview_full", "_previewable"})
     },
     "tools/logs/tool.py": {
         "tools.logs.redirects": frozenset({"_stream_download_to_path"}),
