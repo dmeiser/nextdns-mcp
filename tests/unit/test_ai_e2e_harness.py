@@ -254,6 +254,9 @@ class TestRestHelpers:
     def test_analytics_has_data_negative(self, harness):
         assert not harness._analytics_has_data({"ok": True, "body": {"queries": 0}})
         assert not harness._analytics_has_data({"ok": True, "body": {"data": [{"k": 0}]}})
+        assert not harness._analytics_has_data({"ok": True, "body": {"data": [{"queries": True}]}})
+        assert not harness._analytics_has_data({"ok": True, "body": {"queries": True}})
+        assert not harness._analytics_has_data({"ok": True, "body": {"data": [{"queries": "1"}]}})
         assert not harness._analytics_has_data("x")
 
     def test_random_tag_and_profile_name(self, harness):

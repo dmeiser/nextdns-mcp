@@ -90,8 +90,11 @@ def _share_ratio(count: int, total: int) -> float:
 
 def item_queries(item: dict[str, Any]) -> int:
     """Extract integer query count from an item dict."""
+    raw = item.get("queries")
+    if isinstance(raw, bool):
+        return 0
     try:
-        return int(item.get("queries") or 0)
+        return int(raw or 0)
     except (ValueError, TypeError, OverflowError):
         return 0
 
@@ -193,10 +196,16 @@ def ip_label(item: dict[str, Any]) -> str:
     return sanitize_label(item.get("ip") or "-")
 
 
+def _dict_field(item: dict[str, Any], key: str) -> dict[str, Any]:
+    """Return a mapping field, treating any other upstream shape as absent."""
+    value = item.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def ip_row(item: dict[str, Any], ip: str) -> dict[str, Any]:
     """Format one IP address row with the IP already shaped for the summary."""
-    geo = item.get("geo") or {}
-    network = item.get("network") or {}
+    geo = _dict_field(item, "geo")
+    network = _dict_field(item, "network")
     return {
         "ip": ip,
         "isp": sanitize_label(network.get("isp") or "-"),
@@ -265,7 +274,11 @@ def destination_label(item: dict[str, Any]) -> str:
     return sanitize_label(item.get("name") or item.get("code") or "-")
 
 
-def _accumulate_domains(domains: list[str] | None, budget: int = 60) -> str:
+def _domain_list(domains: Any) -> list[Any]:
+    return domains if isinstance(domains, list) else []
+
+
+def _accumulate_domains(domains: Any, budget: int = 60) -> str:
     """Accumulate domain labels until the display budget is reached.
 
     Returns a comma-separated string of domains whose total length with separators
@@ -273,6 +286,7 @@ def _accumulate_domains(domains: list[str] | None, budget: int = 60) -> str:
     truncated prefix of that domain. The function stops reading further domains once the
     budget would be exceeded, avoiding a full join of the input list.
     """
+    domains = _domain_list(domains)
     if not domains:
         return ""
     labels: list[str] = []
@@ -304,7 +318,10 @@ def destination_row(item: dict[str, Any], country: str) -> dict[str, Any]:
 
 def payload_data(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Extract list data rows from an API payload dictionary."""
-    return (payload or {}).get("data") or []
+    raw = (payload or {}).get("data")
+    if not isinstance(raw, list):
+        return []
+    return [row for row in raw if isinstance(row, dict)]
 
 
 def _overview_interval(from_time: str | int, to_time: str | int) -> int:

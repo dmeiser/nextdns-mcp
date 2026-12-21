@@ -133,22 +133,27 @@ def _advertised_retry_delay(payload: dict[str, Any]) -> float | None:
     return float(advertised)
 
 
+def _reset_epoch(reset: Any) -> float | None:
+    """Parse a rate-limit reset epoch, rejecting booleans and non-finite values."""
+    if reset is None or isinstance(reset, bool):
+        return None
+    try:
+        value = float(reset)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
     """Return the seconds until a future ``rate_limit_reset`` epoch, or None.
 
     Rejects non-finite epochs for the same reason as
     ``_advertised_retry_delay``: an ``inf`` epoch would hold the repo-wide
-    queue for the whole advertised cap. A boolean epoch collapses to a
-    negative delay and is therefore rejected by the final guard.
+    queue for the whole advertised cap. Boolean values are rejected rather
+    than coerced to epochs.
     """
-    reset = payload.get("rate_limit_reset")
-    if reset is None:
-        return None
-    try:
-        reset_ts = float(reset)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(reset_ts):
+    reset_ts = _reset_epoch(payload.get("rate_limit_reset"))
+    if reset_ts is None:
         return None
     delay = reset_ts - time.time()
     if delay <= 0:

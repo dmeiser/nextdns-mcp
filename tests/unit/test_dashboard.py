@@ -143,6 +143,8 @@ class TestDashboardHelpers:
         assert data_mod.item_queries({"queries": float("inf")}) == 0
         assert data_mod.item_queries({"queries": float("-inf")}) == 0
         assert data_mod.item_queries({"queries": json.loads("1e400")}) == 0
+        assert data_mod.item_queries({"queries": True}) == 0
+        assert data_mod.item_queries({"queries": False}) == 0
         assert data_mod._blocked_queries({"status": "blocked", "queries": 10}) == 10
         assert data_mod._blocked_queries({"status": "allowed", "queries": 10}) == 0
 
@@ -378,6 +380,10 @@ class TestDashboardHelpers:
         assert data_mod.destination_row({"domains": []}, "United States")["sample_domains"] == "-"
         over = "x" * 100
         assert data_mod.destination_row({"domains": [over]}, "United States")["sample_domains"] == over[:60]
+        assert data_mod._accumulate_domains("example.com") == ""
+        assert data_mod.destination_row({"domains": "example.com"}, "United States")["sample_domains"] == "-"
+        assert data_mod._dict_field({"geo": "not-a-dict"}, "geo") == {}
+        assert data_mod._dict_field({"geo": {"city": "Paris"}}, "geo") == {"city": "Paris"}
 
 
 class TestDashboardRenderCaps:
@@ -624,6 +630,13 @@ class TestDashboardRenderCaps:
 
 class TestDashboardFetchAndValidation:
     """Tests for data validation and fetching error paths."""
+
+    def test_payload_data_accepts_only_dict_rows_from_lists(self):
+        assert data_mod.payload_data(None) == []
+        assert data_mod.payload_data({}) == []
+        assert data_mod.payload_data({"data": None}) == []
+        assert data_mod.payload_data({"data": {"company": "google"}}) == []
+        assert data_mod.payload_data({"data": [{"queries": 1}, "bad", None, 2]}) == [{"queries": 1}]
 
     def test_validate_card_data(self):
         data, err = data_mod._validate_card_data({"data": [{"x": 1}]}, "test", "p1")

@@ -903,6 +903,11 @@ class TestSanitizeLabel:
         assert row["isp"] == "ISP[31m"
         assert row["location"] == "CityX, CountryY"
 
+    def test_ip_row_tolerates_non_dict_geo_and_network(self):
+        item = {"ip": "1.2.3.4", "queries": True, "geo": "not-a-dict", "network": ["not-a-dict"]}
+        row = data_mod.ip_row(item, data_mod.ip_label(item))
+        assert row == {"ip": "1.2.3.4", "isp": "-", "location": "-", "queries": 0}
+
     def test_gafam_row_sanitizes_company(self):
         chart_row, table_row = data_mod._single_gafam_row({"company": "google\r\nINJECTED", "queries": 3}, 3)
         assert "\n" not in table_row["company"]

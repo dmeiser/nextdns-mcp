@@ -327,18 +327,14 @@ components:
       type: object
       properties:
         data:
-          type: object
-          properties:
-            google:
-              type: integer
-            facebook:
-              type: integer
-            apple:
-              type: integer
-            amazon:
-              type: integer
-            microsoft:
-              type: integer
+          type: array
+          items:
+            type: object
+            properties:
+              company:
+                type: string
+              queries:
+                type: integer
 
     AnalyticsCountryData:
       type: object
