@@ -15,6 +15,7 @@ SPDX-License-Identifier: MIT
 import json
 import logging
 import math
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -526,7 +527,7 @@ _ACTIVE_COMPONENT_TYPES = frozenset({"Embed", "Slot", "DropZone"})
 # so these are the fields whose value it reads as an action name, a state key, a
 # component type, or a navigation and media target.
 _INTERPOLATION_MARKERS = ("{{", "}}")
-_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href", "src", "type"})
+_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "poster", "url", "href", "src", "type"})
 
 # Display-only actions. Every state mutation (``setState``, ``toggleState``,
 # ``appendState``, ``popState``), every MCP bridge action (``toolCall``, ``sendMessage``,
@@ -555,6 +556,13 @@ def _is_action_property(key: Any) -> bool:
 # Media components fetch their bytes in the host renderer, so their source is held to the
 # same rule as a link target.
 _MEDIA_COMPONENT_TYPES = frozenset({"Image", "Audio", "Video"})
+_VIDEO_COMPONENT_TYPE = "Video"
+
+# The renderer's Markdown component parses inline links/images and reference-style
+# definitions, so a destination can leave the host without passing any other URL check.
+_MARKDOWN_COMPONENT_TYPE = "Markdown"
+_MARKDOWN_INLINE_DESTINATION = re.compile(r"\]\(\s*(<[^>\n]*>|[^)\s]*)")
+_MARKDOWN_REFERENCE_DESTINATION = re.compile(r"\[[^\]\n]+\]:[ \t]*(?:\n[ \t]*(?:>[ \t]*)*)?(<[^>\n]*>|[^\s]+)")
 
 # Where a serialized component keeps its children: ``children``, and the ``else`` branch
 # of an If/Elif/Else chain (whose ``cases`` entries are pushed by ``_extend_condition_cases``
@@ -583,7 +591,7 @@ def _has_interpolation(value: str) -> bool:
 
 
 def _is_reserved_state_key(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(_RESERVED_STATE_PREFIX)
+    return isinstance(value, str) and any(part.strip().startswith(_RESERVED_STATE_PREFIX) for part in value.split("."))
 
 
 def _require_https_url(value: Any, context: str) -> None:
@@ -860,8 +868,45 @@ def _walk_wire_tree(wire: dict[str, Any]) -> None:
 
 
 def _check_media_src(node: dict[str, Any], node_type: str) -> None:
-    if node_type in _MEDIA_COMPONENT_TYPES and node.get("src") is not None:
+    if node_type not in _MEDIA_COMPONENT_TYPES:
+        return
+    if node.get("src") is not None:
         _require_https_url(node.get("src"), f"{node_type} src")
+    if node_type == _VIDEO_COMPONENT_TYPE and node.get("poster") is not None:
+        _require_https_url(node.get("poster"), f"{node_type} poster")
+
+
+def _markdown_destinations(content: str) -> Iterable[str]:
+    for pattern in (_MARKDOWN_INLINE_DESTINATION, _MARKDOWN_REFERENCE_DESTINATION):
+        for match in pattern.finditer(content):
+            yield match.group(1)
+
+
+def _unangle_destination(destination: str) -> str:
+    stripped = destination.strip()
+    if stripped.startswith("<") and stripped.endswith(">"):
+        return stripped[1:-1]
+    return stripped
+
+
+def _check_markdown_destination(destination: str) -> None:
+    target = _unangle_destination(destination)
+    if _has_interpolation(target):
+        _reject_tree(
+            "Markdown link destination uses reactive interpolation",
+            f"Markdown link destination {target!r} uses reactive interpolation",
+        )
+    _require_https_url(target, "Markdown link destination")
+
+
+def _check_markdown_content(node: dict[str, Any], node_type: str) -> None:
+    if node_type != _MARKDOWN_COMPONENT_TYPE:
+        return
+    content = node.get("content")
+    if not isinstance(content, str):
+        return
+    for destination in _markdown_destinations(content):
+        _check_markdown_destination(destination)
 
 
 def _check_node_style(node: dict[str, Any], node_type: str) -> None:
@@ -886,6 +931,7 @@ def _check_component_node(node: dict[str, Any]) -> None:
             f"component type {node_type!r} is not allowed in generated UIs",
         )
     _check_media_src(node, node_type)
+    _check_markdown_content(node, node_type)
     _check_node_style(node, node_type)
 
 

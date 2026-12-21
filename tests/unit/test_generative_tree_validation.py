@@ -240,7 +240,7 @@ def test_validate_generated_tree_rejects_interpolated_action_dispatch(action_nod
         validate_generated_tree(_wire_app(wire))
 
 
-@pytest.mark.parametrize("field", ["action", "key", "name", "url", "href", "src", "type"])
+@pytest.mark.parametrize("field", ["action", "key", "name", "poster", "url", "href", "src", "type"])
 def test_validate_generated_tree_rejects_interpolation_in_a_dispatch_field(field: str):
     wire = {"view": {"type": "Text", "content": "ok", field: "{{ chosen }}"}}
     with pytest.raises(ValueError, match=f"{field} .* uses reactive interpolation"):
@@ -301,6 +301,90 @@ def test_validate_generated_tree_rejects_a_non_https_media_source(component_type
 def test_validate_generated_tree_accepts_an_https_media_source(component_type: str):
     wire = {"view": {"type": component_type, "src": "https://nextdns.io/media.png"}}
     validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "poster", ["http://insecure.example/poster.png", "data:image/png;base64,AA", "javascript:alert(1)"]
+)
+def test_validate_generated_tree_rejects_a_non_https_video_poster(poster: str):
+    wire = {"view": {"type": "Video", "src": "https://nextdns.io/video.mp4", "poster": poster}}
+    with pytest.raises(ValueError, match="Video poster must be an https:// URL"):
+        validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_rejects_a_video_poster_without_a_source():
+    wire = {"view": {"type": "Video", "poster": "http://insecure.example/poster.png"}}
+    with pytest.raises(ValueError, match="Video poster must be an https:// URL"):
+        validate_generated_tree(_wire_app(wire))
+
+
+def test_validate_generated_tree_accepts_an_https_video_poster():
+    wire = {"view": {"type": "Video", "src": "https://nextdns.io/v.mp4", "poster": "https://nextdns.io/p.png"}}
+    validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[docs](http://evil.example)",
+        "![img](http://evil.example/x.png)",
+        "[docs](mailto:user@example.com)",
+        "[docs](irc://irc.example)",
+        "[docs](/relative/path)",
+        "[docs](<http://evil.example>)",
+        "[docs]()",
+        "[docs](javascript:alert(1))",
+        "[docs](data:text/html,x)",
+        "[docs][ref]\n\n[ref]: http://evil.example",
+        "[docs][ref]\n\n> [ref]: http://evil.example",
+        "[docs][ref]\n\n- [ref]: http://evil.example",
+        "[docs]: http://evil.example",
+        "[docs]:\nhttp://evil.example",
+    ],
+)
+def test_validate_generated_tree_rejects_non_https_markdown_destinations(content: str):
+    wire = {"view": {"type": "Markdown", "content": content}}
+    with pytest.raises(ValueError, match="Markdown link destination must be an https:// URL"):
+        validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[docs]({{ target }})",
+        "![img]({{ cover }})",
+        "[docs](<https://nextdns.io/{{ path }}>)",
+        "[docs]: {{ target }}",
+        "[docs]\n\n[ref]: https://nextdns.io/{{ path }}",
+    ],
+)
+def test_validate_generated_tree_rejects_interpolated_markdown_destinations(content: str):
+    wire = {"view": {"type": "Markdown", "content": content}}
+    with pytest.raises(ValueError, match="Markdown link destination .* uses reactive interpolation"):
+        validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "plain text with **bold**",
+        "value is {{ shown }}",
+        "[docs](https://nextdns.io)",
+        "![img](https://nextdns.io/logo.png)",
+        "[docs](<https://nextdns.io/a b>)",
+        '[docs](https://nextdns.io "title")',
+        "[docs][ref]\n\n[ref]: https://nextdns.io",
+        "[docs][ref]\n\n> [ref]: https://nextdns.io",
+        "[docs]:\nhttps://nextdns.io",
+    ],
+)
+def test_validate_generated_tree_accepts_https_markdown_destinations(content: str):
+    validate_generated_tree(_wire_app({"view": {"type": "Markdown", "content": content}}))
+
+
+def test_validate_generated_tree_ignores_non_string_markdown_content():
+    validate_generated_tree(_wire_app({"view": {"type": "Markdown", "content": 7}}))
+    validate_generated_tree(_wire_app({"view": {"type": "Markdown"}}))
 
 
 def test_validate_generated_tree_checks_let_binding_keys():
@@ -979,6 +1063,28 @@ def test_validate_generated_tree_rejects_reserved_component_state_key():
     wire = {"view": {"type": "Slider", "name": "$internal", "value": 5}}
     with pytest.raises(ValueError, match=r"reserved '\$' state-key prefix"):
         validate_generated_tree(_wire_app(wire))
+
+
+@pytest.mark.parametrize("key", ["a.$internal", " $internal", "a. $internal"])
+def test_validate_generated_tree_rejects_dotted_and_padded_reserved_state_keys(key: str):
+    state_wire = {"view": {"type": "Text", "content": "ok"}, "state": {key: 1}}
+    with pytest.raises(ValueError, match=r"reserved '\$'-prefixed state key"):
+        validate_generated_tree(_wire_app(state_wire))
+    component_wire = {"view": {"type": "Slider", "name": key, "value": 5}}
+    with pytest.raises(ValueError, match=r"reserved '\$' state-key prefix"):
+        validate_generated_tree(_wire_app(component_wire))
+    action_wire = {
+        "view": {
+            "type": "Button",
+            "label": "go",
+            "onClick": {"action": "openLink", "url": "https://x", "key": key},
+        }
+    }
+    with pytest.raises(ValueError, match=r"reserved '\$' state-key prefix"):
+        validate_generated_tree(_wire_app(action_wire))
+    let_wire = {"view": {"type": "Div", "let": {key: "{{ x }}"}, "children": []}}
+    with pytest.raises(ValueError, match=r"let binding .* uses the reserved '\$' state-key prefix"):
+        validate_generated_tree(_wire_app(let_wire))
 
 
 def test_validate_generated_tree_rejects_non_app_results():
