@@ -245,20 +245,21 @@ class TestStreamingToDisk:
         assert payload["size"] == 9
 
     async def test_a_valid_line_before_an_oversized_unterminated_record_stays_in_the_preview(self, tmp_path):
-        """Whole lines preceding an oversized tail belong to the preview, and the tail stays dropped.
+        """Whole lines preceding an oversized tail belong to the preview, and later rows are not spliced.
 
         Chunk 1 ends with an unterminated record just past the byte cap; the
         overflow check must not mark the already-complete header line as
-        dropped, or chunk 2's continuation of the oversized record resurfaces
-        as a new record.
+        dropped, and once the cap is crossed preview accumulation stops
+        permanently so neither the tail nor later rows are spliced in.
         """
         oversized = "x" * (logs_module.DOWNLOAD_PREVIEW_MAX_BYTES + 10)
         chunks = ["timestamp,domain\n" + oversized, "tail\nnext,line\n"]
         path = str(tmp_path / "d.csv")
         payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert Path(path).read_text(encoding="utf-8") == "".join(chunks)
-        assert payload["preview"]["text"] == "timestamp,domain\nnext,line\n"
-        assert payload["preview"]["line_count"] == 2
+        assert payload["preview"]["text"] == "timestamp,domain\n"
+        assert payload["preview"]["line_count"] == 1
+        assert payload["preview"]["truncated"] is True
         assert payload["row_count"] == 3
 
     async def test_the_preview_is_a_window_on_a_file_larger_than_both_caps(self, tmp_path):
@@ -276,7 +277,8 @@ class TestStreamingToDisk:
 
         Five 4-byte characters are 5 characters but 20 UTF-8 bytes: with a
         16-byte cap the record must be dropped as soon as its bytes cross 16,
-        and its later tail must not resurface as a new record.
+        and preview accumulation stops permanently so later rows are not
+        spliced after the dropped row.
         """
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
         raw = ("😀" * 5).encode("utf-8")
@@ -284,8 +286,34 @@ class TestStreamingToDisk:
         path = str(tmp_path / "d.csv")
         payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert Path(path).read_bytes() == b"".join(c.encode("utf-8") if isinstance(c, str) else c for c in chunks)
-        assert payload["preview"]["text"] == "real,row\n"
+        assert payload["preview"]["text"] == ""
+        assert payload["preview"]["line_count"] == 0
+        assert payload["preview"]["truncated"] is True
         assert payload["row_count"] == 2
+
+    async def test_an_oversized_terminated_line_stops_preview_permanently_without_splicing(self, tmp_path, monkeypatch):
+        """A terminated line exceeding remaining preview bytes stops preview accumulation permanently."""
+        monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
+        chunks = ["hdr\n" + "x" * 20 + "\n", "short\n"]
+        path = str(tmp_path / "d.csv")
+        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        assert Path(path).read_text(encoding="utf-8") == "".join(chunks)
+        assert payload["preview"]["text"] == "hdr\n"
+        assert payload["preview"]["line_count"] == 1
+        assert payload["preview"]["truncated"] is True
+        assert payload["row_count"] == 3
+
+    async def test_truncated_is_true_when_replacement_expansion_exceeds_raw_written_bytes(self, tmp_path, monkeypatch):
+        """Invalid UTF-8 bytes expand 1->3 under errors='replace', so byte comparison alone can miss truncation."""
+        monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 25)
+        chunks = [b"\xff" * 7 + b"\n", b"abcdefgh\n"]
+        path = str(tmp_path / "d.csv")
+        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        assert payload["size"] == 17
+        assert payload["preview"]["bytes"] == 22
+        assert payload["row_count"] == 2
+        assert payload["preview"]["line_count"] == 1
+        assert payload["preview"]["truncated"] is True
 
     async def test_an_under_cap_multibyte_record_split_mid_codepoint_previews_whole(self, tmp_path, monkeypatch):
         """A codepoint split across raw chunks buffers no empty fragment and joins whole."""
@@ -325,14 +353,14 @@ class TestPreviewCarry:
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
         lines: list[str] = []
         carry = preview.PreviewCarry()
-        preview_bytes, dropping = stream._account_preview(lines, 0, carry, False, "😀" * 5)
+        preview_bytes, capped = stream._account_preview(lines, 0, carry, False, "😀" * 5)
         assert preview_bytes == 0
-        assert dropping is True
+        assert capped is True
         assert carry.nbytes == 0
-        preview_bytes, dropping = stream._account_preview(lines, preview_bytes, carry, dropping, "tail\nreal,row\n")
-        assert preview_bytes == len("real,row\n")
-        assert dropping is False
-        assert lines == ["real,row\n"]
+        preview_bytes, capped = stream._account_preview(lines, preview_bytes, carry, capped, "tail\nreal,row\n")
+        assert preview_bytes == 0
+        assert capped is True
+        assert lines == []
 
 
 # The holding sink below still needs the real ``_open_private`` to build the file

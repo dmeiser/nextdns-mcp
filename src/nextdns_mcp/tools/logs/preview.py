@@ -18,27 +18,28 @@ def _preview_full(preview: list[str], preview_bytes: int) -> bool:
     return len(preview) >= DOWNLOAD_PREVIEW_MAX_LINES or preview_bytes >= DOWNLOAD_PREVIEW_MAX_BYTES
 
 
-def _append_preview(preview: list[str], preview_bytes: int, text: str) -> int:
+def _append_preview(preview: list[str], preview_bytes: int, text: str) -> tuple[int, bool]:
     """Add this chunk's leading lines to the preview, within the line and byte caps.
 
-    Returns the new preview byte count. A preview that already hit either cap
-    returns before the chunk is split into lines at all: past 20 lines or
-    256 KB there is nothing any later chunk can add, and ``splitlines()`` on
-    every remaining chunk of a 1 GiB CSV is work that buys nothing. A first
-    line that would cross the byte cap still trips the same break the
-    per-chunk guard used before the extraction.
+    Returns ``(new_preview_bytes, byte_capped)``. A preview that already hit
+    either cap returns before the chunk is split into lines at all: past 20
+    lines or 256 KB there is nothing any later chunk can add, and ``splitlines()``
+    on every remaining chunk of a 1 GiB CSV is work that buys nothing. Once a
+    line would cross the byte cap, ``byte_capped`` is ``True`` so callers stop
+    preview accumulation permanently instead of splicing later shorter lines
+    after the omitted row.
     """
     if _preview_full(preview, preview_bytes):
-        return preview_bytes
+        return preview_bytes, False
     for line in text.splitlines(keepends=True):
         if _preview_full(preview, preview_bytes):
-            break
+            return preview_bytes, False
         line_bytes = len(line.encode("utf-8"))
         if preview_bytes + line_bytes > DOWNLOAD_PREVIEW_MAX_BYTES:
-            break
+            return preview_bytes, True
         preview.append(line)
         preview_bytes += line_bytes
-    return preview_bytes
+    return preview_bytes, False
 
 
 class PreviewCarry:
@@ -96,31 +97,18 @@ def _previewable(carry: PreviewCarry, text: str) -> str:
     return whole
 
 
-def _skip_dropped_record_tail(piece: str, dropping: bool) -> tuple[str, bool]:
-    """Cut the leading fragment of a record already dropped from the preview.
-
-    ``piece`` is whole lines, so a non-empty piece always ends with a newline:
-    its first line is the dropped record's tail (or several lines of it), and
-    only what follows the first newline is a record of its own and previewable.
-    Without this, a record longer than the preview cap would re-surface in the
-    preview as a fresh record every time its tail crossed a chunk boundary.
-    """
-    if not dropping or not piece:
-        return piece, dropping
-    return piece[piece.find("\n") + 1 :], False
-
-
 def _flush_tail(
-    preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, dropping_record: bool
-) -> tuple[int, int]:
-    """The stream's final unterminated record: extra rows and the new preview size.
+    preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, preview_capped: bool
+) -> tuple[int, int, bool]:
+    """The stream's final unterminated record: extra rows, preview size, and capped flag.
 
-    ``dropping_record`` means the record still being read was already dropped
-    from the preview for crossing the byte cap; its leftover tail at EOF
-    belongs to that same record, so previewing it would resurrect the dropped
-    record as a phantom line. The row itself still counts - it exists in the
-    file whether or not the preview shows it.
+    ``preview_capped`` means an earlier line or the record still being read
+    was already dropped from the preview for crossing the byte cap; its
+    leftover tail at EOF belongs to that omitted range, so previewing it would
+    splice or resurrect omitted data. The row itself still counts - it exists
+    in the file whether or not the preview shows it.
     """
-    if carry.nbytes and not dropping_record:
-        preview_bytes = _append_preview(preview, preview_bytes, carry.join())
-    return (1 if open_line else 0), preview_bytes
+    byte_capped = False
+    if carry.nbytes and not preview_capped:
+        preview_bytes, byte_capped = _append_preview(preview, preview_bytes, carry.join())
+    return (1 if open_line else 0), preview_bytes, preview_capped or byte_capped
