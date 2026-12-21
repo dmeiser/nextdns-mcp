@@ -357,3 +357,12 @@ def test_remaining_helper_edges(harness: Any, monkeypatch: pytest.MonkeyPatch) -
     }
     members = [{"type": "string"}, {"$ref": "#/components/schemas/A"}]
     assert vs._member_cycle(spec, {"allOf": members}, ("members", 0)) is not None
+
+
+def test_count_checks_reject_booleans(harness: Any) -> None:
+    """A boolean is not a positive count (WORK-640): ``True > 0`` must not pass."""
+    common = harness.common
+    assert common._row_has_count({"queries": True}) is False
+    assert common._row_has_count({"queries": 1}) is True
+    assert common._body_has_count({"queries": True}) is False
+    assert common._body_has_count({"total": 2}) is True

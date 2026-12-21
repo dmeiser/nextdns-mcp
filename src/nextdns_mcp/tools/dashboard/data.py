@@ -12,7 +12,6 @@ SPDX-License-Identifier: MIT
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from itertools import islice
 from typing import Any, NamedTuple
 
 from ...charts import (
@@ -89,9 +88,17 @@ def _share_ratio(count: int, total: int) -> float:
 
 
 def item_queries(item: dict[str, Any]) -> int:
-    """Extract integer query count from an item dict."""
+    """Extract integer query count from an item dict.
+
+    A boolean ``queries`` is malformed upstream data, not a count: ``bool`` is
+    a subclass of ``int``, so ``int(True)`` would otherwise report one query
+    the row never had.
+    """
+    raw = item.get("queries")
+    if isinstance(raw, bool):
+        return 0
     try:
-        return int(item.get("queries") or 0)
+        return int(raw or 0)
     except (ValueError, TypeError, OverflowError):
         return 0
 
@@ -195,8 +202,10 @@ def ip_label(item: dict[str, Any]) -> str:
 
 def ip_row(item: dict[str, Any], ip: str) -> dict[str, Any]:
     """Format one IP address row with the IP already shaped for the summary."""
-    geo = item.get("geo") or {}
-    network = item.get("network") or {}
+    geo_raw = item.get("geo")
+    geo = geo_raw if isinstance(geo_raw, dict) else {}
+    network_raw = item.get("network")
+    network = network_raw if isinstance(network_raw, dict) else {}
     return {
         "ip": ip,
         "isp": sanitize_label(network.get("isp") or "-"),
@@ -273,22 +282,26 @@ def _accumulate_domains(domains: list[str] | None, budget: int = 60) -> str:
     truncated prefix of that domain. The function stops reading further domains once the
     budget would be exceeded, avoiding a full join of the input list.
     """
-    if not domains:
+    if not isinstance(domains, list):
         return ""
+    labels = _fit_domain_labels(domains, budget)
+    if labels:
+        return ", ".join(labels)
+    return sanitize_label(domains[0])[:budget] if domains else ""
+
+
+def _fit_domain_labels(domains: list[str], budget: int) -> list[str]:
+    """Sanitized domain labels that fit *budget* with separators, stopping at the first overflow."""
     labels: list[str] = []
-    first = sanitize_label(domains[0])
-    if len(first) > budget:
-        return first[:budget]
-    labels.append(first)
-    used = len(first)
-    for domain in islice(domains, 1, None):
-        domain = sanitize_label(domain)
-        need = used + 2 + len(domain)
+    used = 0
+    for domain in domains:
+        label = sanitize_label(domain)
+        need = used + (2 if labels else 0) + len(label)
         if need > budget:
             break
-        labels.append(domain)
+        labels.append(label)
         used = need
-    return ", ".join(labels)
+    return labels
 
 
 def destination_row(item: dict[str, Any], country: str) -> dict[str, Any]:
@@ -303,8 +316,16 @@ def destination_row(item: dict[str, Any], country: str) -> dict[str, Any]:
 
 
 def payload_data(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Extract list data rows from an API payload dictionary."""
-    return (payload or {}).get("data") or []
+    """Extract list data rows from an API payload dictionary.
+
+    Only a list of dict rows is data; any other shape upstream sent degrades
+    to no rows rather than propagating a stray string or scalar into the
+    row shapers as if it were a row.
+    """
+    if not isinstance(payload, dict):
+        return []
+    raw = payload.get("data")
+    return [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
 
 
 def _overview_interval(from_time: str | int, to_time: str | int) -> int:
@@ -334,7 +355,7 @@ def _validate_card_data(
             f"Invalid {endpoint} data: expected a list of rows",
             profile_id=pid,
         )
-    return data, None
+    return payload_data(payload), None
 
 
 async def fetch_card_data(

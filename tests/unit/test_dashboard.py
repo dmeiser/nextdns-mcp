@@ -140,6 +140,8 @@ class TestDashboardHelpers:
         assert data_mod.item_queries({"queries": {"nested": 1}}) == 0
         assert data_mod.item_queries({"queries": [1, 2]}) == 0
         assert data_mod.item_queries({"queries": "123"}) == 123
+        assert data_mod.item_queries({"queries": True}) == 0
+        assert data_mod.item_queries({"queries": False}) == 0
         assert data_mod.item_queries({"queries": float("inf")}) == 0
         assert data_mod.item_queries({"queries": float("-inf")}) == 0
         assert data_mod.item_queries({"queries": json.loads("1e400")}) == 0
@@ -376,6 +378,9 @@ class TestDashboardHelpers:
             == "a" * 28 + ", " + "b" * 30
         )
         assert data_mod.destination_row({"domains": []}, "United States")["sample_domains"] == "-"
+        # A stray string is not a domain list: it must not split char-by-char.
+        assert data_mod._accumulate_domains("example.com") == ""
+        assert data_mod.destination_row({"domains": "example.com"}, "United States")["sample_domains"] == "-"
         over = "x" * 100
         assert data_mod.destination_row({"domains": [over]}, "United States")["sample_domains"] == over[:60]
 

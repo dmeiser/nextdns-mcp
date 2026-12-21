@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from mcp import ClientSession
@@ -138,15 +138,15 @@ def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
 
     Rejects non-finite epochs for the same reason as
     ``_advertised_retry_delay``: an ``inf`` epoch would hold the repo-wide
-    queue for the whole advertised cap. A boolean epoch collapses to a
-    negative delay and is therefore rejected by the final guard.
+    queue for the whole advertised cap. A boolean epoch is rejected
+    explicitly rather than collapsing through ``float()`` to 0.0/1.0.
     """
     reset = payload.get("rate_limit_reset")
-    if reset is None:
+    if isinstance(reset, bool):
         return None
     try:
-        reset_ts = float(reset)
-    except (TypeError, ValueError):
+        reset_ts = float(cast(float, reset))
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(reset_ts):
         return None

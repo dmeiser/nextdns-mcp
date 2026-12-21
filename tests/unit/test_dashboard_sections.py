@@ -946,6 +946,21 @@ class TestSanitizeLabel:
         assert row["isp"] == "ISP[31m"
         assert row["location"] == "CityX, CountryY"
 
+    def test_ip_row_survives_malformed_geo_and_network(self):
+        row = data_mod.ip_row({"ip": "1.2.3.4", "queries": 2, "geo": "nowhere", "network": 7}, "1.2.3.4")
+        assert row == {"ip": "1.2.3.4", "isp": "-", "location": "-", "queries": 2}
+
+    def test_payload_data_keeps_only_dict_rows(self):
+        assert data_mod.payload_data(None) == []
+        assert data_mod.payload_data({}) == []
+        assert data_mod.payload_data({"data": {"google": 3}}) == []
+        assert data_mod.payload_data({"data": "rows"}) == []
+        assert data_mod.payload_data({"data": [{"queries": 1}, "stray", 3, None]}) == [{"queries": 1}]
+        # The single-card path applies the same filter, not just the overview path.
+        rows, err = data_mod._validate_card_data({"data": [{"queries": 1}, "stray", 3, None]}, "ips", "p1")
+        assert err is None
+        assert rows == [{"queries": 1}]
+
     def test_gafam_row_sanitizes_company(self):
         chart_row, table_row = data_mod._single_gafam_row({"company": "google\r\nINJECTED", "queries": 3}, 3)
         assert "\n" not in table_row["company"]
