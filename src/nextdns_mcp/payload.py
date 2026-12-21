@@ -62,6 +62,11 @@ def typed_error_text(payload: Any) -> str | None:
     return None
 
 
+def is_prefab_payload(payload: Any) -> bool:
+    """True when ``payload`` is a mapping carrying a ``$prefab`` wire-envelope key."""
+    return isinstance(payload, Mapping) and "$prefab" in payload
+
+
 def code_sha256(arguments: Mapping[str, Any] | str) -> str:
     """Digest of submitted code, '' when the call carried none. No code in the row.
 

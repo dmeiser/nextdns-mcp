@@ -29,6 +29,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool
 
 from .constants import is_write_tool
+from .payload import is_prefab_payload
 from .relaxation import append_content_note, sync_result_content
 from .tool_search_rank import (
     CatalogWordMemos,
@@ -293,7 +294,7 @@ def _annotate_resolved_from(result: Any, supplied: Any, resolved: str | None) ->
     structured = getattr(result, "structured_content", None)
     if not isinstance(structured, dict):
         return result
-    if "$prefab" in structured:
+    if is_prefab_payload(structured):
         append_content_note(result, _resolved_from_note(supplied, resolved))
         return result
     structured["resolved_from"] = _supplied_name_label(supplied)
