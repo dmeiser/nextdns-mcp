@@ -411,10 +411,10 @@ jobs:
           # Paginate and fail closed: a fetch/jq error must fail this step,
           # never be swallowed into an empty (mergeable) scan.
           REVIEW_BODIES=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100" \
-            --jq '[.[] | select(.user.type == "Bot" and (((.user.login | ascii_downcase) == "copilot") or ((.user.login | ascii_downcase) == "copilot-pull-request-reviewer[bot]"))) | .body] | join("\n")')
+            --jq '[.[] | select(.user.type == "Bot" and ((((.user.login // "") | ascii_downcase) == "copilot") or (((.user.login // "") | ascii_downcase) == "copilot-pull-request-reviewer[bot]"))) | (.body // "")] | join("\n")')
 
           INLINE_BODIES=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/comments?per_page=100" \
-            --jq '[.[] | select(.user.type == "Bot" and (((.user.login | ascii_downcase) == "copilot") or ((.user.login | ascii_downcase) == "copilot-pull-request-reviewer[bot]"))) | .body] | join("\n")')
+            --jq '[.[] | select(.user.type == "Bot" and ((((.user.login // "") | ascii_downcase) == "copilot") or (((.user.login // "") | ascii_downcase) == "copilot-pull-request-reviewer[bot]"))) | (.body // "")] | join("\n")')
 
           ALL="${REVIEW_BODIES}
           ${INLINE_BODIES}"
