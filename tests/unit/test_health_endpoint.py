@@ -24,11 +24,15 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp.config import ConfigurationError
+from nextdns_mcp.errors import MissingApiKeyError
 from nextdns_mcp.health import (
     HEALTH_CACHE_TTL,
+    HEALTH_FAILURE_AUTH,
+    HEALTH_FAILURE_UNREACHABLE,
     HEALTH_PROBE_PATH,
     HEALTH_PROBE_TIMEOUT,
     ReadinessProber,
+    _configuration_failure,
 )
 from nextdns_mcp.server_factory import create_mcp_server
 
@@ -441,6 +445,20 @@ async def test_a_configuration_error_naming_no_setting_is_reported_generically(m
     assert body == {"status": "error"}
     assert "NextDNS client configuration is invalid" in caplog.text
     assert "NEXTDNS_" not in caplog.text
+
+
+def test_missing_api_key_error_is_classified_by_type() -> None:
+    """WORK-649: MissingApiKeyError classifies as auth even when its message names no setting."""
+    failure = _configuration_failure(MissingApiKeyError("no usable key"))
+    assert failure.failure_class == HEALTH_FAILURE_AUTH
+    assert failure.reason == "No usable NextDNS API key is configured"
+
+
+def test_other_configuration_errors_keep_env_var_classification() -> None:
+    """Non-API-key ConfigurationErrors still report the sanitized setting name."""
+    failure = _configuration_failure(ConfigurationError("NEXTDNS_HTTP_TIMEOUT must be positive"))
+    assert failure.failure_class == HEALTH_FAILURE_UNREACHABLE
+    assert "NEXTDNS_HTTP_TIMEOUT" in failure.reason
 
 
 async def test_configuration_failure_is_cached_like_any_other_probe_result(monkeypatch):

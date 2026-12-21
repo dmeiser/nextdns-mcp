@@ -17,6 +17,7 @@ import pytest
 
 from nextdns_mcp import client as client_module
 from nextdns_mcp.client import AccessControlledClient, AccessDeniedError, RawProbeTransport
+from nextdns_mcp.errors import MissingApiKeyError
 
 API_KEY = "test-key-12345"
 API_BASE = "https://api.nextdns.io"
@@ -222,6 +223,27 @@ class TestAllowListFollowsTheCreationTimeBase:
         hosts = client_module._allowed_destination_hosts()
 
         assert hosts == client_module.ALLOWED_DESTINATION_HOSTS | client_module.LOOPBACK_HOSTS
+
+    def test_allow_list_cache_is_bounded(self) -> None:
+        """Distinct bases cannot grow the memoization without bound (WORK-649)."""
+        assert not hasattr(client_module, "_ALLOWED_HOSTS_BY_BASE")
+        cache = client_module._allowed_destination_hosts
+        cache.cache_clear()
+        try:
+            for index in range(20):
+                cache(f"https://proxy-{index}.internal.example.com")
+            info = cache.cache_info()
+            assert info.maxsize == 16
+            assert info.currsize == 16
+        finally:
+            cache.cache_clear()
+
+    def test_authenticated_kwargs_raise_missing_api_key_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A missing key is a MissingApiKeyError, not a bare ConfigurationError (WORK-649)."""
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+        with pytest.raises(MissingApiKeyError):
+            client_module._authenticated_client_kwargs()
 
 
 class TestFactoryResolvesOneBasePerClient:

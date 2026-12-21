@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse
 
 from .client import ProbeClientOwner, RawProbeTransport
 from .config import ConfigurationError
+from .errors import MissingApiKeyError
 from .lifespan import server_resources
 
 logger = logging.getLogger(__name__)
@@ -247,10 +248,13 @@ _API_KEY_ENV_VARS = frozenset({"NEXTDNS_API_KEY", "NEXTDNS_API_KEY_FILE"})
 def _configuration_failure(exc: ConfigurationError) -> _HealthFailure:
     """Classify a ConfigurationError from building the client by the setting it names.
 
-    Only the variable name is reported - never the exception message, which can
-    quote the invalid value - so the warning stays sanitized while the operator
-    learns which setting to fix.
+    A missing API key is classified by type, not by parsing its message. For
+    other configuration errors only the variable name is reported - never the
+    exception message, which can quote the invalid value - so the warning stays
+    sanitized while the operator learns which setting to fix.
     """
+    if isinstance(exc, MissingApiKeyError):
+        return _HealthFailure(HEALTH_FAILURE_AUTH, "No usable NextDNS API key is configured")
     match = _CONFIG_ENV_VAR.search(str(exc))
     if match is not None and match.group(0) in _API_KEY_ENV_VARS:
         return _HealthFailure(HEALTH_FAILURE_AUTH, "No usable NextDNS API key is configured")
