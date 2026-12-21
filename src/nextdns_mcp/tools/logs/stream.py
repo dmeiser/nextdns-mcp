@@ -541,11 +541,11 @@ def _account_preview(
     preview_lines: list[str],
     preview_bytes: int,
     preview_carry: _preview.PreviewCarry,
-    dropping_record: bool,
+    preview_capped: bool,
     text: str,
 ) -> tuple[int, bool]:
     """Fold one decoded piece into the preview window and its record state."""
-    if dropping_record:
+    if preview_capped:
         preview_carry.clear()
         return preview_bytes, True
     piece = _preview._previewable(preview_carry, text)
@@ -555,9 +555,9 @@ def _account_preview(
         # Stop preview accumulation permanently once a record crosses the byte
         # cap so later shorter lines are never spliced after the omitted row.
         preview_carry.clear()
-        dropping_record = True
+        preview_capped = True
     preview_bytes, byte_capped = _preview._append_preview(preview_lines, preview_bytes, piece)
-    return preview_bytes, dropping_record or byte_capped
+    return preview_bytes, preview_capped or byte_capped
 
 
 async def _flush_body_chunks(out: Any, body_chunks: bytearray) -> None:

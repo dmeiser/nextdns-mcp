@@ -98,17 +98,17 @@ def _previewable(carry: PreviewCarry, text: str) -> str:
 
 
 def _flush_tail(
-    preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, dropping_record: bool
+    preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, preview_capped: bool
 ) -> tuple[int, int, bool]:
     """The stream's final unterminated record: extra rows, preview size, and capped flag.
 
-    ``dropping_record`` means an earlier line or the record still being read
+    ``preview_capped`` means an earlier line or the record still being read
     was already dropped from the preview for crossing the byte cap; its
     leftover tail at EOF belongs to that omitted range, so previewing it would
     splice or resurrect omitted data. The row itself still counts - it exists
     in the file whether or not the preview shows it.
     """
     byte_capped = False
-    if carry.nbytes and not dropping_record:
+    if carry.nbytes and not preview_capped:
         preview_bytes, byte_capped = _append_preview(preview, preview_bytes, carry.join())
-    return (1 if open_line else 0), preview_bytes, dropping_record or byte_capped
+    return (1 if open_line else 0), preview_bytes, preview_capped or byte_capped
