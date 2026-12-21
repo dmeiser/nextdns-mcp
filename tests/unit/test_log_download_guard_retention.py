@@ -248,6 +248,25 @@ class TestSuccessfulDownloadLifecycle:
             assert paths[1] not in registry and not Path(paths[1]).exists()
             assert all(path in registry and Path(path).exists() for path in paths[2:])
 
+    def test_the_sweep_never_evicts_the_path_that_triggered_it(self, tmp_path):
+        """With every older entry stuck, the sweep must stop at the newest path
+        instead of unlinking the CSV its own caller is about to hand out."""
+        with logs_module.downloads_owned() as registry:
+            cap = logs_module.MAX_RETAINED_DOWNLOADS
+            for i in range(cap):
+                blocker = tmp_path / f"blocker{i}"
+                blocker.mkdir()
+                logs_module._note_successful_download(str(blocker), True)
+            assert len(registry) == cap
+            newest = self._register(tmp_path, "newest")
+            assert Path(newest).exists(), "the triggering sweep deleted the CSV it must hand out"
+            assert newest in registry, "the triggering sweep popped the CSV it must hand out"
+            # No longer the newest, the next download's sweep may evict it.
+            following = self._register(tmp_path, "following")
+            assert not Path(newest).exists()
+            assert Path(following).exists() and following in registry
+            assert len(registry) == cap + 1
+
     def test_all_unevictable_entries_stop_after_one_pass(self, tmp_path):
         """When every retained path fails removal, the sweep visits each once and returns."""
         with logs_module.downloads_owned() as registry:

@@ -286,7 +286,7 @@ class DownloadRegistry:
             if evict:
                 self._in_flight.pop(path, None)
                 self._paths[path] = None
-                self._evict_excess_locked()
+                self._evict_excess_locked(protected=path)
             else:
                 self._in_flight[path] = None
 
@@ -306,7 +306,7 @@ class DownloadRegistry:
                 return False
             del self._in_flight[path]
             self._paths[path] = None
-            self._evict_excess_locked()
+            self._evict_excess_locked(protected=path)
             return True
 
     def evict_excess(self) -> None:
@@ -320,9 +320,9 @@ class DownloadRegistry:
         with self._lock:
             self._evict_excess_locked()
 
-    def _evict_excess_locked(self) -> None:
+    def _evict_excess_locked(self, protected: str | None = None) -> None:
         for oldest in list(self._paths):
-            if len(self._paths) <= MAX_RETAINED_DOWNLOADS:
+            if len(self._paths) <= MAX_RETAINED_DOWNLOADS or oldest == protected:
                 break
             if not _remove_temp_file(oldest):
                 continue  # cannot evict this entry: keep it for shutdown reclaim and keep sweeping
