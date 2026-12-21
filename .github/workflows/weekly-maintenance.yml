@@ -405,15 +405,16 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           # Collect all Copilot review bodies + inline comment bodies.
-          # Require type == "Bot" and exact login match; GitHub reports
-          # "copilot-pull-request-reviewer[bot]" on /reviews and "Copilot" on /comments.
-          REVIEW_BODIES=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
-            --jq '[.[] | select(.user.type == "Bot" and ((.user.login | ascii_downcase) == "copilot-pull-request-reviewer[bot]")) | .body] | join("\n")' \
-            2>/dev/null || echo "")
+          # Same allowlist on both endpoints: type == "Bot" and exact login
+          # "Copilot" or "copilot-pull-request-reviewer[bot]" (GitHub reports
+          # the former on /comments and the latter on /reviews, both type "Bot").
+          # Paginate and fail closed: a fetch/jq error must fail this step,
+          # never be swallowed into an empty (mergeable) scan.
+          REVIEW_BODIES=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            --jq '[.[] | select(.user.type == "Bot" and (((.user.login | ascii_downcase) == "copilot") or ((.user.login | ascii_downcase) == "copilot-pull-request-reviewer[bot]"))) | .body] | join("\n")')
 
-          INLINE_BODIES=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/comments" \
-            --jq '[.[] | select(.user.type == "Bot" and (.user.login | ascii_downcase | IN("copilot", "copilot-pull-request-reviewer[bot]"))) | .body] | join("\n")' \
-            2>/dev/null || echo "")
+          INLINE_BODIES=$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/comments?per_page=100" \
+            --jq '[.[] | select(.user.type == "Bot" and (((.user.login | ascii_downcase) == "copilot") or ((.user.login | ascii_downcase) == "copilot-pull-request-reviewer[bot]"))) | .body] | join("\n")')
 
           ALL="${REVIEW_BODIES}
           ${INLINE_BODIES}"
