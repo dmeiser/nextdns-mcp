@@ -65,14 +65,13 @@ def test_main_resolves_every_supported_field(
     assert capsys.readouterr().out.strip() == expected
 
 
-def test_version_lookup_does_not_require_a_release_file(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], run_cli
-) -> None:
+def test_version_lookup_requires_release_metadata(tmp_path: Path, run_cli) -> None:
+    """The version branch validates the release file before printing (issue #1265)."""
     version_file = tmp_path / ".dvmrc"
     version_file.write_text("2.7.4\n", encoding="utf-8")
 
-    assert run_cli(str(tmp_path / "absent.json"), str(version_file), "version") == 0
-    assert capsys.readouterr().out.strip() == "2.7.4"
+    with pytest.raises(SystemExit, match="cannot read Deno release metadata"):
+        run_cli(str(tmp_path / "absent.json"), str(version_file), "version")
 
 
 @pytest.mark.parametrize("content", ["v2.7.4\n", "2.7\n", "2.7.4.1\n", "\n"])

@@ -15,42 +15,7 @@ from typing import Any
 
 import pytest
 
-
-class _FakeClient:
-    """A stand-in for MeasureClient that serves canned REST responses."""
-
-    def __init__(
-        self,
-        profiles: list[dict[str, Any]] | None = None,
-        by_path: dict[str, Any] | None = None,
-        delete_ok: bool = True,
-        plot_profile: str = "",
-    ):
-        self._profiles = profiles or []
-        self._by_path = by_path or {}
-        self._delete_ok = delete_ok
-        # The resolved plot profile: carried by the measuring client, not an
-        # ambient env var. A setenv(NEXTDNS_PLOT_PROFILE) must not steer it.
-        self.plot_profile = plot_profile
-        self.got: list[tuple[str, dict[str, Any] | None]] = []
-        self.deleted: list[str] = []
-
-    async def rest_get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        self.got.append((path, params))
-        if path in self._by_path:
-            return self._by_path[path]
-        if path == "/profiles":
-            return {"status": 200, "ok": True, "body": {"data": list(self._profiles)}}
-        return {"status": 200, "ok": True, "body": {"data": {}}}
-
-    async def rest_delete(self, path: str) -> Any:
-        self.deleted.append(path)
-        if self._delete_ok:
-            return {"status": 200, "ok": True, "body": {}}
-        return {"status": 500, "ok": False, "body": "boom"}
-
-    async def find_profile(self, name: str) -> dict[str, Any] | None:
-        return next((p for p in self._profiles if p.get("name") == name), None)
+from tests.unit._ai_e2e_support import FakeVerifyClient as _FakeClient
 
 
 def _step(harness: Any, name: str, vdata: dict[str, Any] | None = None) -> Any:

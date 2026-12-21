@@ -17,20 +17,13 @@ import pytest
 from scripts import ai_e2e_cli as cli
 from scripts import ai_e2e_run
 from scripts.ai_e2e_common import CheckResult, Report
+from tests.unit._ai_e2e_support import install_probe_httpx_stub
 
 
 @pytest.fixture(autouse=True)
 def _stub_probe_httpx(monkeypatch: Any):
     """The profile-protection probe's HTTP answer is faked for the whole module."""
-
-    class _Resp:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, Any]:
-            return {"data": []}
-
-    monkeypatch.setattr("httpx.get", lambda url, **kw: _Resp())
+    install_probe_httpx_stub(monkeypatch)
     monkeypatch.delenv("NEXTDNS_PLOT_PROFILE", raising=False)
 
 

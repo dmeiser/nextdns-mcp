@@ -15,6 +15,7 @@ from nextdns_mcp import client as client_module
 from nextdns_mcp import server, spec_tools
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.tools import plots as plots_module
+from tests.unit._import_isolation_support import assert_import_excludes
 
 
 def _make_response(json_data):
@@ -30,17 +31,7 @@ class TestNoMatplotlibDependency:
     """Regression tests (issue #165): matplotlib is replaced by Prefab and not imported."""
 
     def test_importing_server_does_not_import_matplotlib(self):
-        import subprocess
-        import sys
-
-        code = "import sys\n"
-        code += "import nextdns_mcp.server\n"
-        code += "import nextdns_mcp.tools\n"
-        code += "assert not any(m == 'matplotlib' or m.startswith('matplotlib.') for m in sys.modules)\n"
-        code += "print('ok')\n"
-        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "ok"
+        assert_import_excludes(["import nextdns_mcp.server", "import nextdns_mcp.tools"], "matplotlib")
 
 
 class TestNoPrefabInGeneratedToolPath:
@@ -53,16 +44,7 @@ class TestNoPrefabInGeneratedToolPath:
     """
 
     def test_importing_spec_tools_does_not_import_prefab_ui(self):
-        import subprocess
-        import sys
-
-        code = "import sys\n"
-        code += "import nextdns_mcp.spec_tools\n"
-        code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
-        code += "print('ok')\n"
-        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-        assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "ok"
+        assert_import_excludes(["import nextdns_mcp.spec_tools"], "prefab_ui")
 
 
 class TestExtractSeriesLabel:

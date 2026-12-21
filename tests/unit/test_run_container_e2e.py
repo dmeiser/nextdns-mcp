@@ -23,42 +23,12 @@ from scripts.run_container_e2e import (
     SPEC_PATH,
     WRITE_CASES,
     ContainerE2ERunner,
-    ContainerTarget,
     PacingConfig,
     RunMode,
-    RunnerConfig,
     expected_tools,
     parse_args,
 )
-
-
-def _make_config(
-    tmp_path: Path,
-    *,
-    mode: RunMode = RunMode.SUITE,
-    allow_live_writes: bool = False,
-    plot_profile: str = "",
-    pacing: PacingConfig | None = None,
-) -> RunnerConfig:
-    """Build a grouped RunnerConfig with pacing off for deterministic tests."""
-    return RunnerConfig(
-        target=ContainerTarget(endpoint="http://127.0.0.1:8000/mcp", variant="slim", artifacts_dir=tmp_path),
-        mode=mode,
-        allow_live_writes=allow_live_writes,
-        plot_profile=plot_profile,
-        pacing=pacing or PacingConfig(rate_limit_backoff=(0.0,), read_delay=0.0, write_delay=0.0, phase_cooldown=0.0),
-    )
-
-
-@pytest.fixture
-def runner(tmp_path: Path) -> ContainerE2ERunner:
-    """Create a runner instance with a temporary artifacts directory.
-
-    Pacing is off and the rate-limit table is zero-delay: these tests assert
-    behaviour, not elapsed time, and a suite of ~127 calls must not spend
-    minutes waiting for a wall clock it is not testing.
-    """
-    return ContainerE2ERunner(_make_config(tmp_path))
+from tests.unit._run_container_e2e_support import make_runner_config as _make_config
 
 
 def test_expected_tools_match_registered_and_schema_tools():

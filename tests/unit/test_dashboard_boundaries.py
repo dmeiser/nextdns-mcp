@@ -19,6 +19,7 @@ from nextdns_mcp.tools import dashboard
 from nextdns_mcp.tools import plots as plots_module
 from nextdns_mcp.tools.dashboard import components as components_module
 from nextdns_mcp.tools.dashboard import data as data_module
+from tests.unit._import_isolation_support import assert_import_excludes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "src" / "nextdns_mcp" / "tools" / "dashboard"
@@ -283,17 +284,11 @@ def test_section_metadata_import_stays_free_of_prefab_ui():
     runs in a fresh interpreter because this test module has already imported
     the render path.
     """
-    import subprocess
-    import sys
-
-    code = "import sys\n"
-    code += "from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS\n"
-    code += "assert DASHBOARD_SECTIONS\n"
-    code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
-    code += "print('ok')\n"
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ok"
+    assert_import_excludes(
+        ["from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS"],
+        "prefab_ui",
+        extra_assertions=["assert DASHBOARD_SECTIONS"],
+    )
 
 
 def test_section_endpoint_map_matches_single_endpoint_card_dispatch():
@@ -325,19 +320,17 @@ def test_section_endpoint_map_import_stays_free_of_prefab_ui():
     Runs in a fresh interpreter because this module has already imported the
     render path for the dispatch-parity check above.
     """
-    import subprocess
-    import sys
-
-    code = "import sys\n"
-    code += "from nextdns_mcp.tools.dashboard import DASHBOARD_SECTION_ENDPOINTS\n"
-    code += "from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTION_ENDPOINTS as FROM_CONSTANTS\n"
-    code += "assert DASHBOARD_SECTION_ENDPOINTS == FROM_CONSTANTS\n"
-    code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
-    code += "assert 'nextdns_mcp.tools.dashboard.tool' not in sys.modules\n"
-    code += "print('ok')\n"
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ok"
+    assert_import_excludes(
+        [
+            "from nextdns_mcp.tools.dashboard import DASHBOARD_SECTION_ENDPOINTS",
+            "from nextdns_mcp.tools.dashboard.constants import DASHBOARD_SECTION_ENDPOINTS as FROM_CONSTANTS",
+        ],
+        "prefab_ui",
+        extra_assertions=[
+            "assert DASHBOARD_SECTION_ENDPOINTS == FROM_CONSTANTS",
+            "assert 'nextdns_mcp.tools.dashboard.tool' not in sys.modules",
+        ],
+    )
 
 
 def test_overview_dashboard_delegates_once():

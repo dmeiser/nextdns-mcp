@@ -80,6 +80,7 @@ def main() -> int:
 
     version = _read_version(args.version_file)
     if args.field == "version":
+        _release_for_version(args.release_file, version)
         print(version)
         return 0
 

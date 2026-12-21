@@ -1,15 +1,18 @@
 """Shared fixtures for the unit-test suite."""
 
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from scripts import ai_e2e_harness
+from scripts.run_container_e2e import ContainerE2ERunner
 from tests.unit._log_download_guard_support import (  # noqa: F401  # shared log-download guard fixtures
     owned_fake_api_client,
     owned_registry,
     unauthenticated,
 )
+from tests.unit._run_container_e2e_support import make_runner_config
 
 
 @pytest.fixture(scope="session")
@@ -70,3 +73,15 @@ def compact_search_results(tools):
     from nextdns_mcp.tool_search_answer import budget_results, compact_entry
 
     return budget_results([compact_entry(tool) for tool in tools])
+
+
+@pytest.fixture
+def runner(tmp_path: Path) -> ContainerE2ERunner:
+    """A container-E2E runner with pacing off and zero-delay backoff.
+
+    Shared by the ``test_run_container_e2e*`` suites and
+    ``test_container_e2e_phases``: they assert behaviour, not elapsed time,
+    and a suite of ~127 calls must not spend minutes waiting for a clock it
+    is not testing.
+    """
+    return ContainerE2ERunner(make_runner_config(tmp_path))
