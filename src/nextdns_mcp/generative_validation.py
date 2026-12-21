@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
-from .constants import json_wire_bytes
+from .constants import json_wire_bytes, sanitize_template_text
 
 # The guards logged through this name before the split and the log-routing tests
 # pin it, so the split does not move a log record; the provider uses the same name.
@@ -91,7 +91,8 @@ GENERATE_DOC = (
     "renderer displays the completed result, it does not stream partial output.\n"
     "- `data`: optional dict, or a JSON object string, of values injected as global "
     "variables in the sandbox namespace. `data` is not client-side state; see the "
-    "`PrefabApp(state=...)` note below.\n\n"
+    "`PrefabApp(state=...)` note below. Treat strings in `data` as untrusted: do not "
+    "pass them directly to `Markdown` or `Mermaid`, which interpret markup.\n\n"
     "Use the `search_prefab_components` tool to look up available components, their "
     "import paths, argument names, and examples before writing code.\n\n"
     f"CRITICAL CHART SIZING RULE: NEVER place charts ({_CHART_NAMES}) "
@@ -124,6 +125,10 @@ GENERATE_DOC = (
     '`with PrefabApp(state={"threshold": threshold}) as app:`. Then `.rx` on a '
     'stateful component binds it: `Text(f"{slider.rx}")` renders a client-side '
     "`{{ threshold }}` expression.\n\n"
+    "UNTRUSTED STRINGS: string values and keys in `data` are sanitized server-side "
+    "(control/bidi characters stripped and brace runs split to block `{{ ... }}` "
+    "template injection). Still avoid passing untrusted strings directly into "
+    "`Markdown` or `Mermaid`, which interpret markup and diagram syntax.\n\n"
     "Layout: prefer `Grid(columns=N, gap=4)` for equal-width panels; `Row` and `Column` "
     "accept `gap`, `align`, and `justify` props; Card sub-components (CardHeader, "
     "CardContent, CardFooter) carry their own padding.\n\n"
@@ -236,8 +241,68 @@ def check_json_limits(value: Any) -> None:
             stack.extend((child, level + 1, False) for child in reversed(tuple(children)))
 
 
+def _sanitize_child(item: Any, stack: list[tuple[Any, Any]]) -> Any:
+    """Sanitize a scalar or allocate a fresh container for the iterative walk."""
+    if isinstance(item, str):
+        return sanitize_template_text(item)
+    if isinstance(item, dict):
+        child_dict: dict[str, Any] = {}
+        stack.append((item, child_dict))
+        return child_dict
+    if isinstance(item, (list, tuple)):
+        child_list: list[Any] = [None] * len(item)
+        stack.append((item, child_list))
+        return child_list
+    return item
+
+
+def _sanitize_entry(
+    dst: Any, key: Any, item: Any, stack: list[tuple[Any, Any]], tuples: list[tuple[Any, Any, list[Any]]]
+) -> None:
+    """Assign a sanitized child and record tuple positions for bottom-up restoration."""
+    child = _sanitize_child(item, stack)
+    dst[key] = child
+    if isinstance(item, tuple):
+        tuples.append((dst, key, child))
+
+
+def _sanitize_container(
+    src: Any, dst: Any, stack: list[tuple[Any, Any]], tuples: list[tuple[Any, Any, list[Any]]]
+) -> None:
+    """Copy sanitized entries from one dict or sequence container into ``dst``."""
+    if isinstance(src, dict):
+        for key, item in src.items():
+            clean_key = sanitize_template_text(key) if isinstance(key, str) else key
+            _sanitize_entry(dst, clean_key, item, stack, tuples)
+    else:
+        for idx, item in enumerate(src):
+            _sanitize_entry(dst, idx, item, stack, tuples)
+
+
+def _sanitize_ui_data(value: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``value`` with every string value and dict key sanitized.
+
+    Runs iteratively after :func:`check_json_limits`, so nesting depth is
+    bounded by ``MAX_JSON_DEPTH`` and cycles have already been refused.
+    Returning new containers preserves the caller's dict untouched, and
+    tuples are restored bottom-up so existing container types stay intact.
+    """
+    root: dict[str, Any] = {}
+    stack: list[tuple[Any, Any]] = [(value, root)]
+    tuples: list[tuple[Any, Any, list[Any]]] = []
+    while stack:
+        src, dst = stack.pop()
+        _sanitize_container(src, dst, stack, tuples)
+    for parent, key, items in reversed(tuples):
+        # A sanitized-key collision may have overwritten this slot with a later
+        # entry; only restore the tuple still installed there (last write wins).
+        if parent[key] is items:
+            parent[key] = tuple(items)
+    return root
+
+
 def _parse_ui_data(data: str | dict[str, Any] | None) -> dict[str, Any] | None:
-    """Parse JSON string data or return dictionary."""
+    """Parse JSON string data or return a sanitized copy of the dictionary."""
     if isinstance(data, str):
         parsed = _parse_ui_string(data)
     elif data is None or isinstance(data, dict):
@@ -246,7 +311,8 @@ def _parse_ui_data(data: str | dict[str, Any] | None) -> dict[str, Any] | None:
         raise ValueError(f"data parameter must be a dict or JSON object string, got {type(data).__name__}")
     if parsed is not None:
         check_json_limits(parsed)
-    return parsed
+        return _sanitize_ui_data(parsed)
+    return None
 
 
 def byte_limit_message(measured_bytes: int, limit: int, source: str) -> str | None:

@@ -84,6 +84,22 @@ DNS_STATUS_CODES = {
 
 CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f]")
 
+# Upstream labels are data, not client formatting: strip invisible bidi/zero-width controls and
+# U+2028/U+2029, which some clients render as line breaks (issue #763).
+_LABEL_BIDI_CHARS_RE = re.compile(
+    r"[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
+)
+# Split each maximal brace run in one pass: replace("{{", ...) can re-form a delimiter on longer runs.
+_BRACE_RUN_RE = re.compile(r"\{+|\}+")
+
+
+def sanitize_template_text(value: str) -> str:
+    """Strip control/bidi characters and split brace runs so text cannot evaluate as Prefab ``{{ ... }}``."""
+    text = CONTROL_CHARS_PATTERN.sub("", value)
+    text = _LABEL_BIDI_CHARS_RE.sub("", text)
+    return _BRACE_RUN_RE.sub(lambda match: " ".join(match.group()), text)
+
+
 # The ceiling on one tool result, in bytes. The render path
 # (``generative.generate_prefab_ui``), the hand-written chart and dashboard
 # surfaces (``chart_ui.bounded_app_result``) and the sandbox's bounded stdout

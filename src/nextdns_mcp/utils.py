@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, get_default_profile
-from .constants import CONTROL_CHARS_PATTERN, PROFILE_ID_HINT, SAFE_PROFILE_ID_PATTERN
+from .constants import PROFILE_ID_HINT, SAFE_PROFILE_ID_PATTERN, sanitize_template_text
 from .errors import ErrorCode, cap_with_marker, error_payload
 from .state import current_server_config
 
@@ -382,13 +382,6 @@ def schema_required(schema: dict[str, Any] | None) -> list[str]:
     return [str(name) for name in ((schema or {}).get("required") or [])]
 
 
-# Upstream labels are data, not client formatting: strip invisible bidi/zero-width controls and
-# U+2028/U+2029, which some clients render as line breaks (issue #763).
-_LABEL_BIDI_CHARS_RE = re.compile(
-    r"[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
-)
-# Split each maximal brace run in one pass: replace("{{", ...) can re-form a delimiter on longer runs.
-_BRACE_RUN_RE = re.compile(r"\{+|\}+")
 _MAX_LABEL_LENGTH = 200
 _LABEL_TRUNCATION_MARKER = "…"
 
@@ -405,8 +398,6 @@ def sanitize_label(value: Any) -> str:
     exactly once, at extraction/shaping time: the cap appends a character, so
     a second pass would see a 201-character label and cut it again.
     """
-    text = CONTROL_CHARS_PATTERN.sub("", str(value))
-    text = _LABEL_BIDI_CHARS_RE.sub("", text)
-    text = _BRACE_RUN_RE.sub(lambda match: " ".join(match.group()), text)
+    text = sanitize_template_text(str(value))
     capped, _ = cap_with_marker(text, _MAX_LABEL_LENGTH, _LABEL_TRUNCATION_MARKER)
     return capped
