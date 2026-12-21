@@ -123,13 +123,14 @@ obligations down instead of assuming them.**
   the second `stop()` waits for that reap (signalled via `_stopped_reap_done`) rather
   than returning over a live subprocess, and a worker being reaped through
   `stop()` stays tracked until it ends — teardown never returns over a child
-  whose reap it owns (`_discard_worker`, `_stop_workers`, `stop()`). Children
-  started by async-owned paths whose reap is not tracked by
-  `_stopped_reap_done` (`_spawn_and_ready`'s ready-failure reap,
-  `_reap_cancelled_startup`, the bootstrap reap) can still outlive a lifespan
-  exit racing a render's cold start — pre-existing behaviour measured on
-  `main` (~8 s of post-shutdown lingering); tracking those reaps belongs with
-  that pre-existing gap, not with the pool. A pooled worker that
+  whose reap it owns (`_discard_worker`, `_stop_workers`, `stop()`). A freshly
+  spawned process is tracked under `_state_lock` immediately after spawn and
+  before `_await_ready`, and async-owned startup and bootstrap reaps
+  (`_spawn_and_ready`'s ready-failure and closed-during-boot reaps,
+  `_reap_cancelled_startup`, and the bootstrap reap in
+  `_populate_and_seal_cache`) are counted under `_stopped_reap_done`, so
+  `stop()` terminates an in-flight cold start and waits until every child
+  process owned by that sandbox has exited. A pooled worker that
   died while idle is detected before the render and re-started on the cold-start
   budget, not the execution one; dispatch takes the published worker once and
   never re-polls it, so a death in that window is answered by the exchange's
