@@ -85,3 +85,30 @@ def test_generate_doc_warns_against_untrusted_strings_in_markdown_and_mermaid() 
     assert "Markdown" in GENERATE_DOC
     assert "Mermaid" in GENERATE_DOC
     assert "untrusted" in GENERATE_DOC.lower()
+    # The warning must also survive tool-search truncation to the first 1400
+    # chars: it sits in the `data` bullet near the top of the doc.
+    head = GENERATE_DOC[:1400]
+    assert "untrusted" in head.lower()
+    assert "Markdown" in head and "Mermaid" in head
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Two keys sanitize to the same key, both holding tuples: last write wins.
+        ({"a\x00": (1,), "a": (2,)}, {"a": (2,)}),
+        ({"a": (2,), "a\x00": (1,)}, {"a": (1,)}),
+        # Tuple first, plain value colliding after it: the plain value must not
+        # be resurrected into a tuple by bottom-up restoration.
+        ({"a\x00": (1,), "a": "plain"}, {"a": "plain"}),
+        # Plain value first, tuple colliding after it: the tuple must survive.
+        ({"a": "plain", "a\x00": (1,)}, {"a": (1,)}),
+        # Nested tuple inside a colliding key is still restored.
+        ({"a\x00": (1,), "a": ([("x\n",)],)}, {"a": ([("x",)],)}),
+    ],
+)
+def test_validated_payload_sanitized_key_collisions_keep_last_write(
+    raw: dict[Any, Any], expected: dict[Any, Any]
+) -> None:
+    guarded = validated_payload("print(1)", raw)
+    assert guarded == expected

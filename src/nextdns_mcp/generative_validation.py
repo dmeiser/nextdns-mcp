@@ -91,7 +91,8 @@ GENERATE_DOC = (
     "renderer displays the completed result, it does not stream partial output.\n"
     "- `data`: optional dict, or a JSON object string, of values injected as global "
     "variables in the sandbox namespace. `data` is not client-side state; see the "
-    "`PrefabApp(state=...)` note below.\n\n"
+    "`PrefabApp(state=...)` note below. Treat strings in `data` as untrusted: do not "
+    "pass them directly to `Markdown` or `Mermaid`, which interpret markup.\n\n"
     "Use the `search_prefab_components` tool to look up available components, their "
     "import paths, argument names, and examples before writing code.\n\n"
     f"CRITICAL CHART SIZING RULE: NEVER place charts ({_CHART_NAMES}) "
@@ -293,7 +294,10 @@ def _sanitize_ui_data(value: dict[str, Any]) -> dict[str, Any]:
         src, dst = stack.pop()
         _sanitize_container(src, dst, stack, tuples)
     for parent, key, items in reversed(tuples):
-        parent[key] = tuple(items)
+        # A sanitized-key collision may have overwritten this slot with a later
+        # entry; only restore the tuple still installed there (last write wins).
+        if parent[key] is items:
+            parent[key] = tuple(items)
     return root
 
 
