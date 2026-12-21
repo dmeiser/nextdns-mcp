@@ -41,7 +41,7 @@ from ...chart_ui import (
     build_chart_series,
     build_timeseries_area_chart,
 )
-from ...charts import cap_chart_categories
+from ...charts import BLOCKED_BAR_COLOR, DEFAULT_BAR_COLOR, cap_chart_categories
 from .constants import (
     BLOCKED_DOMAINS_DESCRIPTION,
     BLOCKED_DOMAINS_TITLE,
@@ -65,7 +65,6 @@ from .data import (
     shape_items,
 )
 
-DEFAULT_BAR_COLOR = "#3b82f6"
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 QUERIES_COLUMN = DataTableColumn(key="queries", header="Queries", sortable=True, format="number")
@@ -288,7 +287,7 @@ def build_reasons_card(items: list[tuple[str, int]], view_type: str = "auto") ->
             "No queries were blocked during this period.",
             items,
             view_type,
-            "#ef4444",
+            BLOCKED_BAR_COLOR,
             _reasons_table,
             auto_as_chart=True,
         ),
@@ -393,7 +392,7 @@ def _render_gafam_content(chart_data: list[dict[str, Any]], table_rows: list[dic
     if not chart_data:
         Text("No GAFAM traffic recorded for this period.", css_class="text-sm text-muted-foreground py-4")
     elif view_type == "bar":
-        _bar_chart(chart_data, "Queries", "#3b82f6")
+        _bar_chart(chart_data, "Queries", DEFAULT_BAR_COLOR)
     elif view_type == "table":
         _gafam_table(table_rows)
     elif view_type == "pie":
@@ -519,14 +518,14 @@ def assemble_overview_layout(
                 RESOLVED_DOMAINS_DESCRIPTION,
                 resolved_items,
                 view_type=domain_view,
-                color="#3b82f6",
+                color=DEFAULT_BAR_COLOR,
             )
             build_domains_card(
                 BLOCKED_DOMAINS_TITLE,
                 BLOCKED_DOMAINS_DESCRIPTION,
                 blocked_items,
                 view_type=domain_view,
-                color="#ef4444",
+                color=BLOCKED_BAR_COLOR,
             )
     return view
 
