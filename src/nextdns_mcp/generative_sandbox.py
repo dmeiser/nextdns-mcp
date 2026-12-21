@@ -789,6 +789,18 @@ class DenoPyodideSandbox:
             worker = self._worker
         return worker is not None and worker.process.poll() is None
 
+    @staticmethod
+    def _shutdown_processes(
+        worker: _Worker | None, starting_proc: subprocess.Popen[bytes] | None
+    ) -> list[subprocess.Popen[bytes]]:
+        """Collect the distinct processes shutdown must reap."""
+        procs: list[subprocess.Popen[bytes]] = []
+        if worker is not None:
+            procs.append(worker.process)
+        if starting_proc is not None and starting_proc not in procs:
+            procs.append(starting_proc)
+        return procs
+
     def _take_shutdown_processes(self) -> tuple[list[subprocess.Popen[bytes]], Path | None, threading.Event]:
         """Claim any live or cold-starting processes and scratch dir under ``_state_lock``."""
         with self._state_lock:
@@ -796,11 +808,7 @@ class DenoPyodideSandbox:
             worker, self._worker = self._worker, None
             starting_proc, self._starting_process = self._starting_process, None
             scratch_dir, self._scratch_dir = self._scratch_dir, None
-            procs: list[subprocess.Popen[bytes]] = []
-            if worker is not None:
-                procs.append(worker.process)
-            if starting_proc is not None and (worker is None or starting_proc is not worker.process):
-                procs.append(starting_proc)
+            procs = self._shutdown_processes(worker, starting_proc)
             if procs:
                 self._begin_reap_locked()
             return procs, scratch_dir, self._stopped_reap_done
