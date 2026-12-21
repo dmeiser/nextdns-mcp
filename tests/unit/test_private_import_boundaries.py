@@ -139,6 +139,8 @@ PUBLIC_DEFINITIONS: dict[str, frozenset[str]] = {
     ),
     "generative_validation": frozenset(
         {
+            "ACTIVE_COMPONENT_TYPES",
+            "ALLOWED_COMPONENT_TYPES",
             "CHART_PLACEMENT_NOTE",
             "byte_limit_message",
             "check_json_limits",

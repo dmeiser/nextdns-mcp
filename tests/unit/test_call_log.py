@@ -1299,9 +1299,9 @@ class TestArch3CallLogFixes:
                                 "name": "example.com",
                                 "type": "A",
                                 "meta": {"count": 5},
-                                "status": {"type": "Pill", "onClick": {"action": "cellAction"}},
+                                "status": {"type": "Alert", "onClick": {"action": "cellAction"}},
                                 "_detail": {
-                                    "type": "Panel",
+                                    "type": "Div",
                                     "children": [{"type": "Button", "onClick": {"action": "detailAction"}}],
                                 },
                             }
@@ -1314,15 +1314,15 @@ class TestArch3CallLogFixes:
         row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
         ev = row["evidence"]
         assert ev["components"] == [
+            "Alert",
             "Badge",
             "Button",
             "Card",
             "Column",
             "Condition",
             "DataTable",
+            "Div",
             "Icon",
-            "Panel",
-            "Pill",
             "Text",
         ]
         assert ev["actions"] == [
@@ -1358,7 +1358,7 @@ class TestArch3CallLogFixes:
                         "type": "DataTable",
                         "rows": [
                             "not-a-row",
-                            {"status": {"type": "Pill", "onClick": {"action": "cellAction"}}},
+                            {"status": {"type": "Alert", "onClick": {"action": "cellAction"}}},
                         ],
                     },
                     {"type": "DataTable", "rows": {"not": "a-list"}},
@@ -1368,7 +1368,7 @@ class TestArch3CallLogFixes:
         mw = CallLogMiddleware(path="")
         row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
         ev = row["evidence"]
-        assert ev["components"] == ["Badge", "Column", "Condition", "DataTable", "Pill"]
+        assert ev["components"] == ["Alert", "Badge", "Column", "Condition", "DataTable"]
         assert ev["actions"] == ["caseAction", "cellAction"]
 
     def test_whitespace_default_profile_is_missing_in_middleware_and_record(self):
@@ -1408,7 +1408,7 @@ class TestArch3CallLogFixes:
                                 "domain": "x",
                                 "_detail": [
                                     {
-                                        "type": "Panel",
+                                        "type": "Div",
                                         "children": [{"type": "Button", "onClick": {"action": "detailAction"}}],
                                     },
                                     "note",
@@ -1418,7 +1418,7 @@ class TestArch3CallLogFixes:
                                 ],
                                 "cells": [
                                     "note",
-                                    {"type": "Pill", "onClick": {"action": "cellAction"}},
+                                    {"type": "Alert", "onClick": {"action": "cellAction"}},
                                 ],
                                 "empty_list": [],
                                 "meta": {
@@ -1430,7 +1430,11 @@ class TestArch3CallLogFixes:
                                     "empty": {},
                                     "typed_scalar": {"type": 7},
                                 },
-                            }
+                            },
+                            {
+                                "detail": {"type": "MX", "value": "mail"},
+                                "meta": {"record": {"type": "MX", "value": "mail"}},
+                            },
                         ],
                     }
                 ],
@@ -1439,8 +1443,10 @@ class TestArch3CallLogFixes:
         mw = CallLogMiddleware(path="")
         row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
         ev = row["evidence"]
-        assert ev["components"] == ["Badge", "Button", "Card", "Column", "DataTable", "Icon", "Image", "Panel", "Pill"]
+        assert ev["components"] == ["Alert", "Badge", "Button", "Card", "Column", "DataTable", "Div", "Icon", "Image"]
         assert ev["actions"] == ["badgeAction", "cellAction", "defAction", "detailAction", "imgAction"]
+        # Plain DNS-record data nested in a cell is data, not a wire component.
+        assert "MX" not in ev["components"]
 
     def test_prefab_evidence_ignores_non_container_defs_and_too_deep_cells(self):
         deep_cell = {"type": "Badge"}

@@ -11,7 +11,10 @@ and the component types of a Prefab UI document. Reads the full payload
 from collections.abc import Iterator
 from typing import Any
 
+from ..generative_validation import ACTIVE_COMPONENT_TYPES, ALLOWED_COMPONENT_TYPES
 from ..payload import is_prefab_payload
+
+_WIRE_COMPONENT_TYPES = ALLOWED_COMPONENT_TYPES | ACTIVE_COMPONENT_TYPES
 
 EVIDENCE_MAX_ITEMS = 50
 EVIDENCE_MAX_ID_CHARS = 120
@@ -194,8 +197,8 @@ def _push_case_children(cases: Any, depth: int, stack: list[tuple[Any, int]]) ->
 
 
 def _is_component_cell(value: Any) -> bool:
-    """Whether a ``DataTable`` cell value is itself a component-shaped dict."""
-    return isinstance(value, dict) and isinstance(value.get("type"), str)
+    """Whether a ``DataTable`` cell value is a wire component, as validation defines it."""
+    return isinstance(value, dict) and isinstance(value.get("type"), str) and value["type"] in _WIRE_COMPONENT_TYPES
 
 
 def _push_cell_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
