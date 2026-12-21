@@ -3256,3 +3256,56 @@ async def test_bootstrap_stop_between_publish_and_settle_reaps_once(isolated_san
     assert reap_calls == 1
     assert proc.terminated
     assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_spawn_not_submitted_after_stop(monkeypatch, tmp_path):
+    """A cold start reaching _spawn_and_ready after stop() submits no spawn at all."""
+    spawned = False
+
+    def fake_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("spawn submitted after shutdown")
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    sandbox.stop()
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await sandbox._spawn_and_ready(tmp_path, tmp_path)
+    assert not spawned
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_start_with_cache_after_stop_submits_no_spawn(monkeypatch, tmp_path):
+    """stop() during the cache-populate wait is honoured before any spawn is submitted."""
+    spawned = False
+
+    def fake_spawn(*_args, **_kwargs):
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("spawn submitted after shutdown")
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_sandbox_cache_is_populated", lambda _cache: True)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    sandbox.stop()
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await sandbox._start_with_cache(tmp_path)
+    assert not spawned
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_spawn_submission_failure_releases_pending_reap(monkeypatch, tmp_path):
+    """A synchronous spawn-submission failure releases the pending-spawn reap."""
+
+    def failing_spawn(*_args, **_kwargs):
+        raise OSError("executor closed")
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", failing_spawn)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    with pytest.raises(OSError, match="executor closed"):
+        await sandbox._spawn_and_ready(tmp_path, tmp_path)
+    assert sandbox.reap_finished

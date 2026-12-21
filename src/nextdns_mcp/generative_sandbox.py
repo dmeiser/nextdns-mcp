@@ -1069,10 +1069,32 @@ class DenoPyodideSandbox:
         finally:
             self._end_reap()
 
+    def _submit_spawn(
+        self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False
+    ) -> "asyncio.Future[subprocess.Popen[bytes]] | None":
+        """Begin a pending-spawn reap and submit the executor spawn, unless already shut down.
+
+        The ``_closed`` gate and the reap begin happen in the same
+        ``_state_lock`` hold, and the spawn is submitted only after that
+        gate passes — so once ``stop()`` has claimed the slots no new spawn
+        or reap can start behind its back (e.g. a cold start that was
+        waiting on the cache-populate lock while shutdown removed the
+        scratch tree). Returns ``None`` when shut down; nothing was spawned.
+        """
+        with self._state_lock:
+            if self._closed:
+                return None
+            self._begin_reap_locked()
+        try:
+            return _spawn_deno(cache_dir, scratch_dir, cache_writable=cache_writable)
+        except BaseException:
+            self._end_reap()
+            raise
+
     async def _await_pending_spawn(
         self, starting: "asyncio.Future[subprocess.Popen[bytes]]"
     ) -> subprocess.Popen[bytes]:
-        """Await the executor spawn under a pending-spawn reap begun before the await.
+        """Await the executor spawn under the pending-spawn reap from ``_submit_spawn``.
 
         ``stop()`` during the pending spawn must wait instead of returning
         over a child that does not exist yet. Every exit settles the begin
@@ -1081,8 +1103,6 @@ class DenoPyodideSandbox:
         ``_track_starting_process`` (released on publish, or settled by the
         caller's closed-path reap).
         """
-        with self._state_lock:
-            self._begin_reap_locked()
         try:
             return await asyncio.shield(starting)
         except asyncio.CancelledError:
@@ -1099,7 +1119,9 @@ class DenoPyodideSandbox:
 
     async def _spawn_and_ready(self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False) -> _Worker:
         """Launch Deno against the per-call scratch directory and wait for readiness."""
-        starting = _spawn_deno(cache_dir, scratch_dir, cache_writable=cache_writable)
+        starting = self._submit_spawn(cache_dir, scratch_dir, cache_writable=cache_writable)
+        if starting is None:
+            raise _WorkerGone("Sandbox is shut down")
         process = await self._await_pending_spawn(starting)
         if not self._track_starting_process(process):
             try:
