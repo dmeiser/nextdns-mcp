@@ -925,6 +925,266 @@ async def test_stop_during_cold_start_reaps_the_worker_that_boots_after_it(monke
 
 
 @pytest.mark.asyncio
+async def test_stop_terminates_a_cold_starting_process_and_waits_for_its_reap(monkeypatch):
+    """A child spawned before readiness is tracked by stop(), reaped once, and awaited (issue #1247)."""
+    proc = _StubProcess()
+    booted = asyncio.Event()
+    release_boot = asyncio.Event()
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+    real_reap = sandbox_module._reap_process
+
+    def gated_reap(process):
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+        real_reap(process)
+
+    def fake_spawn(_cache: Path, _scratch: Path, *, cache_writable: bool = False) -> asyncio.Future:
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    async def slow_ready(process: Any) -> None:
+        booted.set()
+        await release_boot.wait()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", slow_ready)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    task = asyncio.ensure_future(sandbox._start())
+    await booted.wait()
+    stop_thread = threading.Thread(target=sandbox.stop)
+    stop_thread.start()
+    assert await asyncio.to_thread(reap_entered.wait, 5)
+    assert stop_thread.is_alive()
+    assert not sandbox._stopped_reap_done.is_set()
+    release_reap.set()
+    stop_thread.join(timeout=5)
+    assert not stop_thread.is_alive()
+    assert proc.terminated
+    release_boot.set()
+
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await task
+    assert proc.terminate_calls == 1
+    assert sandbox._worker is None
+    assert sandbox._starting_process is None
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_during_spawn_waits_for_the_resolved_child_to_reap(monkeypatch):
+    """stop() waits on an in-flight spawn, then the spawner reaps the child it produced (issue #1247)."""
+    pending: asyncio.Future = asyncio.get_running_loop().create_future()
+    proc = _StubProcess()
+    spawned = asyncio.Event()
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+    real_reap = sandbox_module._reap_process
+
+    def gated_reap(process):
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+        real_reap(process)
+
+    def fake_spawn(_cache: Path, _scratch: Path, *, cache_writable: bool = False) -> asyncio.Future:
+        spawned.set()
+        return pending
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    task = asyncio.ensure_future(sandbox._start())
+    await spawned.wait()
+    stop_thread = threading.Thread(target=sandbox.stop)
+    stop_thread.start()
+    await asyncio.sleep(0.05)
+    assert stop_thread.is_alive()
+    pending.set_result(proc)
+    assert await asyncio.to_thread(reap_entered.wait, 5)
+    assert stop_thread.is_alive(), "stop() returned while the spawned child was still being reaped"
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert not stop_thread.is_alive()
+
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await task
+    assert proc.terminated
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_synchronous_spawn_failure_releases_the_child_operation(monkeypatch):
+    """A spawn that fails before returning a future cannot leave stop() waiting forever."""
+
+    def broken_spawn(*_args: Any, **_kwargs: Any) -> asyncio.Future:
+        raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", broken_spawn)
+    sandbox = sandbox_module.DenoPyodideSandbox()
+
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        await sandbox._start()
+    assert sandbox._child_ops == 0
+    assert sandbox.reap_finished
+
+
+def test_child_operation_event_stays_cleared_until_every_operation_finishes():
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    sandbox._enter_child_op()
+    sandbox._enter_child_op()
+    sandbox._leave_child_ops()
+    assert not sandbox.reap_finished
+    sandbox._leave_child_ops()
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_wait_for_child_ops_survives_a_cancellation():
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    sandbox._enter_child_op()
+    waiter = asyncio.create_task(sandbox._wait_for_child_ops())
+    await asyncio.sleep(0.02)
+    waiter.cancel()
+    await asyncio.sleep(0.02)
+    assert not waiter.done()
+    sandbox._leave_child_ops()
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_a_ready_failure_reap(monkeypatch):
+    """A ready failure's async-owned reap is coordinated with stop() through the shared event (issue #1247)."""
+    proc = _StubProcess()
+    fail_started = asyncio.Event()
+    release_failure = asyncio.Event()
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+    real_reap = sandbox_module._reap_process
+
+    def fake_spawn(_cache: Path, _scratch: Path, *, cache_writable: bool = False) -> asyncio.Future:
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    async def failing_ready(process: Any) -> None:
+        fail_started.set()
+        await release_failure.wait()
+        raise RuntimeError("boot failed")
+
+    def gated_reap(process):
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+        real_reap(process)
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", failing_ready)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    task = asyncio.ensure_future(sandbox._start())
+    await fail_started.wait()
+    release_failure.set()
+    assert await asyncio.to_thread(reap_entered.wait, 5)
+    stop_thread = threading.Thread(target=sandbox.stop)
+    stop_thread.start()
+    await asyncio.sleep(0.05)
+    assert stop_thread.is_alive()
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert not stop_thread.is_alive()
+
+    with pytest.raises(RuntimeError, match="boot failed"):
+        await task
+    assert proc.terminated
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_a_cancelled_startup_reap(monkeypatch):
+    """stop() waits while a cancelled spawn settles and its child is reaped (issue #1247)."""
+    pending: asyncio.Future = asyncio.get_running_loop().create_future()
+    proc = _StubProcess()
+    spawned = asyncio.Event()
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+    real_reap = sandbox_module._reap_process
+
+    def fake_spawn(_cache: Path, _scratch: Path, *, cache_writable: bool = False) -> asyncio.Future:
+        spawned.set()
+        return pending
+
+    def gated_reap(process):
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+        real_reap(process)
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    task = asyncio.ensure_future(sandbox._start())
+    await spawned.wait()
+    task.cancel()
+    stop_thread = threading.Thread(target=sandbox.stop)
+    stop_thread.start()
+    await asyncio.sleep(0.05)
+    assert stop_thread.is_alive()
+    pending.set_result(proc)
+    assert await asyncio.to_thread(reap_entered.wait, 5)
+    assert stop_thread.is_alive()
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert not stop_thread.is_alive()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.terminated
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_an_async_owned_bootstrap_reap(isolated_sandbox_deno_dir, monkeypatch):
+    """Shutdown cannot return while the bootstrap's async-owned reap still owns its child (issue #1247)."""
+    cache = sandbox_module._sandbox_deno_dir()
+    proc = _StubProcess()
+    reap_entered = threading.Event()
+    release_reap = threading.Event()
+    real_reap = sandbox_module._reap_process
+
+    async def fake_spawn_and_ready(self, cache_dir, scratch_dir, *, cache_writable=False):
+        return _publish_stub(self, proc)
+
+    def gated_reap(process):
+        reap_entered.set()
+        assert release_reap.wait(timeout=5)
+        real_reap(process)
+
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_spawn_and_ready", fake_spawn_and_ready)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    task = asyncio.create_task(sandbox._populate_and_seal_cache(cache, sandbox._prepare_scratch_dir()))
+    assert await asyncio.to_thread(reap_entered.wait, 5)
+    stop_thread = threading.Thread(target=sandbox.stop)
+    stop_thread.start()
+    await asyncio.sleep(0.05)
+    assert stop_thread.is_alive()
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert not stop_thread.is_alive()
+    await task
+    assert proc.terminated
+    assert sandbox.reap_finished
+    assert (cache / sandbox_module._SANDBOX_CACHE_READY_MARKER).is_file()
+
+
+@pytest.mark.asyncio
 async def test_a_stopped_sandbox_starts_no_new_worker(monkeypatch):
     """After teardown the sandbox is closed: a late render fails instead of spawning."""
     spawned: list[Path] = []

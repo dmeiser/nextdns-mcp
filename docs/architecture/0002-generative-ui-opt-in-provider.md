@@ -121,15 +121,12 @@ obligations down instead of assuming them.**
   warm-up keeps ownership of its subprocess through the spawn's completion and its
   reap. When the render's reap and the teardown sweep overlap on the same worker,
   the second `stop()` waits for that reap (signalled via `_stopped_reap_done`) rather
-  than returning over a live subprocess, and a worker being reaped through
-  `stop()` stays tracked until it ends — teardown never returns over a child
-  whose reap it owns (`_discard_worker`, `_stop_workers`, `stop()`). Children
-  started by async-owned paths whose reap is not tracked by
-  `_stopped_reap_done` (`_spawn_and_ready`'s ready-failure reap,
-  `_reap_cancelled_startup`, the bootstrap reap) can still outlive a lifespan
-  exit racing a render's cold start — pre-existing behaviour measured on
-  `main` (~8 s of post-shutdown lingering); tracking those reaps belongs with
-  that pre-existing gap, not with the pool. A pooled worker that
+  than returning over a live subprocess (`_discard_worker`, `_stop_workers`, `stop()`).
+  A spawned child is tracked from the spawn onward, and every async-owned spawn or
+  reap (`_spawn_and_ready`'s ready-failure reap, `_reap_cancelled_startup`, the
+  bootstrap reap) holds the same coordination, so `stop()` terminates an in-flight
+  cold start and waits for every child owned by that sandbox to exit before the
+  lifespan returns (issue #1247). A pooled worker that
   died while idle is detected before the render and re-started on the cold-start
   budget, not the execution one; dispatch takes the published worker once and
   never re-polls it, so a death in that window is answered by the exchange's
@@ -201,6 +198,9 @@ obligations down instead of assuming them.**
   landed in the same module afterwards (WORK-239, WORK-246).
 - `8ffbdab` (#564): teardown scoped to this provider's lifespan — a process-global set
   had one embedded server's shutdown killing every sibling's sandbox (issue #542).
+- #1247: cold-starting Deno subprocesses are tracked from spawn and async-owned
+  spawn/reap paths coordinate through `_stopped_reap_done`, so `stop()` terminates an
+  in-flight cold start and waits for every child before the provider lifespan returns.
 - WORK-404 (nextdns-mcp#956): recorded the empty local `ResourceCSP` the provider ships
   (this page previously said it copied the upstream declaration) and the passive
   allowlist that replaced the four-action denylist after a reactive-interpolation bypass.
