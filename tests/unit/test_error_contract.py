@@ -1188,6 +1188,79 @@ class TestRateLimitHeaders:
         )
         assert "retry_after" not in http_error_payload("err", exc_no_headers)
 
+    def test_structured_429_with_spoofed_status_code_still_attaches_headers(self):
+        exc = httpx.HTTPError("429")
+        exc.response = MagicMock(
+            status_code=429,
+            headers={"Retry-After": "12", "X-RateLimit-Limit": "100"},
+            json=MagicMock(return_value={"error": "Too many requests", "code": "http_error", "status_code": 200}),
+        )
+
+        payload = http_error_payload("rate limited", exc)
+
+        assert payload["status_code"] == 429
+        assert payload["upstream_status_code"] == 200
+        assert payload["retry_after"] == 12.0
+        assert payload["rate_limit_limit"] == "100"
+
+    def test_structured_400_with_spoofed_429_does_not_attach_headers(self):
+        exc = httpx.HTTPError("400")
+        exc.response = MagicMock(
+            status_code=400,
+            headers={"Retry-After": "12", "X-RateLimit-Limit": "100"},
+            json=MagicMock(return_value={"error": "Bad request", "code": "http_error", "status_code": 429}),
+        )
+
+        payload = http_error_payload("bad request", exc)
+
+        assert payload["status_code"] == 400
+        assert payload["upstream_status_code"] == 429
+        assert "retry_after" not in payload
+        assert "rate_limit_limit" not in payload
+
+    @pytest.mark.parametrize("bad_code", ["", "   ", None, 404, ["bad"], {"nested": "x"}])
+    def test_structured_error_replaces_blank_or_non_string_code(self, bad_code):
+        exc = httpx.HTTPError("400")
+        exc.response = MagicMock(
+            status_code=400,
+            headers={},
+            json=MagicMock(return_value={"error": "Bad request", "code": bad_code}),
+        )
+
+        payload = http_error_payload("bad request", exc, fallback_code="validation_error")
+
+        assert payload["code"] == "validation_error"
+        assert payload["status_code"] == 400
+        assert "upstream_status_code" not in payload
+
+    def test_structured_error_preserves_matching_status_code_without_duplicate(self):
+        exc = httpx.HTTPError("400")
+        exc.response = MagicMock(
+            status_code=400,
+            headers={},
+            json=MagicMock(return_value={"error": "Bad request", "code": "custom_code", "status_code": 400}),
+        )
+
+        payload = http_error_payload("bad request", exc, fallback_code="http_error")
+
+        assert payload["code"] == "custom_code"
+        assert payload["status_code"] == 400
+        assert "upstream_status_code" not in payload
+
+    def test_structured_error_with_none_status_code_preserves_upstream_status_code(self):
+        exc = httpx.HTTPError("err")
+        exc.response = SimpleNamespace(
+            status_code=None,
+            headers={},
+            json=MagicMock(return_value={"error": "Bad request", "code": "custom_code", "status_code": 418}),
+        )
+
+        payload = http_error_payload("bad request", exc, fallback_code="http_error")
+
+        assert payload["code"] == "custom_code"
+        assert payload["status_code"] == 418
+        assert "upstream_status_code" not in payload
+
 
 class TestStructuredErrorBoundingIsPure:
     """``bound_structured_fields`` returns a bounded copy; the input keeps its contents."""

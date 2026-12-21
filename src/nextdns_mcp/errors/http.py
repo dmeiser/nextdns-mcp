@@ -115,22 +115,43 @@ def http_error_payload(message: str, exc: Exception, fallback_code: str = ErrorC
     return bound_error_payload(payload)
 
 
+def _set_transport_status_code(payload: dict[str, Any], status_code: Any) -> None:
+    """Keep the HTTP transport ``status_code`` authoritative, preserving collisions."""
+    if status_code is None:
+        payload.setdefault("status_code", None)
+        return
+    if "status_code" in payload and payload["status_code"] != status_code:
+        payload["upstream_status_code"] = payload["status_code"]
+    payload["status_code"] = status_code
+
+
+def _normalize_structured_fields(payload: dict[str, Any], fallback_code: str, status_code: Any) -> None:
+    """Normalize ``code`` and ``status_code`` in a structured upstream error payload."""
+    code = payload.get("code")
+    if not isinstance(code, str) or not code.strip():
+        payload["code"] = fallback_code
+    _set_transport_status_code(payload, status_code)
+
+
 def _structured_error_payload(parsed: Any, fallback_code: str, status_code: Any) -> dict[str, Any] | None:
     """The payload when the failed body is already a structured error document.
 
     Its own fields are kept - they are the diagnosis - with every free-form
     string bounded, so nothing upstream said is lost. An upstream ``data``
     field is renamed to ``upstream_data`` so the payload still satisfies
-    ``is_error_payload`` (a typed failure never carries ``data``). None means
-    the body is not one, and the generic payload path applies instead.
+    ``is_error_payload`` (a typed failure never carries ``data``). A missing,
+    blank, or non-string ``code`` is replaced with ``fallback_code``, and the
+    HTTP transport ``status_code`` (when not None) overrides any colliding
+    upstream ``status_code``, which is preserved as ``upstream_status_code``.
+    None means the body is not one, and the generic payload path applies
+    instead.
     """
     if not has_error_field_text(parsed):
         return None
     payload = dict(parsed)
     if "data" in payload:
         payload["upstream_data"] = payload.pop("data")
-    payload.setdefault("code", fallback_code)
-    payload.setdefault("status_code", status_code)
+    _normalize_structured_fields(payload, fallback_code, status_code)
     bounded, truncated = bound_structured_fields(payload)
     if truncated:
         bounded["response_body_truncated"] = True
