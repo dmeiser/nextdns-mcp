@@ -24,6 +24,7 @@ from ...chart_ui import bounded_app_result
 from ...charts import analytics_range_error
 from ...coercion import OptionalProfileId
 from ...errors import ErrorCode, error_payload
+from ...relaxation import append_content_note
 from ...utils import limit_range_error, normalize_time_value, resolve_default_profile
 from .components import (
     append_extra_cards,
@@ -440,6 +441,51 @@ def _overview_preflight(
     return _OverviewWindow(profile_id=resolved[0], from_time=norm_from, to_time=norm_to)
 
 
+def _fixed_layout_ignored_note(section: str, limit: int, view_type: str) -> str | None:
+    """Name arguments a fixed-layout section does not apply, or ``None``.
+
+    ``section="ips"`` always renders a table and still forwards ``limit``;
+    ``section="kpi"`` and ``section="security"`` are fixed metric cards that
+    apply neither ``view_type`` nor ``limit``. An argument counts as passed
+    when it differs from its default (``view_type != "auto"``, ``limit != 10``);
+    the note goes in ``content`` only, leaving the ``$prefab`` structured
+    content untouched (ADR 0010 §7: report the drop, never drop silently).
+    """
+    ignored = _fixed_layout_ignored(section, limit, view_type) if section in _FIXED_LAYOUT_FORMATS else []
+    if not ignored:
+        return None
+    return (
+        f'Note: the server ignored argument(s) {", ".join(ignored)} for section "{section}"; '
+        f"this section {_FIXED_LAYOUT_FORMATS[section]}, so the argument(s) did not change the output."
+    )
+
+
+_FIXED_LAYOUT_FORMATS: dict[str, str] = {
+    "ips": "always renders a table",
+    "kpi": "has a fixed layout",
+    "security": "has a fixed layout",
+}
+
+
+def _fixed_layout_ignored(section: str, limit: int, view_type: str) -> list[str]:
+    """Arguments a fixed-layout section does not apply, given non-default values count as passed."""
+    view_type_ignored = view_type not in ("auto", "table") if section == "ips" else view_type != "auto"
+    candidates = (
+        ("view_type", view_type_ignored),
+        ("limit", section in ("kpi", "security") and limit != 10),
+    )
+    return [name for name, applies in candidates if applies]
+
+
+def _append_fixed_layout_note(result: dict[str, Any] | ToolResult, section: str, limit: int, view_type: str) -> None:
+    """Append the fixed-layout ignored-argument note to a rendered result, if any applies."""
+    if not isinstance(result, ToolResult):
+        return
+    note = _fixed_layout_ignored_note(section, limit, view_type)
+    if note is not None:
+        append_content_note(result, note)
+
+
 async def _overview_dashboard_impl(
     profile_id: OptionalProfileId = None,
     from_time: str | int = "-30d",
@@ -463,7 +509,9 @@ async def _overview_dashboard_impl(
 
     handler = _WIDGET_DISPATCH.get(section)
     if handler is not None:
-        return await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
+        result = await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
+        _append_fixed_layout_note(result, section, limit, view_type)
+        return result
 
     return await _render_overview_page(
         window.profile_id, window.from_time, window.to_time, limit, section, domain_view, view_type
@@ -499,6 +547,12 @@ async def overviewDashboard(
     - "countries": Traffic breakdown by country destination or origin.
     - "gafam": Traffic dominance share of Google, Apple, Facebook, Amazon, and Microsoft.
     - "security": Encrypted DNS (DoH/DoT) and DNSSEC validation percentage cards.
+
+    Fixed-layout sections: `section="ips"` always renders a table and ignores
+    `view_type` (it still forwards `limit`); `section="kpi"` and
+    `section="security"` ignore both `view_type` and `limit`. When a non-default
+    `view_type` or `limit` is passed to a section that does not apply it, the
+    result carries a note naming the ignored argument(s).
 
     Args:
         profile_id: Profile ID (falls back to NEXTDNS_DEFAULT_PROFILE when omitted).

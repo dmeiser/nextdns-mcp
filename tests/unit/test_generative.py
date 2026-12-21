@@ -676,6 +676,20 @@ def test_generate_doc_names_the_native_tab_and_data_table_forms():
     assert "`Tabs` container" in doc
     assert all(alias in doc for alias in ("TabsList", "TabsTrigger", "TabsContent"))
     assert "DataTable(columns=[...], rows=[...])" in doc
+    assert "from prefab_ui.components import DataTable" in doc
+    assert "does not accept positional arguments" in doc
+    assert "positional arguments are not supported" not in doc
+
+
+def test_prelude_data_table_accepts_positional_arguments():
+    """The sandbox compatibility alias accepts positional (columns, rows) without an import."""
+    namespace = _prelude_namespace()
+    exec(
+        "table = DataTable([{'key': 'zone', 'header': 'Zone'}], [{'zone': 'a'}])\n",
+        namespace,
+    )
+    assert namespace["table"].rows == [{"zone": "a"}]
+    assert [c.key for c in namespace["table"].columns] == ["zone"]
 
 
 def test_chart_names_come_from_one_shared_constant():

@@ -794,6 +794,49 @@ class TestViewTypeScope:
         assert "BarChart" not in counts
         assert "PieChart" not in counts
 
+    @staticmethod
+    def _content_text(res) -> str:
+        return " ".join(getattr(c, "text", "") for c in (res.content or []))
+
+    def test_docstring_names_fixed_layout_sections(self):
+        doc = " ".join((tool_mod.overviewDashboard.__doc__ or "").split())
+        assert 'section="ips"' in doc and "always renders a table" in doc and "ignores `view_type`" in doc
+        assert 'section="kpi"' in doc and 'section="security"' in doc
+        assert "ignore both `view_type` and `limit`" in doc
+
+    @pytest.mark.asyncio
+    async def test_kpi_non_default_view_type_and_limit_carry_a_content_note(self, rows):
+        baseline = await dash_module.overviewDashboard(profile_id="abc123", section="kpi")
+        assert isinstance(baseline, ToolResult)
+        assert "ignored argument" not in self._content_text(baseline)
+        for kwargs, named in ({"view_type": "pie"}, "view_type"), ({"limit": 5}, "limit"):
+            res = await dash_module.overviewDashboard(profile_id="abc123", section="kpi", **kwargs)
+            assert isinstance(res, ToolResult)
+            text = self._content_text(res)
+            assert "ignored argument" in text and named in text and 'section "kpi"' in text and "fixed" in text
+            assert res.structured_content == baseline.structured_content
+
+    @pytest.mark.asyncio
+    async def test_security_non_default_view_type_and_limit_carry_a_content_note(self, rows):
+        res = await dash_module.overviewDashboard(profile_id="abc123", section="security", view_type="bar", limit=5)
+        assert isinstance(res, ToolResult)
+        text = self._content_text(res)
+        assert "ignored argument" in text and "view_type" in text and "limit" in text and "fixed" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("view_type", ["auto", "table"])
+    async def test_ips_default_or_table_view_type_carries_no_note(self, rows, view_type):
+        res = await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type=view_type, limit=5)
+        assert isinstance(res, ToolResult)
+        assert "ignored argument" not in self._content_text(res)
+
+    @pytest.mark.asyncio
+    async def test_ips_bar_view_type_carries_a_content_note(self, rows):
+        res = await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type="bar")
+        assert isinstance(res, ToolResult)
+        text = self._content_text(res)
+        assert "ignored argument" in text and "view_type" in text and 'section "ips"' in text
+
 
 class TestSubRequestErrorPropagation:
     """Failure-injection for every gathered sub-request (WORK-102)."""

@@ -143,8 +143,10 @@ Supports `view_type="auto" | "table" | "bar" | "pie"` and `domain_view="table" |
 `countries` and `gafam` honor explicit `"table"`, `"bar"` and `"pie"` values. With
 `view_type="auto"`, each card keeps its own default (a table for domains, devices and
 countries, a bar chart for `reasons`, and a donut chart plus its table for `gafam`).
-`section="ips"` is fixed-format: it always renders a table and ignores `view_type`,
-as do the fixed metric cards in `section="kpi"` and `section="security"`. `domain_view`
+`section="ips"` is fixed-format: it always renders a table and ignores `view_type`
+(it still forwards `limit`), as do the fixed metric cards in `section="kpi"` and
+`section="security"`, which also ignore `limit` (`limit` is validated but never
+applied by those two sections). `domain_view`
 formats only the domain cards in `section="overview"` and `section="all"`, and an
 explicit `view_type` overrides it there; the other cards appended by `section="all"`
 follow `view_type` and keep their defaults when it is `"auto"`.
