@@ -12,7 +12,6 @@ SPDX-License-Identifier: MIT
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from itertools import islice
 from typing import Any, NamedTuple
 
 from ...charts import (
@@ -283,22 +282,26 @@ def _accumulate_domains(domains: list[str] | None, budget: int = 60) -> str:
     truncated prefix of that domain. The function stops reading further domains once the
     budget would be exceeded, avoiding a full join of the input list.
     """
-    if not isinstance(domains, list) or not domains:
+    if not isinstance(domains, list):
         return ""
+    labels = _fit_domain_labels(domains, budget)
+    if labels:
+        return ", ".join(labels)
+    return sanitize_label(domains[0])[:budget] if domains else ""
+
+
+def _fit_domain_labels(domains: list[str], budget: int) -> list[str]:
+    """Sanitized domain labels that fit *budget* with separators, stopping at the first overflow."""
     labels: list[str] = []
-    first = sanitize_label(domains[0])
-    if len(first) > budget:
-        return first[:budget]
-    labels.append(first)
-    used = len(first)
-    for domain in islice(domains, 1, None):
-        domain = sanitize_label(domain)
-        need = used + 2 + len(domain)
+    used = 0
+    for domain in domains:
+        label = sanitize_label(domain)
+        need = used + (2 if labels else 0) + len(label)
         if need > budget:
             break
-        labels.append(domain)
+        labels.append(label)
         used = need
-    return ", ".join(labels)
+    return labels
 
 
 def destination_row(item: dict[str, Any], country: str) -> dict[str, Any]:

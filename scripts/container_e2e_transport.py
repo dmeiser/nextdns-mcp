@@ -142,7 +142,7 @@ def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
     explicitly rather than collapsing through ``float()`` to 0.0/1.0.
     """
     reset = payload.get("rate_limit_reset")
-    if isinstance(reset, bool) or reset is None:
+    if isinstance(reset, bool):
         return None
     try:
         reset_ts = float(reset)
