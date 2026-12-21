@@ -30,8 +30,6 @@ WORKDIR /app
 
 COPY --from=builder /install /install
 
-COPY src/ /app/src/
-
 # Use Alpine's musl Deno build; the GNU release is incompatible with its libc.
 # Bind-mount the build-only Deno metadata so it never lands in a runtime layer.
 ARG FLOATING_CHANNEL
@@ -55,6 +53,8 @@ LABEL org.opencontainers.image.source="https://github.com/dmeiser/nextdns-mcp"
 LABEL org.opencontainers.image.documentation="https://github.com/dmeiser/nextdns-mcp/blob/main/README.md"
 LABEL org.opencontainers.image.version="4.4.1"
 LABEL org.opencontainers.image.licenses="MIT"
+
+COPY src/ /app/src/
 
 RUN adduser -D -s /sbin/nologin appuser
 USER appuser

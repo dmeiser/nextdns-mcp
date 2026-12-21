@@ -65,9 +65,9 @@ WORKDIR /app
 
 COPY --from=builder /install /install
 
-COPY src/ /app/src/
-
 COPY --from=builder /deno/deno /usr/local/bin/deno
+
+COPY src/ /app/src/
 
 RUN useradd --create-home --shell /usr/sbin/nologin appuser
 USER appuser
