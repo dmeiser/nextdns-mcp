@@ -720,11 +720,22 @@ def test_build_renderer_resource():
 
 
 def test_bundled_renderer_matches_upstream_generative_renderer():
-    """One shared cache serves both surfaces only while upstream's two getters agree (ADR 0008)."""
+    """One shared cache serves both surfaces only while upstream's two getters agree (ADR 0008).
+
+    The only sanctioned delta is the defense-in-depth CSP meta this server
+    injects into ``<head>`` (issue #1258): hosts that ignore ResourceCSP
+    metadata still enforce the empty-CSP policy from the document itself.
+    """
     from prefab_ui.renderer import get_generative_renderer_html
 
     bundled_renderer_html.cache_clear()
-    assert get_generative_renderer_html(mode="bundled") == bundled_renderer_html()
+    upstream_html = get_generative_renderer_html(mode="bundled")
+    served_html = bundled_renderer_html()
+    meta = '<meta http-equiv="Content-Security-Policy"'
+    assert meta in served_html
+    # Removing the injected tag (and its leading whitespace) restores upstream bytes.
+    tag = served_html[served_html.index(meta) : served_html.index(">", served_html.index(meta)) + 1]
+    assert served_html.replace(f"\n    {tag}", "", 1) == upstream_html
 
 
 def test_renderer_csp_admits_no_external_origins():
@@ -881,6 +892,20 @@ async def test_the_components_tool_schema_exposes_only_the_callers_parameters():
     tools = await _tool_map(gen_ui)
     properties = tools["search_prefab_components"].parameters["properties"]
     assert set(properties) == {"query", "detail", "limit"}
+
+
+@pytest.mark.parametrize("bad_limit", [-1, 0, 51, 1000])
+def test_the_components_tool_rejects_out_of_range_limit(bad_limit):
+    """Negative/huge limits must not reach upstream's unchecked ``matches[:limit]`` slice (#1258)."""
+    from nextdns_mcp.generative import _build_components_tool
+
+    tool = _build_components_tool("search_prefab_components")
+    with patch.object(generative_module.prefab_generative, "search_components") as upstream:
+        result = tool.fn("chart", limit=bad_limit)
+    upstream.assert_not_called()
+    assert result.is_error is True
+    assert result.structured_content["code"] == "invalid_argument"
+    assert "limit" in result.structured_content["error"]
 
 
 @pytest.mark.asyncio

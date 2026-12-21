@@ -11,6 +11,15 @@ from functools import cache
 
 from fastmcp.apps.config import ResourceCSP
 
+# Defense in depth (ADR 0002): hosts that ignore MCP ResourceCSP metadata
+# still get the empty-CSP policy from the document itself, so the latent
+# browser-side Pyodide bridge cannot fetch its loader from cdn.jsdelivr.net.
+# Inline script/style are the bundle's own; everything else is denied.
+_BUNDLED_RENDERER_CSP_META = (
+    '<meta http-equiv="Content-Security-Policy" '
+    "content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;\">"
+)
+
 
 @cache
 def bundled_renderer_html() -> str:
@@ -24,7 +33,9 @@ def bundled_renderer_html() -> str:
     """
     from prefab_ui.renderer import get_renderer_html
 
-    return get_renderer_html(mode="bundled")
+    # Unconditional replace (memoized, called once): a no-op if the bundle
+    # ever lost its ``<head>``, and no branch for the 100% coverage gate.
+    return get_renderer_html(mode="bundled").replace("<head>", f"<head>\n    {_BUNDLED_RENDERER_CSP_META}", 1)
 
 
 def bundled_renderer_csp() -> ResourceCSP:
