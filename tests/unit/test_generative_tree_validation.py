@@ -351,9 +351,17 @@ def test_validate_generated_tree_accepts_https_video_poster():
         "[empty]()",
         "[angled](<http://insecure.example/a b>)",
         "[unclosed](http://insecure.example",
+        "<http://insecure.example>",
+        "<javascript:alert(1)>",
+        "<mailto:user@example.com>",
+        "<user@example.com>",
         "[ref]: http://insecure.example",
         "  [ref]: <mailto:user@example.com>",
         "[ref]:\n  http://insecure.example",
+        "> [ref]: http://insecure.example\n> [x][ref]",
+        ">> [ref]: http://insecure.example",
+        "- [ref]: http://insecure.example",
+        "1. [ref]: http://insecure.example",
     ],
 )
 def test_validate_generated_tree_rejects_non_https_markdown_targets(content: str):
@@ -372,30 +380,35 @@ def test_validate_generated_tree_rejects_non_https_markdown_targets(content: str
         "[ref]: {{ url }}",
         "[ref]: https://nextdns.io/{{ path }}",
         "[ref]: <{{ url }}>",
+        "{{ u }}",
+        "# Welcome\n\nHello, **{{ name }}**!",
+        "[{{ label }}](https://nextdns.io)",
+        "![{{ alt }}](https://nextdns.io/logo.png)",
+        '[docs](https://nextdns.io/docs "Docs {{ version }}")',
     ],
 )
 def test_validate_generated_tree_rejects_interpolated_markdown_targets(content: str):
     wire = {"view": {"type": "Markdown", "content": content}}
-    with pytest.raises(ValueError, match="Markdown target .* uses reactive interpolation"):
+    with pytest.raises(ValueError, match="Markdown content uses reactive interpolation"):
         validate_generated_tree(_wire_app(wire))
 
 
 @pytest.mark.parametrize(
     "content",
     [
-        "# Welcome\n\nHello, **{{ name }}**!",
+        "# Welcome\n\nHello, **world**!",
         "[NextDNS](https://nextdns.io)",
-        "[{{ label }}](https://nextdns.io)",
-        "![{{ alt }}](https://nextdns.io/logo.png)",
         "[wiki](https://en.wikipedia.org/wiki/DNS_(protocol))",
-        '[docs](https://nextdns.io/docs "Docs {{ version }}")',
         "[spaced](<https://nextdns.io/my docs>)",
         "[unclosed](https://nextdns.io",
+        "<https://nextdns.io>",
         "[ref]: https://nextdns.io/ref",
+        "> [ref]: https://nextdns.io/ref\n> [x][ref]",
+        "- [ref]: https://nextdns.io/ref",
         "[![img](https://nextdns.io/a.png)](https://nextdns.io/b)",
     ],
 )
-def test_validate_generated_tree_accepts_safe_markdown_targets_and_reactive_prose(content: str):
+def test_validate_generated_tree_accepts_safe_markdown_targets(content: str):
     wire = {"view": {"type": "Markdown", "content": content}}
     validate_generated_tree(_wire_app(wire))
 

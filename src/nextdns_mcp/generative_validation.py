@@ -113,7 +113,7 @@ GENERATE_DOC = (
     "binding; those three components anywhere in the tree, including inside `state`; "
     "any object naming a component type in `state` or table rows is checked as that "
     "component too; non-`https://` link, media `src`/`poster`, and Markdown link/image "
-    "URLs (or `{{ ... }}` inside Markdown link/image targets); `style` dicts on any node; "
+    "URLs (and any `{{ ... }}` anywhere in Markdown `content`); `style` dicts on any node; "
     "external stylesheets, inline CSS and app-level `tools`; and state keys with a "
     "'$'-prefixed segment (including dotted or whitespace-padded segments). The prelude exports only the display-only "
     "actions `OpenLink`, `ShowToast` and `CloseOverlay`.\n\n"
@@ -565,9 +565,10 @@ _COMPONENT_CHILD_KEYS = ("children", "else")
 _LINK_COMPONENT_TYPE = "Link"
 _MARKDOWN_COMPONENT_TYPE = "Markdown"
 _MARKDOWN_REF_DEF_RE = re.compile(
-    r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
+    r"^[ \t]{0,3}(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
     re.MULTILINE,
 )
+_MARKDOWN_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>")
 _RESERVED_STATE_PREFIX = "$"
 
 
@@ -886,14 +887,28 @@ def _extract_inline_markdown_dest(content: str, start: int) -> str:
     return _scan_balanced_markdown_dest(rest)
 
 
-def _iter_markdown_destinations(content: str) -> Iterable[str]:
+def _iter_inline_markdown_destinations(content: str) -> Iterable[str]:
     pos = 0
     while (idx := content.find("](", pos)) != -1:
         yield _extract_inline_markdown_dest(content, idx + 2)
         pos = idx + 2
+
+
+def _iter_ref_def_destinations(content: str) -> Iterable[str]:
     for match in _MARKDOWN_REF_DEF_RE.finditer(content):
         raw = match.group(1)
         yield raw[1:-1] if raw.startswith("<") and raw.endswith(">") else raw
+
+
+def _iter_autolink_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_AUTOLINK_RE.finditer(content):
+        yield match.group(1)
+
+
+def _iter_markdown_destinations(content: str) -> Iterable[str]:
+    yield from _iter_inline_markdown_destinations(content)
+    yield from _iter_ref_def_destinations(content)
+    yield from _iter_autolink_destinations(content)
 
 
 def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
@@ -902,12 +917,15 @@ def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
     content = node.get("content")
     if not isinstance(content, str):
         return
+    if _has_interpolation(content):
+        # Interpolation anywhere can assemble a destination after validation (e.g. the
+        # whole content, or a link label, resolving to "[x](http://...)"). Fail closed:
+        # Markdown content is checked as written, with no reactive resolution parsed.
+        _reject_tree(
+            "Markdown content uses reactive interpolation",
+            "Markdown content uses reactive interpolation",
+        )
     for target in _iter_markdown_destinations(content):
-        if _has_interpolation(target):
-            _reject_tree(
-                "Markdown link target uses reactive interpolation",
-                f"Markdown target {target!r} uses reactive interpolation",
-            )
         _require_https_url(target, "Markdown target")
 
 
@@ -971,9 +989,9 @@ def validate_generated_tree(result: Any) -> None:
     what the shipped renderer may show: component types from ``_ALLOWED_COMPONENT_TYPES``
     in component position, with ``Embed``/``Slot``/``DropZone`` refused everywhere; actions
     from ``_ALLOWED_ACTIONS`` under an action property; no ``{{ }}`` in a dispatch name,
-    state key, component type, target, Markdown link/image destination or ``let`` binding;
-    no ``$``-prefixed segment in a state or ``let`` key; no per-node ``style``; HTTPS-only
-    link, media ``src``/``poster``, and Markdown link/image targets; no injected
+    state key, component type, target or ``let`` binding, and no ``{{ }}`` anywhere in
+    Markdown ``content``; no ``$``-prefixed segment in a state or ``let`` key; no per-node
+    ``style``; HTTPS-only link, media ``src``/``poster``, and Markdown link/image targets; no injected
     stylesheets or CSS (including theme CSS, which serializes into ``css``); and no
     app-level ``tools``.
     """
