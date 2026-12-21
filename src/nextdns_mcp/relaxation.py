@@ -489,25 +489,57 @@ class StripExtraFieldsMiddleware(Middleware):
         untouched - nested values carry no schema context, so identifier-like
         strings inside opaque objects were never coerced anyway.
         """
+        coerced, _changed = self._coerce_value_tracked(value, prop_schema, item_types)
+        return coerced
+
+    def _coerce_value_tracked(
+        self, value: Any, prop_schema: dict[str, Any] | None = None, item_types: set[str] | None = None
+    ) -> tuple[Any, bool]:
+        """Coerce a value, reporting whether any part of it actually changed.
+
+        Change is tracked as it happens instead of by comparing the result
+        afterwards: an unchanged string comes back as the very object it went
+        in as, and a list with no changed element comes back as the caller's
+        own list. That keeps the unchanged check off the deep-equality walk
+        a ``!=`` comparison performs over large array bodies.
+        """
         if prop_schema is None:
-            return value
+            return value, False
         if isinstance(value, str):
             types = item_types if item_types is not None else self._get_schema_property_types(prop_schema)
-            return self._coerce_string_value(value, types)
+            coerced = self._coerce_string_value(value, types)
+            return coerced, coerced is not value
         if isinstance(value, list):
-            return self._coerce_list_value(value, prop_schema)
-        return value
+            return self._coerce_list_value_tracked(value, prop_schema)
+        return value, False
 
     def _coerce_list_value(self, value: list[Any], prop_schema: dict[str, Any] | None) -> list[Any]:
+        """Recurse into list items with the list's own item schema."""
+        coerced, _changed = self._coerce_list_value_tracked(value, prop_schema)
+        return coerced
+
+    def _coerce_list_value_tracked(
+        self, value: list[Any], prop_schema: dict[str, Any] | None
+    ) -> tuple[list[Any], bool]:
         """Recurse into list items with the list's own item schema.
 
         The item types are extracted once for the whole list: every element
         shares the one items schema, so re-deriving its declared types per
-        element was pure repeated work.
+        element was pure repeated work. A list in which no element changed
+        is returned as the caller's own list, so callers can tell "unchanged"
+        from "rebuilt" by identity instead of re-walking the elements.
         """
         items_schema = prop_schema.get("items") if isinstance(prop_schema, dict) else None
         items_types = self._get_schema_property_types(items_schema)
-        return [self._coerce_value(item, items_schema, items_types) for item in value]
+        coerced_items: list[Any] = []
+        changed = False
+        for item in value:
+            coerced_item, item_changed = self._coerce_value_tracked(item, items_schema, items_types)
+            coerced_items.append(coerced_item)
+            changed = changed or item_changed
+        if not changed:
+            return value, False
+        return coerced_items, True
 
     async def _prepare_arguments(
         self,
@@ -525,11 +557,27 @@ class StripExtraFieldsMiddleware(Middleware):
         unstripped/un-coerced, so callers see a clear error rather than the
         downstream validation failures the middleware exists to prevent.
         """
+        prepared, ignored, _changed = await self._prepare_arguments_tracked(fastmcp_server, tool_name, arguments)
+        return prepared, ignored
+
+    async def _prepare_arguments_tracked(
+        self,
+        fastmcp_server: FastMCP,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[str], bool]:
+        """Like :meth:`_prepare_arguments`, plus whether anything changed.
+
+        The flag is True when a field was stripped or a value was coerced, so
+        the call path can pass the caller's own context downstream when the
+        call arrived already clean. ``_prepare_arguments`` keeps its
+        two-tuple shape for its existing callers.
+        """
         try:
             parameters = await self._tool_parameters(fastmcp_server, tool_name)
             if parameters is None:
                 # Let FastMCP return its unknown-tool error; no request can run without a resolved tool.
-                return arguments, []
+                return arguments, [], False
 
             return self._filter_and_coerce(tool_name, parameters, arguments)
         except NotFoundError:
@@ -546,7 +594,7 @@ class StripExtraFieldsMiddleware(Middleware):
 
     def _filter_and_coerce(
         self, tool_name: str, parameters: dict[str, Any], arguments: dict[str, Any]
-    ) -> tuple[dict[str, Any], list[str]]:
+    ) -> tuple[dict[str, Any], list[str], bool]:
         """Strip keys the tool's schema does not declare, then coerce what remains.
 
         The stripped names are returned so the caller can report them instead of
@@ -559,17 +607,31 @@ class StripExtraFieldsMiddleware(Middleware):
         stripped_keys = set(arguments) - known_params
         if stripped_keys:
             logger.debug(f"Tool '{tool_name}': Stripped unknown fields: {stripped_keys}")
-        coerced_args = self._coerce_arguments(tool_name, properties, filtered_args)
-        return coerced_args, sorted(stripped_keys)
+        coerced_args, coerced_changed = self._coerce_arguments(tool_name, properties, filtered_args)
+        return coerced_args, sorted(stripped_keys), bool(stripped_keys) or coerced_changed
 
     def _coerce_arguments(
         self, tool_name: str, properties: dict[str, Any], filtered_args: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Coerce string values to the types the parameter schema declares."""
-        coerced_args = {k: self._coerce_value(v, properties.get(k)) for k, v in filtered_args.items()}
-        if coerced_args != filtered_args:
-            logger.debug(f"Tool '{tool_name}': Coerced types in arguments")
-        return coerced_args
+    ) -> tuple[dict[str, Any], bool]:
+        """Coerce string values to the types the parameter schema declares.
+
+        Whether anything changed is tracked during coercion (see
+        :meth:`_coerce_value_tracked`) rather than decided by comparing the
+        result against the input, so a call whose arguments are already
+        valid pays no recursive equality walk over its values - however
+        large an array body it carries - just to decide whether to log.
+        Nothing changed means the filtered mapping itself comes back.
+        """
+        coerced_args: dict[str, Any] = {}
+        changed = False
+        for key, value in filtered_args.items():
+            coerced_value, value_changed = self._coerce_value_tracked(value, properties.get(key))
+            coerced_args[key] = coerced_value
+            changed = changed or value_changed
+        if not changed:
+            return filtered_args, False
+        logger.debug(f"Tool '{tool_name}': Coerced types in arguments")
+        return coerced_args, True
 
     async def on_call_tool(
         self,
@@ -591,10 +653,11 @@ class StripExtraFieldsMiddleware(Middleware):
         ignored: list[str] = []
         downstream = context
         if arguments and context.fastmcp_context:
-            prepared, ignored = await self._prepare_arguments(
+            prepared, ignored, changed = await self._prepare_arguments_tracked(
                 context.fastmcp_context.fastmcp, context.message.name, arguments
             )
-            downstream = context.copy(message=context.message.model_copy(update={"arguments": prepared}))
+            if changed:
+                downstream = context.copy(message=context.message.model_copy(update={"arguments": prepared}))
 
         result = await call_next(downstream)
         if ignored:
