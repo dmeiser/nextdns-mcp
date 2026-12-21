@@ -404,13 +404,15 @@ jobs:
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REPO: ${{ github.repository }}
         run: |
-          # Collect all Copilot review bodies + inline comment bodies
+          # Collect all Copilot review bodies + inline comment bodies.
+          # Require type == "Bot" and exact login match; GitHub reports
+          # "copilot-pull-request-reviewer[bot]" on /reviews and "Copilot" on /comments.
           REVIEW_BODIES=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
-            --jq '[.[] | select(.user.login | ascii_downcase | startswith("copilot")) | .body] | join("\n")' \
+            --jq '[.[] | select(.user.type == "Bot" and ((.user.login | ascii_downcase) == "copilot-pull-request-reviewer[bot]")) | .body] | join("\n")' \
             2>/dev/null || echo "")
 
           INLINE_BODIES=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/comments" \
-            --jq '[.[] | select(.user.login | ascii_downcase | startswith("copilot")) | .body] | join("\n")' \
+            --jq '[.[] | select(.user.type == "Bot" and (.user.login | ascii_downcase | IN("copilot", "copilot-pull-request-reviewer[bot]"))) | .body] | join("\n")' \
             2>/dev/null || echo "")
 
           ALL="${REVIEW_BODIES}
