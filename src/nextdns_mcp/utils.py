@@ -260,7 +260,7 @@ RELATIVE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y
 RELATIVE_AMOUNT_PATTERN = r"\d+"
 RELATIVE_UNIT_CLASS = "[" + "".join(sorted(RELATIVE_UNIT_SECONDS)) + "]"
 
-NOW_OFFSET_RE = re.compile(rf"^now\s*(?:-\s*({RELATIVE_AMOUNT_PATTERN}\s*{RELATIVE_UNIT_CLASS}))?$", re.IGNORECASE)
+NOW_OFFSET_RE = re.compile(rf"^(?i:now)\s*(?:-\s*({RELATIVE_AMOUNT_PATTERN}\s*{RELATIVE_UNIT_CLASS}))?$")
 BARE_NEGATIVE_RE = re.compile(rf"^-{RELATIVE_AMOUNT_PATTERN}$")
 
 
