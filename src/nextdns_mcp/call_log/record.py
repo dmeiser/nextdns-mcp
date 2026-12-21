@@ -11,7 +11,7 @@ from ``time.time()``.
 
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from ..constants import COMPOSITE_TOOL_NAMES, GENERATIVE_UI_CONTENT_TOOL_NAMES, is_write_operation
@@ -71,17 +71,26 @@ def _is_missing_profile_id(raw: Any) -> bool:
     return raw is None or (isinstance(raw, str) and not raw.strip())
 
 
+def _fallback_profile_id(tool: str, default_profile: str) -> str:
+    """The default to record for a composite call that named no profile, or ``''``."""
+    if tool in COMPOSITE_TOOL_NAMES and not _is_missing_profile_id(default_profile):
+        return default_profile
+    return ""
+
+
 def _bounded_profile_id(arguments: Mapping[str, Any], tool: str = "", default_profile: str = "") -> str:
     """An unbounded profile_id must not land in the log whole (#766)."""
     raw = arguments.get("profile_id")
-    if _is_missing_profile_id(raw) and tool in COMPOSITE_TOOL_NAMES and default_profile:
-        raw = default_profile
+    if _is_missing_profile_id(raw):
+        raw = _fallback_profile_id(tool, default_profile) or raw
     return "" if raw is None else str(raw)[:EVIDENCE_MAX_ID_CHARS]
 
 
-def _code_digest(tool: str, arguments: Mapping[str, Any]) -> str:
+def _code_digest(
+    tool: str, arguments: Mapping[str, Any], code_tool_names: Collection[str] = GENERATIVE_UI_CONTENT_TOOL_NAMES
+) -> str:
     """Hash ``code`` only for generative-UI content tools that execute it."""
-    return code_sha256(arguments) if tool in GENERATIVE_UI_CONTENT_TOOL_NAMES else ""
+    return code_sha256(arguments) if tool in code_tool_names else ""
 
 
 def build_row(
@@ -94,11 +103,12 @@ def build_row(
     *,
     annotation_write: bool = False,
     default_profile: str = "",
+    code_tool_names: Collection[str] = GENERATIVE_UI_CONTENT_TOOL_NAMES,
 ) -> dict[str, Any]:
     """The one JSON row describing this call (``endpoints`` is the middleware's map)."""
     arguments = args if isinstance(args, dict) else {}
     endpoint = endpoints.get(tool)
-    digest = _code_digest(tool, arguments)
+    digest = _code_digest(tool, arguments, code_tool_names)
     write = annotation_write or (endpoint is not None and is_write_operation(endpoint[0]))
     row = {
         "ts": time.time(),

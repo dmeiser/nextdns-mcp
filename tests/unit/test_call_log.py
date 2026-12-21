@@ -1370,3 +1370,90 @@ class TestArch3CallLogFixes:
         ev = row["evidence"]
         assert ev["components"] == ["Badge", "Column", "Condition", "DataTable", "Pill"]
         assert ev["actions"] == ["caseAction", "cellAction"]
+
+    def test_whitespace_default_profile_is_missing_in_middleware_and_record(self):
+        from nextdns_mcp.call_log.record import build_row
+
+        mw = CallLogMiddleware(path="", default_profile="   ")
+        assert mw._default_profile == ""
+        assert mw._record_row("overviewDashboard", {}, True, "", self._R())["profile_id"] == ""
+        row = build_row("overviewDashboard", {}, True, "", self._R(), {}, default_profile="   ")
+        assert row["profile_id"] == ""
+
+    def test_custom_code_tool_name_hashes_code_when_wired(self):
+        mw = CallLogMiddleware(path="", code_tool_names=("custom_generate",))
+        custom = mw._record_row("custom_generate", {"code": "print(1)"}, True, "", self._R())
+        assert "code_sha256" in custom
+        assert "code" not in json.loads(custom["args"])
+        canonical = mw._record_row("generate_prefab_ui", {"code": "print(1)"}, True, "", self._R())
+        assert "code_sha256" not in canonical
+        assert json.loads(canonical["args"])["code"] == "print(1)"
+
+    def test_prefab_evidence_descends_list_and_wrapper_cell_values(self):
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "defs": [
+                {
+                    "type": "Card",
+                    "children": [{"type": "Icon", "onClick": {"action": "defAction"}}],
+                }
+            ],
+            "view": {
+                "type": "Column",
+                "children": [
+                    {
+                        "type": "DataTable",
+                        "rows": [
+                            {
+                                "domain": "x",
+                                "_detail": [
+                                    {
+                                        "type": "Panel",
+                                        "children": [{"type": "Button", "onClick": {"action": "detailAction"}}],
+                                    },
+                                    "note",
+                                ],
+                                "detail": [
+                                    {"type": "Image", "onClick": {"action": "imgAction"}},
+                                ],
+                                "cells": [
+                                    "note",
+                                    {"type": "Pill", "onClick": {"action": "cellAction"}},
+                                ],
+                                "empty_list": [],
+                                "meta": {
+                                    "badge": {
+                                        "type": "Badge",
+                                        "onClick": {"action": "badgeAction"},
+                                    },
+                                    "score": 3,
+                                    "empty": {},
+                                    "typed_scalar": {"type": 7},
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        ev = row["evidence"]
+        assert ev["components"] == ["Badge", "Button", "Card", "Column", "DataTable", "Icon", "Image", "Panel", "Pill"]
+        assert ev["actions"] == ["badgeAction", "cellAction", "defAction", "detailAction", "imgAction"]
+
+    def test_prefab_evidence_ignores_non_container_defs_and_too_deep_cells(self):
+        deep_cell = {"type": "Badge"}
+        for _ in range(70):
+            deep_cell = {"wrap": deep_cell}
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "defs": "not-templates",
+            "view": {
+                "type": "DataTable",
+                "rows": [{"meta": deep_cell}],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        assert row["evidence"]["components"] == ["DataTable"]

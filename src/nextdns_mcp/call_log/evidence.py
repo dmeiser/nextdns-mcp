@@ -193,13 +193,41 @@ def _push_case_children(cases: Any, depth: int, stack: list[tuple[Any, int]]) ->
             stack.append((body, depth + 1))
 
 
+def _is_component_cell(value: Any) -> bool:
+    """Whether a ``DataTable`` cell value is itself a component-shaped dict."""
+    return isinstance(value, dict) and isinstance(value.get("type"), str)
+
+
+def _push_cell_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push components from each entry of a list-valued cell (``_detail``/``detail``/``cells``)."""
+    for item in items:
+        _push_cell_value(item, depth, stack)
+
+
+def _push_cell_dict_values(values: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push components nested under wrapper keys of a cell (dotted-column objects)."""
+    for child in values:
+        _push_cell_value(child, depth, stack)
+
+
+def _push_cell_value(value: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Descend lists and wrapper dicts within a row value to component-shaped dicts."""
+    if depth > COMPONENT_MAX_DEPTH:
+        return
+    if isinstance(value, list):
+        _push_cell_items(value, depth + 1, stack)
+    elif _is_component_cell(value):
+        stack.append((value, depth))
+    elif isinstance(value, dict):
+        _push_cell_dict_values(value.values(), depth + 1, stack)
+
+
 def _push_row_components(row: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
     """Push component-shaped values (including ``_detail``) from one ``DataTable`` row."""
     if not isinstance(row, dict):
         return
     for val in row.values():
-        if isinstance(val, dict) and isinstance(val.get("type"), str):
-            stack.append((val, depth + 1))
+        _push_cell_value(val, depth + 1, stack)
 
 
 def _push_table_cell_components(rows: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
@@ -229,11 +257,16 @@ def _collect_key_binding_actions(structured: dict[str, Any], actions: set[str]) 
 
 
 def _walk_defs(structured: dict[str, Any], types: set[str], actions: set[str]) -> None:
-    """Walk component templates in top-level ``defs``."""
+    """Walk component templates in top-level ``defs`` (dict- or list-shaped)."""
     defs = structured.get("defs")
     if isinstance(defs, dict):
-        for template in defs.values():
-            _walk_component_types(template, types, actions)
+        templates: Any = defs.values()
+    elif isinstance(defs, list):
+        templates = defs
+    else:
+        return
+    for template in templates:
+        _walk_component_types(template, types, actions)
 
 
 def _created_id_of(data: Any) -> str:
