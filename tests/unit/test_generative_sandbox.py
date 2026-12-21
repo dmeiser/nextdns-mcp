@@ -489,7 +489,7 @@ async def test_run_reports_a_worker_that_answers_nothing():
     sandbox = sandbox_module.DenoPyodideSandbox()
     _attach_worker(sandbox, _StubProcess(responder=empty_answer))
 
-    with pytest.raises(RuntimeError, match="Sandbox process died unexpectedly"):
+    with pytest.raises(sandbox_module.SandboxFailure, match="Sandbox process died unexpectedly"):
         await sandbox.run("print(1)")
 
 
@@ -1292,8 +1292,9 @@ async def test_reap_cancelled_startup_reclaims_only_a_resolved_spawn():
 
 
 def test_startup_error_truncates_long_output():
-    short = str(sandbox_module._startup_error(["boom"]))
-    assert short == "Pyodide sandbox failed to start:\nboom"
+    short_exc = sandbox_module._startup_error(["boom"])
+    assert isinstance(short_exc, sandbox_module.SandboxFailure)
+    assert str(short_exc) == "Pyodide sandbox failed to start:\nboom"
 
     long = str(sandbox_module._startup_error(["x" * 1500, "y" * 1500]))
     assert long.startswith("Pyodide sandbox failed to start:")

@@ -34,6 +34,7 @@ from .generative_sandbox import (
     SANDBOX_START_TIMEOUT,
     DenoPyodideSandbox,
     ResultTooLarge,
+    SandboxFailure,
 )
 from .generative_validation import (
     CHART_PLACEMENT_NOTE,
@@ -387,6 +388,11 @@ class PrefabGenerativeUI(Provider):
                 await self._discard_worker(worker)
 
 
+# Static client-facing message for host/worker-infrastructure failures whose
+# raw exception text may contain host paths or Deno stderr (issue #1246).
+_SANDBOX_FAILURE_MESSAGE = "Generative UI sandbox failed"
+
+
 async def _run_guarded(
     run: Callable[[str, dict[str, Any] | None], Awaitable[PrefabApp]], code: str, payload: dict[str, Any] | None
 ) -> PrefabApp | ToolResult:
@@ -399,7 +405,10 @@ async def _run_guarded(
     becomes the flagged typed payload callers branch on instead of a bare
     exception FastMCP renders as text. The runtime classes are logged:
     returning a payload instead of raising means FastMCP's own error logging
-    no longer sees them.
+    no longer sees them. Host and worker-infrastructure failures (``OSError``
+    and :class:`SandboxFailure`, including when wrapped by
+    ``prefab_ui.generative.execute``) return a static client-facing message so
+    host filesystem paths and Deno stderr stay in server logs (issue #1246).
     """
     try:
         result = await run(f"{SANDBOX_PRELUDE}\n{code}", payload)
@@ -412,6 +421,8 @@ async def _run_guarded(
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, str(exc))
     except (RuntimeError, ValueError, OSError) as exc:
         logger.warning("generate_prefab_ui execution failed: %s", exc, exc_info=True)
+        if isinstance(exc, (OSError, SandboxFailure)) or isinstance(exc.__cause__, SandboxFailure):
+            return _generation_error(ErrorCode.INTERNAL_ERROR, _SANDBOX_FAILURE_MESSAGE)
         return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
     too_large = byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
     if too_large is not None:
