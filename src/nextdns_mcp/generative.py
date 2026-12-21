@@ -393,6 +393,21 @@ class PrefabGenerativeUI(Provider):
 _SANDBOX_FAILURE_MESSAGE = "Generative UI sandbox failed"
 
 
+def _is_sandbox_infrastructure_failure(exc: BaseException) -> bool:
+    """True for spawn/startup/worker failures whose text must stay in server logs.
+
+    ``prefab_ui.generative.execute`` wraps a sandbox ``RuntimeError`` in a
+    ``ValueError`` chained ``from`` it, so a wrapped :class:`SandboxFailure`
+    is found on ``__cause__``; a spawn ``OSError`` propagates unwrapped.
+    """
+    return isinstance(exc, (OSError, SandboxFailure)) or isinstance(exc.__cause__, SandboxFailure)
+
+
+def _internal_error_message(exc: BaseException) -> str:
+    """Client-facing text for a runtime failure: static for infrastructure failures."""
+    return _SANDBOX_FAILURE_MESSAGE if _is_sandbox_infrastructure_failure(exc) else str(exc)
+
+
 async def _run_guarded(
     run: Callable[[str, dict[str, Any] | None], Awaitable[PrefabApp]], code: str, payload: dict[str, Any] | None
 ) -> PrefabApp | ToolResult:
@@ -421,9 +436,7 @@ async def _run_guarded(
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, str(exc))
     except (RuntimeError, ValueError, OSError) as exc:
         logger.warning("generate_prefab_ui execution failed: %s", exc, exc_info=True)
-        if isinstance(exc, (OSError, SandboxFailure)) or isinstance(exc.__cause__, SandboxFailure):
-            return _generation_error(ErrorCode.INTERNAL_ERROR, _SANDBOX_FAILURE_MESSAGE)
-        return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
+        return _generation_error(ErrorCode.INTERNAL_ERROR, _internal_error_message(exc))
     too_large = byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
     if too_large is not None:
         # A result inside the wire slack never raises ResultTooLarge; log the
