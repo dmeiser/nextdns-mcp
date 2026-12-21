@@ -12,9 +12,11 @@ for the payload type and the shared depth guard, never the other way round.
 SPDX-License-Identifier: MIT
 """
 
+import html
 import json
 import logging
 import math
+import re
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -111,12 +113,13 @@ GENERATE_DOC = (
     "server-side, and anything outside it is rejected. Rejected: `Embed`, `Slot` and "
     "`DropZone` components; every action except `openLink`, `showToast` and `closeOverlay` "
     "(so no MCP bridge call, file picker, handler call or `setState`); `{{ ... }}` "
-    "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `type` or `let` "
+    "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `poster`, `type` or `let` "
     "binding; those three components anywhere in the tree, including inside `state`; "
     "any object naming a component type in `state` or table rows is checked as that "
-    "component too; non-`https://` link and media `src` "
-    "URLs; `style` dicts on any node; external stylesheets, inline CSS and app-level "
-    "`tools`; and state keys starting with '$'. The prelude exports only the display-only "
+    "component too; non-`https://` link, media `src`/`poster`, and Markdown link/image/autolink "
+    "URLs (and any `{{ ... }}` anywhere in Markdown `content`); `style` dicts on any node; "
+    "external stylesheets, inline CSS and app-level `tools`; and state keys with a "
+    "'$'-prefixed segment (including dotted or whitespace-padded segments). The prelude exports only the display-only "
     "actions `OpenLink`, `ShowToast` and `CloseOverlay`.\n\n"
     "Charts live in `prefab_ui.components.charts`. Import and build them with their own "
     "`data` and `series` arguments, e.g. `BarChart(data=[...], "
@@ -597,7 +600,7 @@ _ACTIVE_COMPONENT_TYPES = frozenset({"Embed", "Slot", "DropZone"})
 # so these are the fields whose value it reads as an action name, a state key, a
 # component type, or a navigation and media target.
 _INTERPOLATION_MARKERS = ("{{", "}}")
-_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href", "src", "type"})
+_INTERPOLATION_SENSITIVE_KEYS = frozenset({"action", "key", "name", "url", "href", "src", "poster", "type"})
 
 # Display-only actions. Every state mutation (``setState``, ``toggleState``,
 # ``appendState``, ``popState``), every MCP bridge action (``toolCall``, ``sendMessage``,
@@ -632,6 +635,25 @@ _MEDIA_COMPONENT_TYPES = frozenset({"Image", "Audio", "Video"})
 # and keep their own bodies in ``children``).
 _COMPONENT_CHILD_KEYS = ("children", "else")
 _LINK_COMPONENT_TYPE = "Link"
+_MARKDOWN_COMPONENT_TYPE = "Markdown"
+_MARKDOWN_REF_DEF_RE = re.compile(
+    r"^[ \t]*(?:(?:>[ \t]*)|(?:[-*+]|\d+[.)])[ \t]+)*"
+    r"\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])+\]:"
+    r"[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
+    re.MULTILINE,
+)
+_MARKDOWN_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>")
+_MARKDOWN_BARE_AUTOLINK_RE = re.compile(
+    r"(?<![\w@./-])((?:https?|ftp)://[^\s<>)\]]+|www\.[^\s<>)\]]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
+)
+_MARKDOWN_HTML_ATTR_RE = re.compile(
+    r"\b(?:href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE,
+)
+_MARKDOWN_DECODE_RE = re.compile(
+    r"\\([!\"#$%&'()*+,./:;<=>?@\[\]\\^`{|}~-])|&(#x[0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]+);"
+)
 _RESERVED_STATE_PREFIX = "$"
 
 
@@ -654,7 +676,7 @@ def _has_interpolation(value: str) -> bool:
 
 
 def _is_reserved_state_key(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith(_RESERVED_STATE_PREFIX)
+    return isinstance(value, str) and any(part.strip().startswith(_RESERVED_STATE_PREFIX) for part in value.split("."))
 
 
 def _require_https_url(value: Any, context: str) -> None:
@@ -930,9 +952,128 @@ def _walk_wire_tree(wire: dict[str, Any]) -> None:
         _visit_wire_node(stack, node, position)
 
 
+_PAREN_DELTAS = {"(": 1, ")": -1}
+
+
+def _markdown_scan_step(ch: str, depth: int, escaped: bool) -> tuple[int, bool, bool]:
+    """Advance paren depth for one destination char; return (depth, escaped, stop).
+
+    An escaped char (``\\(``, ``\\)``, ``\\\\``) never changes depth, and any whitespace
+    stops the destination (CommonMark forbids it in non-angle destinations at any depth).
+    """
+    if escaped:
+        # Backslash escapes punctuation only (cf. _MARKDOWN_DECODE_RE); a backslash
+        # before whitespace is literal, so whitespace must still stop the destination.
+        return depth, False, ch.isspace()
+    if ch == "\\":
+        return depth, True, False
+    depth += _PAREN_DELTAS.get(ch, 0)
+    return depth, escaped, depth < 0 or ch.isspace()
+
+
+def _scan_balanced_markdown_dest(content: str) -> str:
+    depth = 0
+    escaped = False
+    for idx, ch in enumerate(content):
+        depth, escaped, stop = _markdown_scan_step(ch, depth, escaped)
+        if stop:
+            return content[:idx]
+    return content
+
+
+def _extract_inline_markdown_dest(segment: str) -> str:
+    """Return the destination at the start of a ``](``-bounded segment.
+
+    The segment ends at the next ``](`` (or end of content), so an unclosed or
+    ``>``-consuming earlier destination can never hide a later link: every
+    ``](`` the renderer could read is visited and checked (fail-closed).
+    """
+    rest = segment.lstrip()
+    if rest.startswith("<"):
+        end = rest.find(">", 1)
+        return rest[1:end] if end != -1 else rest[1:]
+    return _scan_balanced_markdown_dest(rest)
+
+
+def _iter_inline_markdown_destinations(content: str) -> Iterable[str]:
+    pos = content.find("](")
+    while pos != -1:
+        next_pos = content.find("](", pos + 2)
+        segment = content[pos + 2 :] if next_pos == -1 else content[pos + 2 : next_pos]
+        yield _extract_inline_markdown_dest(segment)
+        pos = next_pos
+
+
+def _iter_ref_def_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_REF_DEF_RE.finditer(content):
+        raw = match.group(1)
+        yield raw[1:-1] if raw.startswith("<") and raw.endswith(">") else raw
+
+
+def _iter_autolink_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_AUTOLINK_RE.finditer(content):
+        yield match.group(1)
+
+
+def _iter_bare_autolink_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_BARE_AUTOLINK_RE.finditer(content):
+        yield match.group(1)
+
+
+def _iter_html_attr_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_HTML_ATTR_RE.finditer(content):
+        yield next(value for value in match.groups() if value is not None)
+
+
+def _iter_markdown_destinations(content: str) -> Iterable[str]:
+    yield from _iter_inline_markdown_destinations(content)
+    yield from _iter_ref_def_destinations(content)
+    yield from _iter_autolink_destinations(content)
+    yield from _iter_bare_autolink_destinations(content)
+    yield from _iter_html_attr_destinations(content)
+
+
+def _decode_markdown_match(match: re.Match[str]) -> str:
+    escaped = match.group(1)
+    if escaped is not None:
+        return escaped
+    return html.unescape(match.group(0))
+
+
+def _decode_markdown_dest(value: str) -> str:
+    """Resolve HTML entities and backslash escapes in one left-to-right pass, as the renderer does.
+
+    Single-pass matters: ``\\&`` escapes the ampersand and must not let the following
+    ``#58;`` decode as an entity.
+    """
+    return _MARKDOWN_DECODE_RE.sub(_decode_markdown_match, value)
+
+
+def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
+    if node_type != _MARKDOWN_COMPONENT_TYPE:
+        return
+    content = node.get("content")
+    if not isinstance(content, str):
+        return
+    if _has_interpolation(content):
+        # Interpolation anywhere can assemble a destination after validation (e.g. the
+        # whole content, or a link label, resolving to "[x](http://...)"). Fail closed:
+        # Markdown content is checked as written, with no reactive resolution parsed.
+        _reject_tree(
+            "Markdown content uses reactive interpolation",
+            "Markdown content uses reactive interpolation",
+        )
+    # Renderers normalize CR/CRLF line endings; scan the same lines they parse.
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    for target in _iter_markdown_destinations(normalized):
+        _require_https_url(_decode_markdown_dest(target), "Markdown target")
+
+
 def _check_media_src(node: dict[str, Any], node_type: str) -> None:
     if node_type in _MEDIA_COMPONENT_TYPES and node.get("src") is not None:
         _require_https_url(node.get("src"), f"{node_type} src")
+    if node_type == "Video" and node.get("poster") is not None:
+        _require_https_url(node.get("poster"), "Video poster")
 
 
 def _check_node_style(node: dict[str, Any], node_type: str) -> None:
@@ -957,6 +1098,7 @@ def _check_component_node(node: dict[str, Any]) -> None:
             f"component type {node_type!r} is not allowed in generated UIs",
         )
     _check_media_src(node, node_type)
+    _check_markdown_targets(node, node_type)
     _check_node_style(node, node_type)
 
 
@@ -987,8 +1129,9 @@ def validate_generated_tree(result: Any) -> None:
     what the shipped renderer may show: component types from ``_ALLOWED_COMPONENT_TYPES``
     in component position, with ``Embed``/``Slot``/``DropZone`` refused everywhere; actions
     from ``_ALLOWED_ACTIONS`` under an action property; no ``{{ }}`` in a dispatch name,
-    state key, component type, target or ``let`` binding; no ``$``-prefixed state or
-    ``let`` key; no per-node ``style``; HTTPS-only link and media targets; no injected
+    state key, component type, target or ``let`` binding, and no ``{{ }}`` anywhere in
+    Markdown ``content``; no ``$``-prefixed segment in a state or ``let`` key; no per-node
+    ``style``; HTTPS-only link, media ``src``/``poster``, and Markdown link/image targets; no injected
     stylesheets or CSS (including theme CSS, which serializes into ``css``); and no
     app-level ``tools``.
     """
