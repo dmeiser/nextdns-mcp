@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from mcp import ClientSession
@@ -145,7 +145,7 @@ def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
     if isinstance(reset, bool):
         return None
     try:
-        reset_ts = float(reset)
+        reset_ts = float(cast(float, reset))
     except (TypeError, ValueError):
         return None
     if not math.isfinite(reset_ts):
