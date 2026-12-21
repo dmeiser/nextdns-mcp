@@ -1209,3 +1209,257 @@ class TestIntermediateSerialization:
         # Same single-sort contract as ``args``: the intermediate dump keeps
         # caller key order.
         assert row["result"].index('"b"') < row["result"].index('"a"')
+
+
+class TestArch3CallLogFixes:
+    """Tests for default-profile fallback, scoped code hashing, and Prefab evidence traversal."""
+
+    class _R:
+        def __init__(self, structured=None):
+            self.is_error = False
+            self.structured_content = structured
+
+    @pytest.mark.parametrize("tool", ["overviewDashboard", "plotAnalytics", "dohLookup"])
+    @pytest.mark.parametrize("arguments", [{}, {"profile_id": None}, {"profile_id": ""}, {"profile_id": "   "}])
+    def test_composite_tools_fall_back_to_default_profile(self, tool, arguments):
+        mw = CallLogMiddleware(path="", default_profile="abc123")
+        row = mw._record_row(tool, arguments, True, "", self._R())
+        assert row["profile_id"] == "abc123"
+
+    def test_explicit_profile_id_and_zero_override_default_profile(self):
+        mw = CallLogMiddleware(path="", default_profile="abc123")
+        assert mw._record_row("overviewDashboard", {"profile_id": "xyz789"}, True, "", self._R())["profile_id"] == (
+            "xyz789"
+        )
+        assert mw._record_row("overviewDashboard", {"profile_id": 0}, True, "", self._R())["profile_id"] == "0"
+
+    def test_non_composite_tool_and_unset_default_profile_stay_empty(self):
+        mw_with_default = CallLogMiddleware(path="", default_profile="abc123")
+        assert mw_with_default._record_row("getDenylist", {}, True, "", self._R())["profile_id"] == ""
+        mw_without_default = CallLogMiddleware(path="")
+        assert mw_without_default._record_row("overviewDashboard", {}, True, "", self._R())["profile_id"] == ""
+
+    def test_server_factory_wires_default_profile_into_call_log_middleware(self, monkeypatch, tmp_path):
+        from nextdns_mcp.config import ServerConfig
+        from nextdns_mcp.server_factory import create_mcp_server
+
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "def123")
+        monkeypatch.setenv("NEXTDNS_CALL_LOG", str(tmp_path / "calls.jsonl"))
+        mcp = create_mcp_server(config=ServerConfig.from_env())
+        mw = next(m for m in mcp.middleware if isinstance(m, CallLogMiddleware))
+        assert mw._default_profile == "def123"
+
+    def test_code_hashing_is_scoped_to_generative_ui_content_tools(self):
+        mw = CallLogMiddleware(path="")
+        non_ui = mw._record_row("getDenylist", {"code": "print(1)", "profile_id": "p1"}, True, "", self._R())
+        assert "code_sha256" not in non_ui
+        assert json.loads(non_ui["args"]) == {"code": "print(1)", "profile_id": "p1"}
+
+        ui = mw._record_row("generate_prefab_ui", {"code": "print(1)"}, True, "", self._R())
+        assert "code_sha256" in ui
+        ui_args = json.loads(ui["args"])
+        assert "code" not in ui_args
+        assert ui_args["code_sha256"] == ui["code_sha256"]
+
+    def test_prefab_evidence_walks_condition_cases_else_defs_key_bindings_and_datatable(self):
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "defs": {
+                "cardTpl": {
+                    "type": "Card",
+                    "children": [{"type": "Icon", "onClick": {"action": "defAction"}}],
+                }
+            },
+            "keyBindings": {
+                "Shift+?": {"action": "showHelp"},
+                "ctrl+r": [
+                    {
+                        "action": "refresh",
+                        "onComplete": {"action": "notifyDone"},
+                    }
+                ],
+            },
+            "view": {
+                "type": "Column",
+                "children": [
+                    {
+                        "type": "Condition",
+                        "cases": [
+                            {
+                                "when": {"type": "WHEN_DATA_TYPE", "onClick": {"action": "whenIgnored"}},
+                                "children": [{"type": "Badge", "onClick": {"action": "caseAction"}}],
+                            }
+                        ],
+                        "else": [{"type": "Text", "onClick": {"action": "elseAction"}}],
+                    },
+                    {
+                        "type": "DataTable",
+                        "rows": [
+                            {
+                                "name": "example.com",
+                                "type": "A",
+                                "meta": {"count": 5},
+                                "status": {"type": "Alert", "onClick": {"action": "cellAction"}},
+                                "_detail": {
+                                    "type": "Div",
+                                    "children": [{"type": "Button", "onClick": {"action": "detailAction"}}],
+                                },
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        ev = row["evidence"]
+        assert ev["components"] == [
+            "Alert",
+            "Badge",
+            "Button",
+            "Card",
+            "Column",
+            "Condition",
+            "DataTable",
+            "Div",
+            "Icon",
+            "Text",
+        ]
+        assert ev["actions"] == [
+            "caseAction",
+            "cellAction",
+            "defAction",
+            "detailAction",
+            "elseAction",
+            "notifyDone",
+            "refresh",
+            "showHelp",
+        ]
+        assert "WHEN_DATA_TYPE" not in ev["components"]
+        assert "whenIgnored" not in ev["actions"]
+        assert "A" not in ev["components"]
+
+    def test_prefab_evidence_tolerates_malformed_cases_and_datatable_rows(self):
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "view": {
+                "type": "Column",
+                "children": [
+                    {
+                        "type": "Condition",
+                        "cases": [
+                            "bogus-case",
+                            {"when": {}},
+                            {"children": "not-components"},
+                            {"children": [{"type": "Badge", "onClick": {"action": "caseAction"}}]},
+                        ],
+                    },
+                    {
+                        "type": "DataTable",
+                        "rows": [
+                            "not-a-row",
+                            {"status": {"type": "Alert", "onClick": {"action": "cellAction"}}},
+                        ],
+                    },
+                    {"type": "DataTable", "rows": {"not": "a-list"}},
+                ],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        ev = row["evidence"]
+        assert ev["components"] == ["Alert", "Badge", "Column", "Condition", "DataTable"]
+        assert ev["actions"] == ["caseAction", "cellAction"]
+
+    def test_whitespace_default_profile_is_missing_in_middleware_and_record(self):
+        from nextdns_mcp.call_log.record import build_row
+
+        mw = CallLogMiddleware(path="", default_profile="   ")
+        assert mw._default_profile == ""
+        assert mw._record_row("overviewDashboard", {}, True, "", self._R())["profile_id"] == ""
+        row = build_row("overviewDashboard", {}, True, "", self._R(), {}, default_profile="   ")
+        assert row["profile_id"] == ""
+
+    def test_custom_code_tool_name_hashes_code_when_wired(self):
+        mw = CallLogMiddleware(path="", code_tool_names=("custom_generate",))
+        custom = mw._record_row("custom_generate", {"code": "print(1)"}, True, "", self._R())
+        assert "code_sha256" in custom
+        assert "code" not in json.loads(custom["args"])
+        canonical = mw._record_row("generate_prefab_ui", {"code": "print(1)"}, True, "", self._R())
+        assert "code_sha256" not in canonical
+        assert json.loads(canonical["args"])["code"] == "print(1)"
+
+    def test_prefab_evidence_descends_list_and_wrapper_cell_values(self):
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "defs": [
+                {
+                    "type": "Card",
+                    "children": [{"type": "Icon", "onClick": {"action": "defAction"}}],
+                }
+            ],
+            "view": {
+                "type": "Column",
+                "children": [
+                    {
+                        "type": "DataTable",
+                        "rows": [
+                            {
+                                "domain": "x",
+                                "_detail": [
+                                    {
+                                        "type": "Div",
+                                        "children": [{"type": "Button", "onClick": {"action": "detailAction"}}],
+                                    },
+                                    "note",
+                                ],
+                                "detail": [
+                                    {"type": "Image", "onClick": {"action": "imgAction"}},
+                                ],
+                                "cells": [
+                                    "note",
+                                    {"type": "Alert", "onClick": {"action": "cellAction"}},
+                                ],
+                                "empty_list": [],
+                                "meta": {
+                                    "badge": {
+                                        "type": "Badge",
+                                        "onClick": {"action": "badgeAction"},
+                                    },
+                                    "score": 3,
+                                    "empty": {},
+                                    "typed_scalar": {"type": 7},
+                                },
+                            },
+                            {
+                                "detail": {"type": "MX", "value": "mail"},
+                                "meta": {"record": {"type": "MX", "value": "mail"}},
+                            },
+                        ],
+                    }
+                ],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        ev = row["evidence"]
+        assert ev["components"] == ["Alert", "Badge", "Button", "Card", "Column", "DataTable", "Div", "Icon", "Image"]
+        assert ev["actions"] == ["badgeAction", "cellAction", "defAction", "detailAction", "imgAction"]
+        # Plain DNS-record data nested in a cell is data, not a wire component.
+        assert "MX" not in ev["components"]
+
+    def test_prefab_evidence_ignores_non_container_defs_and_too_deep_cells(self):
+        deep_cell = {"type": "Badge"}
+        for _ in range(70):
+            deep_cell = {"wrap": deep_cell}
+        prefab_app = {
+            "$prefab": {"version": "0.3"},
+            "defs": "not-templates",
+            "view": {
+                "type": "DataTable",
+                "rows": [{"meta": deep_cell}],
+            },
+        }
+        mw = CallLogMiddleware(path="")
+        row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
+        assert row["evidence"]["components"] == ["DataTable"]

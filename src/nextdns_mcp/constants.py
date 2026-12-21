@@ -57,6 +57,9 @@ RENDERER_RESOURCE_URI = "ui://nextdns/renderer.html"
 
 SYNTHETIC_TOOL_NAMES = frozenset({"search_tools", "call_tool"})
 
+COMPOSITE_TOOL_NAMES = ("plotAnalytics", "dohLookup", "overviewDashboard")
+GENERATIVE_UI_CONTENT_TOOL_NAMES = ("generate_prefab_ui",)
+
 VALID_DNS_RECORD_TYPES = [
     "A",
     "AAAA",

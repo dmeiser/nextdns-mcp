@@ -10,16 +10,26 @@ delegates row construction to ``record.build_row`` and the write to ``store``.
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
-from ..constants import SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
+from ..constants import GENERATIVE_UI_CONTENT_TOOL_NAMES, SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
 from .record import build_row, result_error
 from .store import append_row, call_log_path
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_default_profile(default_profile: str | None) -> str:
+    """The configured default to record, or ``''`` when blank (tools treat blank as missing)."""
+    return default_profile if default_profile and default_profile.strip() else ""
+
+
+def _resolve_code_tool_names(code_tool_names: Collection[str] | None) -> tuple[str, ...]:
+    """The tools whose ``code`` argument is hashed: caller's names, or the canonical content tools."""
+    return GENERATIVE_UI_CONTENT_TOOL_NAMES if code_tool_names is None else tuple(code_tool_names)
 
 
 class CallLogMiddleware(Middleware):
@@ -34,11 +44,15 @@ class CallLogMiddleware(Middleware):
         self,
         path: str | None = None,
         endpoints: Mapping[str, tuple[str, str]] | None = None,
+        default_profile: str | None = None,
+        code_tool_names: Collection[str] | None = None,
     ) -> None:
         self._path = call_log_path() if path is None else path
         self._endpoints: dict[str, tuple[str, str]] = {
             name: (method.upper(), template) for name, (method, template) in (endpoints or {}).items()
         }
+        self._default_profile = _normalize_default_profile(default_profile)
+        self._code_tool_names = _resolve_code_tool_names(code_tool_names)
         self._writes: dict[str, bool] = {}
 
     def _needs_write_lookup(self, name: str) -> bool:
@@ -112,7 +126,17 @@ class CallLogMiddleware(Middleware):
 
     def _record_row(self, tool: str, args: Any, ok: bool, error: str, result: Any) -> dict[str, Any]:
         """Bind this middleware's endpoint map to ``record.build_row`` (row construction lives there)."""
-        return build_row(tool, args, ok, error, result, self._endpoints, annotation_write=self._writes.get(tool, False))
+        return build_row(
+            tool,
+            args,
+            ok,
+            error,
+            result,
+            self._endpoints,
+            annotation_write=self._writes.get(tool, False),
+            default_profile=self._default_profile,
+            code_tool_names=self._code_tool_names,
+        )
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
         """Build the row and append it; both off the event loop (``_record`` offloads here)."""

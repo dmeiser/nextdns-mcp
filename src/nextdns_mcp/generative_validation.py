@@ -596,6 +596,9 @@ _ALLOWED_COMPONENT_TYPES = frozenset(
 # payload, so the renderer never sees a ``Histogram`` type.
 _ACTIVE_COMPONENT_TYPES = frozenset({"Embed", "Slot", "DropZone"})
 
+ALLOWED_COMPONENT_TYPES = _ALLOWED_COMPONENT_TYPES
+ACTIVE_COMPONENT_TYPES = _ACTIVE_COMPONENT_TYPES
+
 # The renderer resolves ``{{ ... }}`` over every property before it dispatches an action,
 # so these are the fields whose value it reads as an action name, a state key, a
 # component type, or a navigation and media target.

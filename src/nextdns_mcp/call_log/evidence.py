@@ -11,7 +11,10 @@ and the component types of a Prefab UI document. Reads the full payload
 from collections.abc import Iterator
 from typing import Any
 
+from ..generative_validation import ACTIVE_COMPONENT_TYPES, ALLOWED_COMPONENT_TYPES
 from ..payload import is_prefab_payload
+
+_WIRE_COMPONENT_TYPES = ALLOWED_COMPONENT_TYPES | ACTIVE_COMPONENT_TYPES
 
 EVIDENCE_MAX_ITEMS = 50
 EVIDENCE_MAX_ID_CHARS = 120
@@ -183,12 +186,90 @@ def _walk_component_node(
     _push_component_children(current, depth, stack)
 
 
+def _push_case_children(cases: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push rendered bodies from a ``Condition`` node's ``cases`` list."""
+    if not isinstance(cases, list):
+        return
+    for case in cases:
+        body = case.get("children") if isinstance(case, dict) else None
+        if isinstance(body, (dict, list)):
+            stack.append((body, depth + 1))
+
+
+def _is_component_cell(value: Any) -> bool:
+    """Whether a ``DataTable`` cell value is a wire component, as validation defines it."""
+    return isinstance(value, dict) and isinstance(value.get("type"), str) and value["type"] in _WIRE_COMPONENT_TYPES
+
+
+def _push_cell_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push components from each entry of a list-valued cell (``_detail``/``detail``/``cells``)."""
+    for item in items:
+        _push_cell_value(item, depth, stack)
+
+
+def _push_cell_dict_values(values: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push components nested under wrapper keys of a cell (dotted-column objects)."""
+    for child in values:
+        _push_cell_value(child, depth, stack)
+
+
+def _push_cell_value(value: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Descend lists and wrapper dicts within a row value to component-shaped dicts."""
+    if depth > COMPONENT_MAX_DEPTH:
+        return
+    if isinstance(value, list):
+        _push_cell_items(value, depth + 1, stack)
+    elif _is_component_cell(value):
+        stack.append((value, depth))
+    elif isinstance(value, dict):
+        _push_cell_dict_values(value.values(), depth + 1, stack)
+
+
+def _push_row_components(row: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push component-shaped values (including ``_detail``) from one ``DataTable`` row."""
+    if not isinstance(row, dict):
+        return
+    for val in row.values():
+        _push_cell_value(val, depth + 1, stack)
+
+
+def _push_table_cell_components(rows: Any, depth: int, stack: list[tuple[Any, int]]) -> None:
+    """Push component-shaped values (including ``_detail``) from ``DataTable`` rows."""
+    if isinstance(rows, list):
+        for row in rows:
+            _push_row_components(row, depth, stack)
+
+
 def _push_component_children(current: dict[Any, Any], depth: int, stack: list[tuple[Any, int]]) -> None:
-    """UI child containers only: ``view`` and ``children``, never ``data`` / ``rows``."""
-    for key in ("view", "children"):
+    """UI child containers only: ``view``, ``children``, ``else``, ``cases``, DataTable cells."""
+    for key in ("view", "children", "else"):
         child = current.get(key)
         if isinstance(child, (dict, list)):
             stack.append((child, depth + 1))
+    _push_case_children(current.get("cases"), depth, stack)
+    if current.get("type") == "DataTable":
+        _push_table_cell_components(current.get("rows"), depth, stack)
+
+
+def _collect_key_binding_actions(structured: dict[str, Any], actions: set[str]) -> None:
+    """Collect action names declared in top-level ``keyBindings``."""
+    bindings = structured.get("keyBindings")
+    if isinstance(bindings, dict):
+        for binding in bindings.values():
+            actions.update(_action_names(binding))
+
+
+def _walk_defs(structured: dict[str, Any], types: set[str], actions: set[str]) -> None:
+    """Walk component templates in top-level ``defs`` (dict- or list-shaped)."""
+    defs = structured.get("defs")
+    if isinstance(defs, dict):
+        templates: Any = defs.values()
+    elif isinstance(defs, list):
+        templates = defs
+    else:
+        return
+    for template in templates:
+        _walk_component_types(template, types, actions)
 
 
 def _created_id_of(data: Any) -> str:
@@ -205,7 +286,9 @@ def _prefab_evidence(structured: dict[str, Any]) -> dict[str, Any]:
     types: set[str] = set()
     actions: set[str] = set()
     _collect_actions(structured, actions)
+    _collect_key_binding_actions(structured, actions)
     _walk_component_types(structured.get("view"), types, actions)
+    _walk_defs(structured, types, actions)
     evidence: dict[str, Any] = {}
     if types:
         evidence["components"] = sorted(types)

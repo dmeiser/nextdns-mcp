@@ -232,5 +232,7 @@ def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, st
     """
     log_path = config.call_log_path
     if log_path:
-        mcp.add_middleware(CallLogMiddleware(path=log_path, endpoints=endpoints))
+        mcp.add_middleware(
+            CallLogMiddleware(path=log_path, endpoints=endpoints, default_profile=config.default_profile)
+        )
         logger.info("Call log enabled: %s", log_path)
