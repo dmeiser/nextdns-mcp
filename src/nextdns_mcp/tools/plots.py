@@ -111,21 +111,15 @@ def _validate_interval(interval: int) -> dict[str, Any] | None:
 
 
 class _PlotParams(NamedTuple):
-    """Parameters that passed every plot validation, ready for the series fetch.
-
-    The explicit ``error`` field is always ``None`` here; it exists so the
-    caller inspects one named field instead of unpacking positions.
-    """
+    """Parameters that passed every plot validation, ready for the series fetch."""
 
     profile_id: str
-    error: None = None
 
 
 class _PlotParamsError(NamedTuple):
     """The typed payload that stopped plot parameter validation."""
 
     error: dict[str, Any]
-    profile_id: None = None
 
 
 def _validate_plot_params(
