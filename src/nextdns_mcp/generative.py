@@ -496,11 +496,22 @@ def _build_components_tool(name: str) -> Tool:
     actually runs in.
     """
 
-    def search_prefab_components(query: str = "", detail: bool | None = None, limit: int | None = None) -> str:
+    def search_prefab_components(
+        query: str = "", detail: bool | None = None, limit: int | None = None
+    ) -> str | ToolResult:
         """Search the Prefab component library (see the tool description)."""
+        if limit is not None and not 1 <= limit <= 50:
+            return _generation_error(
+                ErrorCode.INVALID_ARGUMENT,
+                f"limit must be between 1 and 50, got {limit}",
+            )
         return prefab_generative.search_components(query, detail=detail, limit=limit)
 
-    doc = (prefab_generative.search_components.__doc__ or "") + CHART_PLACEMENT_NOTE
+    doc = (
+        (prefab_generative.search_components.__doc__ or "")
+        + "\n\nThis server accepts a limit between 1 and 50 when provided."
+        + CHART_PLACEMENT_NOTE
+    )
     # Plain Tool.from_function would reject wrong-typed arguments before the
     # body runs with bare ValidationError text; keep the typed error contract.
     return TypedArgumentTool.from_function(

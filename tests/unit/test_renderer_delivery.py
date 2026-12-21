@@ -18,6 +18,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextResourceContents
 
+from nextdns_mcp.renderer_resource import RENDERER_CSP_META
+
 _UI_TOOLS = ("overviewDashboard", "plotAnalytics", "generate_prefab_ui")
 _EMPTY_CSP: dict[str, list[str]] = {
     "resourceDomains": [],
@@ -73,6 +75,7 @@ async def test_every_ui_resource_is_bundled_with_no_external_csp(monkeypatch: py
             uri = tools[name].meta["ui"]["resourceUri"]
             resource = (await client.read_resource(uri))[0]
             assert _external_assets(resource.text) == [], f"{name} still loads external renderer assets"
+            assert RENDERER_CSP_META in resource.text, f"{name} lacks the CSP meta fallback"
             assert resource.meta["ui"]["csp"] == _EMPTY_CSP, f"{name} still permits external origins"
             if name == "generate_prefab_ui":
                 # The pinned renderer bundles the same streaming-capable bundle in
@@ -140,6 +143,7 @@ def test_bundled_resources_read_over_streamable_http() -> None:
                 resource = (await session.read_resource(uri)).contents[0]
                 assert isinstance(resource, TextResourceContents)
                 assert len(resource.text.encode()) > 1024 * 1024, f"{name} did not serve the bundle"
+                assert RENDERER_CSP_META in resource.text
                 assert resource.meta is not None
                 assert resource.meta["ui"]["csp"] == _EMPTY_CSP
 

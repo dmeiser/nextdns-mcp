@@ -43,7 +43,7 @@ from nextdns_mcp.generative_validation import (
     SANDBOX_PRELUDE,
     _parse_ui_data,
 )
-from nextdns_mcp.renderer_resource import bundled_renderer_csp, bundled_renderer_html
+from nextdns_mcp.renderer_resource import RENDERER_CSP_META, bundled_renderer_csp, bundled_renderer_html
 from tests.unit._generative_support import (
     passive_app as _passive_app,
 )
@@ -675,7 +675,27 @@ def test_bundled_renderer_matches_upstream_generative_renderer():
     from prefab_ui.renderer import get_generative_renderer_html
 
     bundled_renderer_html.cache_clear()
-    assert get_generative_renderer_html(mode="bundled") == bundled_renderer_html()
+    upstream = get_generative_renderer_html(mode="bundled")
+    served = bundled_renderer_html()
+    assert served.replace(f"    {RENDERER_CSP_META}\n", "", 1) == upstream
+    assert f"    {RENDERER_CSP_META}\n" in served
+
+
+def test_bundled_renderer_html_injects_the_csp_meta_fallback_into_head():
+    bundled_renderer_html.cache_clear()
+    html = bundled_renderer_html()
+    assert html.count(RENDERER_CSP_META) == 1
+    assert html.index("<head>") < html.index(RENDERER_CSP_META) < html.index("<title>")
+
+
+def test_bundled_renderer_html_refuses_a_document_without_a_head(monkeypatch):
+    import prefab_ui.renderer as prefab_renderer
+
+    bundled_renderer_html.cache_clear()
+    monkeypatch.setattr(prefab_renderer, "get_renderer_html", lambda *, mode: "<html><body></body></html>")
+    with pytest.raises(RuntimeError, match="<head>"):
+        bundled_renderer_html()
+    bundled_renderer_html.cache_clear()
 
 
 def test_renderer_csp_admits_no_external_origins():
@@ -844,6 +864,46 @@ async def test_the_components_tool_forwards_to_upstream():
         result = tools["search_prefab_components"].fn("chart", detail=True, limit=3)
     assert result == "found"
     upstream.assert_called_once_with("chart", detail=True, limit=3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 50, None])
+async def test_the_components_tool_accepts_the_limit_bounds(limit: int | None):
+    gen_ui = PrefabGenerativeUI()
+
+    tools = await _tool_map(gen_ui)
+    with patch.object(generative_module.prefab_generative, "search_components") as upstream:
+        upstream.return_value = "found"
+        result = tools["search_prefab_components"].fn("chart", limit=limit)
+    assert result == "found"
+    upstream.assert_called_once_with("chart", detail=None, limit=limit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1, 51])
+async def test_the_components_tool_refuses_an_out_of_range_limit(limit: int):
+    gen_ui = PrefabGenerativeUI()
+
+    tools = await _tool_map(gen_ui)
+    with patch.object(generative_module.prefab_generative, "search_components") as upstream:
+        result = tools["search_prefab_components"].fn(limit=limit)
+    _assert_typed_generation_error(result, "invalid_argument", "limit must be between 1 and 50")
+    upstream.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, -1, 51])
+async def test_search_prefab_components_out_of_range_limit_is_a_typed_error_over_mcp(limit: int):
+    server = FastMCP("NextDNS MCP Test")
+    server.add_provider(PrefabGenerativeUI())
+
+    async with Client(server) as client:
+        result = await client.call_tool("search_prefab_components", {"limit": limit}, raise_on_error=False)
+
+    assert result.is_error is True
+    assert result.structured_content is not None
+    assert result.structured_content["code"] == "invalid_argument"
+    assert "limit must be between 1 and 50" in result.structured_content["error"]
 
 
 @pytest.mark.asyncio
