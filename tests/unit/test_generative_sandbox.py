@@ -2809,3 +2809,220 @@ async def test_cancelled_scratch_prep_keeps_the_cancellation_when_prep_fails(
         await task
 
     assert sandbox._scratch_dir is None
+
+
+@pytest.mark.asyncio
+async def test_stop_during_await_ready_terminates_and_reaps_starting_process(monkeypatch, tmp_path):
+    """stop() called during _await_ready terminates and waits for the cold-starting child (#1247)."""
+    proc = _StubProcess()
+    ready_entered = asyncio.Event()
+    release_ready = asyncio.Event()
+    reap_started = threading.Event()
+    release_reap = threading.Event()
+    reap_calls = 0
+
+    def fake_spawn(_cache, _scratch, *, cache_writable=False):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    async def blocked_await_ready(_proc):
+        ready_entered.set()
+        await release_ready.wait()
+
+    def gated_reap(process):
+        nonlocal reap_calls
+        reap_calls += 1
+        reap_started.set()
+        assert release_reap.wait(timeout=5)
+        process.terminate()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", blocked_await_ready)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    spawn_task = asyncio.create_task(sandbox._spawn_and_ready(tmp_path, tmp_path))
+    await asyncio.wait_for(ready_entered.wait(), timeout=5)
+
+    stop_finished = threading.Event()
+
+    def call_stop() -> None:
+        sandbox.stop()
+        stop_finished.set()
+
+    stop_thread = threading.Thread(target=call_stop)
+    stop_thread.start()
+    assert await asyncio.to_thread(reap_started.wait, 5)
+    assert not stop_finished.wait(timeout=0.1)
+
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert stop_finished.is_set()
+    assert proc.terminated
+    assert reap_calls == 1
+
+    release_ready.set()
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await spawn_task
+    assert reap_calls == 1
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_cancelled_startup_reap(monkeypatch, tmp_path):
+    """stop() waits until _reap_cancelled_startup finishes reaping a cancelled spawn (#1247)."""
+    proc = _StubProcess()
+    spawn_future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+    reap_started = threading.Event()
+    release_reap = threading.Event()
+
+    def fake_spawn(_cache, _scratch, *, cache_writable=False):
+        return spawn_future
+
+    def gated_reap(process):
+        reap_started.set()
+        assert release_reap.wait(timeout=5)
+        process.terminate()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    spawn_task = asyncio.create_task(sandbox._spawn_and_ready(tmp_path, tmp_path))
+    await asyncio.sleep(0)
+    spawn_task.cancel()
+    await asyncio.sleep(0)
+    spawn_future.set_result(proc)
+    assert await asyncio.to_thread(reap_started.wait, 5)
+
+    stop_finished = threading.Event()
+    stop_thread = threading.Thread(target=lambda: (sandbox.stop(), stop_finished.set()))
+    stop_thread.start()
+    assert not stop_finished.wait(timeout=0.1)
+
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert stop_finished.is_set()
+    assert proc.terminated
+    with pytest.raises(asyncio.CancelledError):
+        await spawn_task
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_ready_failure_reap(monkeypatch, tmp_path):
+    """stop() waits until _spawn_and_ready's ready-failure reap completes (#1247)."""
+    proc = _StubProcess()
+    reap_started = threading.Event()
+    release_reap = threading.Event()
+
+    def fake_spawn(_cache, _scratch, *, cache_writable=False):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    def gated_reap(process):
+        reap_started.set()
+        assert release_reap.wait(timeout=5)
+        process.terminate()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock(side_effect=RuntimeError("boot failed")))
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    spawn_task = asyncio.create_task(sandbox._spawn_and_ready(tmp_path, tmp_path))
+    assert await asyncio.to_thread(reap_started.wait, 5)
+
+    stop_finished = threading.Event()
+    stop_thread = threading.Thread(target=lambda: (sandbox.stop(), stop_finished.set()))
+    stop_thread.start()
+    assert not stop_finished.wait(timeout=0.1)
+
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert stop_finished.is_set()
+    assert proc.terminated
+    with pytest.raises(RuntimeError, match="boot failed"):
+        await spawn_task
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_closed_during_boot_reap(monkeypatch, tmp_path):
+    """stop() waits until a closed-during-boot reap completes (#1247)."""
+    proc = _StubProcess()
+    reap_started = threading.Event()
+    release_reap = threading.Event()
+
+    def fake_spawn(_cache, _scratch, *, cache_writable=False):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    def gated_reap(process):
+        reap_started.set()
+        assert release_reap.wait(timeout=5)
+        process.terminate()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock())
+    monkeypatch.setattr(sandbox_module.DenoPyodideSandbox, "_register_worker", lambda self, _worker: False)
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    spawn_task = asyncio.create_task(sandbox._spawn_and_ready(tmp_path, tmp_path))
+    assert await asyncio.to_thread(reap_started.wait, 5)
+
+    stop_finished = threading.Event()
+    stop_thread = threading.Thread(target=lambda: (sandbox.stop(), stop_finished.set()))
+    stop_thread.start()
+    assert not stop_finished.wait(timeout=0.1)
+
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert stop_finished.is_set()
+    assert proc.terminated
+    with pytest.raises(RuntimeError, match="Sandbox is shut down"):
+        await spawn_task
+    assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_bootstrap_reap(isolated_sandbox_deno_dir, monkeypatch, tmp_path):
+    """stop() waits until _populate_and_seal_cache finishes reaping its bootstrap worker (#1247)."""
+    proc = _StubProcess()
+    reap_started = threading.Event()
+    release_reap = threading.Event()
+
+    def fake_spawn(_cache, _scratch, *, cache_writable=False):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(proc)
+        return future
+
+    def gated_reap(process):
+        reap_started.set()
+        assert release_reap.wait(timeout=5)
+        process.terminate()
+
+    monkeypatch.setattr(sandbox_module, "_spawn_deno", fake_spawn)
+    monkeypatch.setattr(sandbox_module, "_await_ready", AsyncMock())
+    monkeypatch.setattr(sandbox_module, "_reap_process", gated_reap)
+
+    cache = sandbox_module._sandbox_deno_dir()
+    sandbox = sandbox_module.DenoPyodideSandbox()
+    populate_task = asyncio.create_task(sandbox._populate_and_seal_cache(cache, tmp_path))
+    assert await asyncio.to_thread(reap_started.wait, 5)
+
+    stop_finished = threading.Event()
+    stop_thread = threading.Thread(target=lambda: (sandbox.stop(), stop_finished.set()))
+    stop_thread.start()
+    assert not stop_finished.wait(timeout=0.1)
+
+    release_reap.set()
+    await asyncio.to_thread(stop_thread.join, 5)
+    assert stop_finished.is_set()
+    assert proc.terminated
+    await populate_task
+    assert sandbox.reap_finished

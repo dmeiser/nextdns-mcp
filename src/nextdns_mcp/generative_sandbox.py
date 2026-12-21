@@ -728,6 +728,7 @@ class DenoPyodideSandbox:
 
     def __init__(self) -> None:
         self._worker: _Worker | None = None
+        self._starting_process: subprocess.Popen[bytes] | None = None
         self._lock = asyncio.Lock()
         # stop() runs in worker threads, including the stdout overflow callback,
         # so this threading lock guards the process slot and closed flag. An
@@ -736,10 +737,24 @@ class DenoPyodideSandbox:
         self._state_lock = threading.Lock()
         self._closed = False
         self._scratch_dir: Path | None = None
-        # Signalled whenever a stop()-owned reap finishes, so a cold start that
-        # lost the bootstrap slot still waits for the writable worker to exit.
+        # Signalled whenever no stop()- or async-startup/bootstrap-owned reap
+        # is in flight, so stop() and losing cold starts wait for every owned
+        # child process to exit before returning.
+        self._active_reaps = 0
         self._stopped_reap_done = threading.Event()
         self._stopped_reap_done.set()
+
+    def _begin_reap_locked(self) -> None:
+        """Mark one reap as in flight. Caller must hold ``_state_lock``."""
+        self._active_reaps += 1
+        self._stopped_reap_done.clear()
+
+    def _end_reap(self) -> None:
+        """Mark one reap finished; signal ``_stopped_reap_done`` when none remain."""
+        with self._state_lock:
+            self._active_reaps -= 1
+            if self._active_reaps == 0:
+                self._stopped_reap_done.set()
 
     @property
     def closed(self) -> bool:
@@ -774,6 +789,22 @@ class DenoPyodideSandbox:
             worker = self._worker
         return worker is not None and worker.process.poll() is None
 
+    def _take_shutdown_processes(self) -> tuple[list[subprocess.Popen[bytes]], Path | None, threading.Event]:
+        """Claim any live or cold-starting processes and scratch dir under ``_state_lock``."""
+        with self._state_lock:
+            self._closed = True
+            worker, self._worker = self._worker, None
+            starting_proc, self._starting_process = self._starting_process, None
+            scratch_dir, self._scratch_dir = self._scratch_dir, None
+            procs: list[subprocess.Popen[bytes]] = []
+            if worker is not None:
+                procs.append(worker.process)
+            if starting_proc is not None and (worker is None or starting_proc is not worker.process):
+                procs.append(starting_proc)
+            if procs:
+                self._begin_reap_locked()
+            return procs, scratch_dir, self._stopped_reap_done
+
     def stop(self) -> None:
         """Discard the worker, remove its scratch directory, and close this sandbox.
 
@@ -782,26 +813,21 @@ class DenoPyodideSandbox:
         removal happen outside the lock because reaping blocks for up to 5s.
         Calling ``stop()`` twice is safe: the second call finds nothing left to
         take, and once the first stop's reap has finished it is a cheap no-op.
-        A second call that arrives *while the first reap is still running*
-        waits for it on ``_stopped_reap_done`` instead of returning over a
-        live subprocess (issue #996): the render's finally-block and the
-        provider's teardown sweep overlap exactly there.
+        A call that arrives *while a stop() or async startup/bootstrap reap is
+        still running* waits for it on ``_stopped_reap_done`` instead of
+        returning over a live subprocess (issue #996, #1247): the render's
+        finally-block and the provider's teardown sweep overlap exactly there.
         """
-        with self._state_lock:
-            self._closed = True
-            worker, self._worker = self._worker, None
-            scratch_dir, self._scratch_dir = self._scratch_dir, None
-            stopped_reap_done = self._stopped_reap_done
-            if worker is not None:
-                stopped_reap_done.clear()
-        if worker is not None:
+        procs, scratch_dir, stopped_reap_done = self._take_shutdown_processes()
+        if procs:
             try:
-                _reap_process(worker.process)
+                for process in procs:
+                    _reap_process(process)
             finally:
-                stopped_reap_done.set()
+                self._end_reap()
         elif not stopped_reap_done.is_set():
-            # A concurrent stop already took the process slot and is reaping
-            # it in another thread. Returning now would let teardown finish
+            # A concurrent stop or async startup/bootstrap reap is still in
+            # flight in another thread. Returning now would let teardown finish
             # over a still-living worker.
             stopped_reap_done.wait()
         if scratch_dir is not None:
@@ -949,6 +975,8 @@ class DenoPyodideSandbox:
             if owned:
                 self._worker = None
             closed = self._closed
+            if owned and not closed:
+                self._begin_reap_locked()
             stopped_reap_done = self._stopped_reap_done
         seal_task: asyncio.Task[None] | None = None
         try:
@@ -967,7 +995,47 @@ class DenoPyodideSandbox:
             if not stopped_reap_done.is_set():
                 await _await_uninterruptible(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
             raise _WorkerGone("Sandbox is shut down")
-        await _reap_process_off_loop(bootstrap)
+        try:
+            await _reap_process_off_loop(bootstrap)
+        finally:
+            self._end_reap()
+
+    def _track_starting_process(self, process: subprocess.Popen[bytes]) -> bool:
+        """Track a freshly spawned process for ``stop()``, or begin a tracked reap if already closed."""
+        with self._state_lock:
+            if self._closed:
+                self._begin_reap_locked()
+                return False
+            self._starting_process = process
+            return True
+
+    async def _settle_process_reap(self, process: subprocess.Popen[bytes]) -> None:
+        """Reap ``process`` if async startup still owns it, or wait for ``stop()``'s reap."""
+        with self._state_lock:
+            owned = self._starting_process is process
+            if owned:
+                self._starting_process = None
+                self._begin_reap_locked()
+            stopped_reap_done = self._stopped_reap_done
+        if not owned:
+            if not stopped_reap_done.is_set():
+                await _await_uninterruptible(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
+            return
+        try:
+            await _reap_process_off_loop(process)
+        finally:
+            self._end_reap()
+
+    async def _reap_cancelled_startup_tracked(self, starting: "asyncio.Future[subprocess.Popen[bytes]]") -> None:
+        """Reap a cancelled spawn while holding ``_stopped_reap_done`` so ``stop()`` waits for it."""
+        with self._state_lock:
+            self._begin_reap_locked()
+        try:
+            await _reap_cancelled_startup(starting)
+        except Exception:
+            logger.warning("Failed to reap a cancelled sandbox startup", exc_info=True)
+        finally:
+            self._end_reap()
 
     async def _spawn_and_ready(self, cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = False) -> _Worker:
         """Launch Deno against the per-call scratch directory and wait for readiness."""
@@ -979,19 +1047,22 @@ class DenoPyodideSandbox:
             # hold ownership until that reap is done before surfacing the cancel.
             # The reap's own failure is logged, not allowed to replace the
             # cancellation that reached this start (#996).
-            try:
-                await _reap_cancelled_startup(starting)
-            except Exception:
-                logger.warning("Failed to reap a cancelled sandbox startup", exc_info=True)
+            await self._reap_cancelled_startup_tracked(starting)
             raise
+        if not self._track_starting_process(process):
+            try:
+                await _reap_process_off_loop(process)
+            finally:
+                self._end_reap()
+            raise _WorkerGone("Sandbox is shut down")
         try:
             await _await_ready(process)
             worker = _wrap_worker(process, self.stop)
         except (Exception, asyncio.CancelledError):
-            await _reap_process_off_loop(process)
+            await self._settle_process_reap(process)
             raise
         if not self._register_worker(worker):
-            await _reap_process_off_loop(process)
+            await self._settle_process_reap(process)
             raise _WorkerGone("Sandbox is shut down")
         return worker
 
@@ -1000,6 +1071,8 @@ class DenoPyodideSandbox:
         with self._state_lock:
             if self._closed:
                 return False
+            if self._starting_process is worker.process:
+                self._starting_process = None
             self._worker = worker
             return True
 
