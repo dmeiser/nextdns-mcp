@@ -241,9 +241,6 @@ Every ConfigurationError the client constructors raise names the setting it
 blames, so the classification reads the variable out of the caught exception
 instead of re-reading os.environ and guessing (issue #785)."""
 
-_API_KEY_ENV_VARS = frozenset({"NEXTDNS_API_KEY", "NEXTDNS_API_KEY_FILE"})
-"""Variables whose failure is an authentication problem, not an unreachable API."""
-
 
 def _configuration_failure(exc: ConfigurationError) -> _HealthFailure:
     """Classify a ConfigurationError from building the client by the setting it names.
@@ -256,8 +253,6 @@ def _configuration_failure(exc: ConfigurationError) -> _HealthFailure:
     if isinstance(exc, MissingApiKeyError):
         return _HealthFailure(HEALTH_FAILURE_AUTH, "No usable NextDNS API key is configured")
     match = _CONFIG_ENV_VAR.search(str(exc))
-    if match is not None and match.group(0) in _API_KEY_ENV_VARS:
-        return _HealthFailure(HEALTH_FAILURE_AUTH, "No usable NextDNS API key is configured")
     if match is not None:
         return _HealthFailure(
             HEALTH_FAILURE_UNREACHABLE,
