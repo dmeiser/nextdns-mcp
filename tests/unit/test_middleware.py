@@ -318,6 +318,13 @@ class TestStripExtraFieldsMiddleware:
         result = middleware._coerce_value(["true", "false"], {"type": "array", "items": {"type": "boolean"}})
         assert result == [True, False]
 
+    def test_coerce_value_schema_aware_for_nullable_lists(self, middleware):
+        """Items declared inside anyOf/oneOf array subschemas are coerced."""
+        nullable_bool = {"anyOf": [{"type": "array", "items": {"type": "boolean"}}, {"type": "null"}]}
+        assert middleware._coerce_value(["true", "false"], nullable_bool) == [True, False]
+        nullable_int = {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "integer"}}]}
+        assert middleware._coerce_value(["1", "2"], nullable_int) == [1, 2]
+
     def test_coerce_value_recurses_opaque_containers_without_a_schema(self, middleware):
         """Nested dict/list values get no schema context, so their strings stay strings.
 

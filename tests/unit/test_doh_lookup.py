@@ -167,6 +167,25 @@ class TestDohLookup:
         assert "valid_types" in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("blank_domain", ["", "   ", "\t\n"])
+    async def test_doh_lookup_rejects_blank_domain(self, mock_profile_id, mock_doh_client, blank_domain):
+        """An empty/whitespace-only domain is invalid_argument and never sent upstream."""
+        result = await dohLookup(blank_domain, mock_profile_id, "A")
+
+        assert result["code"] == "invalid_argument"
+        assert "error" in result
+        mock_doh_client.stream.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_doh_lookup_url_encodes_metadata_endpoint(self, mock_profile_id):
+        """The doh_endpoint metadata URL-encodes domain parameters."""
+        domain = "exa mple&x=1.com"
+        result = await dohLookup(domain, mock_profile_id, "A")
+
+        expected_url = f"https://dns.nextdns.io/{mock_profile_id}/dns-query?name=exa+mple%26x%3D1.com&type=A"
+        assert result["_metadata"]["doh_endpoint"] == expected_url
+
+    @pytest.mark.asyncio
     async def test_doh_lookup_valid_record_types(self, mock_profile_id):
         """Test all valid DNS record types are accepted."""
         valid_types = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "TXT", "SRV", "CAA"]

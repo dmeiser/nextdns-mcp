@@ -505,6 +505,16 @@ class StripExtraFieldsMiddleware(Middleware):
         element was pure repeated work.
         """
         items_schema = prop_schema.get("items") if isinstance(prop_schema, dict) else None
+        if items_schema is None and isinstance(prop_schema, dict):
+            # Nullable arrays declare items inside an anyOf/oneOf subschema
+            # (e.g. anyOf: [{type: array, items: ...}, {type: null}]).
+            for sub_key in ("anyOf", "oneOf"):
+                for subschema in prop_schema.get(sub_key, []):
+                    if isinstance(subschema, dict) and isinstance(subschema.get("items"), dict):
+                        items_schema = subschema["items"]
+                        break
+                if items_schema is not None:
+                    break
         items_types = self._get_schema_property_types(items_schema)
         return [self._coerce_value(item, items_schema, items_types) for item in value]
 
