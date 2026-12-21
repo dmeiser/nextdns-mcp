@@ -371,6 +371,7 @@ class TestStripExtraFieldsMiddleware:
         """The pre-tracking ``_coerce_list_value`` entry point keeps its contract."""
         assert middleware._coerce_list_value(["1", "2"], {"type": "array", "items": {"type": "integer"}}) == [1, 2]
         assert middleware._coerce_list_value(["a"], {"type": "array", "items": {"type": "string"}}) == ["a"]
+        assert middleware._coerce_list_value(["1"], None) == ["1"]
 
     @pytest.mark.asyncio
     async def test_prepare_arguments_unknown_tool_returns_arguments_untouched(self, middleware):
