@@ -469,6 +469,11 @@ class TestRegistration:
         # The whole docstring, not FastMCP's first-section excerpt: what a caller
         # needs here is the accepted interval range and the worked example.
         assert "interval`` must be between 60 and 86400 seconds" in tools["plotAnalytics"].description
+        # WORK-649: composites carry the same human-readable titles as spec tools.
+        from nextdns_mcp.spec_tools import title_of
+
+        for name in COMPOSITES:
+            assert tools[name].title == title_of(name)
 
     async def test_a_composite_is_found_by_search(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "k")

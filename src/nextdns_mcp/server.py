@@ -52,6 +52,7 @@ from .spec_tools import (
     register_spec_tools,
     spec_routes,
     spec_tool_names,
+    title_of,
 )
 from .state import publish_owner, resolve_state_attribute
 from .tools import logs as _logs
@@ -169,6 +170,7 @@ def _register_composite_tools(server: FastMCP) -> None:
             CompositeTool.from_function(
                 _with_error_flag(composite.tool),
                 name=composite.tool.__name__,
+                title=title_of(composite.tool.__name__),
                 description=inspect.getdoc(composite.tool) or "",
                 annotations=_COMPOSITE_ANNOTATIONS,
                 meta=_composite_meta(composite),
@@ -286,7 +288,7 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     if snapshot is None:
         snapshot = ServerConfig.from_env(generative_ui_enabled=is_generative_ui_enabled())
     read_only = snapshot.read_only
-    logger.info(f"Creating HTTP client for {snapshot.api_base}")
+    logger.info("Configuring MCP server for %s", snapshot.api_base)
     routes = spec_routes()
     server = create_mcp_server(
         tool_names=published_tool_names(snapshot.generative_ui_enabled, read_only),

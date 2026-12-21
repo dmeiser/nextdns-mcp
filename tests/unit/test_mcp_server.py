@@ -109,6 +109,16 @@ class TestProductionServerTools:
         assert await self._published_names() == set(published_tool_names())
         assert len(published_tool_names()) == len(set(published_tool_names()))
 
+    def test_build_logs_configuring_not_creating_http_client(self, mock_api_key, monkeypatch, caplog):
+        """WORK-649: building the server constructs no HTTP client (ADR 0004), so the log must not say it does."""
+        from nextdns_mcp.server import build_mcp_server
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+        with caplog.at_level(logging.INFO, logger="nextdns_mcp.server"):
+            build_mcp_server()
+        assert "Configuring MCP server for" in caplog.text
+        assert "Creating HTTP client" not in caplog.text
+
     def test_composite_registration_drift_is_refused(self, mock_api_key, monkeypatch):
         """A catalog that disagrees with the registered functions fails loudly.
 
