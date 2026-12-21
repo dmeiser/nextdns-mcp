@@ -1292,8 +1292,9 @@ async def test_reap_cancelled_startup_reclaims_only_a_resolved_spawn():
 
 
 def test_startup_error_truncates_long_output():
-    short = str(sandbox_module._startup_error(["boom"]))
-    assert short == "Pyodide sandbox failed to start:\nboom"
+    short = sandbox_module._startup_error(["boom"])
+    assert isinstance(short, sandbox_module.SandboxInfrastructureError)
+    assert str(short) == "Pyodide sandbox failed to start:\nboom"
 
     long = str(sandbox_module._startup_error(["x" * 1500, "y" * 1500]))
     assert long.startswith("Pyodide sandbox failed to start:")

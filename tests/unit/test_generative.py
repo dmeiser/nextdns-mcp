@@ -1878,10 +1878,10 @@ async def test_generate_ui_mid_read_oversize_is_a_typed_error():
 
 @pytest.mark.asyncio
 async def test_generate_ui_runtime_failure_is_a_typed_error(caplog):
-    """A dead sandbox worker answers the typed contract instead of raising out of the tool.
+    """A dead sandbox worker returns a static typed error and logs its diagnostics.
 
-    The failure is also logged: returning a payload instead of raising means
-    FastMCP's own error logging no longer sees it.
+    Host/worker failures carry filesystem paths and Deno stderr, so the client
+    answer is sanitized while the full exception stays in the server log.
     """
     import logging
 
@@ -1898,16 +1898,26 @@ async def test_generate_ui_runtime_failure_is_a_typed_error(caplog):
         ),
     ):
         result = await gen_tool.fn(code="print(1)")
-    _assert_typed_generation_error(result, "internal_error", "Sandbox process died unexpectedly")
-    assert any(r.name == "nextdns_mcp.generative" and "execution failed" in r.getMessage() for r in caplog.records)
+    _assert_typed_generation_error(result, "internal_error", "Generative UI sandbox failed")
+    assert result.structured_content["error"] == "Generative UI sandbox failed"
+    assert any(
+        r.name == "nextdns_mcp.generative"
+        and "execution failed" in r.getMessage()
+        and "Sandbox process died unexpectedly" in r.getMessage()
+        and r.exc_info
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
-async def test_generate_ui_spawn_oserror_is_a_typed_error():
-    """An OSError from the worker spawn maps to internal_error, not a bare raise."""
+async def test_generate_ui_spawn_oserror_is_a_typed_error(caplog):
+    """An OSError from the worker spawn returns a static internal_error without its host path."""
+    import logging
+
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
         patch.object(generative_module, "_start_within_budget", new=AsyncMock()),
         patch.object(
@@ -1917,7 +1927,113 @@ async def test_generate_ui_spawn_oserror_is_a_typed_error():
         ),
     ):
         result = await gen_tool.fn(code="print(1)")
-    _assert_typed_generation_error(result, "internal_error", "Permission denied")
+    _assert_typed_generation_error(result, "internal_error", "Generative UI sandbox failed")
+    assert "/usr/local/bin/deno" not in result.structured_content["error"]
+    assert any(
+        r.name == "nextdns_mcp.generative" and "Permission denied" in r.getMessage() and r.exc_info
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_startup_stderr_stays_in_the_operator_log(caplog):
+    """Deno startup stderr with host paths is logged server-side, never returned to the client."""
+    import logging
+
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    worker = _stub_worker()
+    worker.start = AsyncMock(
+        side_effect=sandbox_module.SandboxInfrastructureError(
+            "Pyodide sandbox failed to start:\n"
+            'error: Module not found "file:///venv/prefab_ui/sandbox/runner.js"\n'
+            "cache=/tmp/nextdns-mcp-sandbox-abc"
+        )
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        patch.object(gen_ui, "_new_worker", return_value=worker),
+    ):
+        result = await gen_tool.fn(code="print(1)")
+    _assert_typed_generation_error(result, "internal_error", "Generative UI sandbox failed")
+    error_text = result.structured_content["error"]
+    assert "/venv/" not in error_text and "/tmp/" not in error_text
+    assert any(
+        r.name == "nextdns_mcp.generative"
+        and "/venv/prefab_ui/sandbox/runner.js" in r.getMessage()
+        and "/tmp/nextdns-mcp-sandbox-abc" in r.getMessage()
+        and r.exc_info
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_wrapped_worker_failure_is_sanitized(caplog):
+    """execute() rewrites worker failures into ValueError; the wrapped infrastructure type is sanitized."""
+    import logging
+
+    def wrapped_failure(*_args: Any, **_kwargs: Any) -> None:
+        try:
+            raise sandbox_module.SandboxInfrastructureError(
+                "Sandbox process died unexpectedly at /venv/prefab_ui/sandbox/runner.js"
+            )
+        except RuntimeError as exc:
+            raise ValueError(f"Code execution failed: {exc}") from exc
+
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    with (
+        caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
+        patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
+        patch.object(generative_module, "_start_within_budget", new=AsyncMock()),
+        patch.object(generative_module, "_execute_within_budget", new=AsyncMock(side_effect=wrapped_failure)),
+    ):
+        result = await gen_tool.fn(code="print(1)")
+    _assert_typed_generation_error(result, "internal_error", "Generative UI sandbox failed")
+    assert "/venv/" not in result.structured_content["error"]
+    assert any(
+        r.name == "nextdns_mcp.generative" and "/venv/prefab_ui" in r.getMessage() and r.exc_info
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_user_code_error_stays_actionable():
+    """A Python exception inside Pyodide is the caller's error and keeps its actionable message."""
+
+    def user_failure(*_args: Any, **_kwargs: Any) -> None:
+        try:
+            raise RuntimeError("NameError: name 'missing' is not defined")
+        except RuntimeError as exc:
+            raise ValueError(f"Code execution failed: {exc}") from exc
+
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    with (
+        patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
+        patch.object(generative_module, "_start_within_budget", new=AsyncMock()),
+        patch.object(generative_module, "_execute_within_budget", new=AsyncMock(side_effect=user_failure)),
+    ):
+        result = await gen_tool.fn(code="print(1)")
+    _assert_typed_generation_error(result, "internal_error", "Code execution failed")
+    assert "NameError: name 'missing' is not defined" in result.structured_content["error"]
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_missing_deno_keeps_the_container_e2e_signature():
+    """A host without Deno keeps the safe install hint (the container E2E names this failure by it)."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    missing = sandbox_module.SandboxConfigError(
+        "Deno is required for the Prefab sandbox. Install it from https://deno.land"
+    )
+    with (
+        patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
+        patch.object(generative_module, "_start_within_budget", new=AsyncMock(side_effect=missing)),
+        patch.object(generative_module, "_execute_within_budget", new=AsyncMock()),
+    ):
+        result = await gen_tool.fn(code="print(1)")
+    _assert_typed_generation_error(result, "internal_error", "Deno is required")
 
 
 @pytest.mark.asyncio

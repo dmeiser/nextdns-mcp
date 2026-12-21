@@ -63,6 +63,20 @@ _DISCARDED_STDERR_LINE = b"\n"
 _READY_SIGNAL_TEXT = "pyodide:ready"
 _READY_SIGNAL = _READY_SIGNAL_TEXT.encode()
 
+
+class SandboxInfrastructureError(RuntimeError):
+    """A host/worker failure whose diagnostics must stay server-side (issue #1246).
+
+    Spawn errors, startup stderr, and worker-gone failures carry host paths
+    and Deno diagnostics, so the tool layer returns a static client message
+    while logging this exception with its traceback.
+    """
+
+
+class SandboxConfigError(RuntimeError):
+    """A host-configuration refusal whose static message is safe to return to clients."""
+
+
 # Generated code can read this environment through Pyodide's full os module.
 # Forward only explicit names: credential-bearing variables may have unmarked
 # names (DB_DSN, SERVICE_ACCOUNT_JSON), and the DENO_ namespace itself contains
@@ -336,7 +350,7 @@ def _deno_binary() -> str:
         if resolved is None:
             resolved = shutil.which("deno")
             if resolved is None:
-                raise RuntimeError("Deno is required for the Prefab sandbox. Install it from https://deno.land")
+                raise SandboxConfigError("Deno is required for the Prefab sandbox. Install it from https://deno.land")
             _deno_binary_path = resolved
         return resolved
 
@@ -352,7 +366,7 @@ def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = 
     # server. Hosts without POSIX resource limits are refused rather than run
     # uncapped.
     if not _IS_POSIX:
-        raise RuntimeError(
+        raise SandboxConfigError(
             "Generative UI sandbox requires a POSIX host to enforce the file-size write ceiling (RLIMIT_FSIZE)"
         )
     write_paths = f"{cache_dir},{scratch_dir}" if cache_writable else str(scratch_dir)
@@ -454,12 +468,12 @@ async def _reap_cancelled_startup(starting: "asyncio.Future[subprocess.Popen[byt
     await _reap_process_off_loop(starting.result())
 
 
-def _startup_error(stderr_lines: list[str]) -> RuntimeError:
+def _startup_error(stderr_lines: list[str]) -> SandboxInfrastructureError:
     err = "\n".join(stderr_lines)
     if len(err) > MAX_STARTUP_ERROR_CHARS:
         edge = STARTUP_ERROR_EDGE_CHARS
         err = f"{err[:edge]}\n...\n{err[-edge:]}"
-    return RuntimeError(f"Pyodide sandbox failed to start:\n{err}")
+    return SandboxInfrastructureError(f"Pyodide sandbox failed to start:\n{err}")
 
 
 def _diagnostic_lines(tail: bytes) -> list[str]:
@@ -604,7 +618,7 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
     if proc.stderr is None:
-        raise RuntimeError("Pyodide sandbox worker has no stderr pipe")
+        raise SandboxInfrastructureError("Pyodide sandbox worker has no stderr pipe")
     bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
         decoded = await _read_startup_line(bounded_stderr)
@@ -659,12 +673,13 @@ class _BoundedStdout:
         return b"".join(chunks)
 
 
-class _WorkerGone(RuntimeError):
+class _WorkerGone(SandboxInfrastructureError):
     """The worker is unusable — a pipe died, it answered with nothing, or its answer was malformed.
 
-    ``DenoPyodideSandbox.run`` reports it to the caller as ``RuntimeError``, the
-    failure type ``prefab_ui.generative.execute`` turns into the tool's
-    ``ValueError``, and discards the worker.
+    ``DenoPyodideSandbox.run`` reports it to the caller as a
+    :class:`SandboxInfrastructureError`, the failure type
+    ``prefab_ui.generative.execute`` turns into the tool's ``ValueError`` while
+    keeping the infrastructure class as its cause, and discards the worker.
     """
 
 
@@ -819,7 +834,7 @@ class DenoPyodideSandbox:
             try:
                 return await self._execute(code, data)
             except _WorkerGone as exc:
-                raise RuntimeError(str(exc)) from None
+                raise SandboxInfrastructureError(str(exc)) from None
             finally:
                 await asyncio.to_thread(self.stop)
 

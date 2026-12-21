@@ -34,6 +34,8 @@ from .generative_sandbox import (
     SANDBOX_START_TIMEOUT,
     DenoPyodideSandbox,
     ResultTooLarge,
+    SandboxConfigError,
+    SandboxInfrastructureError,
 )
 from .generative_validation import (
     CHART_PLACEMENT_NOTE,
@@ -59,6 +61,8 @@ MAX_CONCURRENT_SANDBOXES = 2
 # Pre-started, never-executed workers keep the Deno/Pyodide cold start off the
 # render path; each is still discarded after one render (issue #996).
 WORKER_POOL_SIZE = MAX_CONCURRENT_SANDBOXES
+# Host/worker failures can carry paths and Deno stderr; those stay in the log.
+SANDBOX_FAILURE_MESSAGE = "Generative UI sandbox failed"
 
 
 def _build_renderer_resource(csp: ResourceCSP) -> Resource:
@@ -397,9 +401,10 @@ async def _run_guarded(
     missing Deno, a failed spawn, a serializer failure, or the generated
     code's own failure as ``RuntimeError``/``ValueError``/``OSError`` — each
     becomes the flagged typed payload callers branch on instead of a bare
-    exception FastMCP renders as text. The runtime classes are logged:
-    returning a payload instead of raising means FastMCP's own error logging
-    no longer sees them.
+    exception FastMCP renders as text. Host and worker failures answer a
+    static message while their diagnostics are logged; user code errors stay
+    actionable. All failures are logged: returning a payload instead of
+    raising means FastMCP's own error logging no longer sees them.
     """
     try:
         result = await run(f"{SANDBOX_PRELUDE}\n{code}", payload)
@@ -411,8 +416,7 @@ async def _run_guarded(
         logger.warning("generate_prefab_ui refused its own result: %s", exc)
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, str(exc))
     except (RuntimeError, ValueError, OSError) as exc:
-        logger.warning("generate_prefab_ui execution failed: %s", exc, exc_info=True)
-        return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
+        return _sandbox_error_result(exc)
     too_large = byte_limit_message(result_size, MAX_RESULT_BYTES, "result")
     if too_large is not None:
         # A result inside the wire slack never raises ResultTooLarge; log the
@@ -422,6 +426,45 @@ async def _run_guarded(
         )
         return _generation_error(ErrorCode.RESPONSE_TOO_LARGE, too_large)
     return result
+
+
+def _sandbox_error_result(exc: BaseException) -> ToolResult:
+    """Map a sandbox failure to ``internal_error`` without returning host diagnostics to clients."""
+    logger.warning("generate_prefab_ui execution failed: %s", exc, exc_info=True)
+    if _is_infrastructure_failure(exc):
+        return _generation_error(ErrorCode.INTERNAL_ERROR, SANDBOX_FAILURE_MESSAGE)
+    return _generation_error(ErrorCode.INTERNAL_ERROR, str(exc))
+
+
+def _cause_chain(exc: BaseException) -> list[BaseException]:
+    """Every explicit ``__cause__`` below ``exc``, nearest first."""
+    causes: list[BaseException] = []
+    cause = exc.__cause__
+    while cause is not None:
+        causes.append(cause)
+        cause = cause.__cause__
+    return causes
+
+
+def _carries_config_error(exc: BaseException) -> bool:
+    """True when ``exc`` or an explicit cause is a client-safe configuration refusal."""
+    return isinstance(exc, SandboxConfigError) or any(
+        isinstance(item, SandboxConfigError) for item in _cause_chain(exc)
+    )
+
+
+def _wraps_infrastructure_error(exc: BaseException) -> bool:
+    """True when an explicit cause is a sandbox host/worker failure."""
+    return any(isinstance(item, (OSError, SandboxInfrastructureError)) for item in _cause_chain(exc))
+
+
+def _is_infrastructure_failure(exc: BaseException) -> bool:
+    """True for a host/worker failure, including execute()'s ValueError wrapping one."""
+    if _carries_config_error(exc):
+        return False
+    if isinstance(exc, (OSError, RuntimeError)):
+        return True
+    return _wraps_infrastructure_error(exc)
 
 
 def _generation_error(code: str, message: str) -> ToolResult:
