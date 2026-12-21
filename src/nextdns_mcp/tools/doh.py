@@ -14,7 +14,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
 
@@ -120,7 +119,7 @@ def _build_doh_metadata(
         "profile_id": profile_id,
         "query_domain": domain,
         "query_type": record_type,
-        "doh_endpoint": f"{doh_url}?{urlencode({'name': domain, 'type': record_type})}",
+        "doh_endpoint": f"{doh_url}?name={domain}&type={record_type}",
     }
 
     if status is not None:
@@ -228,9 +227,6 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
     access = load_profile_access_control()
     if not access.can_read(target_profile):
         return _read_denied(target_profile)
-
-    if not domain.strip():
-        return error_payload(ErrorCode.INVALID_ARGUMENT, "Domain must not be blank.", domain=domain)
 
     is_valid, record_type_upper = _normalize_and_validate_record_type(record_type)
     if not is_valid:

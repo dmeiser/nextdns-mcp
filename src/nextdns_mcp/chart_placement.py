@@ -86,7 +86,6 @@ def _call_children(node: ast.Call) -> Iterator[ast.AST]:
 def _call_visits(node: ast.Call, in_tab: bool, ctx: _PlacementContext) -> Iterator[tuple[ast.AST, bool]]:
     """Yield child visits for a call: a Tab, or a call attached to one, opens tab scope."""
     if _opens_tab_scope(node, ctx):
-        yield node.func, in_tab
         for child in _call_children(node):
             yield child, True
     else:

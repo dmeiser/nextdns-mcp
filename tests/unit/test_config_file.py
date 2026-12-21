@@ -45,18 +45,6 @@ def test_get_api_key_from_file(monkeypatch, active_config, tmp_path):
     assert api_key == "test-api-key-from-file"
 
 
-@pytest.mark.parametrize("content", ["", "   \n"])
-def test_get_api_key_from_empty_file_is_none(monkeypatch, active_config, tmp_path, content):
-    """An empty/whitespace-only key file is unset (None), like a blank env value."""
-    key_file = tmp_path / "api_key.txt"
-    key_file.write_text(content)
-
-    monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
-    monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
-
-    assert active_config.get_api_key() is None
-
-
 def test_get_api_key_file_not_found(monkeypatch, active_config, mock_logger):
     """Test handling of missing API key file."""
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)

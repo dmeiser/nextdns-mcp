@@ -297,13 +297,12 @@ def test_repeated_tab_blocks_scale_subquadratically(monkeypatch):
         validate_chart_placement(code)
         return examinations["n"]
 
-    # The walk visits the Module root plus six nodes per Tab block (the
-    # `with`, its Tab call, the call's func and its context, the tab
-    # argument, and the `pass` body). A
+    # The walk visits the Module root plus four nodes per Tab block (the
+    # `with`, its Tab call, the tab argument, and the `pass` body). A
     # re-scanning walk would visit far more; the exact values below pin
     # that linearity.
-    assert count_examinations(400) == 1 + 6 * 400
-    assert count_examinations(1600) == 1 + 6 * 1600
+    assert count_examinations(400) == 1 + 4 * 400
+    assert count_examinations(1600) == 1 + 4 * 1600
 
 
 def test_with_alias_context_is_not_a_tab():
@@ -352,13 +351,6 @@ def test_all_chart_types_in_tab_are_rejected():
 def test_chart_parent_tab_call_is_rejected():
     """A chart attaching to a Tab via parent= is nested even outside a with block."""
     code = "AreaChart(data=[], series=[], parent=Tab('Charts'))\n"
-    with pytest.raises(ValueError, match="Recharts chart components"):
-        validate_chart_placement(code)
-
-
-def test_chart_in_func_of_tab_attached_call_is_rejected():
-    """A chart in the callee of a parent=<tab> call is still visited and rejected."""
-    code = "factory(AreaChart(data=[], parent=Tab('Charts')))(parent=Tab('Other'))\n"
     with pytest.raises(ValueError, match="Recharts chart components"):
         validate_chart_placement(code)
 

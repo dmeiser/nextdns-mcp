@@ -335,20 +335,6 @@ def _schema_declared_types(schema: dict[str, Any]) -> set[str]:
     return set()
 
 
-def _subschema_items_schema(prop_schema: dict[str, Any]) -> dict[str, Any] | None:
-    """The ``items`` schema of the first array ``anyOf``/``oneOf`` subschema, if any.
-
-    Nullable arrays declare their items inside a subschema
-    (``anyOf: [{type: array, items: ...}, {type: null}]``); a subschema
-    whose ``items`` is not a schema object declares nothing.
-    """
-    subschemas = list(prop_schema.get("anyOf", [])) + list(prop_schema.get("oneOf", []))
-    for subschema in subschemas:
-        if isinstance(subschema, dict) and isinstance(subschema.get("items"), dict):
-            return subschema["items"]
-    return None
-
-
 def _is_bool_shaped(value: str) -> bool:
     """Whether the string spells a boolean: ``true`` or ``false``, any case."""
     return value.lower() in ("true", "false")
@@ -544,8 +530,6 @@ class StripExtraFieldsMiddleware(Middleware):
         from "rebuilt" by identity instead of re-walking the elements.
         """
         items_schema = prop_schema.get("items") if isinstance(prop_schema, dict) else None
-        if items_schema is None and isinstance(prop_schema, dict):
-            items_schema = _subschema_items_schema(prop_schema)
         items_types = self._get_schema_property_types(items_schema)
         coerced_items: list[Any] = []
         changed = False
