@@ -835,14 +835,17 @@ def _rewrites_contains(rest_resp: Any, names: list[str]) -> bool:
 
 def _row_has_count(row: dict[str, Any]) -> bool:
     """Whether a row carries a positive numeric count."""
-    return any(isinstance(value, (int, float)) and value > 0 for value in row.values())
+    return any(isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 for value in row.values())
 
 
 _COUNT_KEYS = ("queries", "blockedQueries", "total")
 
 
 def _body_has_count(body: dict[str, Any]) -> bool:
-    return any(isinstance(body.get(key), (int, float)) and body[key] > 0 for key in _COUNT_KEYS)
+    return any(
+        isinstance(body.get(key), (int, float)) and not isinstance(body.get(key), bool) and body[key] > 0
+        for key in _COUNT_KEYS
+    )
 
 
 def _rows_have_counts(rows: list[Any]) -> bool:

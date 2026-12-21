@@ -89,9 +89,17 @@ def _share_ratio(count: int, total: int) -> float:
 
 
 def item_queries(item: dict[str, Any]) -> int:
-    """Extract integer query count from an item dict."""
+    """Extract integer query count from an item dict.
+
+    A boolean ``queries`` is malformed upstream data, not a count: ``bool`` is
+    a subclass of ``int``, so ``int(True)`` would otherwise report one query
+    the row never had.
+    """
+    raw = item.get("queries")
+    if isinstance(raw, bool):
+        return 0
     try:
-        return int(item.get("queries") or 0)
+        return int(raw or 0)
     except (ValueError, TypeError, OverflowError):
         return 0
 
@@ -195,8 +203,10 @@ def ip_label(item: dict[str, Any]) -> str:
 
 def ip_row(item: dict[str, Any], ip: str) -> dict[str, Any]:
     """Format one IP address row with the IP already shaped for the summary."""
-    geo = item.get("geo") or {}
-    network = item.get("network") or {}
+    geo_raw = item.get("geo")
+    geo = geo_raw if isinstance(geo_raw, dict) else {}
+    network_raw = item.get("network")
+    network = network_raw if isinstance(network_raw, dict) else {}
     return {
         "ip": ip,
         "isp": sanitize_label(network.get("isp") or "-"),
@@ -273,7 +283,7 @@ def _accumulate_domains(domains: list[str] | None, budget: int = 60) -> str:
     truncated prefix of that domain. The function stops reading further domains once the
     budget would be exceeded, avoiding a full join of the input list.
     """
-    if not domains:
+    if not isinstance(domains, list) or not domains:
         return ""
     labels: list[str] = []
     first = sanitize_label(domains[0])
@@ -303,8 +313,16 @@ def destination_row(item: dict[str, Any], country: str) -> dict[str, Any]:
 
 
 def payload_data(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Extract list data rows from an API payload dictionary."""
-    return (payload or {}).get("data") or []
+    """Extract list data rows from an API payload dictionary.
+
+    Only a list of dict rows is data; any other shape upstream sent degrades
+    to no rows rather than propagating a stray string or scalar into the
+    row shapers as if it were a row.
+    """
+    if not isinstance(payload, dict):
+        return []
+    raw = payload.get("data")
+    return [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
 
 
 def _overview_interval(from_time: str | int, to_time: str | int) -> int:
