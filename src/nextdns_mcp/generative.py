@@ -496,8 +496,15 @@ def _build_components_tool(name: str) -> Tool:
     actually runs in.
     """
 
-    def search_prefab_components(query: str = "", detail: bool | None = None, limit: int | None = None) -> str:
+    def search_prefab_components(
+        query: str = "", detail: bool | None = None, limit: int | None = None
+    ) -> str | ToolResult:
         """Search the Prefab component library (see the tool description)."""
+        # Upstream slices ``matches[:limit]`` unchecked: a negative limit
+        # bypasses its default 8-item cap and dumps nearly the whole catalog,
+        # and an unbounded positive limit does the same. Bound it here.
+        if limit is not None and not (1 <= limit <= 50):
+            return _generation_error(ErrorCode.INVALID_ARGUMENT, f"limit must be between 1 and 50, got {limit}")
         return prefab_generative.search_components(query, detail=detail, limit=limit)
 
     doc = (prefab_generative.search_components.__doc__ or "") + CHART_PLACEMENT_NOTE
