@@ -12,6 +12,7 @@ for the payload type and the shared depth guard, never the other way round.
 SPDX-License-Identifier: MIT
 """
 
+import html
 import json
 import logging
 import math
@@ -112,7 +113,7 @@ GENERATE_DOC = (
     "interpolation in an `action`, `key`, `name`, `url`, `href`, `src`, `poster`, `type` or `let` "
     "binding; those three components anywhere in the tree, including inside `state`; "
     "any object naming a component type in `state` or table rows is checked as that "
-    "component too; non-`https://` link, media `src`/`poster`, and Markdown link/image "
+    "component too; non-`https://` link, media `src`/`poster`, and Markdown link/image/autolink "
     "URLs (and any `{{ ... }}` anywhere in Markdown `content`); `style` dicts on any node; "
     "external stylesheets, inline CSS and app-level `tools`; and state keys with a "
     "'$'-prefixed segment (including dotted or whitespace-padded segments). The prelude exports only the display-only "
@@ -565,10 +566,20 @@ _COMPONENT_CHILD_KEYS = ("children", "else")
 _LINK_COMPONENT_TYPE = "Link"
 _MARKDOWN_COMPONENT_TYPE = "Markdown"
 _MARKDOWN_REF_DEF_RE = re.compile(
-    r"^[ \t]{0,3}(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
+    r"^[ \t]{0,3}(?:(?:>[ \t]*)|(?:[-*+]|\d+[.)])[ \t]+)*"
+    r"\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])+\]:"
+    r"[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
     re.MULTILINE,
 )
 _MARKDOWN_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\s]*|[^<>\s@]+@[^<>\s@]+)>")
+_MARKDOWN_BARE_AUTOLINK_RE = re.compile(
+    r"(?<![\w@./-])((?:https?|ftp)://[^\s<>)\]]+|www\.[^\s<>)\]]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+)
+_MARKDOWN_HTML_ATTR_RE = re.compile(
+    r"<[^>]*\b(?:href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE,
+)
+_MARKDOWN_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,./:;<=>?@\[\]\\^`{|}~-])")
 _RESERVED_STATE_PREFIX = "$"
 
 
@@ -879,19 +890,28 @@ def _scan_balanced_markdown_dest(content: str) -> str:
     return content
 
 
-def _extract_inline_markdown_dest(content: str, start: int) -> str:
+def _extract_inline_markdown_dest(content: str, start: int) -> tuple[str, int]:
+    """Return the destination at ``start`` and the index just past it.
+
+    Advancing past the consumed destination keeps the scan out of its interior;
+    a title after it is still scanned for a nested ``](`` (fail-closed).
+    """
     rest = content[start:].lstrip()
+    dest_start = len(content) - len(rest)
     if rest.startswith("<"):
         end = rest.find(">", 1)
-        return rest[1:end] if end != -1 else rest[1:]
-    return _scan_balanced_markdown_dest(rest)
+        if end == -1:
+            return rest[1:], len(content)
+        return rest[1:end], dest_start + end + 1
+    dest = _scan_balanced_markdown_dest(rest)
+    return dest, dest_start + len(dest)
 
 
 def _iter_inline_markdown_destinations(content: str) -> Iterable[str]:
     pos = 0
     while (idx := content.find("](", pos)) != -1:
-        yield _extract_inline_markdown_dest(content, idx + 2)
-        pos = idx + 2
+        dest, pos = _extract_inline_markdown_dest(content, idx + 2)
+        yield dest
 
 
 def _iter_ref_def_destinations(content: str) -> Iterable[str]:
@@ -905,10 +925,27 @@ def _iter_autolink_destinations(content: str) -> Iterable[str]:
         yield match.group(1)
 
 
+def _iter_bare_autolink_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_BARE_AUTOLINK_RE.finditer(content):
+        yield match.group(1)
+
+
+def _iter_html_attr_destinations(content: str) -> Iterable[str]:
+    for match in _MARKDOWN_HTML_ATTR_RE.finditer(content):
+        yield next(value for value in match.groups() if value is not None)
+
+
 def _iter_markdown_destinations(content: str) -> Iterable[str]:
     yield from _iter_inline_markdown_destinations(content)
     yield from _iter_ref_def_destinations(content)
     yield from _iter_autolink_destinations(content)
+    yield from _iter_bare_autolink_destinations(content)
+    yield from _iter_html_attr_destinations(content)
+
+
+def _decode_markdown_dest(value: str) -> str:
+    """Resolve HTML entities and backslash escapes, as the renderer does before emitting the href."""
+    return _MARKDOWN_ESCAPE_RE.sub(r"\1", html.unescape(value))
 
 
 def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
@@ -925,8 +962,10 @@ def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
             "Markdown content uses reactive interpolation",
             "Markdown content uses reactive interpolation",
         )
-    for target in _iter_markdown_destinations(content):
-        _require_https_url(target, "Markdown target")
+    # Renderers normalize CR/CRLF line endings; scan the same lines they parse.
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    for target in _iter_markdown_destinations(normalized):
+        _require_https_url(_decode_markdown_dest(target), "Markdown target")
 
 
 def _check_media_src(node: dict[str, Any], node_type: str) -> None:
