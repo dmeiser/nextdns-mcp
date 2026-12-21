@@ -206,6 +206,29 @@ class TestProductionServerTools:
         assert tools["deleteProfile"].annotations.destructive_hint is True
 
     @pytest.mark.asyncio
+    async def test_the_composite_tools_carry_human_readable_titles(self):
+        """Composites get the same segmented-title treatment as generated tools."""
+        from nextdns_mcp.server import build_mcp_server
+
+        tools = {tool.name: tool for tool in await build_mcp_server().list_tools()}
+        assert tools["plotAnalytics"].title == "Plot analytics"
+        assert tools["dohLookup"].title == "Doh lookup"
+        assert tools["overviewDashboard"].title == "Overview dashboard"
+
+    def test_building_the_server_logs_configuration_not_client_creation(self, mock_api_key, monkeypatch, caplog):
+        """Building configures the server; no HTTP client is constructed until first use (ADR 0004)."""
+        from nextdns_mcp.server import build_mcp_server
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+        monkeypatch.setenv("NEXTDNS_API_BASE", "https://proxy.internal.example.com")
+        caplog.set_level(logging.INFO, logger="nextdns_mcp.server")
+
+        build_mcp_server()
+
+        assert "Configuring MCP server for https://proxy.internal.example.com" in caplog.text
+        assert "Creating HTTP client" not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_generative_ui_tools_omitted_by_default(self, monkeypatch):
         monkeypatch.delenv("NEXTDNS_GENERATIVE_UI", raising=False)
         names = await self._published_names()

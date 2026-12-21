@@ -223,6 +223,26 @@ class TestAllowListFollowsTheCreationTimeBase:
 
         assert hosts == client_module.ALLOWED_DESTINATION_HOSTS | client_module.LOOPBACK_HOSTS
 
+    def test_the_host_allow_list_cache_is_bounded_and_reused(self) -> None:
+        """The memo is a bounded LRU keyed by the configured base, not an unbounded dict."""
+        allowlist = client_module._allowed_destination_hosts
+        allowlist.cache_clear()
+        try:
+            first = allowlist("https://proxy-a.internal.example.com")
+            again = allowlist("https://proxy-a.internal.example.com")
+            assert again is first
+
+            for index in range(20):
+                allowlist(f"https://proxy-{index}.internal.example.com")
+
+            info = allowlist.cache_info()
+            assert info.maxsize == 16
+            assert info.currsize == 16
+            assert info.hits == 1
+            assert "proxy-a.internal.example.com" in allowlist("https://proxy-a.internal.example.com")
+        finally:
+            allowlist.cache_clear()
+
 
 class TestFactoryResolvesOneBasePerClient:
     """One configuration read per client: the aim and the allowance cannot be two different bases."""

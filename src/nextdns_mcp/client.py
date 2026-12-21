@@ -8,6 +8,7 @@ import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from types import TracebackType
 from typing import Any, Self
 
@@ -23,7 +24,7 @@ from .config import (
     load_profile_access_control,
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
-from .errors import ErrorCode, StateOwnershipError, error_payload
+from .errors import ErrorCode, MissingApiKeyError, StateOwnershipError, error_payload
 from .state import LazyAsyncClientOwner, publish_owner, resolve_owner, resolve_state_attribute
 
 logger = logging.getLogger(__name__)
@@ -56,9 +57,7 @@ def _configured_destination_base() -> str:
         return ""
 
 
-_ALLOWED_HOSTS_BY_BASE: dict[str, frozenset[str]] = {}
-
-
+@lru_cache(maxsize=16)
 def _allowed_destination_hosts(configured_base: str = "") -> frozenset[str]:
     """Return every host a request may be sent to, for one configured base.
 
@@ -79,16 +78,11 @@ def _allowed_destination_hosts(configured_base: str = "") -> frozenset[str]:
     The answer only changes when ``configured_base`` does, so it is memoized
     per base.
     """
-    cached = _ALLOWED_HOSTS_BY_BASE.get(configured_base)
-    if cached is not None:
-        return cached
     hosts = set(ALLOWED_DESTINATION_HOSTS) | set(LOOPBACK_HOSTS)
     configured = _normalized_host(httpx.URL(str(configured_base)).host) if configured_base else ""
     if configured:
         hosts.add(configured)
-    result = frozenset(hosts)
-    _ALLOWED_HOSTS_BY_BASE[configured_base] = result
-    return result
+    return frozenset(hosts)
 
 
 def redacted(url: str) -> str:
@@ -657,7 +651,7 @@ def _authenticated_client_kwargs(config: ServerConfig | None = None) -> dict[str
     """
     key, base_url, timeout = _auth_settings(config)
     if not key or not key.strip():
-        raise ConfigurationError(
+        raise MissingApiKeyError(
             "NEXTDNS_API_KEY is required. Set the NEXTDNS_API_KEY environment "
             "variable or NEXTDNS_API_KEY_FILE pointing to a Docker secret."
         )
@@ -687,8 +681,9 @@ def create_nextdns_client(config: ServerConfig | None = None) -> AccessControlle
             and access control
 
     Raises:
-        ConfigurationError: If the API key is absent or empty, or
-            NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
+        MissingApiKeyError: If the API key is absent or empty.
+        ConfigurationError: If NEXTDNS_HTTP_TIMEOUT is not a positive number
+            of seconds.
     """
     return AccessControlledClient(**_authenticated_client_kwargs(config))
 
@@ -781,8 +776,9 @@ def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTrans
             callers without one keep reading the process environment here.
 
     Raises:
-        ConfigurationError: If the API key is absent or empty, or
-            NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
+        MissingApiKeyError: If the API key is absent or empty.
+        ConfigurationError: If NEXTDNS_HTTP_TIMEOUT is not a positive number
+            of seconds.
     """
     return RawProbeTransport(**_authenticated_client_kwargs(config))
 

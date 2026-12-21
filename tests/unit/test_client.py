@@ -4,7 +4,7 @@ import httpx
 import pytest
 
 from nextdns_mcp import client as client_module
-from nextdns_mcp.config import ConfigurationError
+from nextdns_mcp.config import ConfigurationError, MissingApiKeyError
 
 
 class TestCreateNextdnsClient:
@@ -251,6 +251,17 @@ class TestCreateNextdnsClient:
 
         assert "NEXTDNS_API_KEY is required" in str(exc_info.value)
         assert issubclass(ConfigurationError, ValueError)
+
+    def test_create_client_raises_missing_api_key_error_when_key_is_absent(self, monkeypatch):
+        """The missing-key path raises MissingApiKeyError, still catchable as ConfigurationError."""
+        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+
+        with pytest.raises(MissingApiKeyError) as exc_info:
+            client_module._authenticated_client_kwargs()
+
+        assert isinstance(exc_info.value, ConfigurationError)
+        assert "NEXTDNS_API_KEY is required" in str(exc_info.value)
 
     def test_create_client_raises_configuration_error_on_empty_api_key(self, monkeypatch):
         """Regression test for #185: create_nextdns_client raises ConfigurationError when key is empty string."""

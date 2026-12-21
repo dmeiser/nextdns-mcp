@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from nextdns_mcp import client as client_module
-from nextdns_mcp.config import ConfigurationError
+from nextdns_mcp.config import ConfigurationError, MissingApiKeyError
 from nextdns_mcp.health import (
     HEALTH_CACHE_TTL,
     HEALTH_PROBE_PATH,
@@ -396,12 +396,31 @@ async def test_health_never_leaks_key_material_or_the_probe_body(monkeypatch, mo
     assert body == {"status": "error"}
 
 
-async def test_health_returns_503_when_no_api_key_is_usable():
+async def test_health_returns_503_when_no_api_key_is_usable(monkeypatch, caplog):
     """A missing or empty API key is reported as 503, not a 500 — and says no more."""
-    status_code, body = await _call_health(create_mcp_server().http_app())
+    monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
+    monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.health"):
+        status_code, body = await _call_health(create_mcp_server().http_app())
 
     assert status_code == 503
     assert body == {"status": "error"}
+    assert "class=auth" in caplog.text
+    assert "No usable NextDNS API key is configured" in caplog.text
+
+
+async def test_a_missing_api_key_error_is_classified_as_auth_by_type(monkeypatch, caplog):
+    """MissingApiKeyError is auth by its type, even when its message names no setting."""
+    _install_client(monkeypatch, MissingApiKeyError("no key configured"))
+
+    with caplog.at_level(logging.WARNING, logger="nextdns_mcp.health"):
+        status_code, body = await _call_health(create_mcp_server().http_app())
+
+    assert status_code == 503
+    assert body == {"status": "error"}
+    assert "class=auth" in caplog.text
+    assert "No usable NextDNS API key is configured" in caplog.text
 
 
 async def test_an_invalid_http_timeout_is_reported_as_unready_without_naming_it(monkeypatch, mock_api_key):

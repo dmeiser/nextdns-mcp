@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .client import ProbeClientOwner, RawProbeTransport
-from .config import ConfigurationError
+from .config import ConfigurationError, MissingApiKeyError
 from .lifespan import server_resources
 
 logger = logging.getLogger(__name__)
@@ -236,24 +236,25 @@ def _log_readiness_failure(failure: _HealthFailure) -> None:
 _CONFIG_ENV_VAR = re.compile(r"NEXTDNS_[A-Z0-9_]+")
 """A NEXTDNS_* environment variable name inside a ConfigurationError message.
 
-Every ConfigurationError the client constructors raise names the setting it
-blames, so the classification reads the variable out of the caught exception
-instead of re-reading os.environ and guessing (issue #785)."""
-
-_API_KEY_ENV_VARS = frozenset({"NEXTDNS_API_KEY", "NEXTDNS_API_KEY_FILE"})
-"""Variables whose failure is an authentication problem, not an unreachable API."""
+Every non-key ConfigurationError the client constructors raise names the
+setting it blames, so the classification reads the variable out of the caught
+exception instead of re-reading os.environ and guessing (issue #785). A missing
+API key is classified by its typed error instead.
+"""
 
 
 def _configuration_failure(exc: ConfigurationError) -> _HealthFailure:
-    """Classify a ConfigurationError from building the client by the setting it names.
+    """Classify a ConfigurationError from building the client.
 
-    Only the variable name is reported - never the exception message, which can
-    quote the invalid value - so the warning stays sanitized while the operator
-    learns which setting to fix.
+    A missing or empty API key raises MissingApiKeyError and is classified by
+    type, so that case never reads exception text. Any other configuration
+    error is unreachable, and only the setting name is reported - never the
+    exception message, which can quote the invalid value - so the warning stays
+    sanitized while the operator learns which setting to fix.
     """
-    match = _CONFIG_ENV_VAR.search(str(exc))
-    if match is not None and match.group(0) in _API_KEY_ENV_VARS:
+    if isinstance(exc, MissingApiKeyError):
         return _HealthFailure(HEALTH_FAILURE_AUTH, "No usable NextDNS API key is configured")
+    match = _CONFIG_ENV_VAR.search(str(exc))
     if match is not None:
         return _HealthFailure(
             HEALTH_FAILURE_UNREACHABLE,
