@@ -28,6 +28,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
 
 from .constants import SYNTHETIC_TOOL_NAMES, escape_control_chars
+from .payload import is_prefab_payload
 from .utils import (
     BARE_NEGATIVE_RE,
     NOW_OFFSET_RE,
@@ -246,7 +247,7 @@ def _report_ignored_arguments(
     if not isinstance(structured, dict):
         _annotate_content_only(result, ignored, hint)
         return
-    if "$prefab" in structured:
+    if is_prefab_payload(structured):
         _annotate_content_only(result, ignored, hint)
         return
     _annotate_structured_ignored(structured, ignored, hint, hint_for)

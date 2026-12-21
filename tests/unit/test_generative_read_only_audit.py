@@ -102,8 +102,8 @@ class TestReadOnlyWithholdsTheGenerator:
 
         assert refusal.is_error
         assert refusal.structured_content["code"] == ErrorCode.WRITE_ACCESS_DENIED
-        assert refusal.structured_content["status_code"] == 403
-        assert refusal.structured_content["profile_id"] == ""
+        assert "status_code" not in refusal.structured_content
+        assert "profile_id" not in refusal.structured_content
         assert "NEXTDNS_READ_ONLY" in refusal.structured_content["error"]
         assert "read-only" in caplog.text
         assert CODE not in caplog.text

@@ -11,6 +11,8 @@ and the component types of a Prefab UI document. Reads the full payload
 from collections.abc import Iterator
 from typing import Any
 
+from ..payload import is_prefab_payload
+
 EVIDENCE_MAX_ITEMS = 50
 EVIDENCE_MAX_ID_CHARS = 120
 COMPONENT_MAX_DEPTH = 64
@@ -198,7 +200,7 @@ def _created_id_of(data: Any) -> str:
 
 def _prefab_evidence(structured: dict[str, Any]) -> dict[str, Any]:
     """Component and UI-action facts lifted out of a Prefab UI document."""
-    if "$prefab" not in structured:
+    if not is_prefab_payload(structured):
         return {}
     types: set[str] = set()
     actions: set[str] = set()

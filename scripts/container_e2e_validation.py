@@ -18,6 +18,7 @@ from mcp.types import ImageContent, TextContent
 
 from nextdns_mcp.constants import is_write_operation
 from nextdns_mcp.payload import has_error_field
+from nextdns_mcp.payload import is_prefab_payload as is_prefab_mapping
 from nextdns_mcp.server import (
     generative_ui_content_tool_names,
     generative_ui_data_tool_names,
@@ -387,17 +388,12 @@ def is_prefab_payload(result: Any, content: ResponseContent | None = None) -> bo
     The document may arrive as ``structured_content`` on the result or as a
     JSON body in the text content, so both are checked.
     """
-    return any(isinstance(c, dict) and "$prefab" in c for c in prefab_candidates(result, content))
+    return any(is_prefab_mapping(c) for c in prefab_candidates(result, content))
 
 
 def has_view_payload(candidates: list[Any]) -> bool:
     """True when any candidate carries a Prefab document with a top-level view."""
-    for candidate in candidates:
-        if not isinstance(candidate, dict):
-            continue
-        if "$prefab" in candidate and "view" in candidate:
-            return True
-    return False
+    return any(is_prefab_mapping(candidate) and "view" in candidate for candidate in candidates)
 
 
 def has_chart_content(result: Any, content: ResponseContent, tool_name: str = "") -> bool:
