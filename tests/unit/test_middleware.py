@@ -360,6 +360,26 @@ class TestStripExtraFieldsMiddleware:
 
         assert coerced is body
 
+    def test_coerce_list_value_legacy_wrapper_coerces_items(self, middleware):
+        """The pre-tracking ``_coerce_list_value`` entry point keeps its contract."""
+        assert middleware._coerce_list_value(["1", "2"], {"type": "array", "items": {"type": "integer"}}) == [1, 2]
+        assert middleware._coerce_list_value(["a"], {"type": "array", "items": {"type": "string"}}) == ["a"]
+
+    @pytest.mark.asyncio
+    async def test_prepare_arguments_unknown_tool_returns_arguments_untouched(self, middleware):
+        """``_prepare_arguments`` keeps its two-tuple shape on the unknown-tool path.
+
+        With no resolvable tool there is nothing to strip or coerce against, so
+        the arguments come back as they arrived and the dropped list is empty;
+        FastMCP downstream owns the unknown-tool error.
+        """
+        server = _FakeServer(get_tool=AsyncMock(return_value=None))
+
+        prepared, ignored = await middleware._prepare_arguments(server, "noSuchTool", {"domain": "example.com"})
+
+        assert prepared == {"domain": "example.com"}
+        assert ignored == []
+
     def test_coerce_list_with_a_changed_element_returns_a_new_list(self, middleware):
         """One coerced element rebuilds the list; the caller's list keeps its values."""
         body = ["1", "2"]
