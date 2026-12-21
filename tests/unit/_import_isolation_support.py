@@ -23,6 +23,10 @@ def assert_import_excludes(
     ``extra_assertions`` are source lines run after the exclusion check, for
     callers that also assert a value or a second module's absence.
     """
+    if isinstance(import_lines, str):
+        import_lines = (import_lines,)
+    if isinstance(extra_assertions, str):
+        extra_assertions = (extra_assertions,)
     lines = [
         "import sys",
         *import_lines,

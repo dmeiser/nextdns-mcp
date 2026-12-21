@@ -15,6 +15,7 @@ suites at once instead of drifting between five hand-copied blocks.
 SPDX-License-Identifier: MIT
 """
 
+import copy
 from typing import Any
 
 import pytest
@@ -65,7 +66,7 @@ class FakeMeasureClient:
             # The listing answer: `_readable_rows` demands a `data` list, and
             # absence verdicts are only proven from a readable listing.
             return {"status": 200, "ok": True, "body": {"data": list(self._profiles)}}
-        body = {} if self._unknown_body is None else self._unknown_body
+        body = {} if self._unknown_body is None else copy.deepcopy(self._unknown_body)
         return {"status": 200, "ok": True, "body": body}
 
     async def rest_post(self, path, json_body=None):
@@ -94,11 +95,12 @@ class FakeVerifyClient(FakeMeasureClient):
     tests were written against, rather than the measurement suites' ``{}``.
     """
 
-    def __init__(self, profiles=None, by_path=None, delete_ok=True, plot_profile=""):
+    def __init__(self, profiles=None, by_path=None, delete_ok=True, post_result=None, plot_profile=""):
         super().__init__(
             profiles=profiles,
             by_path=by_path,
             delete_ok=delete_ok,
+            post_result=post_result,
             plot_profile=plot_profile,
             unknown_body={"data": {}},
         )
