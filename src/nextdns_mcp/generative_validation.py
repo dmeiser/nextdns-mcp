@@ -566,7 +566,7 @@ _COMPONENT_CHILD_KEYS = ("children", "else")
 _LINK_COMPONENT_TYPE = "Link"
 _MARKDOWN_COMPONENT_TYPE = "Markdown"
 _MARKDOWN_REF_DEF_RE = re.compile(
-    r"^[ \t]{0,3}(?:(?:>[ \t]*)|(?:[-*+]|\d+[.)])[ \t]+)*"
+    r"^[ \t]*(?:(?:>[ \t]*)|(?:[-*+]|\d+[.)])[ \t]+)*"
     r"\[(?:\\.|[^\[\]\\]|\[(?:\\.|[^\[\]\\])*\])+\]:"
     r"[ \t]*(?:\r?\n[ \t]*)?(<[^>]*>|\S+)",
     re.MULTILINE,
@@ -580,7 +580,9 @@ _MARKDOWN_HTML_ATTR_RE = re.compile(
     r"\b(?:href|src)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
     re.IGNORECASE,
 )
-_MARKDOWN_ESCAPE_RE = re.compile(r"\\([!\"#$%&'()*+,./:;<=>?@\[\]\\^`{|}~-])")
+_MARKDOWN_DECODE_RE = re.compile(
+    r"\\([!\"#$%&'()*+,./:;<=>?@\[\]\\^`{|}~-])|&(#x[0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]+);"
+)
 _RESERVED_STATE_PREFIX = "$"
 
 
@@ -882,11 +884,26 @@ def _walk_wire_tree(wire: dict[str, Any]) -> None:
 _PAREN_DELTAS = {"(": 1, ")": -1}
 
 
+def _markdown_scan_step(ch: str, depth: int, escaped: bool) -> tuple[int, bool, bool]:
+    """Advance paren depth for one destination char; return (depth, escaped, stop).
+
+    An escaped char (``\\(``, ``\\)``, ``\\\\``) never changes depth, and any whitespace
+    stops the destination (CommonMark forbids it in non-angle destinations at any depth).
+    """
+    if escaped:
+        return depth, False, False
+    if ch == "\\":
+        return depth, True, False
+    depth += _PAREN_DELTAS.get(ch, 0)
+    return depth, escaped, depth < 0 or ch.isspace()
+
+
 def _scan_balanced_markdown_dest(content: str) -> str:
     depth = 0
+    escaped = False
     for idx, ch in enumerate(content):
-        depth += _PAREN_DELTAS.get(ch, 0)
-        if depth < 0 or (depth == 0 and ch.isspace()):
+        depth, escaped, stop = _markdown_scan_step(ch, depth, escaped)
+        if stop:
             return content[:idx]
     return content
 
@@ -900,12 +917,21 @@ def _extract_inline_markdown_dest(content: str, start: int) -> tuple[str, int]:
     rest = content[start:].lstrip()
     dest_start = len(content) - len(rest)
     if rest.startswith("<"):
-        end = rest.find(">", 1)
-        if end == -1:
-            return rest[1:], len(content)
-        return rest[1:end], dest_start + end + 1
+        return _extract_angle_markdown_dest(rest, dest_start, len(content))
     dest = _scan_balanced_markdown_dest(rest)
     return dest, dest_start + len(dest)
+
+
+def _extract_angle_markdown_dest(rest: str, dest_start: int, content_end: int) -> tuple[str, int]:
+    end = rest.find(">", 1)
+    newline = rest.find("\n")
+    if newline != -1 and (end == -1 or newline < end):
+        # An angle destination cannot span a line break; resume scanning at the
+        # newline so a link on the next line is still checked.
+        return rest[1:newline], dest_start + newline
+    if end == -1:
+        return rest[1:], content_end
+    return rest[1:end], dest_start + end + 1
 
 
 def _iter_inline_markdown_destinations(content: str) -> Iterable[str]:
@@ -944,9 +970,20 @@ def _iter_markdown_destinations(content: str) -> Iterable[str]:
     yield from _iter_html_attr_destinations(content)
 
 
+def _decode_markdown_match(match: re.Match[str]) -> str:
+    escaped = match.group(1)
+    if escaped is not None:
+        return escaped
+    return html.unescape(match.group(0))
+
+
 def _decode_markdown_dest(value: str) -> str:
-    """Resolve HTML entities and backslash escapes, as the renderer does before emitting the href."""
-    return _MARKDOWN_ESCAPE_RE.sub(r"\1", html.unescape(value))
+    """Resolve HTML entities and backslash escapes in one left-to-right pass, as the renderer does.
+
+    Single-pass matters: ``\\&`` escapes the ampersand and must not let the following
+    ``#58;`` decode as an entity.
+    """
+    return _MARKDOWN_DECODE_RE.sub(_decode_markdown_match, value)
 
 
 def _check_markdown_targets(node: dict[str, Any], node_type: str) -> None:
