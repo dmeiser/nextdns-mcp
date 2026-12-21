@@ -15,6 +15,7 @@ suites at once instead of drifting between five hand-copied blocks.
 SPDX-License-Identifier: MIT
 """
 
+import copy
 from typing import Any
 
 import pytest
@@ -42,11 +43,17 @@ def install_probe_httpx_stub(monkeypatch: pytest.MonkeyPatch) -> None:
 class FakeMeasureClient:
     """A stand-in for MeasureClient that serves canned REST responses."""
 
-    def __init__(self, profiles=None, by_path=None, delete_ok=True, post_result=None):
+    def __init__(
+        self, profiles=None, by_path=None, delete_ok=True, post_result=None, plot_profile="", unknown_body=None
+    ):
         self._profiles = profiles or []
         self._by_path = by_path or {}
         self._delete_ok = delete_ok
         self._post_result = post_result
+        # The resolved plot profile: carried by the measuring client, not an
+        # ambient env var. A setenv(NEXTDNS_PLOT_PROFILE) must not steer it.
+        self.plot_profile = plot_profile
+        self._unknown_body = unknown_body
         self.deleted: list[str] = []
         self.got: list[tuple[str, dict | None]] = []
         self.posted: list[tuple[str, dict]] = []
@@ -59,7 +66,8 @@ class FakeMeasureClient:
             # The listing answer: `_readable_rows` demands a `data` list, and
             # absence verdicts are only proven from a readable listing.
             return {"status": 200, "ok": True, "body": {"data": list(self._profiles)}}
-        return {"status": 200, "ok": True, "body": {}}
+        body = {} if self._unknown_body is None else copy.deepcopy(self._unknown_body)
+        return {"status": 200, "ok": True, "body": body}
 
     async def rest_post(self, path, json_body=None):
         self.posted.append((path, json_body or {}))
@@ -78,3 +86,21 @@ class FakeMeasureClient:
             if p.get("name") == name:
                 return p
         return None
+
+
+class FakeVerifyClient(FakeMeasureClient):
+    """Measure-client double for the REST-verifier suite.
+
+    Unknown paths answer the readable ``{"data": {}}`` body the verifier
+    tests were written against, rather than the measurement suites' ``{}``.
+    """
+
+    def __init__(self, profiles=None, by_path=None, delete_ok=True, post_result=None, plot_profile=""):
+        super().__init__(
+            profiles=profiles,
+            by_path=by_path,
+            delete_ok=delete_ok,
+            post_result=post_result,
+            plot_profile=plot_profile,
+            unknown_body={"data": {}},
+        )

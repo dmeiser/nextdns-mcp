@@ -4,23 +4,12 @@ Covers ``_restore_security_key`` and the ``_verify_one_toggle`` round-trip when
 the settings document omits a toggle key (issue #983).
 """
 
-from pathlib import Path
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 
 from scripts import container_e2e_phases as phases
-from scripts.run_container_e2e import ContainerE2ERunner, ContainerTarget, PacingConfig, RunnerConfig
-
-
-@pytest.fixture
-def runner(tmp_path: Path) -> ContainerE2ERunner:
-    return ContainerE2ERunner(
-        RunnerConfig(
-            target=ContainerTarget(endpoint="http://127.0.0.1:8000/mcp", variant="slim", artifacts_dir=tmp_path),
-            pacing=PacingConfig(rate_limit_backoff=(0.0,), read_delay=0.0, write_delay=0.0, phase_cooldown=0.0),
-        )
-    )
+from scripts.run_container_e2e import ContainerE2ERunner
 
 
 @pytest.mark.asyncio
