@@ -451,25 +451,39 @@ def _fixed_layout_ignored_note(section: str, limit: int, view_type: str) -> str 
     the note goes in ``content`` only, leaving the ``$prefab`` structured
     content untouched (ADR 0010 §7: report the drop, never drop silently).
     """
-    ignored: list[str] = []
-    fixed_format = ""
-    if section == "ips":
-        if view_type not in ("auto", "table"):
-            ignored.append("view_type")
-            fixed_format = "always renders a table"
-    elif section in ("kpi", "security"):
-        if view_type != "auto":
-            ignored.append("view_type")
-        if limit != 10:
-            ignored.append("limit")
-        if ignored:
-            fixed_format = "has a fixed layout"
+    ignored = _fixed_layout_ignored(section, limit, view_type) if section in _FIXED_LAYOUT_FORMATS else []
     if not ignored:
         return None
     return (
         f'Note: the server ignored argument(s) {", ".join(ignored)} for section "{section}"; '
-        f"this section {fixed_format}, so the argument(s) did not change the output."
+        f"this section {_FIXED_LAYOUT_FORMATS[section]}, so the argument(s) did not change the output."
     )
+
+
+_FIXED_LAYOUT_FORMATS: dict[str, str] = {
+    "ips": "always renders a table",
+    "kpi": "has a fixed layout",
+    "security": "has a fixed layout",
+}
+
+
+def _fixed_layout_ignored(section: str, limit: int, view_type: str) -> list[str]:
+    """Arguments a fixed-layout section does not apply, given non-default values count as passed."""
+    view_type_ignored = view_type not in ("auto", "table") if section == "ips" else view_type != "auto"
+    candidates = (
+        ("view_type", view_type_ignored),
+        ("limit", section in ("kpi", "security") and limit != 10),
+    )
+    return [name for name, applies in candidates if applies]
+
+
+def _append_fixed_layout_note(result: dict[str, Any] | ToolResult, section: str, limit: int, view_type: str) -> None:
+    """Append the fixed-layout ignored-argument note to a rendered result, if any applies."""
+    if not isinstance(result, ToolResult):
+        return
+    note = _fixed_layout_ignored_note(section, limit, view_type)
+    if note is not None:
+        append_content_note(result, note)
 
 
 async def _overview_dashboard_impl(
@@ -496,10 +510,7 @@ async def _overview_dashboard_impl(
     handler = _WIDGET_DISPATCH.get(section)
     if handler is not None:
         result = await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
-        if isinstance(result, ToolResult):
-            note = _fixed_layout_ignored_note(section, limit, view_type)
-            if note is not None:
-                append_content_note(result, note)
+        _append_fixed_layout_note(result, section, limit, view_type)
         return result
 
     return await _render_overview_page(
