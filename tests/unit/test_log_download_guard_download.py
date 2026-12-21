@@ -533,7 +533,7 @@ class TestPreviewRespectsRecordBoundaries:
         """No later text is split or appended once either preview cap is reached."""
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_LINES", 1)
         lines = ["first\n"]
-        assert preview._append_preview(lines, 6, "second\nthird\n") == 6
+        assert preview._append_preview(lines, 6, "second\nthird\n") == (6, False)
         assert lines == ["first\n"]
 
     async def test_a_record_split_across_chunks_is_previewed_whole(self, tmp_path, unauthenticated, monkeypatch):
@@ -641,7 +641,8 @@ class TestOversizedRecordsDropWhole:
         payload = await logs_module._write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["A" * 30, "AAAA\nreal,row\n"]), str(tmp_path / "d.csv")
         )
-        assert payload["preview"]["text"] == "real,row\n"
+        assert payload["preview"]["text"] == ""
+        assert payload["preview"]["truncated"] is True
         assert payload["row_count"] == 2
         assert payload["size"] == 44
 
@@ -650,7 +651,8 @@ class TestOversizedRecordsDropWhole:
         payload = await logs_module._write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["A" * 30, "more", "tail\nx,y\n"]), str(tmp_path / "d.csv")
         )
-        assert payload["preview"]["text"] == "x,y\n"
+        assert payload["preview"]["text"] == ""
+        assert payload["preview"]["truncated"] is True
         assert payload["row_count"] == 2
 
 

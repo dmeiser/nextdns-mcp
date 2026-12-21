@@ -545,16 +545,20 @@ def _account_preview(
     text: str,
 ) -> tuple[int, bool]:
     """Fold one decoded piece into the preview window and its record state."""
+    if dropping_record:
+        preview_carry.clear()
+        return preview_bytes, True
     piece = _preview._previewable(preview_carry, text)
     # Resolve the piece first: its whole lines precede preview_carry in stream
     # order, so an overflowing carry must not mark them as a dropped record.
     piece, dropping_record = _preview._skip_dropped_record_tail(piece, dropping_record)
     if preview_carry.nbytes > _preview.DOWNLOAD_PREVIEW_MAX_BYTES:
-        # Skip later chunk tails too, or they would reappear in the preview as
-        # new records.
+        # Stop preview accumulation permanently once a record crosses the byte
+        # cap so later shorter lines are never spliced after the omitted row.
         preview_carry.clear()
         dropping_record = True
-    return _preview._append_preview(preview_lines, preview_bytes, piece), dropping_record
+    preview_bytes, byte_capped = _preview._append_preview(preview_lines, preview_bytes, piece)
+    return preview_bytes, dropping_record or byte_capped
 
 
 async def _flush_body_chunks(out: Any, body_chunks: bytearray) -> None:
@@ -790,10 +794,10 @@ async def _write_stream_to_tempfile(
     open_line = False
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     preview_carry = _preview.PreviewCarry()
-    dropping_record = False
+    preview_capped = False
 
     def preview_needs_text() -> bool:
-        return not _preview._preview_full(preview_lines, preview_bytes)
+        return not (preview_capped or _preview._preview_full(preview_lines, preview_bytes))
 
     # Private mode, off the loop, shielded: see ``_open_private_on_pool``.
     out = await _open_private_on_pool(path)
@@ -811,8 +815,8 @@ async def _write_stream_to_tempfile(
                 # preserves stream order and bounds buffering.
                 await _write_raw_chunk(out, raw, wants_text, body_chunks)
             if wants_text:
-                preview_bytes, dropping_record = _account_preview(
-                    preview_lines, preview_bytes, preview_carry, dropping_record, text
+                preview_bytes, preview_capped = _account_preview(
+                    preview_lines, preview_bytes, preview_carry, preview_capped, text
                 )
         await _flush_body_chunks(out, body_chunks)
     finally:
@@ -820,8 +824,8 @@ async def _write_stream_to_tempfile(
         # hold the buffered writer's lock, and waiting for it on the event loop
         # would stall the loop.
         await _close_offloaded(out.close)
-    extra_rows, preview_bytes = _preview._flush_tail(
-        preview_lines, preview_bytes, preview_carry, open_line, dropping_record
+    extra_rows, preview_bytes, preview_capped = _preview._flush_tail(
+        preview_lines, preview_bytes, preview_carry, open_line, preview_capped
     )
     row_count += extra_rows
     # ``size`` is what is on disk, which the escape pass can grow; the preview
@@ -843,7 +847,7 @@ async def _write_stream_to_tempfile(
             "text": text_preview,
             "line_count": len(preview_lines),
             "bytes": preview_bytes,
-            "truncated": preview_bytes < written_bytes,
+            "truncated": preview_capped or len(preview_lines) < row_count or preview_bytes < written_bytes,
         },
     }
 
