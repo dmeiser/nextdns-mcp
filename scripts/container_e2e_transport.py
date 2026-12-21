@@ -146,7 +146,7 @@ def _rate_limit_reset_delay(payload: dict[str, Any]) -> float | None:
         return None
     try:
         reset_ts = float(cast(float, reset))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(reset_ts):
         return None

@@ -913,6 +913,10 @@ class TestSanitizeLabel:
         assert data_mod.payload_data({"data": {"google": 3}}) == []
         assert data_mod.payload_data({"data": "rows"}) == []
         assert data_mod.payload_data({"data": [{"queries": 1}, "stray", 3, None]}) == [{"queries": 1}]
+        # The single-card path applies the same filter, not just the overview path.
+        rows, err = data_mod._validate_card_data({"data": [{"queries": 1}, "stray", 3, None]}, "ips", "p1")
+        assert err is None
+        assert rows == [{"queries": 1}]
 
     def test_gafam_row_sanitizes_company(self):
         chart_row, table_row = data_mod._single_gafam_row({"company": "google\r\nINJECTED", "queries": 3}, 3)

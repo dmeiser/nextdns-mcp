@@ -418,6 +418,7 @@ def test_rate_limit_delay_ignores_a_past_or_unparseable_rate_limit_reset(runner:
     assert runner._rate_limit_delay({"rate_limit_reset": str(time.time() - 10)}, attempt=1) == 0.0
     assert runner._rate_limit_delay({"rate_limit_reset": "not-a-number"}, attempt=1) == 0.0
     assert runner._rate_limit_delay({"rate_limit_reset": True}, attempt=1) == 0.0
+    assert runner._rate_limit_delay({"rate_limit_reset": 10**400}, attempt=1) == 0.0
     assert runner._rate_limit_delay({"retry_after": True}, attempt=1) == 0.0
 
 

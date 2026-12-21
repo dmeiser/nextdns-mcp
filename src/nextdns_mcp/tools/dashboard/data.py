@@ -355,7 +355,7 @@ def _validate_card_data(
             f"Invalid {endpoint} data: expected a list of rows",
             profile_id=pid,
         )
-    return data, None
+    return payload_data(payload), None
 
 
 async def fetch_card_data(
