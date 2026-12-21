@@ -396,26 +396,17 @@ def _validate_overview_dashboard_args(section: Any, view_type: Any, domain_view:
 
 
 class _OverviewWindow(NamedTuple):
-    """The resolved profile and normalized window every section handler consumes.
-
-    The explicit ``error`` field is always ``None`` here; it exists so the
-    caller inspects one named field on the error variant instead of
-    discriminating positional tuple members.
-    """
+    """The resolved profile and normalized window every section handler consumes."""
 
     profile_id: str
     from_time: str | int
     to_time: str | int
-    error: None = None
 
 
 class _OverviewWindowError(NamedTuple):
     """The typed payload that stopped overview preflight."""
 
     error: dict[str, Any]
-    profile_id: None = None
-    from_time: None = None
-    to_time: None = None
 
 
 def _overview_preflight(

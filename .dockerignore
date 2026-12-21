@@ -44,6 +44,9 @@ scripts/*.jsonl
 .env
 .env.*
 !.env.example
+**/.env
+**/.env.*
+!**/.env.example
 # Local MCP client config: the real one carries the API key inline, and the
 # example is never needed at runtime. Keep both out of the build context.
 opencode.json
