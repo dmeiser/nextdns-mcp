@@ -891,7 +891,9 @@ def _markdown_scan_step(ch: str, depth: int, escaped: bool) -> tuple[int, bool, 
     stops the destination (CommonMark forbids it in non-angle destinations at any depth).
     """
     if escaped:
-        return depth, False, False
+        # Backslash escapes punctuation only (cf. _MARKDOWN_DECODE_RE); a backslash
+        # before whitespace is literal, so whitespace must still stop the destination.
+        return depth, False, ch.isspace()
     if ch == "\\":
         return depth, True, False
     depth += _PAREN_DELTAS.get(ch, 0)
