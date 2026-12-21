@@ -454,12 +454,12 @@ async def _reap_cancelled_startup(starting: "asyncio.Future[subprocess.Popen[byt
     await _reap_process_off_loop(starting.result())
 
 
-def _startup_error(stderr_lines: list[str]) -> RuntimeError:
+def _startup_error(stderr_lines: list[str]) -> "SandboxFailure":
     err = "\n".join(stderr_lines)
     if len(err) > MAX_STARTUP_ERROR_CHARS:
         edge = STARTUP_ERROR_EDGE_CHARS
         err = f"{err[:edge]}\n...\n{err[-edge:]}"
-    return RuntimeError(f"Pyodide sandbox failed to start:\n{err}")
+    return SandboxFailure(f"Pyodide sandbox failed to start:\n{err}")
 
 
 def _diagnostic_lines(tail: bytes) -> list[str]:
@@ -604,7 +604,7 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
     there is nothing left to wait for and ``_start`` reclaims the worker.
     """
     if proc.stderr is None:
-        raise RuntimeError("Pyodide sandbox worker has no stderr pipe")
+        raise SandboxFailure("Pyodide sandbox worker has no stderr pipe")
     bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
         decoded = await _read_startup_line(bounded_stderr)
@@ -659,12 +659,24 @@ class _BoundedStdout:
         return b"".join(chunks)
 
 
-class _WorkerGone(RuntimeError):
+class SandboxFailure(RuntimeError):
+    """Host or worker-infrastructure failure carrying operator diagnostics.
+
+    A ``RuntimeError`` subclass so existing handlers and
+    ``prefab_ui.generative.execute`` keep catching and wrapping it unchanged
+    (ADR 0008), while ``generative._run_guarded`` can log the full detail
+    server-side and return a static client-facing message instead of exposing
+    host paths or Deno stderr (issue #1246).
+    """
+
+
+class _WorkerGone(SandboxFailure):
     """The worker is unusable — a pipe died, it answered with nothing, or its answer was malformed.
 
-    ``DenoPyodideSandbox.run`` reports it to the caller as ``RuntimeError``, the
-    failure type ``prefab_ui.generative.execute`` turns into the tool's
-    ``ValueError``, and discards the worker.
+    ``DenoPyodideSandbox.run`` reports it to the caller as
+    :class:`SandboxFailure` (a ``RuntimeError`` subclass), the failure type
+    ``prefab_ui.generative.execute`` turns into the tool's ``ValueError``, and
+    discards the worker.
     """
 
 
@@ -819,7 +831,7 @@ class DenoPyodideSandbox:
             try:
                 return await self._execute(code, data)
             except _WorkerGone as exc:
-                raise RuntimeError(str(exc)) from None
+                raise SandboxFailure(str(exc)) from None
             finally:
                 await asyncio.to_thread(self.stop)
 
