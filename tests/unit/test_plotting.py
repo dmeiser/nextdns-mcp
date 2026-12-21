@@ -111,6 +111,24 @@ class TestExtractSeriesLabel:
         assert series[0].label == "ab"
 
 
+class TestPaletteConstants:
+    """The shared palette lives once, in the UI-free ``charts`` (issue #1262)."""
+
+    def test_constants_are_the_dashboard_palette(self):
+        assert charts_module.DEFAULT_BAR_COLOR == "#3b82f6"
+        assert charts_module.BLOCKED_BAR_COLOR == "#ef4444"
+
+    def test_surfaces_reuse_the_charts_constants(self):
+        from nextdns_mcp.tools.dashboard import components as components_module
+
+        assert components_module.DEFAULT_BAR_COLOR == charts_module.DEFAULT_BAR_COLOR
+        assert chart_ui_module._STATUS_COLORS["blocked"] == charts_module.BLOCKED_BAR_COLOR
+        assert chart_ui_module._STATUS_COLORS["default"] == charts_module.DEFAULT_BAR_COLOR
+        assert chart_ui_module._STATUS_COLORS["allowed"] == charts_module.DEFAULT_BAR_COLOR
+        assert charts_module.DEFAULT_BAR_COLOR in chart_ui_module.DASHBOARD_THEME.css
+        assert charts_module.BLOCKED_BAR_COLOR in chart_ui_module.DASHBOARD_THEME.css
+
+
 class TestSeriesColor:
     """Tests for series color determination."""
 

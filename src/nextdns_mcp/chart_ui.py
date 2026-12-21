@@ -34,20 +34,21 @@ from prefab_ui.app import PrefabApp, Theme
 from prefab_ui.components.charts import AreaChart, ChartSeries
 from pydantic import PrivateAttr
 
+from .charts import BLOCKED_BAR_COLOR, DEFAULT_BAR_COLOR
 from .constants import MAX_RESULT_BYTES, json_wire_bytes
 from .errors import ErrorCode, error_payload
 from .utils import sanitize_label
 
 DASHBOARD_THEME = Theme(
     accent=220,
-    css="""
-:root, .dark {
-  --chart-1: #3b82f6;
+    css=f"""
+:root, .dark {{
+  --chart-1: {DEFAULT_BAR_COLOR};
   --chart-2: #10b981;
   --chart-3: #f59e0b;
-  --chart-4: #ef4444;
+  --chart-4: {BLOCKED_BAR_COLOR};
   --chart-5: #8b5cf6;
-}
+}}
 """,
 )
 
@@ -75,9 +76,9 @@ def _extract_series_label(series: dict[str, Any], index: int) -> str:
 
 
 _STATUS_COLORS = {
-    "blocked": "#ef4444",
-    "default": "#3b82f6",
-    "allowed": "#3b82f6",
+    "blocked": BLOCKED_BAR_COLOR,
+    "default": DEFAULT_BAR_COLOR,
+    "allowed": DEFAULT_BAR_COLOR,
 }
 
 

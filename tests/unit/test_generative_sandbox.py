@@ -2534,6 +2534,21 @@ def test_bounded_stderr_keeps_lines_past_a_chunk_newline():
     assert bounded.ready is True
 
 
+def test_bounded_readers_share_the_chunked_pipe_reader():
+    """Both bounded readers compose the one shared helper (issue #1262).
+
+    The line-chunk buffering used to be duplicated in ``_BoundedStderr`` and
+    ``_BoundedStdout``; #1098 extracted ``_ChunkedPipeReader``. Pin both
+    readers to it so the duplication cannot silently return.
+    """
+    stderr = sandbox_module._BoundedStderr(_ChunkedRaw(b"boot log\n", chunk_size=4))
+    stdout = sandbox_module._BoundedStdout(_ChunkedRaw(b"answer\n", chunk_size=4), 100, lambda: None)
+
+    assert isinstance(stderr._reader, sandbox_module._ChunkedPipeReader)
+    assert isinstance(stdout._reader, sandbox_module._ChunkedPipeReader)
+    assert type(stderr._reader) is type(stdout._reader)
+
+
 def test_bounded_stderr_works_with_read_only_streams():
     class ReadOnly:
         def __init__(self, data: bytes) -> None:
