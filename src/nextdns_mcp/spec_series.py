@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 
 from fastmcp.utilities.openapi import HTTPRoute
 
-from .charts import current_time, resolve_time_point, series_budget_error
+from .charts import analytics_range_error, current_time, resolve_time_point, series_budget_error
 from .config import get_rest_max_response_bytes
 from .errors import ErrorCode, error_payload
 from .state import current_server_config
@@ -72,11 +72,11 @@ def series_budget_for_generated_call(route: HTTPRoute, query: dict[str, Any]) ->
 
 def _price_series_range(from_time: Any, to_time_raw: Any, interval: int | None) -> dict[str, Any] | None:
     """Price one series call's range, estimating the interval default when unnamed."""
-    if interval is None:
-        interval = _default_interval_estimate(from_time, to_time_raw)
-        if interval is None:
-            return None
     to_time = "now" if to_time_raw is None else to_time_raw
+    if interval is None:
+        interval = _default_interval_estimate(from_time, to_time)
+        if interval is None:
+            return analytics_range_error(from_time, to_time)
     return series_budget_error(from_time, to_time, interval)
 
 
@@ -85,8 +85,8 @@ def _default_interval_estimate(from_time: Any, to_time_raw: Any) -> int | None:
 
     Probed live 2026-11: windows over 7 days answer at 86400s with no
     self-cap (a 4000-day range returns 4000 points), 7-day windows at
-    10800s. Neither range resolving (garbage input) means no price here -
-    the endpoint gives its own 400.
+    10800s. Returns None when either endpoint does not resolve, so the
+    caller delegates to ``analytics_range_error`` and fails closed locally.
     """
     reference = current_time()
     to_time = "now" if to_time_raw is None else to_time_raw
