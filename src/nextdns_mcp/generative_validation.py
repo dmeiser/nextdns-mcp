@@ -910,37 +910,27 @@ def _scan_balanced_markdown_dest(content: str) -> str:
     return content
 
 
-def _extract_inline_markdown_dest(content: str, start: int) -> tuple[str, int]:
-    """Return the destination at ``start`` and the index just past it.
+def _extract_inline_markdown_dest(segment: str) -> str:
+    """Return the destination at the start of a ``](``-bounded segment.
 
-    Advancing past the consumed destination keeps the scan out of its interior;
-    a title after it is still scanned for a nested ``](`` (fail-closed).
+    The segment ends at the next ``](`` (or end of content), so an unclosed or
+    ``>``-consuming earlier destination can never hide a later link: every
+    ``](`` the renderer could read is visited and checked (fail-closed).
     """
-    rest = content[start:].lstrip()
-    dest_start = len(content) - len(rest)
+    rest = segment.lstrip()
     if rest.startswith("<"):
-        return _extract_angle_markdown_dest(rest, dest_start, len(content))
-    dest = _scan_balanced_markdown_dest(rest)
-    return dest, dest_start + len(dest)
-
-
-def _extract_angle_markdown_dest(rest: str, dest_start: int, content_end: int) -> tuple[str, int]:
-    end = rest.find(">", 1)
-    newline = rest.find("\n")
-    if newline != -1 and (end == -1 or newline < end):
-        # An angle destination cannot span a line break; resume scanning at the
-        # newline so a link on the next line is still checked.
-        return rest[1:newline], dest_start + newline
-    if end == -1:
-        return rest[1:], content_end
-    return rest[1:end], dest_start + end + 1
+        end = rest.find(">", 1)
+        return rest[1:end] if end != -1 else rest[1:]
+    return _scan_balanced_markdown_dest(rest)
 
 
 def _iter_inline_markdown_destinations(content: str) -> Iterable[str]:
-    pos = 0
-    while (idx := content.find("](", pos)) != -1:
-        dest, pos = _extract_inline_markdown_dest(content, idx + 2)
-        yield dest
+    pos = content.find("](")
+    while pos != -1:
+        next_pos = content.find("](", pos + 2)
+        segment = content[pos + 2 :] if next_pos == -1 else content[pos + 2 : next_pos]
+        yield _extract_inline_markdown_dest(segment)
+        pos = next_pos
 
 
 def _iter_ref_def_destinations(content: str) -> Iterable[str]:

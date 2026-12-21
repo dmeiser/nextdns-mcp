@@ -395,6 +395,11 @@ def test_validate_generated_tree_accepts_https_video_poster():
         "    [ref]: javascript:alert(1)",
         "     [ref]: irc://insecure.example/chan",
         "[x](https\\&#58;//insecure.example)",
+        "[a](https://nextdns.io[b](javascript:alert(1))",
+        "[a](https://nextdns.io[b](irc://insecure.example/chan)",
+        "[a](https://nextdns.io[b](/relative/path)",
+        "[a](<https://nextdns.io [b](javascript:alert(1))",
+        "[a](<https://nextdns.io [b](javascript:alert(1))>",
     ],
 )
 def test_validate_generated_tree_rejects_non_https_markdown_targets(content: str):
@@ -453,6 +458,7 @@ def test_validate_generated_tree_rejects_interpolated_markdown_targets(content: 
         "[a](<https://nextdns.io>\n[b](https://nextdns.io))",
         "[x](https&colon;//nextdns.io)",
         "[a](https://nextdns.io/\\ [b](https://nextdns.io))",
+        "[a](https://nextdns.io[b](https://nextdns.io))",
         "[![img](https://nextdns.io/a.png)](https://nextdns.io/b)",
     ],
 )
