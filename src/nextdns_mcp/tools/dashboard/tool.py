@@ -21,7 +21,7 @@ from fastmcp.tools.base import ToolResult
 from prefab_ui.components import Card, Column
 
 from ...chart_ui import bounded_app_result
-from ...charts import analytics_range_error
+from ...charts import BLOCKED_BAR_COLOR, analytics_range_error
 from ...coercion import OptionalProfileId
 from ...errors import ErrorCode, error_payload
 from ...utils import limit_range_error, normalize_time_value, resolve_default_profile
@@ -155,7 +155,7 @@ _BLOCKED_DOMAINS_SPEC = _CardSpec(
         BLOCKED_DOMAINS_DESCRIPTION,
         items,
         view_type=view_type,
-        color="#ef4444",
+        color=BLOCKED_BAR_COLOR,
     ),
     fetch_extra={"status": "blocked"},
 )

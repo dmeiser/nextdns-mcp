@@ -186,6 +186,24 @@ def test_bounded_stdout_readline_reassembles_chunked_line():
     assert bounded.readline() == b""
 
 
+def test_bounded_readers_share_the_line_chunk_reader(monkeypatch):
+    """Both bounded pipes split and stash lines through one reader (issue #1262)."""
+    calls = 0
+    original = sandbox_module._ChunkedPipeReader.next_piece
+
+    def spy(self):
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(sandbox_module._ChunkedPipeReader, "next_piece", spy)
+    stderr = sandbox_module._BoundedStderr(_ChunkedRaw(b"boot log\n", chunk_size=32))
+    assert stderr.readline() == b"boot log\n"
+    stdout = sandbox_module._BoundedStdout(_ChunkedRaw(b"answer\n", chunk_size=32), 1024, MagicMock())
+    assert stdout.readline() == b"answer\n"
+    assert calls == 2
+
+
 def test_bounded_stdout_readline_raises_past_limit_and_stops_sandbox():
     overflow = MagicMock()
     bounded = sandbox_module._BoundedStdout(

@@ -296,6 +296,38 @@ def test_section_metadata_import_stays_free_of_prefab_ui():
     assert result.stdout.strip() == "ok"
 
 
+def test_palette_constants_are_ui_free_and_not_repeated_as_hex_literals():
+    """Primary and blocked series colors are named once, off the Prefab path (issue #1262)."""
+    assert charts.DEFAULT_BAR_COLOR == "#3b82f6"
+    assert charts.BLOCKED_BAR_COLOR == "#ef4444"
+    assert chart_ui.DEFAULT_BAR_COLOR is charts.DEFAULT_BAR_COLOR
+    assert chart_ui.BLOCKED_BAR_COLOR is charts.BLOCKED_BAR_COLOR
+    assert components_module.DEFAULT_BAR_COLOR is charts.DEFAULT_BAR_COLOR
+    assert components_module.BLOCKED_BAR_COLOR is charts.BLOCKED_BAR_COLOR
+    palette_literals = ('"#3b82f6"', '"#ef4444"')
+    for module_file in sorted(SRC_DIR.rglob("*.py")):
+        if module_file == SRC_DIR / "charts.py":
+            continue
+        source = module_file.read_text(encoding="utf-8")
+        for literal in palette_literals:
+            assert literal not in source, f"{module_file.name} repeats palette literal {literal}"
+
+
+def test_palette_constant_import_stays_free_of_prefab_ui():
+    """Importing the shared palette constants loads no Prefab UI component tree (issue #1262)."""
+    import subprocess
+    import sys
+
+    code = "import sys\n"
+    code += "from nextdns_mcp.charts import BLOCKED_BAR_COLOR, DEFAULT_BAR_COLOR\n"
+    code += "assert DEFAULT_BAR_COLOR and BLOCKED_BAR_COLOR\n"
+    code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
+    code += "print('ok')\n"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
 def test_section_endpoint_map_matches_single_endpoint_card_dispatch():
     """The Prefab-free endpoint map stays in parity with the card recipes (issue #993).
 

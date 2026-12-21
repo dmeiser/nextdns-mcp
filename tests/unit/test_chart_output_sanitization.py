@@ -62,6 +62,15 @@ def test_build_domains_card_validates_caller_color():
     assert bar_chart.series[0].color == DEFAULT_BAR_COLOR
 
 
+def test_blocked_reasons_chart_uses_the_blocked_palette_color():
+    from nextdns_mcp.charts import BLOCKED_BAR_COLOR
+
+    card = components_module.build_reasons_card([("security", 5)], view_type="bar")
+    bar_chart = _find_component(card, "BarChart")
+    assert bar_chart is not None
+    assert bar_chart.series[0].color == BLOCKED_BAR_COLOR
+
+
 def test_queries_series_failure_log_omits_exception_text(monkeypatch, caplog):
     monkeypatch.setattr(data_module, "extract_series_fields", _raise_marker)
     with caplog.at_level(logging.WARNING, logger=data_module.logger.name):

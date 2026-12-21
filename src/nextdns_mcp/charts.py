@@ -43,6 +43,11 @@ CHART_MAX_SERIES = 25
 
 CHART_ROLLUP_LABEL = "Other"
 
+# Shared series palette; kept in this UI-free module so metadata consumers never
+# import the Prefab UI component tree through a color constant (issue #1262).
+DEFAULT_BAR_COLOR = "#3b82f6"
+BLOCKED_BAR_COLOR = "#ef4444"
+
 _RELATIVE_TIME_RE = re.compile(rf"^(-?)({RELATIVE_AMOUNT_PATTERN})({RELATIVE_UNIT_CLASS})$")
 
 
