@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from .chart_placement import CHART_COMPONENT_NAMES, validate_chart_placement
-from .constants import json_wire_bytes
+from .constants import json_wire_bytes, sanitize_template_text
 
 # The guards logged through this name before the split and the log-routing tests
 # pin it, so the split does not move a log record; the provider uses the same name.
@@ -104,6 +104,11 @@ GENERATE_DOC = (
     "and code that uses them fails.\n\n"
     "DATA TABLE: always pass `columns` and `rows` by keyword, "
     "`DataTable(columns=[...], rows=[...])`; positional arguments are not supported.\n\n"
+    "UNTRUSTED DATA: strings in `data` are sanitized server-side against Prefab's "
+    "client-side `{{ ... }}` template evaluation: control and bidi characters are "
+    "stripped and `{`/`}` runs are split, so an upstream query name or TXT record "
+    "renders as literal text. Never pass untrusted strings directly into `Markdown` "
+    "or `Mermaid`, whose rendered markup the client interprets.\n\n"
     "GENERATED UIs ARE DISPLAY-ONLY: the component tree is checked against an allowlist "
     "server-side, and anything outside it is rejected. Rejected: `Embed`, `Slot` and "
     "`DropZone` components; every action except `openLink`, `showToast` and `closeOverlay` "
@@ -236,6 +241,27 @@ def check_json_limits(value: Any) -> None:
             stack.extend((child, level + 1, False) for child in reversed(tuple(children)))
 
 
+def _sanitize_ui_key(key: Any) -> Any:
+    if isinstance(key, str):
+        return sanitize_template_text(key)
+    return key
+
+
+def _sanitize_ui_data(value: dict[str, Any]) -> dict[str, Any]:
+    return {_sanitize_ui_key(key): _sanitize_ui_value(child) for key, child in value.items()}
+
+
+def _sanitize_ui_value(value: Any) -> Any:
+    """Sanitize every string in validated UI data so Prefab never evaluates it as a template."""
+    if isinstance(value, str):
+        return sanitize_template_text(value)
+    if isinstance(value, dict):
+        return _sanitize_ui_data(value)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_sanitize_ui_value(child) for child in value)
+    return value
+
+
 def _parse_ui_data(data: str | dict[str, Any] | None) -> dict[str, Any] | None:
     """Parse JSON string data or return dictionary."""
     if isinstance(data, str):
@@ -246,6 +272,7 @@ def _parse_ui_data(data: str | dict[str, Any] | None) -> dict[str, Any] | None:
         raise ValueError(f"data parameter must be a dict or JSON object string, got {type(data).__name__}")
     if parsed is not None:
         check_json_limits(parsed)
+        return _sanitize_ui_data(parsed)
     return parsed
 
 

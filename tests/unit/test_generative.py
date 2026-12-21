@@ -184,6 +184,40 @@ def test_parse_ui_data_handles_tuples():
         _parse_ui_data({"a": value})
 
 
+def test_parse_ui_data_sanitizes_template_delimiters_and_controls():
+    """Untrusted data strings cannot reach Prefab's client-side template evaluator (issue #1243)."""
+    payload: dict[str, Any] = {
+        "label": "{{ state.secret }}",
+        "rows": [{"qname": "a}}b{{c", "count": 3}],
+        "tuple": ("{{{x}}}",),
+        "control": "\x00\x1b[31mred\x9f\u202e",
+        "long": "x" * 250,
+        "plain": None,
+    }
+    assert _parse_ui_data(payload) == {
+        "label": "{ { state.secret } }",
+        "rows": [{"qname": "a} }b{ {c", "count": 3}],
+        "tuple": ("{ { {x} } }",),
+        "control": "[31mred",
+        "long": "x" * 250,
+        "plain": None,
+    }
+    assert payload["label"] == "{{ state.secret }}"
+
+
+def test_parse_ui_data_sanitizes_json_string_data_and_keys():
+    parsed = _parse_ui_data(json.dumps({"{{key}}": "{{ 7*7 }}", "nested": {"name": "dev\u202e{{x}}"}}))
+    assert parsed == {"{ {key} }": "{ { 7*7 } }", "nested": {"name": "dev{ {x} }"}}
+    assert validation_module._sanitize_ui_value({7: "{{w}}"}) == {7: "{ {w} }"}
+
+
+def test_validated_payload_carries_sanitized_data():
+    sanitized = {"q": "{ {secret} }"}
+    guarded = validation_module.validated_payload("print(1)", {"q": "{{secret}}"})
+    assert guarded == sanitized
+    assert validation_module.validated_payload("print(1)", json.dumps({"q": "{{secret}}"})) == sanitized
+
+
 def test_decode_ui_json_reports_a_decoder_stack_blowout_as_a_validation_error():
     """A decoder stack blowout is reported as a validation error, not leaked as RecursionError.
 
@@ -641,6 +675,14 @@ def test_generate_doc_names_the_native_tab_and_data_table_forms():
     assert "`Tabs` container" in doc
     assert all(alias in doc for alias in ("TabsList", "TabsTrigger", "TabsContent"))
     assert "DataTable(columns=[...], rows=[...])" in doc
+
+
+def test_generate_doc_warns_against_untrusted_template_strings():
+    doc = generative_module.GENERATE_DOC
+    assert "UNTRUSTED DATA" in doc
+    assert "client-side `{{ ... }}` template evaluation" in doc
+    assert "`Markdown`" in doc
+    assert "`Mermaid`" in doc
 
 
 def test_chart_names_come_from_one_shared_constant():
