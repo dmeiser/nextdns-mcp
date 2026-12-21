@@ -518,6 +518,41 @@ def test_syntax_error_is_ignored():
     validate_chart_placement("with Tab('x':\n")
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "not " * 5969 + "1",
+        "lambda: " * 2985 + "1",
+        "~" * 5969 + "1",
+        "2**" * 3001 + "2",
+    ],
+)
+def test_validate_chart_placement_rejects_parser_stack_overflow(code: str):
+    """Deeply nested code under MAX_CODE_BYTES raises ValueError instead of MemoryError."""
+    with pytest.raises(ValueError, match="code exceeds maximum syntax nesting depth") as raised:
+        validate_chart_placement(code)
+    assert isinstance(raised.value.__cause__, MemoryError)
+
+
+def test_validate_chart_placement_rejects_ast_recursion_error():
+    """RecursionError from ast.parse is converted to ValueError."""
+    with (
+        patch("nextdns_mcp.chart_placement.ast.parse", side_effect=RecursionError("maximum recursion depth")),
+        pytest.raises(ValueError, match="code exceeds maximum syntax nesting depth") as raised,
+    ):
+        validate_chart_placement("print(1)")
+    assert isinstance(raised.value.__cause__, RecursionError)
+
+
+def test_validate_chart_placement_reraises_unrelated_memory_error():
+    """Non-parser MemoryError values must not be misreported as nesting depth."""
+    with (
+        patch("nextdns_mcp.chart_placement.ast.parse", side_effect=MemoryError("out of memory")),
+        pytest.raises(MemoryError, match="out of memory"),
+    ):
+        validate_chart_placement("print(1)")
+
+
 def test_star_kwargs_are_walked_without_a_chart():
     """`Tab(**config)` is a keyword with arg=None — the **-unpacked Name must be visited."""
     validate_chart_placement("Tab(**config)\n")
@@ -1676,6 +1711,34 @@ async def test_generate_ui_rejects_invalid_data_type_before_serialization():
             result, "invalid_argument", "data parameter must be a dict or JSON object string"
         )
         mock_json.dumps.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_data",
+    [
+        {"a": {1}},
+        {"a": b"x"},
+        {"a": object()},
+        {(1, 2): 1},
+        {object(): 1},
+    ],
+)
+async def test_generate_ui_rejects_non_json_serializable_dict_data(bad_data: dict[Any, Any]):
+    """Non-JSON-serializable dict values or keys return typed invalid_argument, not TypeError."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    result = await gen_tool.fn(code="print(1)", data=bad_data)
+    _assert_typed_generation_error(result, "invalid_argument", "data parameter contains a non-JSON-serializable value")
+
+
+@pytest.mark.asyncio
+async def test_generate_ui_rejects_parser_stack_overflow_as_typed_error():
+    """Parser stack overflow in validate_chart_placement surfaces as typed invalid_argument."""
+    gen_ui = PrefabGenerativeUI()
+    gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
+    result = await gen_tool.fn(code="~" * 5969 + "1")
+    _assert_typed_generation_error(result, "invalid_argument", "code exceeds maximum syntax nesting depth")
 
 
 @pytest.mark.asyncio

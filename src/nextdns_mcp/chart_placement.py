@@ -274,6 +274,12 @@ def validate_chart_placement(code: str) -> None:
         tree = ast.parse(code)
     except SyntaxError:
         return
+    except RecursionError as exc:
+        raise ValueError("code exceeds maximum syntax nesting depth") from exc
+    except MemoryError as exc:
+        if "Parser stack overflowed" in str(exc):
+            raise ValueError("code exceeds maximum syntax nesting depth") from exc
+        raise
     if _chart_in_tab(tree):
         tab_names = " or ".join(sorted(_TAB_NAMES))
         raise ValueError(
