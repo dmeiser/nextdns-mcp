@@ -344,11 +344,13 @@ async def _render_overview_page(
     not coerced to that domain format (#547).
     """
     include_extra = section == "all"
-    payloads = await fetch_overview_payloads(pid, from_time, to_time, limit, include_extra=include_extra)
+    eff_domain_view = _resolve_domain_view(domain_view, view_type)
+    payloads = await fetch_overview_payloads(
+        pid, from_time, to_time, limit, include_extra=include_extra, domain_view=eff_domain_view, view_type=view_type
+    )
     if payloads.error:
         return payloads.error
 
-    eff_domain_view = _resolve_domain_view(domain_view, view_type)
     kpis = calculate_status_kpis(payload_data(payloads.status))
     series_chart = prepare_queries_series(payloads.series)
     resolved_items = shape_items(payloads.resolved_domains, domain_label)

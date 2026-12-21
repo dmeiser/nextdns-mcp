@@ -45,6 +45,7 @@ from ...charts import cap_chart_categories
 from .constants import (
     BLOCKED_DOMAINS_DESCRIPTION,
     BLOCKED_DOMAINS_TITLE,
+    MAX_TABLE_ROWS,
     RESOLVED_DOMAINS_DESCRIPTION,
     RESOLVED_DOMAINS_TITLE,
     ROOT_DOMAINS_DESCRIPTION,
@@ -81,7 +82,8 @@ _TableRows = list[dict[str, Any] | ExpandableRow]
 # Cap and paginate centrally so no card can bypass either bound. The card
 # builders cut their own window first, so this slice is the backstop and not
 # the only thing standing between a page and 500 formatted rows (issue #1042).
-MAX_TABLE_ROWS = 100
+# ``MAX_TABLE_ROWS`` itself lives in ``constants`` so ``data`` can cap upstream
+# fetches to it without importing this UI module.
 TABLE_PAGE_SIZE = 25
 
 

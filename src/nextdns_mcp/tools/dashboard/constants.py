@@ -33,6 +33,12 @@ DashboardSection = Literal[
 
 DASHBOARD_SECTIONS = get_args(DashboardSection)
 
+# ``DataTable.rows`` cap (issue #1042): no table card renders more than this
+# many rows, so a table-only fetch never needs more than this many upstream
+# rows. Lives here, not in ``components``, so the UI-free ``data`` layer can
+# cap its upstream ``limit`` without importing Prefab UI (ADR 0005).
+MAX_TABLE_ROWS = 100
+
 DashboardViewType = Literal["auto", "bar", "table", "pie"]
 DomainViewType = Literal["table", "bar", "pie"]
 

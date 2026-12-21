@@ -1051,3 +1051,157 @@ class TestDashboardConsolidatedHelpers:
 
         assert isinstance(res, ToolResult)
         assert "No resolved domains available for this period." in str(res.structured_content)
+
+
+class TestTableOnlyLimitCapping:
+    """Table-only overview fetches cap upstream limit at MAX_TABLE_ROWS (WORK-645)."""
+
+    @pytest.fixture
+    def recorded(self, monkeypatch):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_fetch(pid, endpoint, params=None):
+            calls.append((endpoint, dict(params or {})))
+            if endpoint == "status":
+                return ({"data": [{"status": "default", "queries": 90}, {"status": "blocked", "queries": 10}]}, None)
+            if endpoint == "status;series":
+                return ({"meta": {"series": {"times": []}}, "data": []}, None)
+            return (
+                {
+                    "data": [
+                        {
+                            "domain": "test.com",
+                            "queries": 10,
+                            "company": "g",
+                            "name": "US",
+                            "ip": "1.1.1.1",
+                            "device": "d",
+                        }
+                    ]
+                },
+                None,
+            )
+
+        monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
+        return calls
+
+    @staticmethod
+    def _limits(calls):
+        out = {}
+        for ep, p in calls:
+            if ep == "domains" and p.get("status") == "default":
+                out["resolved"] = p.get("limit")
+            elif ep == "domains" and p.get("status") == "blocked":
+                out["blocked"] = p.get("limit")
+            elif ep == "domains" and p.get("root") == "true":
+                out["root"] = p.get("limit")
+            elif ep == "destinations" and p.get("type") == "countries":
+                out["countries"] = p.get("limit")
+            elif ep == "destinations" and p.get("type") == "gafam":
+                out["gafam"] = p.get("limit")
+            elif ep in ("reasons", "devices", "ips"):
+                out[ep] = p.get("limit")
+        return out
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            (
+                {},
+                {
+                    "resolved": 100,
+                    "blocked": 100,
+                    "root": 100,
+                    "countries": 100,
+                    "ips": 100,
+                    "reasons": 500,
+                    "devices": 500,
+                    "gafam": 500,
+                },
+            ),
+            (
+                {"domain_view": "bar"},
+                {
+                    "resolved": 500,
+                    "blocked": 500,
+                    "root": 500,
+                    "countries": 100,
+                    "ips": 100,
+                    "reasons": 500,
+                    "devices": 500,
+                    "gafam": 500,
+                },
+            ),
+            (
+                {"view_type": "bar"},
+                {
+                    "resolved": 500,
+                    "blocked": 500,
+                    "root": 500,
+                    "countries": 500,
+                    "ips": 100,
+                    "reasons": 500,
+                    "devices": 500,
+                    "gafam": 500,
+                },
+            ),
+            (
+                {"view_type": "pie"},
+                {
+                    "resolved": 500,
+                    "blocked": 500,
+                    "root": 500,
+                    "countries": 500,
+                    "ips": 100,
+                    "reasons": 500,
+                    "devices": 500,
+                    "gafam": 500,
+                },
+            ),
+            (
+                {"view_type": "table", "domain_view": "bar"},
+                {
+                    "resolved": 100,
+                    "blocked": 100,
+                    "root": 100,
+                    "countries": 100,
+                    "ips": 100,
+                    "reasons": 500,
+                    "devices": 500,
+                    "gafam": 500,
+                },
+            ),
+        ],
+    )
+    async def test_table_only_limits_capped_at_500(self, recorded, kwargs, expected):
+        res = await dash_module.overviewDashboard(profile_id="abc123", limit=500, section="all", **kwargs)
+        assert isinstance(res, ToolResult)
+        assert self._limits(recorded) == expected
+
+    @pytest.mark.asyncio
+    async def test_limit_below_cap_is_unchanged(self, recorded):
+        res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="all")
+        assert isinstance(res, ToolResult)
+        assert self._limits(recorded) == {
+            k: 50 for k in ("resolved", "blocked", "root", "countries", "ips", "reasons", "devices", "gafam")
+        }
+
+
+class TestDockerfileLayerOrder:
+    """COPY src/ must follow the Deno layer so src edits keep its cache (WORK-645)."""
+
+    @pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.alpine"])
+    def test_src_copy_after_deno_before_user_creation(self, name):
+        from pathlib import Path
+
+        text = Path(__file__).resolve().parents[2].joinpath(name).read_text(encoding="utf-8")
+        src_idx = text.index("COPY src/ /app/src/")
+        if name == "Dockerfile":
+            deno_idx = text.index("COPY --from=builder /deno/deno")
+            user_idx = text.index("RUN useradd")
+        else:
+            deno_idx = text.index("RUN --mount=type=bind")
+            user_idx = text.index("RUN adduser")
+        assert deno_idx < src_idx < user_idx

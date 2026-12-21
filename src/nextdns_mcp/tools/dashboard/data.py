@@ -30,6 +30,7 @@ from ...utils import (
     normalize_time_value,
     sanitize_label,
 )
+from .constants import MAX_TABLE_ROWS
 
 logger = logging.getLogger(__name__)
 
@@ -513,6 +514,11 @@ def prepare_extra_sections(payloads: ExtraDashboardPayloads) -> PreparedExtraSec
     )
 
 
+def _table_limit(limit: int) -> int:
+    """Upstream limit for a table-only card: no row past ``MAX_TABLE_ROWS`` renders."""
+    return min(limit, MAX_TABLE_ROWS)
+
+
 def _build_extra_tasks(
     sem: asyncio.Semaphore,
     stop: _FanoutStop,
@@ -521,25 +527,32 @@ def _build_extra_tasks(
     to_time: str | int,
     limit: int,
     params: dict[str, Any],
+    domain_view: str = "table",
+    view_type: str = "auto",
 ) -> dict[str, Awaitable[FetchResult]]:
     """Build bounded fetch tasks for extra dashboard sections, keyed by payload field name.
 
     The keys mirror ``ExtraDashboardPayloads`` fields so results gathered in the
-    single overview stage re-bind by name, never by position.
+    single overview stage re-bind by name, never by position. Table-only cards
+    with no ``share`` denominator (``ips`` always; ``root_domains`` in table
+    mode; ``countries`` in table/auto mode) cap the upstream limit at
+    ``MAX_TABLE_ROWS``; ``reasons``/``devices``/``gafam`` and chart modes keep
+    the full limit because they sum or bucket every fetched row.
     """
     extra_dom_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=limit)
+    table_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=_table_limit(limit))
+    root_params = table_params if domain_view == "table" else extra_dom_params
+    countries_params = table_params if view_type in ("table", "auto") else extra_dom_params
     return {
         "reasons": _bounded_fetch_analytics_payload(sem, pid, "reasons", extra_dom_params, stop),
         "devices": _bounded_fetch_analytics_payload(sem, pid, "devices", extra_dom_params, stop),
-        "ips": _bounded_fetch_analytics_payload(sem, pid, "ips", extra_dom_params, stop),
-        "root_domains": _bounded_fetch_analytics_payload(
-            sem, pid, "domains", {**extra_dom_params, "root": "true"}, stop
-        ),
+        "ips": _bounded_fetch_analytics_payload(sem, pid, "ips", table_params, stop),
+        "root_domains": _bounded_fetch_analytics_payload(sem, pid, "domains", {**root_params, "root": "true"}, stop),
         "gafam": _bounded_fetch_analytics_payload(
             sem, pid, "destinations", {**extra_dom_params, "type": "gafam"}, stop
         ),
         "countries": _bounded_fetch_analytics_payload(
-            sem, pid, "destinations", {**extra_dom_params, "type": "countries"}, stop
+            sem, pid, "destinations", {**countries_params, "type": "countries"}, stop
         ),
         "encryption": _bounded_fetch_analytics_payload(sem, pid, "encryption", params, stop),
         "dnssec": _bounded_fetch_analytics_payload(sem, pid, "dnssec", params, stop),
@@ -619,6 +632,8 @@ async def fetch_overview_payloads(
     to_time: str | int,
     limit: int,
     include_extra: bool = False,
+    domain_view: str = "table",
+    view_type: str = "auto",
 ) -> OverviewPayloads:
     """Fetch all datasets required for main overview cards (and extra sections if include_extra).
 
@@ -634,8 +649,9 @@ async def fetch_overview_payloads(
         )
 
     params = build_analytics_params(from_time=from_time, to_time=to_time)
-    dom_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=limit, status="default")
-    blk_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=limit, status="blocked")
+    dom_limit = _table_limit(limit) if domain_view == "table" else limit
+    dom_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=dom_limit, status="default")
+    blk_params = build_analytics_params(from_time=from_time, to_time=to_time, limit=dom_limit, status="blocked")
     ser_params = build_series_params(from_time=from_time, to_time=to_time, interval=interval)
 
     sem = asyncio.Semaphore(OVERVIEW_FANOUT_CONCURRENCY)
@@ -647,7 +663,7 @@ async def fetch_overview_payloads(
         "blocked_domains": _bounded_fetch_analytics_payload(sem, pid, "domains", blk_params, stop),
     }
     if include_extra:
-        fetchers.update(_build_extra_tasks(sem, stop, pid, from_time, to_time, limit, params))
+        fetchers.update(_build_extra_tasks(sem, stop, pid, from_time, to_time, limit, params, domain_view, view_type))
     results = dict(await asyncio.gather(*(_tagged_result(name, fetch) for name, fetch in fetchers.items())))
     return _unpack_overview_results(results, include_extra)
 
