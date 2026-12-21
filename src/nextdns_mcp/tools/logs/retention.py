@@ -321,10 +321,11 @@ class DownloadRegistry:
             self._evict_excess_locked()
 
     def _evict_excess_locked(self) -> None:
-        while len(self._paths) > MAX_RETAINED_DOWNLOADS:
-            oldest = next(iter(self._paths))
+        for oldest in list(self._paths):
+            if len(self._paths) <= MAX_RETAINED_DOWNLOADS:
+                break
             if not _remove_temp_file(oldest):
-                break  # cannot evict: leave the overflow for shutdown reclaim rather than spin
+                continue  # cannot evict this entry: keep it for shutdown reclaim and keep sweeping
             self._paths.pop(oldest, None)
 
     def cleanup(self) -> None:

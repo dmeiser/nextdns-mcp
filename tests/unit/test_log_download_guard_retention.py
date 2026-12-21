@@ -117,15 +117,15 @@ class TestSuccessfulDownloadLifecycle:
             assert not os.path.exists(created[0]), "the aborted commit must still reclaim CSV and directory"
             assert len(registry) == 0, "nothing may stay registered for shutdown reclaim"
 
-    async def test_a_cancellation_after_the_commit_landed_keeps_the_csv_and_owner(
+    async def test_a_cancellation_after_the_commit_landed_reclaims_the_csv_and_slot(
         self, monkeypatch, unauthenticated, owned_fake_api_client
     ):
-        """Cancelled while the commit is still running, but the worker already landed it.
+        """Cancelled while the commit is still running, and the worker already landed it.
 
-        The commit settled before the abort was observed, so the path is a
-        retained download the registry owns. The caller sees its cancellation;
-        the CSV stays for the owner to reclaim at shutdown instead of being
-        deleted out from under the registry that now owns it.
+        The cancelled caller never receives ``file_path``, so keeping the
+        committed entry would orphan the CSV and consume a retention slot.
+        Settling the commit must leave ``commits`` empty so the finally cleanup
+        forgets the path from the registry and reclaims the CSV and directory.
         """
         entered = threading.Event()
         release = threading.Event()
@@ -167,8 +167,11 @@ class TestSuccessfulDownloadLifecycle:
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(download, _WRITE_START_SECONDS)
 
-            assert os.path.exists(download_csv), "a landed commit's CSV was deleted by the cancelled caller"
-            assert download_csv in registry._paths, "a landed commit was never retained by the registry"
+            assert not os.path.exists(download_csv), "a post-commit cancellation leaked its CSV"
+            assert not os.path.exists(created[0]), "a post-commit cancellation leaked its temp directory"
+            assert download_csv not in registry._paths, "a post-commit cancellation kept a retention slot"
+            assert download_csv not in registry._in_flight, "a post-commit cancellation kept an in-flight entry"
+            assert len(registry) == 0
 
     def test_a_failed_deletion_stays_registered_for_a_later_retry(self, tmp_path, caplog):
         """The old cleanup popped each path BEFORE unlinking: one OSError and the
@@ -230,18 +233,33 @@ class TestSuccessfulDownloadLifecycle:
         assert not registered.exists()
         assert parent.exists(), "a parent another file lives in must survive"
 
-    def test_an_unevictable_oldest_download_stops_the_eviction_sweep(self, tmp_path):
-        """When the oldest registered path cannot be unlinked, the sweep stops
-        instead of spinning; the overflow stays registered for shutdown reclaim."""
+    def test_an_unevictable_oldest_download_does_not_block_evicting_excess(self, tmp_path):
+        """When the oldest registered path cannot be unlinked, keep it tracked
+        and continue evicting removable excess entries up to MAX_RETAINED_DOWNLOADS."""
         with logs_module.downloads_owned() as registry:
             blocker = tmp_path / "blocker"
             blocker.mkdir()
             logs_module._note_successful_download(str(blocker), True)
-            survivors = [self._register(tmp_path, f"dl{i}") for i in range(logs_module.MAX_RETAINED_DOWNLOADS + 1)]
+            # 1 blocker + (cap + 1) removable files => 2 excess entries to evict.
+            paths = [self._register(tmp_path, f"dl{i}") for i in range(logs_module.MAX_RETAINED_DOWNLOADS + 1)]
             assert str(blocker) in registry, "the failed eviction must stay registered"
-            assert all(survivor in registry for survivor in survivors), (
-                "an unevictable oldest must stop the sweep, not drop the rest"
-            )
+            assert len(registry) == logs_module.MAX_RETAINED_DOWNLOADS
+            assert paths[0] not in registry and not Path(paths[0]).exists()
+            assert paths[1] not in registry and not Path(paths[1]).exists()
+            assert all(path in registry and Path(path).exists() for path in paths[2:])
+
+    def test_all_unevictable_entries_stop_after_one_pass(self, tmp_path):
+        """When every retained path fails removal, the sweep visits each once and returns."""
+        with logs_module.downloads_owned() as registry:
+            cap = logs_module.MAX_RETAINED_DOWNLOADS
+            blockers = []
+            for i in range(cap + 2):
+                blocker = tmp_path / f"blocker{i}"
+                blocker.mkdir()
+                logs_module._note_successful_download(str(blocker), True)
+                blockers.append(str(blocker))
+            assert len(registry) == cap + 2
+            assert all(blocker in registry for blocker in blockers)
 
 
 _REAL_OPEN_PRIVATE = stream._open_private
