@@ -268,12 +268,21 @@ def _chart_in_tab(root: ast.AST) -> bool:
     return False
 
 
+def _is_syntax_nesting_overflow(exc: RecursionError | MemoryError) -> bool:
+    """True when ``ast.parse`` blew its stack on nesting, not for unrelated OOM."""
+    return isinstance(exc, RecursionError) or "Parser stack overflowed" in str(exc)
+
+
 def validate_chart_placement(code: str) -> None:
     """Reject nesting charts in tabs to avoid 0px container collapse."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return
+    except (RecursionError, MemoryError) as exc:
+        if _is_syntax_nesting_overflow(exc):
+            raise ValueError("code exceeds maximum syntax nesting depth") from exc
+        raise
     if _chart_in_tab(tree):
         tab_names = " or ".join(sorted(_TAB_NAMES))
         raise ValueError(

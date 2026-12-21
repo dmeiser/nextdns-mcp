@@ -386,7 +386,10 @@ def _guarded_wire_payload(parsed_data: dict[str, Any] | None) -> dict[str, Any] 
     """
     if parsed_data is None:
         return None
-    data_json = json.dumps(parsed_data, allow_nan=False)
+    try:
+        data_json = json.dumps(parsed_data, allow_nan=False)
+    except TypeError as exc:
+        raise ValueError(f"data parameter contains a non-JSON-serializable value: {exc}") from exc
     _require_byte_limit(data_json, MAX_DATA_BYTES, "data")
     return WirePayload(parsed_data, data_json)
 
