@@ -435,6 +435,17 @@ class TestGeneratedSeriesBudget:
         await tool.run({"profile_id": "abc123", "from": "-365d"})
         assert calls
 
+    async def test_an_unresolvable_offset_without_an_interval_is_refused_locally(self, monkeypatch, calls):
+        """Uppercase '-500M' (months upstream) cannot be priced locally, so an
+        unintervalled generated ;series call must fail closed with zero transport calls."""
+        tool = self._tool(monkeypatch, calls)
+        result = await tool.run({"profile_id": "abc123", "from": "-500M"})
+        payload = result.structured_content
+        assert result.is_error, "an unresolvable range refusal is an error, not a result"
+        assert payload["code"] == ErrorCode.INVALID_ARGUMENT
+        assert "Could not interpret" in payload["error"]
+        assert calls == []
+
     async def test_an_oversized_series_answer_is_refused_not_dumped(self, monkeypatch, calls):
         """Response-side backstop: the row count upstream returns is not ours
         to price up front, so a payload over the byte ceiling comes back as a
@@ -470,11 +481,20 @@ class TestSeriesBudgetHelperEdges:
         """The required SeriesFrom makes this defensive; the helper still says so."""
         assert spec_series.series_budget_for_generated_call(self._route(), {}) is None
 
-    def test_an_unresolvable_range_without_an_interval_is_left_to_the_endpoint(self):
-        """No interval means no local budget arithmetic; a garbage range is
-        the endpoint's 400 to give, not this helper's guess."""
-        query = {"from": "not-a-time", "to": "also-not-a-time"}
-        assert spec_series.series_budget_for_generated_call(self._route(), query) is None
+    @pytest.mark.parametrize(
+        "query",
+        [
+            {"from": "not-a-time", "to": "also-not-a-time"},
+            {"from": "-500M"},
+        ],
+    )
+    def test_an_unresolvable_range_without_an_interval_fails_closed(self, query):
+        """No interval with an unresolvable endpoint must fail closed locally
+        via analytics_range_error rather than forwarding an unpriced request."""
+        payload = spec_series.series_budget_for_generated_call(self._route(), query)
+        assert isinstance(payload, dict)
+        assert payload["code"] == ErrorCode.INVALID_ARGUMENT
+        assert "Could not interpret" in payload["error"]
 
 
 class TestSeriesStreamCeilingWiring:
