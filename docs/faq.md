@@ -4,10 +4,10 @@
 Run the `listProfiles` tool (or check your NextDNS dashboard URL: `https://my.nextdns.io/<profile_id>`) and copy the `id` of the desired profile.
 
 ## Can I use the tools without specifying profile_id?
-Only the three composite tools fall back to `NEXTDNS_DEFAULT_PROFILE`: `overviewDashboard`, `dohLookup`, and `plotAnalytics` use it when you omit `profile_id`. Every generated operation tool (`getProfile`, `getDenylist`, `getAnalyticsStatus`, …) requires `profile_id` and ignores the default — omit it and the answer is `missing_required_argument`, naming what the endpoint needs (the three composite tools say `missing_profile_id` for the same omission). See [troubleshooting.md](troubleshooting.md).
+Yes, when `NEXTDNS_DEFAULT_PROFILE` is set: every tool with a `profile_id` parameter falls back to `NEXTDNS_DEFAULT_PROFILE` when `profile_id` is omitted or blank. An explicit `profile_id` always takes precedence. If neither is provided, every tool returns `missing_required_argument` naming `profile_id`. See [troubleshooting.md](troubleshooting.md).
 
-## Why does my client only see two tools?
-That is the default. `NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so `tools/list` advertises the synthetic `search_tools` + `call_tool` pair and the operation tools are discovered by searching: ask `search_tools` for what you want, then call the returned name through `call_tool`. The hidden tools stay callable. Set `NEXTDNS_TOOL_SEARCH=off` to advertise the whole catalog (see [configuration.md](configuration.md)).
+## Why does my client only see four tools?
+`NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so `tools/list` advertises `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`. Use `search_tools` to find exact names and schemas for the other tools, or call them directly by exact name through `call_tool` or normal tool calls — they stay callable either way. Set `NEXTDNS_TOOL_SEARCH=off` to advertise the full catalog in `tools/list` (see [configuration.md](configuration.md)).
 
 ## How do I stop an agent from writing to profiles I care about?
 List them in `NEXTDNS_PROTECTED_PROFILES`: writes to a listed profile are refused even when `NEXTDNS_WRITABLE_PROFILES=ALL`, while reads keep working (protection is writes-only by design). A profile created during the run is not covered — a new id is unprotected — so keep writes scoped with `NEXTDNS_WRITABLE_PROFILES` as well. See [safety.md](safety.md).

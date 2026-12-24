@@ -11,8 +11,8 @@ The generation decision and its exceptions are recorded in
 ## Core concepts
 
 - **Profile**: A named NextDNS configuration that owns settings, lists, logs,
-  analytics, and rewrites. Every profile-scoped tool requires a `profile_id`;
-  composite visual tools and `dohLookup` fall back to `NEXTDNS_DEFAULT_PROFILE`.
+  analytics, and rewrites. Profile-scoped tools take `profile_id` and fall back to
+  `NEXTDNS_DEFAULT_PROFILE` uniformly when it is omitted or blank.
 - **Access control**: The server reads `NEXTDNS_READABLE_PROFILES` and
   `NEXTDNS_WRITABLE_PROFILES`. Reads/writes outside those profiles are rejected.
 - **Read-only mode**: If `NEXTDNS_READ_ONLY=true`, write operations are blocked.
@@ -22,10 +22,9 @@ The generation decision and its exceptions are recorded in
   cap before schema validation walks the body and before the request reaches
   the API. Raise the variable if you legitimately replace a larger collection.
 - **Discovery**: By default (`NEXTDNS_TOOL_SEARCH=bm25`), `tools/list` exposes
-  only `search_tools` + `call_tool`, and the model finds the operation tools
-  by searching; they stay callable either way. Set `NEXTDNS_TOOL_SEARCH=off`
-  to advertise the full catalog in the listing instead. Why disclosure is the
-  default and how its fallback works is recorded in
+  `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`; `search_tools`
+  finds the other operations and every tool stays callable by exact name. Set
+  `NEXTDNS_TOOL_SEARCH=off` to list the full catalog instead. Disclosure rules are in
   [ADR 0003](architecture/0003-bm25-progressive-tool-disclosure.md).
 
 ## Finding the tools
