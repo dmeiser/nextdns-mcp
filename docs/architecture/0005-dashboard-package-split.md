@@ -4,6 +4,8 @@ Status: accepted (4.2.0). Applies to `src/nextdns_mcp/tools/dashboard/` (the pac
 and `src/nextdns_mcp/charts.py` and `src/nextdns_mcp/chart_ui.py` (the shared modules
 neither analytics surface owns).
 
+Amended in part by [ADR 0012](0012-fastmcp-ui-tiers-and-generative-composition.md) (`FastMCPApp` composition) and [ADR 0014](0014-deterministic-gates-over-prose.md) (`import-linter` contracts replacing bespoke AST boundary tests). Live code follows this ADR until implementation lands.
+
 ## Context
 
 The interactive dashboard grew in one file. By the time of the split,
@@ -81,20 +83,3 @@ needs a card in a hurry.**
   module or widening an import is a deliberate edit to the test, not a silent one.
 - Neither consumer owns the shared modules, so a change to the primitives has to be made
   with both analytics surfaces — and `spec_tools`'s series pricing — in mind.
-
-## History
-
-- `a09d8fa` (#477, 4.2.0): `tools/dashboard.py` (~1,504 lines) is split into
-  the package over a new neutral `charts.py`; the boundary test arrives with it, and the
-  suites are repointed at their new owners. The branch carried the main-line fixes that
-  landed while it was open into the modules that now own them, per the merge record.
-- `d503847` (#579): the Prefab chart builders split out of `charts.py` into
-  `chart_ui.py` (issue #550), keeping the pure half free of the component library.
-- `tests/unit/test_dashboard_boundaries.py` enforces the boundary this split introduced:
-  private-name imports across the plotting boundary may not return.
-- Issue #780: the section vocabulary (`DashboardSection`, `DASHBOARD_SECTIONS`) moved
-  out of `tool.py` into a fifth module, `constants.py`, and the package `__init__`
-  resolves `overviewDashboard` lazily, so metadata consumers (the E2E sweep, the
-  schema/catalog readers) load no Prefab UI component tree. `server.py` likewise
-  imports the composite tool functions at the registration site, publishing their
-  names as static metadata from `catalog.py`.

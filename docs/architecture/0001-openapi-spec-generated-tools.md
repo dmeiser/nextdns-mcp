@@ -6,6 +6,8 @@ composition — `SpecApiTool` and registration), `src/nextdns_mcp/spec_routes.py
 `src/nextdns_mcp/spec_validation.py`, `src/nextdns_mcp/spec_series.py`,
 `src/nextdns_mcp/nextdns-openapi.yaml`, and everything that verifies them.
 
+Amended in part by [ADR 0011](0011-unified-input-validation-and-server-config.md) (unified `pydantic_core` validation and in-tool argument normalization). Live code follows this ADR until ADR 0011's implementation PRs land.
+
 ## Context
 
 The server used to publish a hand-written surface of eight tools grouped by resource
@@ -144,11 +146,3 @@ publishes the full listing. The decision is independent of this ADR: turning dis
 leaves exactly the surface described above. Why disclosure is shaped the way it is —
 the default, the fallback, and the name-aware re-rank — is recorded in
 [ADR 0003](0003-bm25-progressive-tool-disclosure.md).
-
-## History
-
-- Issues #141 and #146: `FastMCP.from_openapi()` rejected — its transport bypasses
-  `AccessControlledClient` and drops the upstream error body.
-- 3.x: the grouped, hand-written surface, with OpenAPI generation attempted and removed
-  once for the same transport reason.
-- 4.0.0: the grouped surface is removed; generation returns with the transport owned here.

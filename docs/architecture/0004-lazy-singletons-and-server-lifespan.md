@@ -5,6 +5,8 @@ holds explicit per-server owners). Applies to `src/nextdns_mcp/server.py`,
 `src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`,
 `src/nextdns_mcp/lifespan.py`, and the server wiring in `src/nextdns_mcp/server_factory.py`.
 
+Amended in part by [ADR 0011](0011-unified-input-validation-and-server-config.md) (explicit dynamic-vs-frozen ACL mode and retiring compatibility `__getattr__` shims), [ADR 0012](0012-fastmcp-ui-tiers-and-generative-composition.md) (single renderer registration), and [ADR 0013](0013-generative-sandbox-cache-pool-and-performance-budgets.md) (client-owner lifecycle fast path). Live code follows this ADR until those implementation PRs land.
+
 ## Context
 
 Three objects in a server runtime are expensive or awkward to create more than once:
@@ -144,25 +146,3 @@ close, does.
 - Each `/health` route owns a `ReadinessProber` created during registration
   (`src/nextdns_mcp/health.py`), so embedded servers do not share probe state.
   [ADR 0009](0009-readiness-probe-disclosure.md) owns the probe and cache contract.
-
-## History
-
-- Issue #150: `api_client` and `mcp_server` built at import time and
-  `logging.basicConfig` at import — replaced by lazy factories, pinned by
-  `tests/unit/test_lazy_factories.py`.
-- Issue #177: `load_dotenv()` at import walked upward and loaded whatever `.env` it
-  found; it now runs in the package `__main__` entrypoint before the server is imported
-  (`src/nextdns_mcp/__main__.py`), and the `python -m nextdns_mcp.server` path
-  re-execs through it to apply that ordering when the variable was not exported
-  (`src/nextdns_mcp/server.py`).
-- Issue #190: import-time environment mutation and instance building moved into
-  `configure()`.
-- Issue #291: the update-check variable was once read with a bare `os.environ[...]` and
-  raised `KeyError` when `configure()` had not set it; it now defaults to `"off"` with
-  `setdefault` in `configure()` and in the package entrypoint before FastMCP is imported
-  (`src/nextdns_mcp/server.py`, `src/nextdns_mcp/__main__.py`).
-- Issue #277 (`e808646`, 4.0.0): the download registries stop being one process-global
-  set; each server's lifespan owns its own through the context var.
-- Issues #408 and #542 (`712c855` #499, `8ffbdab` #564): the lazily-started sandbox
-  subprocess is stopped at server shutdown, and its ownership moves from a process-global
-  set to the provider that started it.

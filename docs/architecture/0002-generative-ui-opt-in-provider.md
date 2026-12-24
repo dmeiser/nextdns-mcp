@@ -8,6 +8,8 @@ Status: accepted (4.1.0, still opt-in beta). Applies to `src/nextdns_mcp/generat
 record — [docs/generative-ui.md](../generative-ui.md) — and this one is why the
 server-side feature is shaped the way it is.
 
+Amended in part by [ADR 0012](0012-fastmcp-ui-tiers-and-generative-composition.md) (generative wire/action/`Theme` policy and exact `prefab-ui` pins) and [ADR 0013](0013-generative-sandbox-cache-pool-and-performance-budgets.md) (persistent pre-baked cache and pool defaults). Live code follows this ADR until those implementation PRs land.
+
 ## Context
 
 4.1.0 replaced static PNG plotting with interactive Prefab UI, and that left the catalog
@@ -106,7 +108,7 @@ obligations down instead of assuming them.**
   `connectDomains`, `frameDomains` and `baseUriDomains` are all empty — rather than the
   domains the upstream renderer declares, because generated Python executes in this
   server's sandbox and a completed result needs no external origin to display
-  (`_renderer_csp()` at `src/nextdns_mcp/generative.py`). The tree the resource renders is
+  (`bundled_renderer_csp()` at `src/nextdns_mcp/renderer_resource.py`). The tree the resource renders is
   held to a passive allowlist server-side: registered component types minus the active
   primitives, display-only actions only, no reactive name resolution, no inline or
   external CSS (`validate_generated_tree()` at `src/nextdns_mcp/generative_validation.py`). What the
@@ -174,41 +176,3 @@ obligations down instead of assuming them.**
 - The host contract is not enforced here. A client that cannot sandbox an iframe or apply
   a CSP is told what to restrict instead ([docs/generative-ui.md](../generative-ui.md)),
   and the server's own guards are defense in depth, not a substitute.
-
-## History
-
-- 4.1.0 (`bbe2e5c`, #386): interactive Prefab dashboards plus the opt-in provider;
-  `matplotlib` replaced by the pinned `prefab-ui` dependency.
-- `fd418e0` (#462): `generate_prefab_ui` marked non-read-only — it executes generated
-  code, so publishing it as a read was wrong.
-- `2879ad0` (#460): `_parse_ui_data` rejects malformed and non-dict payloads rather than
-  passing them through.
-- `712c855` (#499): the Deno/Pyodide subprocess is stopped on server shutdown (issue
-  #408).
-- `4948b22` (#508): execution timeout, input size limits, and a bounded result size for
-  `generate_prefab_ui`.
-- `6c9b53a` (#512): the chart-in-tab check moves from a text pattern to an AST walk.
-- `4b115f0` (#503): `open_world_hint` set explicitly on every tool annotation.
-- `36c78f7` (#565), `a283108` (#562), `2f1ab1b` (#569): result size enforced during the
-  bounded stdout read; size guards applied before parsing and serialization; the walk
-  rewritten iteratively so deep nesting cannot raise.
-- `ab2863d` (#572, closes #541): host secrets stripped from the worker environment, V8
-  heap bounded to 1 GiB, one fresh interpreter per execution, and the 60 s cold-start
-  budget split from the 10 s execution budget.
-- (WORK-283): the sandbox classes that subclassed `PyodideSandbox` and the provider that
-  extended FastMCP's `GenerativeUI` are replaced by `DenoPyodideSandbox` and
-  `PrefabGenerativeUI(Provider)`, which own the worker and the tool surface instead of
-  borrowing upstream privates; the startup-read EOF failure and the environment allowlist
-  landed in the same module afterwards (WORK-239, WORK-246).
-- `8ffbdab` (#564): teardown scoped to this provider's lifespan — a process-global set
-  had one embedded server's shutdown killing every sibling's sandbox (issue #542).
-- WORK-404 (nextdns-mcp#956): recorded the empty local `ResourceCSP` the provider ships
-  (this page previously said it copied the upstream declaration) and the passive
-  allowlist that replaced the four-action denylist after a reactive-interpolation bypass.
-  The walk carries a position per node (envelope, component, action, data), and component
-  coverage in data is shape-based and expression-independent: any object whose `type`
-  names a wire component is checked as that component wherever it sits — a `DataTable`
-  cell (including nested paths and lists), an `ExpandableRow`'s `_detail`, or a state
-  list reached through a binding or a `let` alias. Reactive row sources are therefore
-  supported in full without parsing binding expressions, while plain records (`{"type":
-  "MX"}`) and action-named columns are not wire types and stay data.

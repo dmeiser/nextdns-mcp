@@ -5,6 +5,8 @@ Status: accepted (issue #181 and subsequent access-control hardening). Applies t
 `src/nextdns_mcp/relaxation.py`, profile-id resolution in composite tools, and
 the request guards in the generated-tool path.
 
+Amended in part by [ADR 0011](0011-unified-input-validation-and-server-config.md) (reportable relaxation as pure in-tool normalization and one compiled validator per route). The fail-closed profile and ACL invariants here are unchanged.
+
 ## Context
 
 MCP tools need structured failures they can return to callers, while internal

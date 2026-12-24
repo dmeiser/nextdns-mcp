@@ -32,6 +32,10 @@ A Model Context Protocol (MCP) server that exposes the NextDNS API as tools for 
   - [ADR 0008 — Upstream integration hooks are an explicit compatibility surface](architecture/0008-upstream-integration-compatibility-surface.md)
   - [ADR 0009 — Readiness probes upstream without disclosing credential validity](architecture/0009-readiness-probe-disclosure.md)
   - [ADR 0010 — Fail-closed transport boundaries and typed tool errors](architecture/0010-fail-closed-transport-and-typed-errors.md)
+  - [ADR 0011 — Unified input validation, typed errors, and server configuration](architecture/0011-unified-input-validation-and-server-config.md)
+  - [ADR 0012 — Three-tier FastMCP UI architecture and hardened generative composition](architecture/0012-fastmcp-ui-tiers-and-generative-composition.md)
+  - [ADR 0013 — Hermetic sandbox cache/pool lifecycle and benchmarked performance budgets](architecture/0013-generative-sandbox-cache-pool-and-performance-budgets.md)
+  - [ADR 0014 — Deterministic gates over prose and lean contributor instructions](architecture/0014-deterministic-gates-over-prose.md)
 
 ## Requirements
 - NextDNS API key from https://my.nextdns.io/account

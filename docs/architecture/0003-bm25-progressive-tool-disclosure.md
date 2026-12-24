@@ -7,6 +7,8 @@ the `NEXTDNS_TOOL_SEARCH` flag in `src/nextdns_mcp/config.py`, and the `initiali
 instructions in `src/nextdns_mcp/usage.py`. It sits **on top of** ADR 0001: the catalog is
 generated there, disclosed here.
 
+Amended in part by [ADR 0011](0011-unified-input-validation-and-server-config.md) (in-tool argument normalization replacing `StripExtraFieldsMiddleware`, simplified BM25 serializer, and corrected initialize instructions). Live code follows this ADR until ADR 0011's implementation PRs land.
+
 ## Context
 
 ADR 0001 replaced eight grouped tools with one tool per operation — 78 generated
@@ -115,7 +117,7 @@ nets make discovery survive a bad query, and disclosure never touches authorizat
   destination allow-list, redaction, and the typed error contract live on the client every
   call path goes through, so a hidden tool is still callable and a visible tool is still
   denied when it should be (ADR 0001 "On top of the surface", and
-  `docs/troubleshooting.md:41-42`).
+  `docs/troubleshooting.md`).
 
 ## Middleware execution and call logging
 
@@ -173,21 +175,3 @@ treat that failure as a chain-order question before changing logging behavior.
   stale entry lives for the life of the process.
 - Read/write classification drives ordering and the refusal of a re-targeted write; it is
   not the authorization layer, and a wrong classification is a ranking bug, never a grant.
-
-## History
-
-- `e808646` (#378, 4.0.0): progressive disclosure lands with the one-tool-per-operation
-  surface — "discovery is gated, access is not" — initially offered as three modes.
-- The pattern-match mode is dropped before that release ships; the accepted set is `off`
-  and `bm25`, for the ranking and validation reasons recorded above.
-- `81142b4` (#471): documentation re-pointed at the hand-written tools the surface rewrite
-  left behind.
-- `614f829` (#570): off-map tools are classified from their own `readOnlyHint` instead of
-  a default `GET`, closing the path where a loose BM25 match could invoke
-  `generate_prefab_ui`.
-- `6df1cd5` (#590): the `fastmcp` pin becomes a `>=4.1.8` floor — the version the borrowed
-  search-transform surface is pinned against.
-- `c07e77ad` (#919, re-merged in `da452529` / #931): `ADVERTISE_CATALOG_MAX_TOOLS`
-  raised 12 → 1000 so all 81 tool names are advertised in `initialize`, plus the
-  `search_tools`-first directive — both shipped among that commit's broader
-  search-relevance changes, with which the two live-model sweeps reached 100/100.

@@ -208,19 +208,3 @@ Do not drop the digest pins to make the nightly "work", pin `:latest`, remove
 its float, re-add `docker` to `dependabot.yml`, or widen the release gate.
 A future change wanting a different shape must supersede this ADR in writing
 with a new issue that answers the evidence above.
-
-## History
-
-- 2026-11-30: issue #903 filed from a verification of Docker Hub digests,
-  eight nights of Actions logs, Dependabot run 45664104106, and the
-  scheduled-run history of workflow 206036365. Amendment after intake fixed
-  the channel model stated here: `:latest` floats; version tags are pinned.
-- WORK-387: global base ARGs in both Dockerfiles, schedule-only build-arg
-  overrides resolved from the Dockerfile's own ARG, the pin-drift notifier and
-  its check dispatches, removal of the `docker` Dependabot entry. Review rounds
-  9–10 added the carry and branch lifecycle rules, version-guard's split between
-  API weather and a permanent API failure, and the digest record the pin must
-  match. Round 11 restored the decision's own scope after review found the
-  implementation had widened it: the float is `schedule`-only and the value
-  handed to BuildKit is the bare reference, because the `load metadata` line is
-  the specified oracle that the base floats.

@@ -1,5 +1,3 @@
-````instructions
-# NextDNS MCP Server - Copilot Instructions
+# NextDNS MCP Server — Copilot instructions
 
-Copilot MUST follow [AGENT.md](../AGENT.md), the canonical source for project guidelines, git rules, code quality standards, testing strategy, and common patterns.
-````
+Follow [AGENT.md](../AGENT.md) for project rules and the ADRs in `docs/architecture/` for architectural decisions. ADRs 0011–0014 mark phased target decisions with an `Implementation status` section.
