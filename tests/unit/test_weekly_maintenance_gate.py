@@ -17,8 +17,7 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "weekly-maintenance.yml"
 # The check runs GitHub reports for a release/v* PR head. Workflow display names
 # are not check-run names, so the gate has to spell these out.
 REQUIRED_CHECK_NAMES = (
-    "mypy",
-    "ruff",
+    "quality",
     "unit-tests",
     "pip-audit (uv.lock)",
     "Analyze (actions)",

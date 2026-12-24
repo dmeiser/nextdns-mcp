@@ -29,32 +29,10 @@ permissions:
   contents: read
 
 jobs:
-  mypy:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Python and uv
-        uses: ./.github/actions/setup-python-uv
-        with:
-          python-version: '3.15'
-          enable-cache: 'true'
-
-      - name: Check lockfile
-        run: uv lock --check
-
-      - name: Install dependencies
-        run: uv sync --frozen --all-extras
-
-      - name: Run mypy
-        run: uv run mypy src scripts tests
-
-  ruff:
+  # One shared environment for every static gate (ADR 0011 §2): a single
+  # checkout, lockfile check, and dependency sync feeds ruff, mypy,
+  # lint-imports, and the repository/workflow invariant scripts.
+  quality:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -77,16 +55,22 @@ jobs:
         run: uv sync --frozen --all-extras
 
       - name: Run ruff check
-        run: uv run ruff check src tests scripts
+        run: uv run ruff check src tests scripts benchmarks
 
       - name: Run ruff format check
-        run: uv run ruff format --check src tests scripts
+        run: uv run ruff format --check src tests scripts benchmarks
+
+      - name: Run mypy
+        run: uv run mypy src scripts tests
 
       - name: Check import-linter boundaries
         run: uv run lint-imports
 
       - name: Check repository invariants
         run: uv run python scripts/check_invariants.py
+
+      - name: Check workflow security invariants
+        run: uv run python scripts/check_workflows.py
 
   unit-tests:
     runs-on: ubuntu-latest
@@ -160,9 +144,6 @@ jobs:
             exit 1
           fi
           "$tmpdir/actionlint" -shellcheck= "${workflow_files[@]}"
-
-      - name: Check workflow security invariants
-        run: uv run python scripts/check_workflows.py
 
       - name: Run unit tests with coverage
         id: tests
