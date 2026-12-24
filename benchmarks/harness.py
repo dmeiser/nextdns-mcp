@@ -730,7 +730,7 @@ async def run_profiles(scenario_results: dict[str, dict[str, Any]]) -> dict[str,
         sc.profile_build_server, iterations=5, description="5 x build_mcp_server (generative UI off)"
     )
     out["bm25__search"] = await _profile_async(
-        sc.profile_bm25_search(), iterations=100, description="100 x BM25 transform _search on spec catalog"
+        sc.profile_bm25_search(), iterations=100, description="100 x compact_serializer on spec catalog"
     )
     b1_cold = scenario_results.get("B1", {}).get("subscenarios", {}).get("cold_worker_render", {})
     out["sandbox_startup_phases"] = {

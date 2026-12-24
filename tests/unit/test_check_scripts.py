@@ -431,3 +431,43 @@ def test_check_invariants_phase2_bans_runtime_jsonschema_imports(tmp_path: Path)
     assert len(js_errors) == 2
     assert any("bad_import.py:1:" in err for err in js_errors)
     assert any("bad_from.py:1:" in err for err in js_errors)
+
+
+def test_check_invariants_bans_private_search_hooks_and_fn_reassignment(tmp_path: Path) -> None:
+    src = tmp_path / "src" / "nextdns_mcp"
+    src.mkdir(parents=True)
+    (src / "hooks.py").write_text(
+        "def f(transform, tool):\n"
+        "    transform._make_search_tool()\n"
+        "    x = transform._make_call_tool\n"
+        "    y = transform._search_result_serializer\n"
+        "    tool.fn = lambda: None\n"
+        "    tool.fn: object = None\n"
+        "    tool.fn += 1\n"
+        "    z = tool.fn\n"
+        "    plain = 1\n"
+        "    obj.other = 2\n"
+        "    return x, y, z, plain\n",
+        encoding="utf-8",
+    )
+    errors = check_invariants.check_invariants(tmp_path)
+    private_attrs = [err for err in errors if "banned private upstream attribute" in err]
+    assert len(private_attrs) == 3
+    for attr in ("_make_search_tool", "_make_call_tool", "_search_result_serializer"):
+        assert any(attr in err for err in private_attrs)
+    fn_errors = [err for err in errors if "FunctionTool.fn reassignment" in err]
+    assert len(fn_errors) == 3
+
+
+def test_assignment_target_helper_forms() -> None:
+    import ast
+
+    assign = ast.parse("a = b = 1\n").body[0]
+    ann = ast.parse("x: int = 1\n").body[0]
+    aug = ast.parse("x += 1\n").body[0]
+    assert isinstance(assign, ast.Assign)
+    assert isinstance(ann, ast.AnnAssign)
+    assert isinstance(aug, ast.AugAssign)
+    assert len(check_invariants._assignment_targets(assign)) == 2
+    assert len(check_invariants._assignment_targets(ann)) == 1
+    assert len(check_invariants._assignment_targets(aug)) == 1

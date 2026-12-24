@@ -31,7 +31,7 @@ class TestCreateMcpServer:
     def test_registers_two_middleware_chain_without_strip_extra_fields(self, mock_api_key, monkeypatch):
         """create_mcp_server installs CallToolShapeMiddleware then CallLogMiddleware."""
         from nextdns_mcp.call_log import CallLogMiddleware
-        from nextdns_mcp.tool_search import CallToolShapeMiddleware
+        from nextdns_mcp.disclosure import CallToolShapeMiddleware
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
@@ -527,8 +527,8 @@ class TestCompositeErrorResultsAreFlagged:
         assert structured["ignored_arguments"] == ["extra"]
 
     @pytest.mark.asyncio
-    async def test_call_tool_alias_keeps_the_typed_error_and_resolved_from(self, mock_api_key, monkeypatch):
-        """An alias resolved by call_tool keeps resolved_from on the typed refusal (issue #778)."""
+    async def test_call_tool_inexact_name_is_refused_without_retargeting(self, mock_api_key, monkeypatch):
+        """call_tool never re-targets an inexact name onto a composite or write tool."""
         from nextdns_mcp.server import build_mcp_server
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
@@ -545,9 +545,9 @@ class TestCompositeErrorResultsAreFlagged:
         assert result.is_error is True
         structured = result.structured_content or {}
         assert structured["code"] == "invalid_argument"
-        assert structured["ignored_arguments"] == ["extra"]
-        assert structured["resolved_from"] == "plot analytics"
-        assert structured["resolved_name"] == "plotAnalytics"
+        assert "hint" in structured
+        assert "resolved_from" not in structured
+        assert "resolved_name" not in structured
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

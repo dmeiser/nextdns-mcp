@@ -4,8 +4,8 @@ The render path and the hand-written chart surface each carried their own copy
 of ``MAX_RESULT_BYTES`` and measured a result with their own JSON separators,
 so the same document could pass one ceiling and fail the other. The limits this
 module pins are the consolidated ceiling, the single measure that counts
-against it (held in ``generative_validation``), and the sandbox and search call
-sites that now name their budgets.
+against it (held in ``generative_validation``), and the sandbox call sites that
+name their budgets.
 
 SPDX-License-Identifier: MIT
 """
@@ -24,7 +24,6 @@ from nextdns_mcp import chart_ui as chart_ui_module
 from nextdns_mcp import constants
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
-from nextdns_mcp import tool_search as tool_search_module
 from nextdns_mcp.generative_validation import result_size_bytes
 
 CEILING_CONSUMERS = (chart_ui_module, generative_module, sandbox_module)
@@ -104,11 +103,3 @@ def test_startup_error_truncates_at_the_named_limits(monkeypatch: pytest.MonkeyP
     message = str(sandbox_module._startup_error(["a" * 30]))
 
     assert message == "Pyodide sandbox failed to start:\naaaaa\n...\naaaaa"
-
-
-def test_the_query_cap_is_named_at_its_slice():
-    """``MAX_SEARCH_QUERY_CHARS`` is the cap the scoring path slices by."""
-    assert "MAX_SEARCH_QUERY_CHARS" in _module_level_names(tool_search_module)
-    assert tool_search_module.MAX_SEARCH_QUERY_CHARS == 512
-    assert "query[:MAX_SEARCH_QUERY_CHARS]" in inspect.getsource(tool_search_module.FallbackBM25SearchTransform._search)
-    assert "[:512]" not in inspect.getsource(tool_search_module)

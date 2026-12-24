@@ -1525,18 +1525,14 @@ def profile_build_server() -> None:
 
 def profile_bm25_search() -> Callable[[], Awaitable[Any]]:
     global _PROFILE_TOOLS
-    ts_mod = _import_any(("nextdns_mcp.tool_search",))
-    build_transform = _attr_any(ts_mod, ("build_search_transform",))
-    spec_mod = _import_any(("nextdns_mcp.spec.tools",))
-    endpoints = _attr_any(spec_mod, ("endpoints_for_routes",))()
-    transform = build_transform("bm25", endpoints=endpoints)
+    disclosure_mod = _import_any(("nextdns_mcp.disclosure",))
+    serialize = _attr_any(disclosure_mod, ("compact_serializer",))
     if _PROFILE_TOOLS is None:
         cls = _spec_tool_cls()
         _PROFILE_TOOLS = [cls(route) for route in _spec_routes()]
-    tools = _PROFILE_TOOLS
-    search_fn = _attr_any(transform, ("_search",))
+    tools = _PROFILE_TOOLS[:6]
 
-    async def _one() -> Any:
-        return await search_fn(tools, "denylist analytics")
+    async def _one() -> Any:  # ruff: ignore[unused-async] - profile hook returns a coroutine for run_profiles
+        return serialize(tools)
 
     return _one

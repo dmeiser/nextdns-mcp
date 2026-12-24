@@ -80,7 +80,12 @@ class TestCompositeRendererResource:
         async with Client(server) as client:
             tools = await client.list_tools()
 
-        assert {tool.name for tool in tools} == {"search_tools", "call_tool"}
+        assert {tool.name for tool in tools} == {
+            "overviewDashboard",
+            "plotAnalytics",
+            "search_tools",
+            "call_tool",
+        }
 
     @pytest.mark.asyncio
     async def test_registered_uri_matches_the_advertised_one(self, mock_api_key, monkeypatch):

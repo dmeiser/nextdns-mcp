@@ -62,20 +62,6 @@ def mock_profiles_response() -> dict[str, Any]:
     }
 
 
-def compact_search_results(tools):
-    """The uncached reference for one search answer, as the tests build it.
-
-    ``tool_search_answer`` serves the answer through ``compact_entry`` and
-    ``budget_results``, and the transform mounts a cached serializer; this is
-    the uncached form the tests compare that cache against. Nothing in the
-    package needs it, so it lives with the tests rather than in the shipped
-    module (issue #1026).
-    """
-    from nextdns_mcp.tool_search_answer import budget_results, compact_entry
-
-    return budget_results([compact_entry(tool) for tool in tools])
-
-
 @pytest.fixture
 def runner(tmp_path: Path) -> "ContainerE2ERunner":
     """A container-E2E runner with pacing off and zero-delay backoff.

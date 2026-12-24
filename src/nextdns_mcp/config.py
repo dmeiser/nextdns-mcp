@@ -540,7 +540,7 @@ class ServerConfig:
     @property
     def call_log_path(self) -> str:
         """The snapshot's build-time call-log path, or "" when call logging was off."""
-        # Keep this import lazy: call_log's package init reaches tool_search_shape -> utils -> config.
+        # Keep this import lazy: call_log.middleware imports utils, which imports config.
         from .call_log import call_log_path
 
         return call_log_path(self._environ)

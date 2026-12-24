@@ -480,12 +480,13 @@ class TestRegistration:
         for name in COMPOSITES:
             assert tools[name].title == title_of(name)
 
-    async def test_a_composite_is_found_by_search(self, monkeypatch):
+    async def test_a_composite_is_found_by_search_or_pinned_listing(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "k")
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
         from nextdns_mcp.server import build_mcp_server
 
         async with Client(build_mcp_server()) as client:
+            listed = {tool.name for tool in await client.list_tools()}
             found = await client.call_tool("search_tools", {"query": "DNS-over-HTTPS lookup"}, raise_on_error=False)
             hits = [hit["name"] for hit in (found.structured_content or {})["result"]]
             charted = await client.call_tool(
@@ -493,7 +494,8 @@ class TestRegistration:
             )
             chart_hits = [hit["name"] for hit in (charted.structured_content or {})["result"]]
         assert hits[0] == "dohLookup"
-        assert chart_hits[0] in ("plotAnalytics", "overviewDashboard")
+        assert {"plotAnalytics", "overviewDashboard"} <= listed
+        assert "plotAnalytics" not in chart_hits and "overviewDashboard" not in chart_hits
 
     async def test_loose_argument_types_are_coerced_before_the_call(self, monkeypatch):
         """A client that sends "20" for an integer parameter means 20.
@@ -525,7 +527,12 @@ class TestRegistration:
 
         async with Client(build_mcp_server()) as client:
             listed = await client.list_tools()
-            assert [tool.name for tool in listed] == ["search_tools", "call_tool"]
+            assert {tool.name for tool in listed} == {
+                "overviewDashboard",
+                "plotAnalytics",
+                "search_tools",
+                "call_tool",
+            }
             found = await client.call_tool(
                 "search_tools", {"query": "add a domain to the denylist"}, raise_on_error=False
             )

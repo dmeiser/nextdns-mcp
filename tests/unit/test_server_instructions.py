@@ -1,118 +1,92 @@
-"""What the server says about itself in the MCP ``initialize`` handshake.
-
-``instructions`` is the one text every client puts in front of the model before the
-first tool call, so it is contract, not decoration: it has to describe the catalog the
-server actually publishes, stay true whichever size that catalog is, and never drift
-into coaching a particular client or instructing a model how to behave. One directive
-is the exception: with progressive disclosure on, the instructions tell the caller to
-search for the exact tool name and schema before calling. #919 shipped that directive
-together with raising ``ADVERTISE_CATALOG_MAX_TOOLS`` from 12 to 1000 so all 81 shipped
-tool names are advertised, after both measured 100/100 in live-model sweeps.
+"""The MCP ``initialize`` instructions describe the surface truthfully (ADR 0003 §6).
 
 SPDX-License-Identifier: MIT
 """
 
+import pytest
+from fastmcp import Client
+
+from nextdns_mcp import usage
 from nextdns_mcp.catalog import composite_tool_names
+from nextdns_mcp.config import ServerConfig
+from nextdns_mcp.server import build_mcp_server, published_tool_names
 from nextdns_mcp.spec.loader import spec_tool_names
-from nextdns_mcp.usage import ADVERTISE_CATALOG_MAX_TOOLS, server_instructions
+from nextdns_mcp.usage import server_instructions
 
 
-class TestInstructionsDescribeThePublishedSurface:
-    def test_one_tool_per_endpoint_and_no_operation_to_choose(self):
-        """The first thing a caller needs is that the name is the whole decision."""
-        text = server_instructions("off")
+class TestInstructionsBaseContract:
+    @pytest.mark.parametrize("mode", ["off", "bm25"])
+    def test_naming_roles_and_error_shape(self, mode: str) -> None:
+        text = server_instructions(mode)
+        assert "operationId" in text
         assert "one tool per endpoint" in text
         assert "no operation to choose" in text
-
-    def test_the_two_local_operations_are_named(self):
-        """Charting and DoH resolution have no endpoint, so nothing else says they exist."""
-        text = server_instructions("off")
-        assert "plotAnalytics" in text
-        assert "dohLookup" in text
-
-    def test_failure_is_described_as_the_contract_it_is(self):
-        text = server_instructions("off")
+        for role_tool in ("overviewDashboard", "plotAnalytics", "dohLookup"):
+            assert f"`{role_tool}`" in text
         assert "error `code`" in text
-        assert "hint" in text
-
-    def test_the_shape_of_a_call_is_described(self):
-        """`profile_id` plus the endpoint's own fields is what a caller has to get right."""
-        text = server_instructions("off")
+        assert "`hint`" in text
         assert "profile_id" in text
 
-
-class TestCatalogSizeDecidesWhatIsAdvertised:
-    """Naming the catalog is a cost judgement, and the cost flips with its size."""
-
-    def test_off_mode_names_no_search_hop(self):
-        text = server_instructions("off", ["getProfile"])
+    def test_off_mode_omits_disclosure_block(self) -> None:
+        text = server_instructions("off", ["getProfile", "addToDenylist"])
         assert "search_tools" not in text
+        assert "call_tool" not in text
+        assert "disclosure" not in text.lower()
 
-    def test_a_small_catalog_is_named_in_full(self):
-        names = ["getProfile", "listProfiles", "addToDenylist"]
-        text = server_instructions("bm25", names)
-        for name in names:
-            assert f"`{name}`" in text, f"{name} should be named where `call_tool` can use it"
-        assert "search_tools" in text
+    def test_catalog_threshold_constant_removed(self) -> None:
+        assert not hasattr(usage, "ADVERTISE_CATALOG_MAX_TOOLS")
 
-    def test_a_large_catalog_points_at_search_instead_of_naming_tools(self):
-        names = [f"tool{i}" for i in range(1001)]
+
+class TestInstructionsUnderBm25:
+    @pytest.mark.parametrize("count", [0, 4, 81, 1000])
+    def test_never_lists_catalog_or_claims_guessing_fails(self, count: int) -> None:
+        names = [f"tool{i}" for i in range(count)]
         text = server_instructions("bm25", names)
-        assert "does not advertise tool names" in text
         assert "tool0" not in text
+        assert "getDenylist" not in text
+        assert "Guessing tool names will fail" not in text
+        assert "guessing" not in text.lower()
+        assert "must first call" not in text.lower()
+        assert "always search first" not in text.lower()
 
-    def test_an_unknown_catalog_size_does_not_guess(self):
-        """No names means nothing to advertise, not an empty catalog to state."""
-        text = server_instructions("bm25", [])
-        assert "does not advertise tool names" in text
+    def test_describes_listed_tools_search_and_direct_exact_calls(self) -> None:
+        text = server_instructions("bm25")
+        for name in ("overviewDashboard", "plotAnalytics", "search_tools", "call_tool"):
+            assert f"`{name}`" in text
+        assert "`inputSchema`" in text
+        assert "listed directly" in text
+        assert "exact tool name" in text
+        assert "pass it to `call_tool` directly" in text
 
-    def test_the_boundary_is_1000_tools_named_and_1001_not_named(self):
-        """Pin the shipped threshold in literals: 1000 tools named, 1001 not named."""
-        at_limit = [f"tool{i}" for i in range(1000)]
-        over_limit = [*at_limit, "one_more"]
-        assert "`tool0`" in server_instructions("bm25", at_limit)
-        assert "tool0" not in server_instructions("bm25", over_limit)
+    @pytest.mark.asyncio
+    async def test_real_server_initialize_carries_matching_instructions(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        shipped = published_tool_names()
+        assert len(shipped) == 81
 
-    def test_the_limit_covers_the_shipped_81_tool_catalog(self):
-        """78 OpenAPI operations plus 3 composite tools must all be named under disclosure."""
-        shipped_catalog = [*spec_tool_names(), *composite_tool_names()]
-        assert len(shipped_catalog) == 81
-        assert len(shipped_catalog) <= ADVERTISE_CATALOG_MAX_TOOLS
-        text = server_instructions("bm25", shipped_catalog)
-        for name in shipped_catalog:
-            assert f"`{name}`" in text, f"{name} should be named in the shipped catalog"
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        bm25_server = build_mcp_server(ServerConfig.from_env())
+        async with Client(bm25_server) as client:
+            instructions = client.instructions or ""
+            assert instructions == server_instructions("bm25")
+            assert "`search_tools`" in instructions
+            examples = {"getAllowlist", "addToDenylist", "getAnalyticsDevices"}
+            for name in spec_tool_names():
+                if name not in examples:
+                    assert f"`{name}`" not in instructions
 
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+        off_server = build_mcp_server(ServerConfig.from_env())
+        async with Client(off_server) as client:
+            assert client.instructions == server_instructions("off")
+            assert "search_tools" not in (client.instructions or "")
 
-class TestInstructionsStayTheServersBusiness:
-    def test_no_client_or_tool_names_in_the_instructions(self):
-        blob = " ".join(server_instructions(mode, ["getProfile"]) for mode in ("off", "bm25", "regex")).casefold()
-        for marker in ("opencode", "claude", "code mode", "getdenylist", "listprofiles"):
-            assert marker not in blob, f"instructions mention {marker!r}"
+    def test_shipped_catalog_still_has_81_tools(self) -> None:
+        assert len([*spec_tool_names(), *composite_tool_names()]) == 81
 
-    def test_no_behaviour_instructions(self):
-        """Only the #919 search-first directive is present; client coaching is not.
-
-        With progressive disclosure on, the instructions direct the caller to
-        search for the exact tool name and schema before calling. Beyond that one
-        directive, a particular caller's failure mode — a line like "never guess a
-        name" or "do not undo your own writes" — or a client name does not belong
-        in a protocol field every client receives.
-        """
-        off_blob = server_instructions("off").casefold()
-        disclosure_blob = " ".join(server_instructions(mode) for mode in ("bm25", "regex")).casefold()
-        assert "must first call" in disclosure_blob
-        assert "always search first" in disclosure_blob
-        assert "must first call" not in off_blob
-        for blob in (off_blob, disclosure_blob):
-            for marker in (
-                "opencode",
-                "claude",
-                "code mode",
-                "do not undo your own writes",
-                "you should",
-                "never guess",
-                "do not",
-                "instead of repeating",
-                "must not",
-            ):
-                assert marker not in blob, f"instructions instruct behaviour with {marker!r}"
+    def test_no_client_names_or_profile_ids_in_instructions(self) -> None:
+        for mode in ("off", "bm25"):
+            blob = server_instructions(mode, ["abc123profile"]).casefold()
+            assert "abc123" not in blob
+            for marker in ("claude", "opencode", "code mode", "you should"):
+                assert marker not in blob

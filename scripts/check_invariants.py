@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Enforce ADR 0011 repository invariants (Phases 0, 1A-1, and 2A).
+"""Enforce ADR 0011 repository invariants (Phases 0, 1, 2A, and 2B search bans).
 
 Rules still migrating out of legacy code are listed below by target phase:
-- Phase 2B: ban private FastMCP search hooks (``_make_search_tool``,
-  ``_make_call_tool``, ``_search_result_serializer``).
-- Phase 3: ban ``FunctionTool.fn`` reassignment and unredacted URL log arguments.
+- Phase 3: unredacted URL log arguments.
 - Phase 4: cap security/upstream ticket references in ``src/`` comments at <= 10.
 """
 
@@ -24,9 +22,16 @@ ADR_AMENDMENT_RE = re.compile(r"^>\s*\*\*Amendment\b", re.MULTILINE)
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
 FILE_LINE_REF_RE = re.compile(r"\b[\w/.-]+\.py:\d+\b")
 
-# Phase 0 active banned upstream private hooks (ADR 0008).
-# Phase 2 adds _make_search_tool, _make_call_tool, and _search_result_serializer.
-BANNED_PRIVATE_ATTRS = frozenset({"_add_component", "_pyodide", "_ssl_context"})
+BANNED_PRIVATE_ATTRS = frozenset(
+    {
+        "_add_component",
+        "_pyodide",
+        "_ssl_context",
+        "_make_search_tool",
+        "_make_call_tool",
+        "_search_result_serializer",
+    }
+)
 
 ENV_ACCESS_ALLOWED_FILES = frozenset(
     {
@@ -83,6 +88,24 @@ def _check_import_node(rel: str, node: ast.AST, errors: list[str]) -> None:
             errors.append(f"{rel}:{node.lineno}: runtime jsonschema import forbidden in src/nextdns_mcp")
 
 
+AssignmentNode = ast.Assign | ast.AnnAssign | ast.AugAssign
+
+
+def _assignment_targets(node: AssignmentNode) -> list[ast.expr]:
+    if isinstance(node, ast.Assign):
+        return list(node.targets)
+    return [node.target]
+
+
+def _check_target_assignment(rel: str, lineno: int, target: ast.expr, errors: list[str]) -> None:
+    if not isinstance(target, ast.Attribute):
+        return
+    if target.attr == "__class__":
+        errors.append(f"{rel}:{lineno}: forbidden __class__ reassignment")
+    if target.attr == "fn":
+        errors.append(f"{rel}:{lineno}: FunctionTool.fn reassignment forbidden in src/nextdns_mcp")
+
+
 def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
     is_transport = rel == "src/nextdns_mcp/transport.py"
     check_env = rel not in ENV_ACCESS_ALLOWED_FILES
@@ -98,12 +121,9 @@ def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
         if isinstance(node, ast.Attribute) and node.attr in BANNED_PRIVATE_ATTRS:
             errors.append(f"{rel}:{node.lineno}: banned private upstream attribute {node.attr!r}")
         _check_import_node(rel, node, errors)
-        if isinstance(node, ast.Assign):
-            errors.extend(
-                f"{rel}:{node.lineno}: forbidden __class__ reassignment"
-                for target in node.targets
-                if isinstance(target, ast.Attribute) and target.attr == "__class__"
-            )
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in _assignment_targets(node):
+                _check_target_assignment(rel, node.lineno, target, errors)
 
 
 def _has_reason_comment(lines: list[str], index: int) -> bool:
@@ -169,7 +189,7 @@ def _check_adrs(root: Path, errors: list[str]) -> None:
 
 
 def check_invariants(root: Path) -> list[str]:
-    """Return all ADR 0011 Phase 0 invariant violations under ``root``."""
+    """Return all active ADR 0011 invariant violations under ``root``."""
     errors: list[str] = []
     _check_source_files(root, errors)
     _check_agent_md(root, errors)
