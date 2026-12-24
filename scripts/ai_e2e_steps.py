@@ -439,7 +439,7 @@ _DASHBOARD_EXCLUDED = {"all"}
 
 def _assert_dashboard_table_complete() -> None:
     """The prompt table must cover every dashboard section but the excluded one."""
-    from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
+    from nextdns_mcp.apps.dashboard import DASHBOARD_SECTIONS
 
     covered = {spec[1] for spec in _DASHBOARD_SPECS}
     if not covered.isdisjoint(_DASHBOARD_EXCLUDED):
@@ -467,8 +467,8 @@ def _dashboard_answer(section: str) -> tuple[str, ...]:
     they aggregate several endpoints) gets no alternative, because no single
     endpoint is that answer.
     """
+    from nextdns_mcp.apps.dashboard import DASHBOARD_SECTION_ENDPOINTS
     from nextdns_mcp.spec.loader import spec_routes
-    from nextdns_mcp.tools.dashboard import DASHBOARD_SECTION_ENDPOINTS
 
     endpoint = DASHBOARD_SECTION_ENDPOINTS.get(section)
     if not endpoint:

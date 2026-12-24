@@ -23,9 +23,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastmcp.tools.base import ToolResult
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import server
+from nextdns_mcp.apps.plots import plotAnalytics
 from nextdns_mcp.errors import (
     MAX_RESPONSE_BODY_CHARS,
     TRUNCATION_MARKER,
@@ -38,7 +40,6 @@ from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEY
 from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.doh import dohLookup
-from nextdns_mcp.tools.plots import plotAnalytics
 from nextdns_mcp.transport import is_error_payload
 
 
@@ -115,6 +116,9 @@ def open_profile_access(monkeypatch):
 
 def _assert_error_contract(result: Any) -> None:
     """Assert a failure has the standardized structured shape."""
+    if isinstance(result, ToolResult):
+        assert result.is_error
+        result = result.structured_content
     assert isinstance(result, dict)
     assert "error" in result
     assert isinstance(result["error"], str) and result["error"]
@@ -516,9 +520,10 @@ class TestAccessControlErrorContract:
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
         result = await plotAnalytics("status", "abc123")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.READ_ACCESS_DENIED
-        assert result["status_code"] == 403
-        assert "Read access denied for profile: abc123" in result["error"]
+        payload = result.structured_content
+        assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
+        assert payload["status_code"] == 403
+        assert "Read access denied for profile: abc123" in payload["error"]
 
     @pytest.mark.asyncio
     async def test_write_denial_is_typed_with_reason(self, monkeypatch, spec_call):
@@ -630,14 +635,14 @@ class TestPlotAndDohErrorContract:
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
         result = await plotAnalytics("domains")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.UNSUPPORTED_METRIC
+        assert result.structured_content["code"] == ErrorCode.UNSUPPORTED_METRIC
 
     @pytest.mark.asyncio
     async def test_plot_invalid_interval(self, monkeypatch):
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
         result = await plotAnalytics("status", interval=30)
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.INVALID_ARGUMENT
+        assert result.structured_content["code"] == ErrorCode.INVALID_ARGUMENT
 
     @pytest.mark.asyncio
     async def test_plot_no_data(self, mock_api_client, monkeypatch):
@@ -646,7 +651,7 @@ class TestPlotAndDohErrorContract:
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
         result = await plotAnalytics("status")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.NO_DATA
+        assert result.structured_content["code"] == ErrorCode.NO_DATA
 
     @pytest.mark.asyncio
     async def test_plot_http_error(self, mock_api_client, monkeypatch):
@@ -655,8 +660,8 @@ class TestPlotAndDohErrorContract:
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
         result = await plotAnalytics("status")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.HTTP_ERROR
-        assert result["status_code"] == 500
+        assert result.structured_content["code"] == ErrorCode.HTTP_ERROR
+        assert result.structured_content["status_code"] == 500
 
     @pytest.mark.asyncio
     async def test_doh_unsupported_metric_style_codes(self, monkeypatch):

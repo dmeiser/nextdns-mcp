@@ -4,9 +4,12 @@ Covers ``_restore_security_key`` and the ``_verify_one_toggle`` round-trip when
 the settings document omits a toggle key (issue #983).
 """
 
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
+from mcp.types import Tool, ToolAnnotations
 
 from scripts import container_e2e_phases as phases
 from scripts.run_container_e2e import ContainerE2ERunner
@@ -62,3 +65,76 @@ async def test_verify_one_toggle_restores_a_key_the_settings_omitted(runner: Con
 
     assert verdict == "ACCEPTED"
     assert [c.args[2:] for c in patch_key.await_args_list] == [("prof", "dnssec", True), ("prof", "dnssec", False)]
+
+
+def _wire_tool(
+    name: str,
+    meta: dict[str, Any] | None = None,
+    annotations: ToolAnnotations | None = None,
+) -> Tool:
+    return Tool(name=name, description="", input_schema={}, _meta=meta, annotations=annotations)
+
+
+def _app_tool(
+    name: str, visibility: list[str] | None = None, read_only: bool | None = True, *, with_visibility: bool = True
+) -> Tool:
+    vis = visibility if visibility is not None else ["app"]
+    meta = {"ui": {"visibility": vis}} if with_visibility else None
+    annotations = ToolAnnotations(read_only_hint=read_only) if read_only is not None else None
+    return _wire_tool(name, meta=meta, annotations=annotations)
+
+
+def _session_listing(tools: list[Tool]) -> AsyncMock:
+    session = AsyncMock()
+    session.list_tools.return_value = SimpleNamespace(tools=tools)
+    return session
+
+
+@pytest.mark.asyncio
+async def test_preflight_accepts_model_tools_plus_annotated_app_only(runner: ContainerE2ERunner) -> None:
+    from nextdns_mcp.catalog import analytics_app_only_tool_names
+
+    runner.expected_tools = ["getLogs"]
+    app_names = analytics_app_only_tool_names()
+    tools = [_wire_tool("getLogs"), *[_app_tool(name) for name in app_names]]
+    session = _session_listing(tools)
+
+    assert await phases.preflight(runner, session) is True
+    assert set(runner.tool_schemas) == {"getLogs", *app_names}
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_missing_app_only_callbacks(runner: ContainerE2ERunner) -> None:
+    runner.expected_tools = ["getLogs"]
+    assert await phases.preflight(runner, _session_listing([_wire_tool("getLogs")])) is False
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_extra_tools(runner: ContainerE2ERunner) -> None:
+    from nextdns_mcp.catalog import analytics_app_only_tool_names
+
+    runner.expected_tools = ["getLogs"]
+    tools = [
+        _wire_tool("getLogs"),
+        *[_app_tool(name) for name in analytics_app_only_tool_names()],
+        _wire_tool("unexpectedTool"),
+    ]
+    assert await phases.preflight(runner, _session_listing(tools)) is False
+
+
+@pytest.mark.asyncio
+async def test_preflight_rejects_app_only_tools_with_bad_metadata(runner: ContainerE2ERunner) -> None:
+    runner.expected_tools = ["getLogs"]
+    tools = [
+        _wire_tool("getLogs"),
+        _app_tool("refreshDashboardSection", with_visibility=False, read_only=None),
+        _app_tool("domainLookup", visibility=["model"], read_only=False),
+    ]
+    assert await phases.preflight(runner, _session_listing(tools)) is False
+
+    mixed_tools = [
+        _wire_tool("getLogs"),
+        _wire_tool("refreshDashboardSection", meta={"ui": None}, annotations=ToolAnnotations(read_only_hint=True)),
+        _app_tool("domainLookup", visibility=["app"], read_only=True),
+    ]
+    assert await phases.preflight(runner, _session_listing(mixed_tools)) is False

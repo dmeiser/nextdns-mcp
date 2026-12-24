@@ -24,8 +24,9 @@ no longer branches on ``is_generative_ui_enabled()`` itself.
 
 from fastmcp import FastMCP
 
+from .apps.analytics import ANALYTICS_TOOL_DECLARATIONS
+from .apps.analytics import analytics_app_only_tool_names as analytics_app_only_tool_names
 from .config import is_generative_ui_enabled, is_read_only
-from .constants import COMPOSITE_TOOL_NAMES as _COMPOSITE_TOOL_NAMES
 from .constants import GENERATIVE_UI_CONTENT_TOOL_NAMES as _GENERATIVE_UI_CONTENT_TOOLS
 
 _GENERATIVE_UI_DATA_TOOLS = ("search_prefab_components",)
@@ -33,13 +34,9 @@ _GENERATIVE_UI_TOOLS = (*_GENERATIVE_UI_CONTENT_TOOLS, *_GENERATIVE_UI_DATA_TOOL
 
 
 def composite_tool_names() -> tuple[str, ...]:
-    """The composite tool names the server registers beside the spec tools.
-
-    Static metadata: reading it imports nothing from the tool layer, so
-    schema, catalog, and E2E consumers stay free of the Prefab UI component
-    tree (issue #780).
-    """
-    return _COMPOSITE_TOOL_NAMES
+    """Model-visible hand-written tool names derived from ``ANALYTICS_TOOL_DECLARATIONS`` + ``dohLookup``."""
+    model_names = tuple(name for name, visibility in ANALYTICS_TOOL_DECLARATIONS if visibility == "model")
+    return (model_names[0], "dohLookup", *model_names[1:])
 
 
 def _generative_ui_enabled(enabled: bool | None) -> bool:
@@ -105,21 +102,21 @@ def enabled_generative_ui_tool_names(enabled: bool | None = None, read_only: boo
 
 
 def register_generative_ui_provider(
-    server: FastMCP, enabled: bool | None = None, read_only: bool | None = None
+    server: FastMCP,
+    enabled: bool | None = None,
+    read_only: bool | None = None,
+    *,
+    renderer_uri: str | None = None,
+    include_renderer_resource: bool = True,
 ) -> None:
-    """Register the generative-UI provider on ``server``, decided here.
-
-    The provider-registration gate the entry point used to branch on itself:
-    ``PrefabGenerativeUI`` is imported and added only when generative UI is
-    enabled, so the heavy generative stack is never pulled in for a server
-    that will not use it. The import stays inside the gate for the same
-    reason.
-
-    In read-only mode the provider is still registered — component search is
-    a read — but without its code-execution tool, so the tool the ACL withholds
-    from the catalog is not reachable through the provider either.
-    """
+    """Register the generative-UI provider on ``server``, sharing the canonical renderer URI."""
     if _generative_ui_enabled(enabled):
         from .generative import PrefabGenerativeUI
 
-        server.add_provider(PrefabGenerativeUI(include_generate_tool=not _read_only_decision(read_only)))
+        server.add_provider(
+            PrefabGenerativeUI(
+                include_generate_tool=not _read_only_decision(read_only),
+                renderer_uri=renderer_uri,
+                include_renderer_resource=include_renderer_resource,
+            )
+        )

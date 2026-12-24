@@ -1,9 +1,10 @@
-"""Analytics plotting tool for NextDNS MCP Server.
+"""Analytics plotting entry tool returning ``RenderedView`` with client-side ``Rx`` stacking.
 
 SPDX-License-Identifier: MIT
 """
 
 import logging
+import math
 from typing import Annotated, Any, NamedTuple
 
 from fastmcp.tools.base import ToolResult
@@ -16,6 +17,7 @@ from ..charts import (
 )
 from ..constants import escape_control_chars
 from ..errors import ErrorCode, error_payload
+from ..tools.metrics import PLOT_METRICS, PlotMetric
 from ..transport import MAX_SERIES_RESPONSE_BYTES, fetch_analytics_payload
 from ..utils import (
     PARTIALS_VALUES,
@@ -25,38 +27,33 @@ from ..utils import (
     normalize_time_value,
     resolve_default_profile,
 )
-from .metrics import PLOT_METRICS, PlotMetric
+from .dashboard.formatters import cap_summary_markdown
+from .tool_base import RenderedView
 
 logger = logging.getLogger(__name__)
 
 PLOT_INTERVAL_MAX = 86400
 
 
+def _error_result(payload: dict[str, Any]) -> ToolResult:
+    return ToolResult(structured_content=payload, is_error=True)
+
+
 def _build_series_chart(
     metric: str,
     times: list[str],
     series_data: list[dict[str, Any]],
-) -> ToolResult | dict[str, Any]:
-    """Build an interactive Prefab chart view and return a ToolResult with summary.
-
-    The rendered rows are downsampled to the shared chart budget, but the
-    reported interval count is the upstream ``len(times)``: the chart was drawn
-    with fewer points, yet the series the caller asked for - and paid the range
-    budget for - still carried all of them (issue #550).
-
-    The series count is capped by the sibling budget before those rows are built:
-    a ``;series`` answer carries one series per grouped value (per device, per
-    protocol), and each one costs a value in every chart row, so an uncapped M
-    materialized a dense 250 x M document before anything was drawn. The busiest
-    series are kept and the rest are summed interval by interval into one
-    ``Other`` series, so the plotted totals still match the summary (issue #789).
-    """
+) -> RenderedView | ToolResult:
+    """Build an interactive Prefab chart view with client-side ``stacked`` ``Rx`` toggle."""
+    from prefab_ui.actions import ToggleState
     from prefab_ui.app import PrefabApp
-    from prefab_ui.components import Column, Heading, Metric, Row
+    from prefab_ui.components import Button, Column, Heading, Metric, Row
+    from prefab_ui.components.control_flow import Else, If
+    from prefab_ui.rx import Rx
 
-    from ..chart_ui import (
+    from .themes import (
         DASHBOARD_THEME,
-        bounded_app_result,
+        bounded_app_view,
         build_chart_series,
         build_timeseries_area_chart,
     )
@@ -65,33 +62,38 @@ def _build_series_chart(
     chart_series = build_chart_series(chart_series_data)
 
     with Column(gap=4, css_class="p-4") as view:
-        Heading(f"NextDNS Analytics: {metric}", level=2)
+        with Row(justify="between", align="center"):
+            Heading(f"NextDNS Analytics: {metric}", level=2)
+            Button("Toggle Stacked", on_click=ToggleState("stacked"))
         with Row(gap=4):
             Metric(label="Total Queries", value=f"{total_queries:,}")
             Metric(label="Data Points", value=str(len(times)))
             Metric(label="Series Count", value=str(len(chart_series_data)))
-        build_timeseries_area_chart(chart_data, chart_series)
+        with If(Rx("stacked")):
+            build_timeseries_area_chart(chart_data, chart_series, stacked=True)
+        with Else():
+            build_timeseries_area_chart(chart_data, chart_series, stacked=False)
 
-    summary = f"NextDNS Analytics: {metric} ({total_queries:,} total queries across {len(times)} intervals)"
-    return bounded_app_result(PrefabApp(view=view, theme=DASHBOARD_THEME), summary, "analytics chart")
+    summary = cap_summary_markdown(
+        f"NextDNS Analytics: {metric} ({total_queries:,} total queries across {len(times)} intervals)"
+    )
+    app = PrefabApp(
+        state={"stacked": False, "summary": summary},
+        view=view,
+        theme=DASHBOARD_THEME,
+    )
+    return bounded_app_view(app, summary, "analytics chart")
 
 
 def _validate_interval(interval: int) -> dict[str, Any] | None:
-    """The bound on the window size before a series request is built.
-
-    ``interval`` is type-checked before the band is read: ``float("nan")``
-    compares False against both 60 and 86400, and a fractional interval is not
-    a window the ``;series`` endpoint can answer, so neither survives a bare
-    range check from a direct Python caller (issue #759). The band itself is
-    unchanged and stays inclusive.
-    """
     if not is_usable_integer(interval):
+        safe_interval: Any = str(interval) if isinstance(interval, float) and not math.isfinite(interval) else interval
         return error_payload(
             ErrorCode.INVALID_ARGUMENT,
             f"interval must be an integer number of seconds, got {interval}",
             minimum_interval=60,
             max_interval=PLOT_INTERVAL_MAX,
-            interval=interval,
+            interval=safe_interval,
         )
 
     if interval < 60:
@@ -113,14 +115,10 @@ def _validate_interval(interval: int) -> dict[str, Any] | None:
 
 
 class _PlotParams(NamedTuple):
-    """Parameters that passed every plot validation, ready for the series fetch."""
-
     profile_id: str
 
 
 class _PlotParamsError(NamedTuple):
-    """The typed payload that stopped plot parameter validation."""
-
     error: dict[str, Any]
 
 
@@ -131,7 +129,6 @@ def _validate_plot_params(
     from_time: str | int = "-1d",
     to_time: str | int = "now",
 ) -> _PlotParams | _PlotParamsError:
-    """Validate metric, interval, range, and profile ID parameters for plotting."""
     if metric not in PLOT_METRICS:
         return _PlotParamsError(
             error_payload(
@@ -159,26 +156,10 @@ async def _fetch_series_payload(
     url: str,
     params: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Fetch a time-series payload through the shared payload wrapper.
-
-    Goes through ``transport.fetch_analytics_payload``, which awaits
-    ``transport.api_request_payload`` - the one place that turns raised
-    ``NextDNSError`` into standardized error payloads, returns the ACL layer's
-    denial payload, and adds the profile/entry hint to a 404 (issue #183).
-    Plotting keeping its own raise/except wrapper around the raw
-    ``_api_request`` was a second copy of that contract, and a copy that
-    silently lacked the 404 enrichment; keeping its own copy of the payload
-    classification was a second copy too, which is why the classification now
-    lives beside the wrapper (issue #421).
-
-    A series response is capped at ``MAX_SERIES_RESPONSE_BYTES`` while
-    streaming; the cap stays here because it is what a series endpoint is.
-    """
     return await fetch_analytics_payload(url, params, max_response_bytes=MAX_SERIES_RESPONSE_BYTES)
 
 
 def _normalize_and_validate_partials(partials: str | bool) -> tuple[Any, dict[str, Any] | None]:
-    """Map ``partials`` through normalize_partials and check the endpoint accepts it."""
     partials = normalize_partials(partials)
     if partials is not None and partials not in PARTIALS_VALUES:
         return partials, error_payload(
@@ -190,8 +171,7 @@ def _normalize_and_validate_partials(partials: str | bool) -> tuple[Any, dict[st
     return partials, None
 
 
-async def _fetch_plot_series(metric: str, target_profile: str, params: dict[str, Any]) -> dict[str, Any] | ToolResult:
-    """Fetch the metric's series for the profile and plot it, or return the fetch error."""
+async def _fetch_plot_series(metric: str, target_profile: str, params: dict[str, Any]) -> RenderedView | ToolResult:
     url = f"/profiles/{target_profile}/analytics/{metric};series"
     logger.info(
         "Plotting analytics series: %s for profile %s",
@@ -201,35 +181,32 @@ async def _fetch_plot_series(metric: str, target_profile: str, params: dict[str,
 
     payload, fetch_error = await _fetch_series_payload(url, params)
     if fetch_error:
-        return fetch_error
+        return _error_result(fetch_error)
     if payload is None:
-        # Return a typed failure instead of asserting: python -O would strip the
-        # assert and defer the failure to a None dereference.
-        return error_payload(ErrorCode.INTERNAL_ERROR, f"{metric} series fetch returned no payload or error")
+        return _error_result(
+            error_payload(ErrorCode.INTERNAL_ERROR, f"{metric} series fetch returned no payload or error")
+        )
     return _plot_rendered_series(metric, target_profile, payload)
 
 
-def _plot_rendered_series(metric: str, target_profile: str, payload: dict[str, Any]) -> dict[str, Any] | ToolResult:
-    """Validate the fetched payload has plottable data, and build the interactive chart.
-
-    The try mirrors the combined implementation's: a payload whose structure
-    cannot be unpacked is reported as INTERNAL_ERROR.
-    """
+def _plot_rendered_series(metric: str, target_profile: str, payload: dict[str, Any]) -> RenderedView | ToolResult:
     try:
         times, series_data = extract_series_fields(payload)
 
         if not times or not series_data:
-            return error_payload(
-                ErrorCode.NO_DATA,
-                "No time-series data available to plot",
-                metric=metric,
-                profile_id=target_profile,
+            return _error_result(
+                error_payload(
+                    ErrorCode.NO_DATA,
+                    "No time-series data available to plot",
+                    metric=metric,
+                    profile_id=target_profile,
+                )
             )
 
         return _build_series_chart(metric, times, series_data)
     except (ValueError, TypeError, KeyError, AttributeError):
         logger.error("Error rendering chart")
-        return error_payload(ErrorCode.INTERNAL_ERROR, "Error rendering chart")
+        return _error_result(error_payload(ErrorCode.INTERNAL_ERROR, "Error rendering chart"))
 
 
 async def plotAnalytics(
@@ -241,7 +218,7 @@ async def plotAnalytics(
     alignment: str = "end",
     timezone: str = "GMT",
     partials: str | bool = "none",
-) -> dict[str, Any] | ToolResult:
+) -> RenderedView | ToolResult:
     """Generate an interactive area chart (plot/visualization) for a NextDNS analytics metric.
 
     Use this to visualize query trends over time. The profile should have recent
@@ -293,17 +270,18 @@ async def plotAnalytics(
         - a year of data: ``plotAnalytics(metric="status", profile_id="<profile id>", from_time="-1y", interval=43200)``
 
     Returns:
-        A FastMCP ToolResult containing an interactive Prefab chart, or an error dict if data is unavailable.
+        A ``RenderedView`` converted by ``DigestTool`` into a Prefab chart with
+        a compact Markdown digest, or a typed error ``ToolResult``.
     """
     from_time = normalize_time_value(from_time)
     to_time = normalize_time_value(to_time)
     normalized_partials, partials_error = _normalize_and_validate_partials(partials)
     if partials_error:
-        return partials_error
+        return _error_result(partials_error)
 
     validated = _validate_plot_params(metric, interval, profile_id, from_time, to_time)
     if isinstance(validated, _PlotParamsError):
-        return validated.error
+        return _error_result(validated.error)
 
     params: dict[str, Any] = build_series_params(
         from_time=from_time,

@@ -628,8 +628,22 @@ async def test_run_success_read_only(runner: ContainerE2ERunner):
     nine plotAnalytics calls record skips, and skips fail the run (a call
     that never executed certifies nothing), so this run gets one.
     """
+    from mcp.types import ToolAnnotations
+
+    from nextdns_mcp.catalog import analytics_app_only_tool_names
+
     runner.plot_profile = "analytics-profile"
     tools_list = [Tool(name=t, description="", input_schema={}) for t in runner.expected_tools]
+    tools_list.extend(
+        Tool(
+            name=name,
+            description="",
+            input_schema={},
+            _meta={"ui": {"visibility": ["app"]}},
+            annotations=ToolAnnotations(read_only_hint=True),
+        )
+        for name in analytics_app_only_tool_names()
+    )
     mock_tools_res = MagicMock()
     mock_tools_res.tools = tools_list
 

@@ -24,6 +24,8 @@ from fastmcp import Client
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import transport
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps.dashboard import data as dashboard_module
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN
 from nextdns_mcp.errors import (
     ErrorCode,
@@ -35,8 +37,6 @@ from nextdns_mcp.errors import (
 from nextdns_mcp.server import build_mcp_server
 from nextdns_mcp.spec import series as spec_series
 from nextdns_mcp.spec import tools as spec_tools
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.dashboard import data as dashboard_module
 
 _UPSTREAM: dict[str, tuple[int, str | bytes]] = {}
 

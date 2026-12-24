@@ -9,10 +9,11 @@ SPDX-License-Identifier: MIT
 import logging
 
 import pytest
+from fastmcp.tools.base import ToolResult
 
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.dashboard import components as components_module
-from nextdns_mcp.tools.dashboard import data as data_module
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps.dashboard import components as components_module
+from nextdns_mcp.apps.dashboard import data as data_module
 
 DEFAULT_BAR_COLOR = "#3b82f6"
 MARKER = "chart-test-marker"
@@ -73,5 +74,6 @@ def test_plot_render_error_is_static_for_logs_and_callers(monkeypatch, caplog):
     monkeypatch.setattr(plots_module, "extract_series_fields", _raise_marker)
     with caplog.at_level(logging.ERROR, logger=plots_module.logger.name):
         result = plots_module._plot_rendered_series("status", "abc123", {})
-    assert result == {"error": "Error rendering chart", "code": "internal_error"}
+    assert isinstance(result, ToolResult) and result.is_error
+    assert result.structured_content == {"error": "Error rendering chart", "code": "internal_error"}
     assert MARKER not in caplog.text

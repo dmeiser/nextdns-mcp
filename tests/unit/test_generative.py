@@ -23,18 +23,23 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastmcp import Client, FastMCP
-from fastmcp.apps.config import ResourceCSP
+from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp import generative_validation as validation_module
 from nextdns_mcp import resources as lifespan_module
+from nextdns_mcp.apps.renderer import (
+    build_renderer_resource,
+    bundled_renderer_csp,
+    bundled_renderer_html,
+    canonical_renderer_uri,
+)
 from nextdns_mcp.catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from nextdns_mcp.chart_placement import validate_chart_placement
-from nextdns_mcp.chart_ui import RenderedApp
-from nextdns_mcp.constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI
-from nextdns_mcp.generative import WORKER_POOL_SIZE, PrefabGenerativeUI, _build_renderer_resource
+from nextdns_mcp.constants import MAX_RESULT_BYTES
+from nextdns_mcp.generative import WORKER_POOL_SIZE, PrefabGenerativeUI
 from nextdns_mcp.generative_sandbox import DenoPyodideSandbox
 from nextdns_mcp.generative_validation import (
     MAX_CODE_BYTES,
@@ -43,7 +48,6 @@ from nextdns_mcp.generative_validation import (
     SANDBOX_PRELUDE,
     _parse_ui_data,
 )
-from nextdns_mcp.renderer_resource import bundled_renderer_csp, bundled_renderer_html
 from tests.unit._generative_support import (
     passive_app as _passive_app,
 )
@@ -738,11 +742,18 @@ def test_chart_names_come_from_one_shared_constant():
 
 
 def test_build_renderer_resource():
-    resource = _build_renderer_resource(ResourceCSP(resource_domains=["example.com"]))
-    assert resource.name == "Prefab Generative Renderer"
+    resource = build_renderer_resource()
+    assert resource.meta is not None
+    assert resource.meta["ui"]["csp"] == {
+        "resourceDomains": [],
+        "connectDomains": [],
+        "frameDomains": [],
+        "baseUriDomains": [],
+    }
+    assert resource.name == "NextDNS Prefab Renderer"
     assert resource.mime_type == "text/html;profile=mcp-app"
     assert resource.meta is not None
-    assert resource.meta["ui"]["csp"]["resourceDomains"] == ["example.com"]
+    assert resource.meta["ui"]["csp"]["resourceDomains"] == []
 
 
 def test_bundled_renderer_matches_upstream_generative_renderer():
@@ -1009,7 +1020,7 @@ async def test_prefab_generative_ui_registers_renderer_resource():
     uris = [str(r.uri) for r in resources]
     # Not upstream's ``ui://prefab/generative.html``: that second URI over the
     # same bundled document is the transfer this card removes.
-    assert uris == [RENDERER_RESOURCE_URI]
+    assert uris == [canonical_renderer_uri()]
 
 
 @pytest.mark.asyncio
@@ -1189,7 +1200,7 @@ async def test_pooled_prestarted_worker_is_used_once_without_request_cold_start(
 
             start_spy.reset_mock()
             rendered = await gen_tool.fn(code="print('hi')")
-            assert isinstance(rendered, RenderedApp)
+            assert isinstance(rendered, PrefabApp)
             assert rendered.to_json() == mock_exec.return_value.to_json()
             # The render routes through _start_within_budget, which is idempotent
             # for a live pooled worker (no Deno spawn) — proven at the sandbox
@@ -1252,7 +1263,7 @@ async def test_empty_pool_falls_back_to_request_cold_start():
 
             boot_gate.set()
             rendered = await render
-            assert isinstance(rendered, RenderedApp)
+            assert isinstance(rendered, PrefabApp)
             assert rendered.to_json() == mock_exec.return_value.to_json()
             fallback_worker = created[WORKER_POOL_SIZE]
             assert mock_exec.call_args.kwargs["sandbox"] is fallback_worker
@@ -1603,7 +1614,7 @@ async def test_dead_pooled_worker_boots_on_the_startup_budget_not_the_execution_
 
             boot_gate.set()
             rendered = await asyncio.wait_for(render, timeout=5)
-            assert isinstance(rendered, RenderedApp)
+            assert isinstance(rendered, PrefabApp)
             assert rendered.to_json() == mock_exec.return_value.to_json()
             assert mock_exec.call_args.kwargs["sandbox"] is dead
             assert "died while idle" in caplog.text
@@ -1638,7 +1649,7 @@ async def test_warmup_failure_is_discarded_and_render_cold_starts(error: Excepti
             assert len(gen_ui._active_workers) == 0
 
             rendered = await gen_tool.fn(code="print('hi')")
-            assert isinstance(rendered, RenderedApp)
+            assert isinstance(rendered, PrefabApp)
             assert rendered.to_json() == mock_exec.return_value.to_json()
             assert mock_exec.call_args.kwargs["sandbox"] is good_worker
             good_worker.start.assert_awaited_once()
@@ -2190,25 +2201,32 @@ async def test_renderer_html_is_read_lazily_and_once_per_process(monkeypatch) ->
 
     ``cache_clear`` makes the count independent of test order.
     """
-    import prefab_ui.renderer as prefab_renderer
-
     from nextdns_mcp.server import build_mcp_server
 
     bundled_renderer_html.cache_clear()
+    from pathlib import Path
+
+    import nextdns_mcp.apps.renderer as renderer_mod
+
+    renderer_mod.bundled_renderer_html.cache_clear()
+    renderer_mod.canonical_renderer_uri.cache_clear()
     reads = {"n": 0}
-    original = prefab_renderer._get_bundled_html
+    original = Path.read_text
 
-    def counting_read() -> str:
-        reads["n"] += 1
-        return original()
+    def counting_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "app.html" and self.parent.name == "renderer":
+            reads["n"] += 1
+        return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(prefab_renderer, "_get_bundled_html", counting_read)
+    monkeypatch.setattr(Path, "read_text", counting_read)
 
     first = PrefabGenerativeUI()
     second = PrefabGenerativeUI()
     server = build_mcp_server()
+    expected_uri = canonical_renderer_uri()
 
-    assert reads["n"] == 0
+    # URI hash reads once during server/provider initialization; subsequent resource reads hit cache.
+    assert reads["n"] == 1
     assert first._resources[0] is not second._resources[0]
 
     first_read = await first._resources[0].read()
@@ -2218,7 +2236,7 @@ async def test_renderer_html_is_read_lazily_and_once_per_process(monkeypatch) ->
     first_html = first_read
     second_html = second_read
     async with Client(server) as client:
-        composite_html = (await client.read_resource("ui://nextdns/renderer.html"))[0].text
+        composite_html = (await client.read_resource(expected_uri))[0].text
 
     assert reads["n"] == 1
     assert first_html == second_html == composite_html == bundled_renderer_html()
@@ -2241,7 +2259,7 @@ async def test_run_in_sandbox_skips_redundant_stop_after_run_closes_worker():
     ):
         result = await gen_ui._run_in_sandbox("print(1)", None)
 
-    assert isinstance(result, RenderedApp)
+    assert isinstance(result, PrefabApp)
     assert result.view == fake_app.view
     worker.stop.assert_called_once()
 

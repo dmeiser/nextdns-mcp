@@ -16,11 +16,21 @@ import pytest
 from fastmcp.tools.base import ToolResult
 
 from nextdns_mcp import utils as utils_mod
-from nextdns_mcp.tools import dashboard as dash_module
-from nextdns_mcp.tools.dashboard import constants as constants_mod
-from nextdns_mcp.tools.dashboard import data as data_mod
-from nextdns_mcp.tools.dashboard import formatters as fmt
-from nextdns_mcp.tools.dashboard import tool as tool_mod
+from nextdns_mcp.apps import dashboard as dash_module
+from nextdns_mcp.apps.dashboard import constants as constants_mod
+from nextdns_mcp.apps.dashboard import data as data_mod
+from nextdns_mcp.apps.dashboard import formatters as fmt
+from nextdns_mcp.apps.dashboard import tool as tool_mod
+from nextdns_mcp.apps.tool_base import RenderedView as _RenderedView
+
+
+def _wire(res):
+    """Convert RenderedView to ToolResult and unwrap error ToolResult payload dicts."""
+    if isinstance(res, _RenderedView):
+        return ToolResult(content=res.summary_markdown, structured_content=res.app.to_json())
+    if isinstance(res, ToolResult) and res.is_error:
+        return res.structured_content
+    return res
 
 
 class TestFanoutShortCircuit:
@@ -379,7 +389,7 @@ class TestFailClosedNoneGuards:
         wrapped = AsyncMock(return_value=({}, None))
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", wrapped)
 
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="security")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="security"))
         assert isinstance(res, dict)
         assert res["code"] == "internal_error"
         assert "profile resolution" in res["error"].lower()
@@ -389,7 +399,7 @@ class TestFailClosedNoneGuards:
     async def test_overview_resolver_none_is_internal_error(self, clean_env, monkeypatch):
         monkeypatch.setattr(utils_mod, "resolve_profile_id", lambda *a, **kw: (None, None))
 
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="overview"))
         assert isinstance(res, dict)
         assert res["code"] == "internal_error"
         assert "profile resolution" in res["error"].lower()
@@ -401,7 +411,7 @@ class TestFailClosedNoneGuards:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(tool_mod, "fetch_card_data", AsyncMock(return_value=(None, None)))
 
-        res = await dash_module.overviewDashboard(section=section)
+        res = _wire(await dash_module.overviewDashboard(section=section))
         assert isinstance(res, dict)
         assert res["code"] == "internal_error"
         assert "no data" in res["error"].lower()
@@ -440,7 +450,7 @@ class TestWidgetDispatchTypingContract:
         import mypy.api
 
         valid_code = """
-from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
 
 async def call_valid() -> None:
     await _WIDGET_DISPATCH["kpi"]("p123", "-7d", "now", 5, "auto")
@@ -451,7 +461,7 @@ async def call_valid() -> None:
         assert exit_status == 0, f"Valid call failed mypy:\n{stdout}\n{stderr}"
 
         extra_arg_code = """
-from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
 
 async def call_extra() -> None:
     await _WIDGET_DISPATCH["kpi"]("p123", "-7d", "now", 5, "auto", "extra_6th_arg")
@@ -465,7 +475,7 @@ async def call_extra() -> None:
         bad_param_code = """
 from typing import Any, Literal
 from fastmcp.tools.base import ToolResult
-from nextdns_mcp.tools.dashboard.tool import _WidgetHandler
+from nextdns_mcp.apps.dashboard.tool import _WidgetHandler
 
 async def bad_param_handler(
     profile_id: str | None = None,
@@ -488,7 +498,7 @@ table: dict[str, _WidgetHandler] = {
 
         bad_ret_code = """
 from typing import Literal
-from nextdns_mcp.tools.dashboard.tool import _WidgetHandler
+from nextdns_mcp.apps.dashboard.tool import _WidgetHandler
 
 async def bad_return_handler(
     profile_id: str | None = None,
@@ -571,7 +581,7 @@ class TestDashboardParamForwarding:
 
     @pytest.mark.asyncio
     async def test_overview_sends_the_window_and_the_status_split(self, recorded):
-        res = await dash_module.overviewDashboard(profile_id="abc123", from_time="-1d", to_time="now", limit=25)
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", from_time="-1d", to_time="now", limit=25))
         assert isinstance(res, ToolResult)
         by_ep = self._by_endpoint(recorded)
         assert set(by_ep) == {"status", "status;series", "domains"}
@@ -584,8 +594,10 @@ class TestDashboardParamForwarding:
 
     @pytest.mark.asyncio
     async def test_all_sends_every_extra_section_its_own_params(self, recorded):
-        res = await dash_module.overviewDashboard(
-            profile_id="abc123", from_time="-1d", to_time="now", limit=25, section="all"
+        res = _wire(
+            await dash_module.overviewDashboard(
+                profile_id="abc123", from_time="-1d", to_time="now", limit=25, section="all"
+            )
         )
         assert isinstance(res, ToolResult)
         by_ep = self._by_endpoint(recorded)
@@ -610,8 +622,10 @@ class TestDashboardParamForwarding:
         # Regression for dmeiser/nextdns-mcp#545: section="all" previously built the
         # countries request from the overview params (no limit), while section="countries"
         # forwarded limit.
-        res = await dash_module.overviewDashboard(
-            profile_id="abc123", from_time="-1d", to_time="now", limit=25, section="all"
+        res = _wire(
+            await dash_module.overviewDashboard(
+                profile_id="abc123", from_time="-1d", to_time="now", limit=25, section="all"
+            )
         )
         assert isinstance(res, ToolResult)
         countries_calls = [p for ep, p in recorded if ep == "destinations" and p.get("type") == "countries"]
@@ -634,16 +648,20 @@ class TestDashboardParamForwarding:
         ids=["kpi", "domains", "blocked_domains", "reasons", "devices", "ips", "root_domains", "countries", "gafam"],
     )
     async def test_widget_sends_its_section_params(self, recorded, section, endpoint, params):
-        res = await dash_module.overviewDashboard(
-            profile_id="abc123", from_time="-1d", to_time="now", limit=25, section=section
+        res = _wire(
+            await dash_module.overviewDashboard(
+                profile_id="abc123", from_time="-1d", to_time="now", limit=25, section=section
+            )
         )
         assert isinstance(res, ToolResult)
         assert [(ep, dict(p)) for ep, p in recorded] == [(endpoint, params)]
 
     @pytest.mark.asyncio
     async def test_security_sends_the_window_without_a_limit(self, recorded):
-        res = await dash_module.overviewDashboard(
-            profile_id="abc123", from_time="-1d", to_time="now", limit=25, section="security"
+        res = _wire(
+            await dash_module.overviewDashboard(
+                profile_id="abc123", from_time="-1d", to_time="now", limit=25, section="security"
+            )
         )
         assert isinstance(res, ToolResult)
         assert [(ep, dict(p)) for ep, p in recorded] == [
@@ -653,14 +671,14 @@ class TestDashboardParamForwarding:
 
     @pytest.mark.asyncio
     async def test_overview_emits_the_series_chart_and_the_domain_table(self, recorded):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="overview"))
         assert {"AreaChart", "Card", "DataTable", "Heading"} <= self._component_types(res)
 
     @pytest.mark.asyncio
     async def test_domain_card_view_types_follow_view_type(self, recorded):
-        table = await dash_module.overviewDashboard(profile_id="abc123", section="domains", view_type="table")
-        bar = await dash_module.overviewDashboard(profile_id="abc123", section="domains", view_type="bar")
-        pie = await dash_module.overviewDashboard(profile_id="abc123", section="domains", view_type="pie")
+        table = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="domains", view_type="table"))
+        bar = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="domains", view_type="bar"))
+        pie = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="domains", view_type="pie"))
         assert "DataTable" in self._component_types(table) and "BarChart" not in self._component_types(table)
         assert "BarChart" in self._component_types(bar) and "DataTable" not in self._component_types(bar)
         assert "PieChart" in self._component_types(pie) and "DataTable" not in self._component_types(pie)
@@ -732,7 +750,7 @@ class TestViewTypeScope:
 
     @pytest.mark.asyncio
     async def test_reasons_auto_default_renders_its_bar_chart(self, rows):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="reasons")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="reasons"))
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
         assert counts["BarChart"] == 1
@@ -740,7 +758,7 @@ class TestViewTypeScope:
 
     @pytest.mark.asyncio
     async def test_gafam_auto_default_renders_its_donut_and_table(self, rows):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="gafam")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="gafam"))
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
         assert counts["PieChart"] == 1
@@ -750,15 +768,17 @@ class TestViewTypeScope:
     @pytest.mark.asyncio
     async def test_domain_view_does_not_reach_a_single_widget_section(self, rows):
         """The card defaults survive an explicit ``domain_view`` too (#547)."""
-        reasons = await dash_module.overviewDashboard(profile_id="abc123", section="reasons", domain_view="table")
-        gafam = await dash_module.overviewDashboard(profile_id="abc123", section="gafam", domain_view="table")
+        reasons = _wire(
+            await dash_module.overviewDashboard(profile_id="abc123", section="reasons", domain_view="table")
+        )
+        gafam = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="gafam", domain_view="table"))
         assert "DataTable" not in self._counts(reasons)
         assert self._counts(gafam)["PieChart"] == 1
 
     @pytest.mark.asyncio
     async def test_explicit_view_type_still_overrides_a_card_default(self, rows):
-        table = await dash_module.overviewDashboard(profile_id="abc123", section="reasons", view_type="table")
-        bar = await dash_module.overviewDashboard(profile_id="abc123", section="gafam", view_type="bar")
+        table = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="reasons", view_type="table"))
+        bar = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="gafam", view_type="bar"))
         assert self._counts(table)["DataTable"] == 1
         assert "BarChart" not in self._counts(table)
         assert self._counts(bar)["BarChart"] == 1
@@ -767,25 +787,25 @@ class TestViewTypeScope:
     @pytest.mark.asyncio
     async def test_all_appends_domain_bars_and_card_default_others(self, rows):
         """``domain_view`` formats the domain cards only; the rest keep their auto default."""
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all", domain_view="bar")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all", domain_view="bar"))
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
-        assert counts["BarChart"] == 4
-        assert counts["PieChart"] == 1
+        assert counts["BarChart"] == 5
+        assert counts["PieChart"] == 2
 
     @pytest.mark.asyncio
     async def test_all_view_type_override_reaches_every_formatable_card(self, rows):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all", view_type="bar")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all", view_type="bar"))
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
-        assert counts["BarChart"] == 7
-        assert "PieChart" not in counts
+        assert counts["BarChart"] == 8
+        assert counts["PieChart"] == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("view_type", ["auto", "table", "bar", "pie"])
     async def test_ips_is_fixed_format_and_ignores_view_type(self, rows, view_type):
         """The documented table-only card stays table-only for every format value."""
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type=view_type)
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type=view_type))
         assert isinstance(res, ToolResult)
         counts = self._counts(res)
         assert counts["DataTable"] == 1
@@ -804,11 +824,11 @@ class TestViewTypeScope:
 
     @pytest.mark.asyncio
     async def test_kpi_non_default_view_type_and_limit_carry_a_content_note(self, rows):
-        baseline = await dash_module.overviewDashboard(profile_id="abc123", section="kpi")
+        baseline = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="kpi"))
         assert isinstance(baseline, ToolResult)
         assert "ignored argument" not in self._content_text(baseline)
         for kwargs, named in ({"view_type": "pie"}, "view_type"), ({"limit": 5}, "limit"):
-            res = await dash_module.overviewDashboard(profile_id="abc123", section="kpi", **kwargs)
+            res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="kpi", **kwargs))
             assert isinstance(res, ToolResult)
             text = self._content_text(res)
             assert "ignored argument" in text and named in text and 'section "kpi"' in text and "fixed" in text
@@ -816,7 +836,9 @@ class TestViewTypeScope:
 
     @pytest.mark.asyncio
     async def test_security_non_default_view_type_and_limit_carry_a_content_note(self, rows):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="security", view_type="bar", limit=5)
+        res = _wire(
+            await dash_module.overviewDashboard(profile_id="abc123", section="security", view_type="bar", limit=5)
+        )
         assert isinstance(res, ToolResult)
         text = self._content_text(res)
         assert "ignored argument" in text and "view_type" in text and "limit" in text and "fixed" in text
@@ -824,13 +846,15 @@ class TestViewTypeScope:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("view_type", ["auto", "table"])
     async def test_ips_default_or_table_view_type_carries_no_note(self, rows, view_type):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type=view_type, limit=5)
+        res = _wire(
+            await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type=view_type, limit=5)
+        )
         assert isinstance(res, ToolResult)
         assert "ignored argument" not in self._content_text(res)
 
     @pytest.mark.asyncio
     async def test_ips_bar_view_type_carries_a_content_note(self, rows):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type="bar")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="ips", view_type="bar"))
         assert isinstance(res, ToolResult)
         text = self._content_text(res)
         assert "ignored argument" in text and "view_type" in text and 'section "ips"' in text
@@ -861,7 +885,7 @@ class TestSubRequestErrorPropagation:
             return ({"data": [{"domain": "ok.test", "queries": 1}]}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await tool_mod.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await tool_mod.overviewDashboard(profile_id="abc123", section="overview"))
         assert isinstance(res, dict)
         assert res == err
 
@@ -893,7 +917,7 @@ class TestSubRequestErrorPropagation:
             return ({"data": []}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await tool_mod.overviewDashboard(profile_id="abc123", section="all")
+        res = _wire(await tool_mod.overviewDashboard(profile_id="abc123", section="all"))
         assert isinstance(res, dict)
         assert res == err
 
@@ -1069,8 +1093,8 @@ class TestDashboardConsolidatedHelpers:
             return found
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        widget = await dash_module.overviewDashboard(profile_id="abc123", section="root_domains")
-        full_page = await dash_module.overviewDashboard(profile_id="abc123", section="all")
+        widget = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="root_domains"))
+        full_page = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all"))
 
         assert isinstance(widget, ToolResult)
         assert isinstance(full_page, ToolResult)
@@ -1087,7 +1111,7 @@ class TestDashboardConsolidatedHelpers:
             return {"data": malformed}, None
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await dash_module.overviewDashboard(profile_id="abc123", section=section)
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section=section))
 
         assert isinstance(res, dict)
         assert res["code"] == "internal_error"
@@ -1103,7 +1127,7 @@ class TestDashboardConsolidatedHelpers:
             return payload, None
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="domains")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="domains"))
 
         assert isinstance(res, ToolResult)
         assert "No resolved domains available for this period." in str(res.structured_content)
@@ -1232,13 +1256,13 @@ class TestTableOnlyLimitCapping:
         ],
     )
     async def test_table_only_limits_capped_at_500(self, recorded, kwargs, expected):
-        res = await dash_module.overviewDashboard(profile_id="abc123", limit=500, section="all", **kwargs)
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", limit=500, section="all", **kwargs))
         assert isinstance(res, ToolResult)
         assert self._limits(recorded) == expected
 
     @pytest.mark.asyncio
     async def test_limit_below_cap_is_unchanged(self, recorded):
-        res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="all")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="all"))
         assert isinstance(res, ToolResult)
         assert self._limits(recorded) == dict.fromkeys(
             ("resolved", "blocked", "root", "countries", "ips", "reasons", "devices", "gafam"), 50

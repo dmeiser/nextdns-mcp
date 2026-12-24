@@ -115,7 +115,7 @@ def _with_compression(values: dict[str, Any]) -> dict[str, Any]:
     """
     combined = list(values.get("middleware") or [])
     if not _has_middleware(combined, GZipMiddleware):
-        combined.append(Middleware(GZipMiddleware, minimum_size=1024))
+        combined.append(Middleware(GZipMiddleware, minimum_size=1024, compresslevel=5))
     values["middleware"] = _negotiation_first(combined)
     if values.get("json_response") is None:
         values["json_response"] = True

@@ -24,10 +24,11 @@ from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import clients as client
 from nextdns_mcp import generative_validation
+from nextdns_mcp.apps import plots
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
 from nextdns_mcp.spec import tools as spec_tools
-from nextdns_mcp.tools import doh, plots
+from nextdns_mcp.tools import doh
 
 if TYPE_CHECKING:
     pass
@@ -282,7 +283,7 @@ class TestCitedCallSites:
         monkeypatch.setattr(plots, "_fetch_series_payload", fake_fetch)
         monkeypatch.setattr(plots, "_plot_rendered_series", lambda *args: {"ok": True})
 
-        with caplog.at_level(logging.INFO, logger="nextdns_mcp.tools.plots"):
+        with caplog.at_level(logging.INFO, logger="nextdns_mcp.apps.plots"):
             result = await plots._fetch_plot_series(f"dns_queries{_FORGED_ESCAPE}", f"abc123{_FORGED_LINE}", {})
 
         assert result == {"ok": True}

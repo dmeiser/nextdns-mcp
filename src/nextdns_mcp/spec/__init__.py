@@ -3,13 +3,10 @@
 SPDX-License-Identifier: MIT
 """
 
-from .descriptions import DESCRIPTION_MAX_CHARS, describe, required
-from .loader import SPEC_PATH, WITHHELD_OPERATIONS, endpoints_for_routes, load_spec, spec_routes, spec_tool_names
-from .normalize import (
+from ..normalize import (
     PATH_PLACEHOLDER,
     WHOLE_BODY_ARG,
     NormalizedArgs,
-    append_content_note,
     malformed_profile_id_payload,
     mapped_location,
     normalize_arguments,
@@ -18,6 +15,8 @@ from .normalize import (
     unsafe_path_arguments,
     with_ignored_arguments,
 )
+from .descriptions import DESCRIPTION_MAX_CHARS, describe, required
+from .loader import SPEC_PATH, WITHHELD_OPERATIONS, endpoints_for_routes, load_spec, spec_routes, spec_tool_names
 from .schema import (
     OFFLOAD_CONTAINER_LEN_THRESHOLD,
     compile_route_validators,
@@ -49,7 +48,6 @@ __all__ = [
     "NormalizedArgs",
     "SpecApiTool",
     "TransportCapabilities",
-    "append_content_note",
     "capped_transport_kwargs",
     "ceiling_measured_on_the_wire",
     "compile_route_validators",

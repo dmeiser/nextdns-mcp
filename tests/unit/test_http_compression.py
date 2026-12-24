@@ -12,9 +12,10 @@ from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.testclient import TestClient
 
+from nextdns_mcp.apps.renderer import canonical_renderer_uri
 from nextdns_mcp.server import build_mcp_server
 
-_RENDERER_URI = "ui://nextdns/renderer.html"
+_RENDERER_URI = canonical_renderer_uri()
 _RENDERER_BYTES = 6_989_123
 
 

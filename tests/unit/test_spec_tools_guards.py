@@ -17,10 +17,10 @@ from typing import Any, cast
 
 import pytest
 
+from nextdns_mcp import normalize as spec_arguments
 from nextdns_mcp import server as server_module
 from nextdns_mcp import transport
 from nextdns_mcp.errors import ErrorCode
-from nextdns_mcp.spec import normalize as spec_arguments
 from nextdns_mcp.spec import schema as spec_validation
 from nextdns_mcp.spec import series as spec_series
 from nextdns_mcp.spec import tools as spec_tools
@@ -984,12 +984,10 @@ class TestPlotsSpecToolsImportCycle:
         import sys
 
         code = (
-            "import sys; import nextdns_mcp.tools.plots; sys.exit(1 if 'nextdns_mcp.spec.tools' in sys.modules else 0)"
+            "import sys; import nextdns_mcp.apps.plots; sys.exit(1 if 'nextdns_mcp.spec.tools' in sys.modules else 0)"
         )
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-        assert result.returncode == 0, (
-            "tools.plots pulled in spec.tools again (import cycle restored): " + result.stderr
-        )
+        assert result.returncode == 0, "apps.plots pulled in spec.tools again (import cycle restored): " + result.stderr
 
     def test_the_series_ceiling_lives_in_transport(self):
 

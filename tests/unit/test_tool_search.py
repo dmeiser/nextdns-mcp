@@ -146,7 +146,8 @@ class TestDisclosureListingsAndSearch:
         server = build_mcp_server(ServerConfig.from_env())
         async with Client(server) as client:
             names = {t.name for t in await client.list_tools()}
-        assert len(names) == 81
+        assert len(names) == 83
+        assert {"refreshDashboardSection", "domainLookup"} <= names
         assert "search_tools" not in names and "call_tool" not in names
 
     @pytest.mark.asyncio

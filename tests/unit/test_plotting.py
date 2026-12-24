@@ -9,14 +9,24 @@ import pytest
 from fastmcp.tools.base import ToolResult
 from prefab_ui.components.charts import ChartSeries
 
-from nextdns_mcp import chart_ui as chart_ui_module
 from nextdns_mcp import charts as charts_module
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import spec as spec_tools
 from nextdns_mcp import utils as utils_module
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.plots import plotAnalytics
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps import themes as chart_ui_module
+from nextdns_mcp.apps.plots import plotAnalytics
+from nextdns_mcp.apps.tool_base import RenderedView as _RenderedView
 from tests.unit._import_isolation_support import assert_import_excludes
+
+
+def _wire(res):
+    """Convert RenderedView to ToolResult and unwrap error ToolResult payload dicts."""
+    if isinstance(res, _RenderedView):
+        return ToolResult(content=res.summary_markdown, structured_content=res.app.to_json())
+    if isinstance(res, ToolResult) and res.is_error:
+        return res.structured_content
+    return res
 
 
 def _make_response(json_data):
@@ -86,8 +96,7 @@ class TestExtractSeriesLabel:
 
     def test_series_label_caps_oversized_names(self):
         result = chart_ui_module._extract_series_label({"name": "n" * 300}, 0)
-        assert len(result) == 201
-        assert result.endswith("…")
+        assert len(result) == 80
 
     def test_chart_series_uses_sanitized_labels(self):
         series = chart_ui_module.build_chart_series([{"name": "a\x00b"}])
@@ -102,7 +111,7 @@ class TestPaletteConstants:
         assert charts_module.BLOCKED_BAR_COLOR == "#ef4444"
 
     def test_surfaces_reuse_the_charts_constants(self):
-        from nextdns_mcp.tools.dashboard import components as components_module
+        from nextdns_mcp.apps.dashboard import components as components_module
 
         assert components_module.DEFAULT_BAR_COLOR == charts_module.DEFAULT_BAR_COLOR
         assert chart_ui_module._STATUS_COLORS["blocked"] == charts_module.BLOCKED_BAR_COLOR
@@ -261,7 +270,7 @@ class TestBuildSeriesChart:
             {"name": "blocked", "queries": [10, 20]},
             {"name": "allowed", "queries": [5, 8]},
         ]
-        result = plots_module._build_series_chart("status", times, series_data)
+        result = _wire(plots_module._build_series_chart("status", times, series_data))
         assert isinstance(result, ToolResult)
         assert len(result.content) == 1
         assert result.content[0].text == "NextDNS Analytics: status (43 total queries across 2 intervals)"
@@ -299,8 +308,8 @@ class TestTimeseriesAreaChartFactory:
             {"name": "blocked", "queries": [10, 20]},
             {"name": "allowed", "queries": [5, 8]},
         ]
-        result = plots_module._build_series_chart("status", times, series_data)
-        rendered = result.structured_content["view"]["children"][0]["children"][2]
+        result = _wire(plots_module._build_series_chart("status", times, series_data))
+        rendered = result.structured_content["view"]["children"][0]["children"][2]["else"][0]
         assert rendered == self._serialized(
             chart_ui_module.build_timeseries_area_chart(
                 charts_module.build_chart_data(times, series_data),
@@ -379,10 +388,10 @@ class TestChartSeriesDownsampling:
         n_points = 2001
         times = [f"2024-01-01T{(i // 3600) % 24:02d}:{(i // 60) % 60:02d}:{i % 60:02d}" for i in range(n_points)]
         data = [{"name": "qname:example.com", "queries": [3] * n_points}]
-        result = plots_module._build_series_chart("by_qname", times, data)
+        result = _wire(plots_module._build_series_chart("by_qname", times, data))
 
         assert isinstance(result, ToolResult)
-        chart = result.structured_content["view"]["children"][0]["children"][2]
+        chart = result.structured_content["view"]["children"][0]["children"][2]["else"][0]
         rows = chart["data"]
         assert len(rows) <= charts_module.PLOT_CHART_MAX_POINTS
         assert len(rows) == 223
@@ -457,10 +466,10 @@ class TestChartSeriesRenderCap:
         """The dense rows are built from the capped series, so 100 series cost 26 columns."""
         times = [f"2024-01-{(i // 24) + 1:02d}T{i % 24:02d}:00:00Z" for i in range(250)]
         data = [{"name": f"dev{i}", "queries": [i + 1] * 250} for i in range(100)]
-        result = plots_module._build_series_chart("by_qname", times, data)
+        result = _wire(plots_module._build_series_chart("by_qname", times, data))
 
         assert isinstance(result, ToolResult)
-        chart = result.structured_content["view"]["children"][0]["children"][2]
+        chart = result.structured_content["view"]["children"][0]["children"][2]["else"][0]
         series_keys = [key for key in chart["data"][0] if key != "time"]
         assert len(series_keys) == charts_module.CHART_MAX_SERIES
         assert len(chart["series"]) == charts_module.CHART_MAX_SERIES
@@ -478,8 +487,8 @@ class TestChartSeriesRenderCap:
     def test_build_series_chart_over_the_result_ceiling_is_refused(self, monkeypatch):
         """A chart that still breaches the byte ceiling is a typed refusal, not a trimmed chart."""
         monkeypatch.setattr(chart_ui_module, "MAX_RESULT_BYTES", 1)
-        result = plots_module._build_series_chart(
-            "status", ["2024-01-15T10:00:00Z"], [{"name": "blocked", "queries": [10]}]
+        result = _wire(
+            plots_module._build_series_chart("status", ["2024-01-15T10:00:00Z"], [{"name": "blocked", "queries": [10]}])
         )
         assert result["code"] == "response_too_large"
         assert result["max_result_bytes"] == 1
@@ -489,7 +498,7 @@ class TestChartSeriesRenderCap:
         """100 series x 250 intervals: the worst case the range budget allows, rendered."""
         times = [f"2024-01-{(i // 24) + 1:02d}T{i % 24:02d}:00:00Z" for i in range(250)]
         data = [{"name": f"dev{i}", "queries": list(range(i + 1, i + 251))} for i in range(100)]
-        result = plots_module._build_series_chart("devices", times, data)
+        result = _wire(plots_module._build_series_chart("devices", times, data))
 
         assert isinstance(result, ToolResult)
         wire = json.dumps(result.structured_content, separators=(",", ":")).encode("utf-8")
@@ -515,12 +524,12 @@ class TestChartSeriesPreparation:
             {"name": "nonfinite", "queries": [float("nan"), float("inf")]},
             {"name": "bool", "queries": [True, 3]},
         ]
-        result = plots_module._build_series_chart("status", times, series_data)
+        result = _wire(plots_module._build_series_chart("status", times, series_data))
 
         assert isinstance(result, ToolResult)
         assert "20 total queries across 2 intervals" in result.content[0].text
         assert self._metrics(result)["Total Queries"] == "20"
-        chart = result.structured_content["view"]["children"][0]["children"][2]
+        chart = result.structured_content["view"]["children"][0]["children"][2]["else"][0]
         assert [row["series_0"] for row in chart["data"]] == [0, 10]
         assert [row["series_1"] for row in chart["data"]] == [0, 7]
         assert [row["series_2"] for row in chart["data"]] == [0, 0]
@@ -532,12 +541,12 @@ class TestChartSeriesPreparation:
             {"name": "a", "queries": [2**53 - 1, 1]},
             {"name": "b", "queries": [2**53 - 1, 5]},
         ]
-        result = plots_module._build_series_chart("status", times, series_data)
+        result = _wire(plots_module._build_series_chart("status", times, series_data))
 
         assert isinstance(result, ToolResult)
         assert "0 total queries across 2 intervals" in result.content[0].text
         assert self._metrics(result)["Total Queries"] == "0"
-        chart = result.structured_content["view"]["children"][0]["children"][2]
+        chart = result.structured_content["view"]["children"][0]["children"][2]["else"][0]
         assert [row["series_0"] for row in chart["data"]] == [2**53 - 1, 1]
         assert [row["series_1"] for row in chart["data"]] == [2**53 - 1, 5]
 
@@ -577,14 +586,14 @@ class TestChartSeriesPreparation:
             return real_finite(value)
 
         monkeypatch.setattr(charts_module, "_finite_query_count", _counting_finite)
-        result = plots_module._build_series_chart("status", times, series_data)
+        result = _wire(plots_module._build_series_chart("status", times, series_data))
 
         expected_total = sum(sum([i + 1] * 300) for i in range(30))
         assert isinstance(result, ToolResult)
         assert validations == 30 * 300
         assert [s.get_calls for s in series_data] == [1] * 30
         assert self._metrics(result)["Total Queries"] == f"{expected_total:,}"
-        chart = result.structured_content["view"]["children"][0]["children"][2]
+        chart = result.structured_content["view"]["children"][0]["children"][2]["else"][0]
         assert len(chart["series"]) == charts_module.CHART_MAX_SERIES
         assert len(chart["data"]) == 150
         series_keys = [key for key in chart["data"][0] if key != "time"]
@@ -679,19 +688,19 @@ class TestPlotAnalyticsSeriesImpl:
 
     @pytest.mark.asyncio
     async def test_unsupported_metric_returns_error(self, clean_env):
-        result = await plots_module.plotAnalytics("notametric")
+        result = _wire(await plots_module.plotAnalytics("notametric"))
         assert "error" in result
         assert "Unsupported metric" in result["error"]
 
     @pytest.mark.asyncio
     async def test_domains_metric_returns_error(self, clean_env):
-        result = await plots_module.plotAnalytics("domains")
+        result = _wire(await plots_module.plotAnalytics("domains"))
         assert "error" in result
         assert "Unsupported metric" in result["error"]
 
     @pytest.mark.asyncio
     async def test_interval_too_small_returns_error(self, clean_env):
-        result = await plots_module.plotAnalytics("status", interval=30)
+        result = _wire(await plots_module.plotAnalytics("status", interval=30))
         assert "error" in result
         assert "interval must be at least 60" in result["error"]
 
@@ -700,7 +709,7 @@ class TestPlotAnalyticsSeriesImpl:
     async def test_non_integer_interval_returns_typed_error(self, clean_env, bad_interval):
         from typing import Any, cast
 
-        result = await plots_module.plotAnalytics("status", interval=cast(Any, bad_interval))
+        result = _wire(await plots_module.plotAnalytics("status", interval=cast(Any, bad_interval)))
         assert isinstance(result, dict)
         assert result["code"] == "invalid_argument"
         assert "integer number of seconds" in result["error"]
@@ -717,7 +726,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        await plots_module.plotAnalytics("status", from_time="-1d", interval=3600)
+        _wire(await plots_module.plotAnalytics("status", from_time="-1d", interval=3600))
         params = mock_api_client.stream_calls[-1]["params"]
         assert params["interval"] == 3600
         assert params["from"] == "-1d"
@@ -748,15 +757,17 @@ class TestPlotAnalyticsSeriesImpl:
             "partials": "all",
         }
 
-        await plots_module.plotAnalytics(
-            "status",
-            profile_id="abc123",
-            from_time=window["from"],
-            to_time=window["to"],
-            interval=window["interval"],
-            alignment=window["alignment"],
-            timezone=window["timezone"],
-            partials=window["partials"],
+        _wire(
+            await plots_module.plotAnalytics(
+                "status",
+                profile_id="abc123",
+                from_time=window["from"],
+                to_time=window["to"],
+                interval=window["interval"],
+                alignment=window["alignment"],
+                timezone=window["timezone"],
+                partials=window["partials"],
+            )
         )
         plot_call = mock_api_client.stream_calls[-1] if mock_api_client.stream_calls else None
 
@@ -787,7 +798,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module.plotAnalytics("status", from_time="-1y", interval=60)
+        result = _wire(await plots_module.plotAnalytics("status", from_time="-1y", interval=60))
 
         assert result["code"] == "invalid_argument"
         assert result["max_points"] == charts_module.PLOT_MAX_POINTS
@@ -807,7 +818,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: now)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module.plotAnalytics("status", from_time="-10y", interval=2592000)
+        result = _wire(await plots_module.plotAnalytics("status", from_time="-10y", interval=2592000))
 
         assert result["code"] == "invalid_argument"
         assert result["max_interval"] == plots_module.PLOT_INTERVAL_MAX
@@ -819,7 +830,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        await plots_module.plotAnalytics("status", from_time="-1y", interval=86400)
+        _wire(await plots_module.plotAnalytics("status", from_time="-1y", interval=86400))
         assert mock_api_client.stream_calls[-1]["params"]["interval"] == 86400
 
     @pytest.mark.parametrize(
@@ -876,7 +887,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module.plotAnalytics("status", from_time="-1M", to_time="now", interval=60)
+        result = _wire(await plots_module.plotAnalytics("status", from_time="-1M", to_time="now", interval=60))
 
         assert result["code"] == "invalid_argument"
         assert "Could not interpret the requested time range" in result["error"]
@@ -913,7 +924,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        await plots_module.plotAnalytics("status", from_time="-1d", interval=3600, partials=False)
+        _wire(await plots_module.plotAnalytics("status", from_time="-1d", interval=3600, partials=False))
 
         assert mock_api_client.stream_calls[-1]["params"]["partials"] == "none"
 
@@ -929,7 +940,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module.plotAnalytics("status", from_time="-1 month", to_time="now")
+        result = _wire(await plots_module.plotAnalytics("status", from_time="-1 month", to_time="now"))
 
         assert result["code"] == "invalid_argument"
         assert "Could not interpret the requested time range" in result["error"]
@@ -973,7 +984,7 @@ class TestPlotAnalyticsSeriesImpl:
 
     @pytest.mark.asyncio
     async def test_no_profile_returns_error(self, clean_env):
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert "error" in result
         assert "No profile_id provided" in result["error"]
 
@@ -982,7 +993,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": "http_error"})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert result["code"] == "http_error"
 
     @pytest.mark.asyncio
@@ -990,14 +1001,14 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": "internal_error"})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert result["code"] == "internal_error"
 
     @pytest.mark.asyncio
     async def test_empty_data_returns_error(self, clean_env, mock_api_client, monkeypatch):
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert "error" in result
         assert "No time-series data available" in result["error"]
 
@@ -1018,7 +1029,7 @@ class TestPlotAnalyticsSeriesImpl:
         # standardized {"error", "code"} contract every other failure path uses.
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps(payload).encode()
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert result["code"] == "no_data"
 
     @pytest.mark.asyncio
@@ -1030,7 +1041,7 @@ class TestPlotAnalyticsSeriesImpl:
                 "data": [{"name": "x", "queries": [1]}],
             }
         ).encode()
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert result["code"] == "internal_error"
 
     @pytest.mark.asyncio
@@ -1042,7 +1053,7 @@ class TestPlotAnalyticsSeriesImpl:
                 "data": [{"name": "x", "queries": [1]}],
             }
         ).encode()
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
         assert "error" in result
         assert "Error rendering chart" in result["error"]
 
@@ -1051,7 +1062,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps(sample_series_payload).encode()
 
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
 
         assert isinstance(result, ToolResult)
         assert "NextDNS Analytics: status" in result.content[0].text
@@ -1065,7 +1076,7 @@ class TestPlotRenderedSeriesErrorHandling:
 
     def test_payload_shape_error_returns_internal_error(self, monkeypatch):
         monkeypatch.setattr(plots_module, "extract_series_fields", MagicMock(side_effect=ValueError("bad series")))
-        result = plots_module._plot_rendered_series("status", "abc123", {"meta": {}, "data": []})
+        result = _wire(plots_module._plot_rendered_series("status", "abc123", {"meta": {}, "data": []}))
         assert result["code"] == "internal_error"
         assert "Error rendering chart" in result["error"]
 
@@ -1076,7 +1087,7 @@ class TestPlotRenderedSeriesErrorHandling:
             plots_module, "extract_series_fields", MagicMock(side_effect=RuntimeError("unexpected failure"))
         )
         with pytest.raises(RuntimeError, match="unexpected failure"):
-            plots_module._plot_rendered_series("status", "abc123", {"meta": {}, "data": []})
+            _wire(plots_module._plot_rendered_series("status", "abc123", {"meta": {}, "data": []}))
 
 
 class TestPlotAnalyticsToolWrapper:
@@ -1084,7 +1095,7 @@ class TestPlotAnalyticsToolWrapper:
 
     @pytest.mark.asyncio
     async def test_plot_analytics_wrapper(self, clean_env):
-        result = await plotAnalytics("status")
+        result = _wire(await plotAnalytics("status"))
         assert "error" in result
         assert "No profile_id provided" in result["error"]
 
@@ -1093,7 +1104,7 @@ class TestPlotAnalyticsToolWrapper:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": "http_error"})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plotAnalytics("status")
+        result = _wire(await plotAnalytics("status"))
         assert result["code"] == "http_error"
 
 
@@ -1129,7 +1140,7 @@ class TestPlotAnalyticsEndToEndRendering:
         }
         mock_api_client.stream_state["body"] = json.dumps(payload).encode()
 
-        result = await plotAnalytics("status")
+        result = _wire(await plotAnalytics("status"))
 
         assert isinstance(result, ToolResult)
         assert result.content[0].text == "NextDNS Analytics: status (400 total queries across 4 intervals)"
@@ -1147,7 +1158,7 @@ class TestPlotAnalyticsEndToEndRendering:
             }
         ).encode()
 
-        result = await plotAnalytics("status")
+        result = _wire(await plotAnalytics("status"))
 
         assert isinstance(result, dict)
         assert result["code"] == "internal_error"
@@ -1201,7 +1212,7 @@ class TestPlotFetchUsesSharedWrapper:
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
 
-        result = await plots_module.plotAnalytics("status")
+        result = _wire(await plots_module.plotAnalytics("status"))
 
         assert result["code"] == "no_data"
         wrapped.assert_awaited_once()
@@ -1231,7 +1242,7 @@ class TestRangeReportingAndProfileGuard:
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
 
-        result = await plots_module.plotAnalytics("status", profile_id="abc123")
+        result = _wire(await plots_module.plotAnalytics("status", profile_id="abc123"))
         assert result["code"] == "internal_error"
         assert "profile resolution failed" in result["error"].lower()
         wrapped.assert_not_awaited()
@@ -1268,7 +1279,7 @@ class TestReporterIsTotal:
         """
         monkeypatch.setattr(plots_module, "_fetch_series_payload", AsyncMock(return_value=(None, None)))
 
-        result = await plots_module.plotAnalytics("status", profile_id="abc123")
+        result = _wire(await plots_module.plotAnalytics("status", profile_id="abc123"))
         assert result["code"] == "internal_error"
         assert "status" in result["error"]
         assert "no payload" in result["error"].lower()

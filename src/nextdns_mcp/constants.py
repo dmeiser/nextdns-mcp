@@ -45,16 +45,6 @@ PROFILE_ID_HINT = "the profile id is 6 to 10 characters; listProfiles() returns 
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-# The one renderer document this server advertises. The composite app tools and
-# the generative tool publish the same bundled HTML (``prefab_ui`` builds both
-# resources from ``get_renderer_html(mode="bundled")``), so advertising it under
-# upstream's second ``ui://prefab/generative.html`` URI made a host that rendered
-# a composite result and a generated result transfer the same bytes twice, with
-# no URI a host cache could deduplicate. The name lives here because both
-# consumers publish it and ``server`` must not import ``generative`` at module
-# scope (issue #780 keeps the Prefab UI tree out of catalog reads).
-RENDERER_RESOURCE_URI = "ui://nextdns/renderer.html"
-
 SYNTHETIC_TOOL_NAMES = frozenset({"search_tools", "call_tool"})
 
 COMPOSITE_TOOL_NAMES = ("plotAnalytics", "dohLookup", "overviewDashboard")
@@ -104,12 +94,10 @@ def sanitize_template_text(value: str) -> str:
 
 
 # The ceiling on one tool result, in bytes. The render path
-# (``generative.generate_prefab_ui``), the hand-written chart and dashboard
-# surfaces (``chart_ui.bounded_app_result``) and the sandbox's bounded stdout
+# (``generative.generate_prefab_ui``), the curated chart and dashboard
+# surfaces (``apps.themes.bounded_app_view``) and the sandbox's bounded stdout
 # read (``generative_sandbox``, which derives its wire-line cap from it) all
-# measure against this one number. It was written out separately in the render
-# and chart layers, which is how the two ceilings came to measure the same
-# payload differently.
+# measure against this one number.
 MAX_RESULT_BYTES = 256 * 1024
 
 # The separators the compact stdlib form uses. ``json.dumps`` defaults put a

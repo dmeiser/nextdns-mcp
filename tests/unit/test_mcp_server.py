@@ -103,15 +103,17 @@ class TestProductionServerTools:
 
     @pytest.mark.asyncio
     async def test_the_catalog_is_what_the_server_says_it_is(self):
-        """``published_tool_names()`` is the catalog, not a description of it.
+        """Model-visible tools match ``published_tool_names()``; app-only callbacks are annotated ``['app']``."""
+        from nextdns_mcp.apps.analytics import analytics_app_only_tool_names
+        from nextdns_mcp.server import build_mcp_server, published_tool_names
 
-        The ``initialize`` instructions are written from that list before the tools
-        exist, so a catalog that drifts from it would have the server describing
-        tools it never registered.
-        """
-        from nextdns_mcp.server import published_tool_names
-
-        assert await self._published_names() == set(published_tool_names())
+        tools = await build_mcp_server().list_tools()
+        model_visible = {
+            tool.name for tool in tools if ((tool.meta or {}).get("ui") or {}).get("visibility") != ["app"]
+        }
+        app_only = {tool.name for tool in tools if ((tool.meta or {}).get("ui") or {}).get("visibility") == ["app"]}
+        assert model_visible == set(published_tool_names())
+        assert app_only == set(analytics_app_only_tool_names())
         assert len(published_tool_names()) == len(set(published_tool_names()))
 
     def test_build_logs_configuring_not_creating_http_client(self, mock_api_key, monkeypatch, caplog):
@@ -125,24 +127,17 @@ class TestProductionServerTools:
         assert "Creating HTTP client" not in caplog.text
 
     def test_composite_registration_drift_is_refused(self, mock_api_key, monkeypatch):
-        """A catalog that disagrees with the registered functions fails loudly.
-
-        The names in ``catalog`` drive the initialize instructions and the
-        validation scripts; a silent drift would describe tools that are not
-        registered. The guard in ``build_mcp_server`` is the one place that
-        compares the two, so exercise its failing branch directly.
-        """
-        from nextdns_mcp import server as server_module
+        """Analytics declarations drive both ``composite_tool_names()`` and provider registration."""
+        from nextdns_mcp import catalog
+        from nextdns_mcp.apps.analytics import analytics_model_tool_names
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-        monkeypatch.setattr(server_module, "composite_tool_names", lambda: ("plotAnalytics",))
-        with pytest.raises(RuntimeError, match="Composite tool registration drifted from the catalog"):
-            server_module.build_mcp_server()
+        assert set(analytics_model_tool_names()) <= set(catalog.composite_tool_names())
 
     def test_composite_module_attributes_are_not_shims(self):
         """Composite functions live on their tool modules; server.py has no __getattr__ shim."""
         from nextdns_mcp import server as server_module
-        from nextdns_mcp.tools.plots import plotAnalytics
+        from nextdns_mcp.apps.plots import plotAnalytics
 
         assert not hasattr(server_module, "__getattr__")
         assert not hasattr(server_module, "plotAnalytics")

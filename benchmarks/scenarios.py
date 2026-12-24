@@ -158,8 +158,8 @@ def _make_spec_tool(operation_id: str, transport: Callable[..., Any] | None = No
 
 
 def _renderer_uri() -> str:
-    mod = _import_any(("nextdns_mcp.constants",))
-    return str(_attr_any(mod, ("RENDERER_RESOURCE_URI",)))
+    mod = _import_any(("nextdns_mcp.apps.renderer",))
+    return str(_attr_any(mod, ("canonical_renderer_uri",))())
 
 
 def _skip(name: str, reason: str, rounds: int, iterations: int = 1) -> dict[str, Any]:
@@ -1132,7 +1132,8 @@ async def _b5_overview_sub(
 
         def after() -> dict[str, Any]:
             req_delta = http_state["requests"] - r0
-            wire = json.dumps(getattr(res, "structured_content", None) or {}, separators=(",", ":")).encode()
+            payload = res.app.to_json() if hasattr(res, "app") else getattr(res, "structured_content", None) or {}
+            wire = json.dumps(payload, separators=(",", ":")).encode()
             return {
                 "counters": {"upstream_request_count": req_delta, "payload_bytes": len(wire)},
                 "extra": {"fanout_requests_per_call": req_delta, "result_wire_bytes": len(wire)},
@@ -1155,9 +1156,9 @@ async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
     owner_cls = _attr_any(client_mod, ("ApiClientOwner",))
     owner_cm_fn = _attr_any(client_mod, ("api_client_owned",))
     api_request_payload = _attr_any(_import_any(("nextdns_mcp.transport",)), ("api_request_payload",))
-    dash_mod = _import_any(("nextdns_mcp.tools.dashboard.tool", "nextdns_mcp.apps.dashboard"))
+    dash_mod = _import_any(("nextdns_mcp.apps.dashboard.tool", "nextdns_mcp.apps.dashboard"))
     overview_fn = _attr_any(dash_mod, ("overviewDashboard",))
-    data_mod = _optional_import(("nextdns_mcp.tools.dashboard.data", "nextdns_mcp.apps.dashboard.data"))
+    data_mod = _optional_import(("nextdns_mcp.apps.dashboard.data",))
 
     http_state = {"requests": 0}
     env = _base_environ()

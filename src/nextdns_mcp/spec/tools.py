@@ -26,10 +26,7 @@ from mcp.types import ToolAnnotations
 from ..config import current_server_config, get_request_max_bytes
 from ..constants import PROFILE_ID_HINT
 from ..errors import ErrorCode, error_payload
-from ..transport import MAX_SERIES_RESPONSE_BYTES, api_request_payload, is_error_payload
-from .descriptions import DESCRIPTION_MAX_CHARS, describe, required
-from .loader import SPEC_PATH, WITHHELD_OPERATIONS, endpoints_for_routes, load_spec, spec_routes, spec_tool_names
-from .normalize import (
+from ..normalize import (
     PATH_PLACEHOLDER,
     NormalizedArgs,
     malformed_profile_id_payload,
@@ -38,6 +35,9 @@ from .normalize import (
     unsafe_path_arguments,
     with_ignored_arguments,
 )
+from ..transport import MAX_SERIES_RESPONSE_BYTES, api_request_payload, is_error_payload
+from .descriptions import DESCRIPTION_MAX_CHARS, describe, required
+from .loader import SPEC_PATH, WITHHELD_OPERATIONS, endpoints_for_routes, load_spec, spec_routes, spec_tool_names
 from .schema import (
     compile_route_validators,
     encode_and_validate_body,

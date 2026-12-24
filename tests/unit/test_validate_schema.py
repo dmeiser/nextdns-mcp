@@ -808,3 +808,10 @@ def test_search_prefab_components_pin_describes_the_wrapped_payload():
         status, errors = validate_tool_response("search_prefab_components", payload, spec)
         assert status == "INVALID", payload
         assert errors
+
+
+def test_non_consuming_ref_cycle_continues_past_non_cyclic_members():
+    from scripts.validate_schema import _non_consuming_ref_cycle
+
+    schema = {"allOf": [{"type": "string"}, {"type": "number"}]}
+    assert _non_consuming_ref_cycle({}, schema) is None

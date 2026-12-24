@@ -21,10 +21,10 @@ from fastmcp import Client
 from fastmcp.tools import Tool
 from fastmcp.utilities.mime import UI_MIME_TYPE
 
-from nextdns_mcp.constants import RENDERER_RESOURCE_URI
+from nextdns_mcp.apps.renderer import BUNDLED_RENDERER_CSP_META, canonical_renderer_uri
 from nextdns_mcp.server import build_mcp_server
 
-_RENDERER_URI = "ui://nextdns/renderer.html"
+_RENDERER_URI = canonical_renderer_uri()
 
 
 def _renderer_uris(uris: list[str]) -> list[str]:
@@ -38,7 +38,11 @@ def _all_renderer_uris(resources: list[Any]) -> list[str]:
 
 def _advertised_renderer_uris(tools: list[Tool]) -> set[str]:
     """Every renderer URI a published tool points a host at."""
-    return {str(tool.meta["ui"]["resourceUri"]) for tool in tools if tool.meta and "ui" in tool.meta}
+    return {
+        str(tool.meta["ui"]["resourceUri"])
+        for tool in tools
+        if tool.meta and "ui" in tool.meta and "resourceUri" in tool.meta["ui"]
+    }
 
 
 class TestCompositeRendererResource:
@@ -69,6 +73,7 @@ class TestCompositeRendererResource:
 
         assert content[0].mime_type == UI_MIME_TYPE
         assert "<html" in content[0].text.lower()
+        assert BUNDLED_RENDERER_CSP_META in content[0].text
 
     @pytest.mark.asyncio
     async def test_disclosed_tool_catalog_is_preserved(self, mock_api_key, monkeypatch):
@@ -132,7 +137,7 @@ async def test_catalog_publishes_one_renderer_document(mock_api_key, monkeypatch
         listed = _all_renderer_uris(await client.list_resources())
         payloads = [(await client.read_resource(uri))[0].text for uri in sorted(advertised)]
 
-    assert advertised == {RENDERER_RESOURCE_URI}, f"tools advertise {sorted(advertised)}"
+    assert advertised == {_RENDERER_URI}, f"tools advertise {sorted(advertised)}"
     assert listed == [_RENDERER_URI], f"resources/list publishes {sorted(listed)}"
 
     read_bytes = sum(len(payload.encode("utf-8")) for payload in payloads)

@@ -13,11 +13,11 @@ from typing import Any, NamedTuple
 import mcp.types
 from fastmcp.tools.base import ToolResult
 
-from ..config import ServerConfig, current_server_config, get_default_profile
-from ..constants import PROFILE_ID_HINT
-from ..errors import ErrorCode, error_payload
-from ..payload import is_prefab_payload
-from ..utils import (
+from .config import ServerConfig, current_server_config, get_default_profile
+from .constants import PROFILE_ID_HINT
+from .errors import ErrorCode, error_payload
+from .payload import is_prefab_payload
+from .utils import (
     is_float_shaped,
     is_integer_shaped,
     is_safe_profile_id,
@@ -326,14 +326,6 @@ def malformed_profile_id_payload(route: Any, arguments: Mapping[str, Any]) -> di
                 hint=PROFILE_ID_HINT,
             )
     return None
-
-
-def append_content_note(result: Any, text: str) -> None:
-    """Append a text note to a result's content list, best-effort."""
-    try:
-        result.content.append(mcp.types.TextContent(type="text", text=text))
-    except Exception:
-        logger.debug("note could not be appended to result content", exc_info=True)
 
 
 def _merge_hint(structured: dict[str, Any], hint: str) -> None:

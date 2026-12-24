@@ -1,9 +1,6 @@
 """The FastMCP hook: one row per executed call, successful or failed.
 
 SPDX-License-Identifier: MIT
-
-The only module that knows FastMCP exists. It skips synthetic tools, keeps
-recording faults from failing calls, and delegates to ``record`` and ``store``.
 """
 
 import asyncio
@@ -13,6 +10,7 @@ from contextlib import suppress
 from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.server.providers.addressing import parse_hashed_backend_name
 
 from ..constants import GENERATIVE_UI_CONTENT_TOOL_NAMES, SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
 from ..utils import await_uninterruptibly
@@ -22,23 +20,28 @@ from .store import CallLogWriter, call_log_path
 logger = logging.getLogger(__name__)
 
 
+async def resolve_tool_for_dispatch(server: Any, name: str) -> Any:
+    """Resolve a display tool name or ``__<12hex>_<name>`` hashed backend address."""
+    tool = await server.get_tool(name)
+    if tool is not None:
+        return tool
+    parsed = parse_hashed_backend_name(name)
+    if parsed is None:
+        return None
+    digest, local_name = parsed
+    return await server.get_tool_by_hash(digest, local_name)
+
+
 def _normalize_default_profile(default_profile: str | None) -> str:
-    """The configured default to record, or ``''`` when blank (tools treat blank as missing)."""
     return default_profile if default_profile and default_profile.strip() else ""
 
 
 def _resolve_code_tool_names(code_tool_names: Collection[str] | None) -> tuple[str, ...]:
-    """The tools whose ``code`` argument is hashed: caller's names, or the canonical content tools."""
     return GENERATIVE_UI_CONTENT_TOOL_NAMES if code_tool_names is None else tuple(code_tool_names)
 
 
 class CallLogMiddleware(Middleware):
-    """Append one record per tool call this server executes.
-
-    ``endpoints`` maps a generated tool name to the ``(method, path template)``
-    it executes; the server builds it once from the parsed routes, so the log
-    is a view of that parse and not a registry this module populates.
-    """
+    """Append one canonical JSONL record per tool call this server executes."""
 
     def __init__(
         self,
@@ -58,38 +61,38 @@ class CallLogMiddleware(Middleware):
         self._lock = asyncio.Lock()
 
     def _needs_write_lookup(self, name: str) -> bool:
-        """Whether this row still needs the tool's own classification."""
         return bool(self._path) and name not in self._writes
 
     def _cache_endpoint_write(self, name: str) -> None:
-        """A write route settles the flag; a read route leaves it to the tool (a GET can still write)."""
         endpoint = self._endpoints.get(name)
         if endpoint is not None and is_write_operation(endpoint[0]):
             self._writes[name] = True
 
-    async def _note_annotation_write(self, context: MiddlewareContext, name: str) -> None:
-        """Cache the write flag from the live catalog; leave unknown tools uncached to retry later."""
+    async def _resolve_canonical_tool(self, context: MiddlewareContext, name: str) -> str:
+        """Resolve display/hashed name to canonical ``tool.name`` and cache its write flag."""
         self._cache_endpoint_write(name)
-        if not self._needs_write_lookup(name):
-            return
         fastmcp_context = getattr(context, "fastmcp_context", None)
         if fastmcp_context is None:
-            return
+            return name
+        if not self._needs_write_lookup(name) and parse_hashed_backend_name(name) is None:
+            return name
         try:
-            tool = await fastmcp_context.fastmcp.get_tool(name)
+            tool = await resolve_tool_for_dispatch(fastmcp_context.fastmcp, name)
             if tool is None:
-                return
-            self._writes[name] = is_write_tool(name, self._endpoints, tool)
+                return name
+            canonical = str(getattr(tool, "name", name))
+            self._writes[canonical] = is_write_tool(canonical, self._endpoints, tool)
+            return canonical
         except Exception:
-            # Classifying is observation, not participation: a catalog read or
-            # an annotations accessor that fails must never abort the call.
+            # Classifying is observation, not participation: never abort the call.
             logger.debug("could not read the tool catalog for the call log", exc_info=True)
+            return name
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: CallNext) -> Any:
-        name = str(getattr(context.message, "name", ""))
-        if name in SYNTHETIC_TOOL_NAMES:
+        raw_name = str(getattr(context.message, "name", ""))
+        if raw_name in SYNTHETIC_TOOL_NAMES:
             return await call_next(context)
-        await self._note_annotation_write(context, name)
+        name = await self._resolve_canonical_tool(context, raw_name)
         args = getattr(context.message, "arguments", None) or {}
         try:
             result = await call_next(context)

@@ -16,9 +16,10 @@ from fastmcp.tools.base import ToolResult
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import utils as utils_module
-from nextdns_mcp.tools import dashboard as dash_module
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.dashboard import data as data_mod
+from nextdns_mcp.apps import dashboard as dash_module
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps.dashboard import data as data_mod
+from nextdns_mcp.apps.tool_base import RenderedView
 
 
 class _StreamedResponse:
@@ -141,22 +142,22 @@ class TestOverviewDashboardLimitValidation:
     @pytest.mark.parametrize("section", ["overview", "all", "gafam", "domains"])
     async def test_invalid_limit_rejected_before_any_request(self, recording_fetch, limit, section):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=limit, section=section)
-        assert isinstance(res, dict)
-        assert res["code"] == "invalid_argument"
-        assert res["limit"] == limit
+        assert isinstance(res, ToolResult) and res.is_error
+        assert res.structured_content["code"] == "invalid_argument"
+        assert res.structured_content["limit"] == limit
         assert recording_fetch == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("limit", [1, 500])
     async def test_boundary_limits_reach_upstream(self, recording_fetch, limit):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=limit, section="overview")
-        assert isinstance(res, ToolResult)
+        assert isinstance(res, RenderedView)
         assert recording_fetch != []
 
     @pytest.mark.asyncio
     async def test_gafam_section_forwards_limit(self, recording_fetch):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="gafam")
-        assert isinstance(res, ToolResult)
+        assert isinstance(res, RenderedView)
         destinations_calls = [c for c in recording_fetch if c["endpoint"] == "destinations"]
         assert len(destinations_calls) == 1
         assert destinations_calls[0]["params"]["limit"] == 50
@@ -165,7 +166,7 @@ class TestOverviewDashboardLimitValidation:
     @pytest.mark.asyncio
     async def test_combined_dashboard_forwards_limit_to_gafam(self, recording_fetch):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="all")
-        assert isinstance(res, ToolResult)
+        assert isinstance(res, RenderedView)
         gafam_calls = [
             c for c in recording_fetch if c["endpoint"] == "destinations" and c["params"].get("type") == "gafam"
         ]

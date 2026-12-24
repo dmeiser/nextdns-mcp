@@ -1,13 +1,4 @@
-"""Widget implementations, section dispatch, and the published dashboard tool.
-
-This is the layer the MCP surface belongs to: one thin published wrapper
-(``overviewDashboard``) over a private ``_impl``, one ``_CardSpec`` recipe per
-single-card section over a shared fetch-word-render flow, the few sections whose
-payload shape differs (kpi, gafam, security), and the table that maps a ``section``
-argument to a handler. Each implementation reads through ``data``, renders through
-``components`` and words its result through ``formatters`` - it holds no transport
-call; the one Prefab it builds is the ``Column`` that wraps a card into the served
-``ToolResult`` (WORK-339).
+"""Widget implementations, section dispatch, and the ``overviewDashboard`` entry tool.
 
 SPDX-License-Identifier: MIT
 """
@@ -22,12 +13,13 @@ from pydantic import AliasChoices, Field
 
 from ...charts import BLOCKED_BAR_COLOR, analytics_range_error
 from ...errors import ErrorCode, error_payload
-from ...spec.normalize import append_content_note
 from ...utils import limit_range_error, normalize_time_value, resolve_default_profile
+from ..tool_base import RenderedView
 from .constants import (
     BLOCKED_DOMAINS_DESCRIPTION,
     BLOCKED_DOMAINS_TITLE,
     DASHBOARD_SECTIONS,
+    MAX_TABLE_ROWS,
     RESOLVED_DOMAINS_DESCRIPTION,
     RESOLVED_DOMAINS_TITLE,
     ROOT_DOMAINS_DESCRIPTION,
@@ -35,6 +27,7 @@ from .constants import (
     DashboardSection,
     DashboardViewType,
     DomainViewType,
+    capped_chart_rows,
 )
 from .data import (
     build_analytics_params,
@@ -54,6 +47,8 @@ from .data import (
     shape_items,
 )
 from .formatters import (
+    MAX_SUMMARY_BYTES,
+    cap_summary_markdown,
     format_items_summary,
     gafam_summary_items,
     ip_summary_items,
@@ -61,26 +56,22 @@ from .formatters import (
 )
 
 
-def _wrap_card_result(card: Any, summary_text: str) -> ToolResult | dict[str, Any]:
-    """Wrap a single visual card into the ToolResult the MCP surface answers with."""
+def _error_result(payload: dict[str, Any]) -> ToolResult:
+    return ToolResult(structured_content=payload, is_error=True)
+
+
+def _wrap_card_result(card: Any, summary_text: str) -> RenderedView | ToolResult:
     from prefab_ui.components import Column
 
-    from ...chart_ui import bounded_app_result
+    from ..themes import bounded_app_view
     from .components import build_page_app
 
     view = Column(gap=4, css_class="p-6", children=[card])
-    return bounded_app_result(build_page_app(view), summary_text, "dashboard card")
+    return bounded_app_view(build_page_app(view), cap_summary_markdown(summary_text), "dashboard card")
 
 
 @dataclass(frozen=True)
 class _CardSpec:
-    """What a single-card section adds to the shared fetch-word-render flow.
-
-    The endpoint, the summary wording, and the card builder are all a section
-    differs in: ``_card_analytics_impl`` holds the fetch, the fail-closed guards,
-    and the result wrapping once for all of them.
-    """
-
     endpoint: str
     summary_title: str
     summary_noun: str
@@ -92,7 +83,6 @@ class _CardSpec:
 async def _unwrap_card_data(
     fetch: Awaitable[tuple[list[dict[str, Any]] | None, dict[str, Any] | None]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Await one card fetch and split it into ``(rows, None)`` or ``([], error)``."""
     data, err = await fetch
     if err:
         return [], err
@@ -108,15 +98,14 @@ async def _card_analytics_impl(
     to_time: str | int = "now",
     limit: int = 10,
     view_type: DashboardViewType = "auto",
-) -> dict[str, Any] | ToolResult:
-    """Fetch, word, and render the single card described by ``spec``."""
+) -> RenderedView | ToolResult:
     data, err = await _unwrap_card_data(
         fetch_card_data(
             profile_id, spec.endpoint, from_time=from_time, to_time=to_time, limit=limit, **spec.fetch_extra
         )
     )
     if err is not None:
-        return err
+        return _error_result(err)
     from . import components
 
     items = spec.items(data)
@@ -207,13 +196,12 @@ async def _gafam_analytics_impl(
     to_time: str | int = "now",
     limit: int = 10,
     view_type: DashboardViewType = "auto",
-) -> dict[str, Any] | ToolResult:
-    """Render the GAFAM dominance donut chart and table."""
+) -> RenderedView | ToolResult:
     data, err = await _unwrap_card_data(
         fetch_card_data(profile_id, "destinations", from_time=from_time, to_time=to_time, limit=limit, type="gafam")
     )
     if err is not None:
-        return err
+        return _error_result(err)
     from .components import build_gafam_card
 
     chart_data, table_rows = gafam_rows(data)
@@ -228,13 +216,12 @@ async def _security_analytics_impl(
     to_time: str | int = "now",
     limit: int = 10,
     view_type: DashboardViewType = "auto",
-) -> dict[str, Any] | ToolResult:
-    """Render the security analytics cards (Encrypted DNS and DNSSEC rates)."""
+) -> RenderedView | ToolResult:
     params = build_analytics_params(from_time=from_time, to_time=to_time)
     (encryption_payload, enc_err), (dnssec_payload, sec_err) = await fetch_security_payloads(profile_id, params)
     first_err = enc_err or sec_err
     if first_err:
-        return first_err
+        return _error_result(first_err)
     from .components import build_security_card
 
     encryption_rate = calc_rate(payload_data(encryption_payload), "encrypted")
@@ -255,19 +242,18 @@ async def _kpi_analytics_impl(
     to_time: str | int = "now",
     limit: int = 10,
     view_type: DashboardViewType = "auto",
-) -> dict[str, Any] | ToolResult:
-    """Render top KPI metric cards."""
+) -> RenderedView | ToolResult:
     data, err = await _unwrap_card_data(fetch_card_data(profile_id, "status", from_time=from_time, to_time=to_time))
     if err is not None:
-        return err
-    from ...chart_ui import bounded_app_result
+        return _error_result(err)
+    from ..themes import bounded_app_view
     from .components import build_kpi_app
 
     kpis = calculate_status_kpis(data)
     summary = (
         f"[Rendered NextDNS KPI Metrics: {kpis['total']:,} queries, {kpis['blocked']:,} blocked ({kpis['rate']:.2f}%)]"
     )
-    return bounded_app_result(build_kpi_app(kpis), summary, "KPI cards")
+    return bounded_app_view(build_kpi_app(kpis), cap_summary_markdown(summary), "KPI cards")
 
 
 class _WidgetHandler(Protocol):
@@ -278,7 +264,7 @@ class _WidgetHandler(Protocol):
         to_time: str | int = "now",
         limit: int = 10,
         view_type: DashboardViewType = "auto",
-    ) -> Awaitable[dict[str, Any] | ToolResult]: ...
+    ) -> Awaitable[RenderedView | ToolResult]: ...
 
 
 _WIDGET_DISPATCH: dict[str, _WidgetHandler] = {
@@ -298,12 +284,6 @@ _PAGE_SECTIONS: tuple[str, ...] = ("overview", "all")
 
 
 def _check_section_parity(sections: set[str], page: set[str], widgets: set[str]) -> None:
-    """Refuse to import when a section name has no handler.
-
-    A section added to ``DashboardSection`` without an entry in ``_PAGE_SECTIONS``
-    or ``_WIDGET_DISPATCH`` passes argument validation and falls through to the
-    overview page, which renders the wrong dashboard without saying so.
-    """
     drifted = sections ^ (page | widgets)
     if not drifted:
         return
@@ -313,15 +293,7 @@ def _check_section_parity(sections: set[str], page: set[str], widgets: set[str])
 _check_section_parity(set(DASHBOARD_SECTIONS), set(_PAGE_SECTIONS), set(_WIDGET_DISPATCH))
 
 
-def _resolve_domain_view(
-    domain_view: DomainViewType,
-    view_type: DashboardViewType,
-) -> DomainViewType:
-    """Resolve active domain view format.
-
-    Only the domain cards read this: an explicit ``view_type`` overrides the
-    ``domain_view`` default, and ``"auto"`` defers to ``domain_view``.
-    """
+def _resolve_domain_view(domain_view: DomainViewType, view_type: DashboardViewType) -> DomainViewType:
     if view_type in ("table", "bar", "pie"):
         return view_type
     return domain_view
@@ -335,22 +307,16 @@ async def _render_overview_page(
     section: str,
     domain_view: DomainViewType = "table",
     view_type: DashboardViewType = "auto",
-) -> dict[str, Any] | ToolResult:
-    """Fetch payloads, assemble layout, and return ToolResult for overview or all.
-
-    ``domain_view`` formats the domain cards; the non-domain cards appended by
-    ``section="all"`` take ``view_type``, so its documented ``"auto"`` default is
-    not coerced to that domain format (#547).
-    """
+) -> RenderedView | ToolResult:
     include_extra = section == "all"
     eff_domain_view = _resolve_domain_view(domain_view, view_type)
     payloads = await fetch_overview_payloads(
         pid, from_time, to_time, limit, include_extra=include_extra, domain_view=eff_domain_view, view_type=view_type
     )
     if payloads.error:
-        return payloads.error
+        return _error_result(payloads.error)
 
-    from ...chart_ui import bounded_app_result
+    from ..themes import bounded_app_view, sanitize_curated_label
     from .components import append_extra_cards, assemble_overview_layout, build_page_app
 
     kpis = calculate_status_kpis(payload_data(payloads.status))
@@ -364,15 +330,31 @@ async def _render_overview_page(
         )
 
     top_summary = overview_top_summary(resolved_items, blocked_items)
-    summary = (
+    summary = cap_summary_markdown(
         f"[Rendered NextDNS Dashboard: {kpis['total']:,} queries, {kpis['blocked']:,} blocked ({kpis['rate']:.2f}%). "
         f"{top_summary}]"
     )
-    return bounded_app_result(build_page_app(view), summary, "dashboard page")
+    seeded_rows = [
+        {"label": sanitize_curated_label(label), "domain": sanitize_curated_label(label), "queries": queries}
+        for label, queries in resolved_items[:MAX_TABLE_ROWS]
+    ]
+    state: dict[str, Any] = {
+        "viewMode": eff_domain_view,
+        "rows": seeded_rows,
+        "chartRows": capped_chart_rows(seeded_rows),
+        "records": [],
+        "summary": summary,
+        "activeSection": section,
+        "fromWindow": str(from_time),
+        "toWindow": str(to_time),
+        "limit": min(limit, MAX_TABLE_ROWS),
+        "profileId": pid,
+        "selectedDomain": seeded_rows[0]["domain"] if seeded_rows else "",
+    }
+    return bounded_app_view(build_page_app(view, state=state), summary, "dashboard page")
 
 
 def _validate_dashboard_arg(name: str, value: Any, allowed_literal: Any) -> dict[str, Any] | None:
-    """Return an INVALID_ARGUMENT payload when ``value`` is outside ``allowed_literal``."""
     allowed = set(get_args(allowed_literal))
     if value in allowed:
         return None
@@ -384,7 +366,6 @@ def _validate_dashboard_arg(name: str, value: Any, allowed_literal: Any) -> dict
 
 
 def _validate_overview_dashboard_args(section: Any, view_type: Any, domain_view: Any) -> dict[str, Any] | None:
-    """Validate overview dashboard arguments; return an error payload or None."""
     for name, value, allowed in (
         ("section", section, DashboardSection),
         ("view_type", view_type, DashboardViewType),
@@ -397,16 +378,12 @@ def _validate_overview_dashboard_args(section: Any, view_type: Any, domain_view:
 
 
 class _OverviewWindow(NamedTuple):
-    """The resolved profile and normalized window every section handler consumes."""
-
     profile_id: str
     from_time: str | int
     to_time: str | int
 
 
 class _OverviewWindowError(NamedTuple):
-    """The typed payload that stopped overview preflight."""
-
     error: dict[str, Any]
 
 
@@ -415,15 +392,6 @@ def _overview_preflight(
     from_time: str | int,
     to_time: str | int,
 ) -> _OverviewWindow | _OverviewWindowError:
-    """Resolve the profile and read the window once, in one order, for every section.
-
-    Returns a named ``_OverviewWindow`` with the window already normalized, or
-    an ``_OverviewWindowError`` carrying the typed payload that stopped the
-    call. Sections used to disagree here: the single widgets bounded the range
-    before they touched the profile, and ``overview``/``all`` the other way
-    round, so the same bad call answered a different error depending on the
-    section named.
-    """
     resolved = resolve_default_profile(profile_id)
     if resolved[1] is not None:
         return _OverviewWindowError(error=resolved[1])
@@ -436,15 +404,6 @@ def _overview_preflight(
 
 
 def _fixed_layout_ignored_note(section: str, limit: int, view_type: str) -> str | None:
-    """Name arguments a fixed-layout section does not apply, or ``None``.
-
-    ``section="ips"`` always renders a table and still forwards ``limit``;
-    ``section="kpi"`` and ``section="security"`` are fixed metric cards that
-    apply neither ``view_type`` nor ``limit``. An argument counts as passed
-    when it differs from its default (``view_type != "auto"``, ``limit != 10``);
-    the note goes in ``content`` only, leaving the ``$prefab`` structured
-    content untouched (ADR 0010 §7: report the drop, never drop silently).
-    """
     ignored = _fixed_layout_ignored(section, limit, view_type) if section in _FIXED_LAYOUT_FORMATS else []
     if not ignored:
         return None
@@ -462,7 +421,6 @@ _FIXED_LAYOUT_FORMATS: dict[str, str] = {
 
 
 def _fixed_layout_ignored(section: str, limit: int, view_type: str) -> list[str]:
-    """Arguments a fixed-layout section does not apply, given non-default values count as passed."""
     view_type_ignored = view_type not in ("auto", "table") if section == "ips" else view_type != "auto"
     candidates = (
         ("view_type", view_type_ignored),
@@ -471,13 +429,21 @@ def _fixed_layout_ignored(section: str, limit: int, view_type: str) -> list[str]
     return [name for name, applies in candidates if applies]
 
 
-def _append_fixed_layout_note(result: dict[str, Any] | ToolResult, section: str, limit: int, view_type: str) -> None:
-    """Append the fixed-layout ignored-argument note to a rendered result, if any applies."""
-    if not isinstance(result, ToolResult):
-        return
+def _with_fixed_layout_note(
+    result: RenderedView | ToolResult, section: str, limit: int, view_type: str
+) -> RenderedView | ToolResult:
+    if not isinstance(result, RenderedView):
+        return result
     note = _fixed_layout_ignored_note(section, limit, view_type)
-    if note is not None:
-        append_content_note(result, note)
+    if note is None:
+        return result
+    suffix = f"\n{note}"
+    remaining = max(MAX_SUMMARY_BYTES - len(suffix.encode("utf-8")), 0)
+    summary_markdown = f"{cap_summary_markdown(result.summary_markdown, remaining)}{suffix}"
+    return RenderedView(
+        summary_markdown=summary_markdown,
+        app=result.app,
+    )
 
 
 async def overviewDashboard(
@@ -488,7 +454,7 @@ async def overviewDashboard(
     section: DashboardSection = "overview",
     view_type: DashboardViewType = "auto",
     domain_view: DomainViewType = "table",
-) -> dict[str, Any] | ToolResult:
+) -> RenderedView | ToolResult:
     """Render interactive visual Prefab UI analytics dashboards and specialized widgets.
 
     Displays visual cards, charts, progress indicators, and sortable tables for NextDNS analytics.
@@ -498,7 +464,7 @@ async def overviewDashboard(
 
     Sections available via the `section` parameter:
     - "overview" (default): Full overview layout mirroring the NextDNS web UI
-      (KPI cards, queries evolution chart, resolved & blocked domains).
+      (KPI cards, queries evolution chart, interactive explorer, resolved & blocked domains).
     - "all": Complete dashboard with overview cards plus reasons, devices, root
       domains, IPs, GAFAM, countries, and security cards.
     - "kpi": Top KPI summary cards (Total Queries, Blocked Queries in red, Queries Blocked rate).
@@ -539,20 +505,19 @@ async def overviewDashboard(
     """
     arg_err = _validate_overview_dashboard_args(section, view_type, domain_view)
     if arg_err is not None:
-        return arg_err
+        return _error_result(arg_err)
     limit_err = limit_range_error(limit)
     if limit_err is not None:
-        return limit_err
+        return _error_result(limit_err)
 
     window = _overview_preflight(profile_id, from_time, to_time)
     if isinstance(window, _OverviewWindowError):
-        return window.error
+        return _error_result(window.error)
 
     handler = _WIDGET_DISPATCH.get(section)
     if handler is not None:
         result = await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
-        _append_fixed_layout_note(result, section, limit, view_type)
-        return result
+        return _with_fixed_layout_note(result, section, limit, view_type)
 
     return await _render_overview_page(
         window.profile_id, window.from_time, window.to_time, limit, section, domain_view, view_type

@@ -15,17 +15,16 @@ from fastmcp import Client
 from fastmcp.tools.base import ToolResult
 from pydantic import AliasChoices, Field
 
+from nextdns_mcp.apps.tool_base import TypedArgumentTool
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.server import build_mcp_server
 from nextdns_mcp.spec import (
     SpecApiTool,
-    append_content_note,
     normalize_arguments,
     spec_routes,
     with_ignored_arguments,
 )
-from nextdns_mcp.typed_error_tool import TypedArgumentTool
 
 
 def _config(default_profile: str | None = None) -> ServerConfig:
@@ -55,7 +54,7 @@ class TestNormalizeArguments:
         norm = normalize_arguments(schema, {"domain": "x.com"})
         assert norm.ignored == ()
         assert norm.ignored_hint == ""
-        from nextdns_mcp.spec.normalize import ignored_arguments_hint
+        from nextdns_mcp.normalize import ignored_arguments_hint
 
         hint = ignored_arguments_hint(["domain"], {"domain"})
         assert "inside the `arguments` object" in hint
@@ -172,7 +171,7 @@ class TestNormalizeArguments:
 
     def test_coerces_float_value_error_returns_original(self) -> None:
         schema = {"type": "object", "properties": {"n": {"type": "number"}}}
-        with patch("nextdns_mcp.spec.normalize.is_float_shaped", return_value=True):
+        with patch("nextdns_mcp.normalize.is_float_shaped", return_value=True):
             norm = normalize_arguments(schema, {"n": "not-a-float"})
         assert norm.arguments["n"] == "not-a-float"
 
@@ -269,12 +268,6 @@ class TestWithIgnoredArguments:
         note_block = updated.content[1]
         assert isinstance(note_block, mcp.types.TextContent)
         assert "extra" in note_block.text
-
-    def test_append_content_note_swallows_non_list_content(self) -> None:
-        class WeirdResult:
-            content = None
-
-        append_content_note(WeirdResult(), "note")
 
     def test_builds_content_when_original_had_no_content(self) -> None:
         orig = ToolResult(structured_content={"ok": True})
@@ -375,7 +368,7 @@ class TestTypedArgumentToolAndCompositeContracts:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         server = build_mcp_server()
 
-        with patch("nextdns_mcp.tools.plots.fetch_analytics_payload") as mock_fetch:
+        with patch("nextdns_mcp.apps.plots.fetch_analytics_payload") as mock_fetch:
             mock_fetch.return_value = ({"data": []}, None)
             async with Client(server) as client:
                 res = await client.call_tool(
@@ -428,7 +421,7 @@ class TestTypedArgumentToolAndCompositeContracts:
     def test_malformed_profile_id_skips_non_profile_path_param(self) -> None:
         from types import SimpleNamespace
 
-        from nextdns_mcp.spec.normalize import malformed_profile_id_payload
+        from nextdns_mcp.normalize import malformed_profile_id_payload
 
         route = SimpleNamespace(
             operation_id="getEntry",

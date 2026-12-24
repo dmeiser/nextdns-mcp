@@ -15,20 +15,20 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, cast
 
 import prefab_ui.generative as prefab_generative
-from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
+from fastmcp.apps.config import AppConfig, app_config_to_meta_dict
 from fastmcp.resources.base import Resource
 from fastmcp.server.providers.base import Provider
 from fastmcp.tools import Tool
 from fastmcp.tools.base import ToolResult
-from fastmcp.utilities.mime import UI_MIME_TYPE
 from mcp.types import ToolAnnotations
 from prefab_ui.app import PrefabApp
-from pydantic import AnyUrl, Field
+from pydantic import Field
 
+from .apps.renderer import build_renderer_resource, canonical_renderer_uri
+from .apps.tool_base import TypedArgumentTool
 from .catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
-from .chart_ui import rendered_app
 from .config import current_access_control
-from .constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI
+from .constants import MAX_RESULT_BYTES
 from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
     EXECUTION_TIMEOUT,
@@ -47,8 +47,6 @@ from .generative_validation import (
     validated_payload,
 )
 from .payload import code_sha256
-from .renderer_resource import bundled_renderer_csp, bundled_renderer_html
-from .typed_error_tool import TypedArgumentTool
 from .utils import await_uninterruptibly
 
 logger = logging.getLogger(__name__)
@@ -61,31 +59,6 @@ MAX_CONCURRENT_SANDBOXES = 2
 # Pre-started, never-executed workers keep the Deno/Pyodide cold start off the
 # render path; each is still discarded after one render (issue #996).
 WORKER_POOL_SIZE = MAX_CONCURRENT_SANDBOXES
-
-
-def _build_renderer_resource(csp: ResourceCSP) -> Resource:
-    """Build the lazily read renderer HTML resource the generative tool points at.
-
-    Published at ``RENDERER_RESOURCE_URI``, the URI the composite app tools
-    advertise too: upstream's ``prefab_generative.RESOURCE_URI`` resolves to a
-    second URI over a byte-identical copy of this document, so a host that
-    rendered a composite result and a generated result transferred the same
-    multi-megabytes twice, with no URI its cache could deduplicate. Reading
-    stays lazy and memoized in ``renderer_resource``, so a provider that is
-    never read never touches the multi-megabyte bundle.
-    """
-    resource_config = AppConfig(csp=csp)
-    return Resource.from_function(
-        bundled_renderer_html,
-        # RENDERER_RESOURCE_URI is the bare string this package declares, and
-        # FunctionResource.uri is typed AnyUrl; pydantic coerces the string, so
-        # the constructor would accept it as-is. Written as AnyUrl to keep that
-        # coercion in the source instead of suppressing the report for it.
-        uri=AnyUrl(RENDERER_RESOURCE_URI),
-        name="Prefab Generative Renderer",
-        mime_type=UI_MIME_TYPE,
-        meta={"ui": app_config_to_meta_dict(resource_config)},
-    )
 
 
 async def _start_within_budget(worker: DenoPyodideSandbox) -> None:
@@ -144,7 +117,7 @@ async def _execute_within_budget(code: str, data: dict[str, Any] | None, worker:
         # discards the worker on CancelledError, so the lock is released.
         logger.warning("generate_prefab_ui execution exceeded %ss; the worker was discarded", EXECUTION_TIMEOUT)
         raise TimeoutError(f"generate_prefab_ui execution exceeded {EXECUTION_TIMEOUT}s") from None
-    return rendered_app(app)
+    return app
 
 
 def _resolve_tool_names(tool_name: str | None, components_tool_name: str | None) -> tuple[str, str]:
@@ -184,16 +157,19 @@ class PrefabGenerativeUI(Provider):
         include_components_tool: bool = True,
         components_tool_name: str | None = None,
         include_generate_tool: bool = True,
+        renderer_uri: str | None = None,
+        include_renderer_resource: bool = True,
     ) -> None:
         super().__init__()
         tool_name, components_tool_name = _resolve_tool_names(tool_name, components_tool_name)
-        app_config = AppConfig(resource_uri=RENDERER_RESOURCE_URI)
+        uri = renderer_uri if renderer_uri is not None else canonical_renderer_uri()
+        app_config = AppConfig(resource_uri=uri)
         self._tools: list[Tool] = []
         if include_generate_tool:
             self._tools.append(_build_generate_tool(tool_name, app_config, self._run_in_sandbox))
         if include_components_tool:
             self._tools.append(_build_components_tool(components_tool_name))
-        self._resources: list[Resource] = [_build_renderer_resource(bundled_renderer_csp())]
+        self._resources: list[Resource] = [build_renderer_resource(uri=uri)] if include_renderer_resource else []
         self._active_workers: set[DenoPyodideSandbox] = set()
         self._ready_workers: deque[DenoPyodideSandbox] = deque()
         self._warm_tasks: set[asyncio.Task[None]] = set()

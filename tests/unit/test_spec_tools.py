@@ -454,7 +454,9 @@ class TestRegistration:
 
         async with Client(build_mcp_server()) as client:
             names = [tool.name for tool in await client.list_tools()]
-        assert len(names) == SPEC_OPERATIONS - len(WITHHELD) + len(COMPOSITES)
+        from nextdns_mcp.apps.analytics import analytics_app_only_tool_names
+
+        assert len(names) == SPEC_OPERATIONS - len(WITHHELD) + len(COMPOSITES) + len(analytics_app_only_tool_names())
         assert "addToDenylist" in names
         assert "manageLists" not in names
 

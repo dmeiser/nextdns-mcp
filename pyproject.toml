@@ -147,16 +147,17 @@ name = "errors package imports only pure helpers (no framework, I/O, or UI modul
 type = "forbidden"
 source_modules = ["nextdns_mcp.errors"]
 forbidden_modules = [
+    "nextdns_mcp.apps",
     "nextdns_mcp.call_log",
     "nextdns_mcp.catalog",
     "nextdns_mcp.chart_placement",
-    "nextdns_mcp.chart_ui",
     "nextdns_mcp.charts",
     "nextdns_mcp.clients",
     "nextdns_mcp.compat",
     "nextdns_mcp.compression",
     "nextdns_mcp.config",
     "nextdns_mcp.constants",
+    "nextdns_mcp.disclosure",
     "nextdns_mcp.generative",
     "nextdns_mcp.generative_sandbox",
     "nextdns_mcp.generative_validation",
@@ -164,15 +165,12 @@ forbidden_modules = [
     "nextdns_mcp.logging_config",
     "nextdns_mcp.private_fs",
     "nextdns_mcp.profile_access",
-    "nextdns_mcp.renderer_resource",
     "nextdns_mcp.resources",
     "nextdns_mcp.run_options",
     "nextdns_mcp.server",
     "nextdns_mcp.server_factory",
     "nextdns_mcp.spec",
-    "nextdns_mcp.disclosure",
     "nextdns_mcp.transport",
-    "nextdns_mcp.typed_error_tool",
     "nextdns_mcp.usage",
     "nextdns_mcp.utils",
     "prefab_ui",
@@ -182,22 +180,27 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "charts module is free of prefab_ui"
+name = "charts module is free of prefab_ui and apps"
 type = "forbidden"
 source_modules = ["nextdns_mcp.charts"]
-forbidden_modules = ["prefab_ui"]
+forbidden_modules = ["prefab_ui", "nextdns_mcp.apps"]
 
 [[tool.importlinter.contracts]]
-name = "spec package is free of prefab_ui, chart_ui, and generative modules"
+name = "spec package is free of prefab_ui, apps, and generative modules"
 type = "forbidden"
 source_modules = ["nextdns_mcp.spec"]
 forbidden_modules = [
     "prefab_ui",
-    "nextdns_mcp.chart_ui",
+    "nextdns_mcp.apps",
     "nextdns_mcp.generative",
     "nextdns_mcp.generative_sandbox",
     "nextdns_mcp.generative_validation",
 ]
+
+[[tool.importlinter.contracts]]
+name = "apps and spec are independent"
+type = "independence"
+modules = ["nextdns_mcp.spec", "nextdns_mcp.apps"]
 
 [[tool.importlinter.contracts]]
 name = "transport, clients, config, and profile_access stay free of prefab_ui and sandbox"
@@ -210,7 +213,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "prefab_ui",
-    "nextdns_mcp.chart_ui",
+    "nextdns_mcp.apps",
     "nextdns_mcp.generative",
     "nextdns_mcp.generative_sandbox",
 ]
@@ -225,6 +228,7 @@ forbidden_modules = [
     "nextdns_mcp.transport",
     "nextdns_mcp.clients",
     "prefab_ui",
+    "nextdns_mcp.apps",
     "nextdns_mcp.generative",
     "nextdns_mcp.generative_sandbox",
     "nextdns_mcp.generative_validation",

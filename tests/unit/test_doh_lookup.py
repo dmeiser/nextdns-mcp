@@ -428,7 +428,7 @@ class TestOptionalProfileIdCoercion:
         import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.typed_error_tool import TypedArgumentTool
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
         mcp_srv = FastMCP("test", strict_input_validation=False)
 
@@ -449,7 +449,7 @@ class TestOptionalProfileIdCoercion:
         import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.typed_error_tool import TypedArgumentTool
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
         mcp_srv = FastMCP("test", strict_input_validation=False)
 
@@ -470,7 +470,7 @@ class TestOptionalProfileIdCoercion:
         """Only int is coerced: bool/list/dict must fail validation with typed invalid_argument."""
         from fastmcp import FastMCP
 
-        from nextdns_mcp.typed_error_tool import TypedArgumentTool
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
         mcp_srv = FastMCP("test", strict_input_validation=False)
 
@@ -491,7 +491,7 @@ class TestOptionalProfileIdCoercion:
         import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.typed_error_tool import TypedArgumentTool
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
         mcp_srv = FastMCP("test", strict_input_validation=False)
 

@@ -195,7 +195,7 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     monkeypatch.setattr(
         server_module,
         "register_generative_ui_provider",
-        lambda mcp, enabled, read_only: providers.append((mcp, enabled, read_only)),
+        lambda mcp, enabled, read_only, **_kw: providers.append((mcp, enabled, read_only)),
     )
 
     mcp = build_mcp_server()
@@ -300,7 +300,7 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
         registered.append(provider)
 
     class DummyProvider:
-        def __init__(self, *, include_generate_tool: bool = True) -> None:
+        def __init__(self, *, include_generate_tool: bool = True, **_kw: Any) -> None:
             self.include_generate_tool = include_generate_tool
 
     monkeypatch.setattr(generative, "PrefabGenerativeUI", DummyProvider)

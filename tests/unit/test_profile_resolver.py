@@ -18,11 +18,11 @@ import pytest
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import utils as utils_module
+from nextdns_mcp.apps.dashboard import overviewDashboard
+from nextdns_mcp.apps.plots import plotAnalytics
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.spec import tools as spec_tools
-from nextdns_mcp.tools.dashboard import overviewDashboard
 from nextdns_mcp.tools.doh import dohLookup
-from nextdns_mcp.tools.plots import plotAnalytics
 from nextdns_mcp.utils import resolve_default_profile, resolve_profile_id
 
 
@@ -273,7 +273,8 @@ class TestProfileIdCallSites:
     @pytest.mark.parametrize("omitted", [None, ""], ids=["none", "blank"])
     async def test_omitted_profile_id_reports_missing(self, call, omitted, mock_api_client):
         result = await call(omitted)
-        assert result["code"] == ErrorCode.MISSING_PROFILE_ID
+        payload = result.structured_content if hasattr(result, "structured_content") else result
+        assert payload["code"] == ErrorCode.MISSING_PROFILE_ID
         assert mock_api_client.request.await_count == 0, "the call reached the network without a profile id"
 
     @pytest.mark.asyncio
@@ -284,8 +285,9 @@ class TestProfileIdCallSites:
     )
     async def test_malformed_profile_id_reports_invalid(self, call, mock_api_client):
         result = await call("nope!")
-        assert result["code"] == ErrorCode.INVALID_PROFILE_ID
-        assert result["error"] == "Invalid profile_id format: nope!"
+        payload = result.structured_content if hasattr(result, "structured_content") else result
+        assert payload["code"] == ErrorCode.INVALID_PROFILE_ID
+        assert payload["error"] == "Invalid profile_id format: nope!"
         assert mock_api_client.request.await_count == 0, "the malformed id was sent upstream anyway"
 
 

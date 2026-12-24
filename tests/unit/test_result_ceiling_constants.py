@@ -20,10 +20,10 @@ import pytest
 from prefab_ui.app import PrefabApp
 from pydantic import TypeAdapter
 
-from nextdns_mcp import chart_ui as chart_ui_module
 from nextdns_mcp import constants
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
+from nextdns_mcp.apps import themes as chart_ui_module
 from nextdns_mcp.generative_validation import result_size_bytes
 
 CEILING_CONSUMERS = (chart_ui_module, generative_module, sandbox_module)
