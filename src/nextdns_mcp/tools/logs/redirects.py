@@ -36,10 +36,10 @@ from typing import Any
 
 import httpx
 
-from ... import client
-from ...config import ServerConfig
+from ... import clients
+from ...clients import resolve_http_timeout
+from ...config import ServerConfig, publish_owner, resolve_owner
 from ...errors import StateOwnershipError
-from ...state import publish_owner, resolve_http_timeout, resolve_owner
 from . import guard, stream
 
 _MAX_DOWNLOAD_REDIRECTS = 5
@@ -264,7 +264,7 @@ async def stream_download_to_path(
     profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
 ) -> dict[str, Any]:
     """Stream the log download for ``profile_id`` into ``path`` and return the payload."""
-    async with (await client.get_api_client_async()).stream(
+    async with (await clients.get_api_client_async()).stream(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:
         if not initial.has_redirect_location or initial.is_error:

@@ -6,7 +6,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from nextdns_mcp import config
-from nextdns_mcp.client import create_nextdns_client
+from nextdns_mcp.clients import create_nextdns_client
 from nextdns_mcp.config import ConfigurationError, MissingApiKeyError
 
 

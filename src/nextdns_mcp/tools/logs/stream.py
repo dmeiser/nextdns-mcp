@@ -24,11 +24,11 @@ from typing import Any
 
 import httpx
 
-from ...client import log_safe_error
+from ...clients import log_safe_error
 from ...config import get_download_max_bytes, is_download_escape_formulas_enabled
 from ...errors import BODY_SLICE_BYTES
 from ...private_fs import open_private_binary
-from ...state import current_server_config
+from ...resources import current_server_config
 from ...transport import buffered_response, iter_decoded_body_capped, read_body_capped
 from . import preview as _preview
 
@@ -72,6 +72,8 @@ _LF = ord("\n")
 _FAST_TRIGGER_RE = re.compile(rb"^[=+\-@\t]|,[=+\-@\t]")
 _FAST_ESCAPE_RE = re.compile(rb"(^|,)([=+\-@\t])")
 _FAST_ESCAPE_REPL = rb"\1'\2"
+_OUT_OF_QUOTE_RE = re.compile(rb"[,\r\n]")
+_LINE_BREAK_RE = re.compile(rb"[\r\n]")
 
 
 def _escape_formula_cell(value: str) -> str:
@@ -81,12 +83,8 @@ def _escape_formula_cell(value: str) -> str:
 
 def _next_out_of_quote_byte(data: bytes, start: int) -> int:
     """Return the first index at or after ``start`` holding ``,``, ``\\r``, or ``\\n``."""
-    best = len(data)
-    for marker in (b",", b"\r", b"\n"):
-        found = data.find(marker, start)
-        if 0 <= found < best:
-            best = found
-    return best
+    match = _OUT_OF_QUOTE_RE.search(data, start)
+    return match.start() if match is not None else len(data)
 
 
 class _CsvStreamProcessor:
@@ -104,6 +102,7 @@ class _CsvStreamProcessor:
         self.row_count = 0
         self._in_quotes = False
         self._field_start = True
+        self._field_has_content = False
         self._check_trigger = False
         self._pending_quote = False
         self._pending_cr = False
@@ -174,9 +173,10 @@ class _CsvStreamProcessor:
                 out.append(_QUOTE)
             self._charge_record(1)
             self._charge_field(1)
+            self._field_has_content = True
             return True
         self._in_quotes = False
-        self._field_start = False
+        self._field_start = not self._field_has_content
         return False
 
     def _emit_trigger_checked_byte(self, byte: int, out: bytearray | None) -> None:
@@ -186,6 +186,7 @@ class _CsvStreamProcessor:
             out.append(byte)
         self._charge_record(1)
         self._charge_field(1)
+        self._field_has_content = True
 
     def _consume_quote_in_quotes(self, data: bytes, quote: int, out: bytearray | None) -> int:
         if quote + 1 == len(data):
@@ -199,12 +200,13 @@ class _CsvStreamProcessor:
                 out.extend(b'""')
             self._charge_record(2)
             self._charge_field(1)
+            self._field_has_content = True
             return quote + 2
         if out is not None:
             out.append(_QUOTE)
         self._charge_record(1)
         self._in_quotes = False
-        self._field_start = False
+        self._field_start = not self._field_has_content
         return quote + 1
 
     def _scan_in_quotes(self, data: bytes, i: int, out: bytearray | None) -> int:
@@ -220,21 +222,26 @@ class _CsvStreamProcessor:
                 out.extend(seg)
             self._charge_record(len(seg))
             self._charge_field(len(seg))
+            self._field_has_content = True
             return len(data)
         if quote > i:
             if out is not None:
                 out.extend(data[i:quote])
             self._charge_record(quote - i)
             self._charge_field(quote - i)
+            self._field_has_content = True
         return self._consume_quote_in_quotes(data, quote, out)
 
     def _try_fast_crlf_line(self, data: bytes, i: int, out: bytearray) -> int | None:
         """Fast-path a complete CRLF-terminated line containing no quotes or bare CR."""
-        nl = data.find(b"\n", i)
-        if nl <= i or data[nl - 1] != _CR:
+        match = _LINE_BREAK_RE.search(data, i)
+        if match is None:
             return None
-        line = data[i : nl - 1]
-        if b'"' in line or b"\r" in line:
+        cr = match.start()
+        if data[cr] != _CR or cr + 1 >= len(data) or data[cr + 1] != _LF:
+            return None
+        line = data[i:cr]
+        if b'"' in line:
             return None
         self._charge_record(len(line))
         if len(line) > _FORMULA_ESCAPE_MAX_FIELD_BYTES:
@@ -245,13 +252,14 @@ class _CsvStreamProcessor:
             line = _FAST_ESCAPE_RE.sub(_FAST_ESCAPE_REPL, line)
         out.extend(line)
         self._finish_record(out, is_cr=False)
-        return nl + 1
+        return cr + 2
 
     def _scan_field_start(self, data: bytes, i: int, out: bytearray | None) -> int | None:
         byte = data[i]
         if byte == _QUOTE:
             self._in_quotes = True
             self._field_start = False
+            self._field_has_content = False
             self._check_trigger = True
             self._has_data = True
             self._field_bytes = 0

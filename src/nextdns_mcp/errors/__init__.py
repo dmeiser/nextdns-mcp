@@ -49,7 +49,6 @@ from .exceptions import (
     NextDNSRateLimitError,
     NextDNSResponseTooLargeError,
     NextDNSServerError,
-    StateOwnershipAttributeError,
     StateOwnershipError,
 )
 
@@ -76,7 +75,6 @@ __all__ = [
     "NextDNSRateLimitError",
     "NextDNSResponseTooLargeError",
     "NextDNSServerError",
-    "StateOwnershipAttributeError",
     "StateOwnershipError",
     "cap_with_marker",
     "error_payload",

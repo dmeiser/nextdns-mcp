@@ -18,10 +18,9 @@ owning them:
 """
 
 import logging
-import os
 from typing import Any
 
-from .config import ConfigurationError
+from .config import ConfigurationError, environ_get
 from .constants import LOOPBACK_HOSTS
 
 logger = logging.getLogger(__name__)
@@ -59,7 +58,7 @@ def _resolve_transport() -> str:
     Raises:
         ConfigurationError: If MCP_TRANSPORT is not a recognized transport.
     """
-    raw = os.getenv("MCP_TRANSPORT", "stdio")
+    raw = environ_get("MCP_TRANSPORT", "stdio")
     mode = raw.strip().lower()
     if mode not in _VALID_TRANSPORTS:
         raise ConfigurationError(f"Invalid MCP_TRANSPORT: {raw!r}. Expected one of: {sorted(_VALID_TRANSPORTS)}.")
@@ -79,7 +78,7 @@ def _parse_port() -> int:
     Raises:
         ConfigurationError: If MCP_PORT is not an integer in 1-65535.
     """
-    raw = os.getenv("MCP_PORT", "8000")
+    raw = environ_get("MCP_PORT", "8000")
     try:
         port = int(raw)
         if not 1 <= port <= 65535:
@@ -110,7 +109,7 @@ def get_mcp_run_options() -> dict[str, Any]:
     transport_mode = _resolve_transport()
 
     if transport_mode == "http":
-        host = os.getenv("MCP_HOST", "127.0.0.1")
+        host = environ_get("MCP_HOST", "127.0.0.1")
         port = _parse_port()
         logger.info("  Transport: HTTP streamable on %s:%s", host, port)
         logger.info("  MCP endpoint: http://%s:%s/mcp", host, port)

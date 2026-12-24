@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import config
 from nextdns_mcp.tools import doh as doh_module
 
@@ -46,17 +46,18 @@ def acl_client():
     return client_module.AccessControlledClient(base_url="https://api.nextdns.io")
 
 
-def _counted_getenv(monkeypatch) -> dict[str, int]:
-    """Wrap os.getenv so tests can count reads of the ACL variables."""
-    real_getenv = os.getenv
-    counts: dict[str, int] = {}
+def _count_acl_snapshot_calls(monkeypatch) -> dict[str, int]:
+    """Count how many times a request asks the ACL parser for a snapshot."""
+    from nextdns_mcp import profile_access
 
-    def counting_getenv(key, default=None):
-        if key in ACL_ENV_VARS:
-            counts[key] = counts.get(key, 0) + 1
-        return real_getenv(key, default)
+    counts = {"snapshots": 0}
+    cached_parser = profile_access.parse_profile_access_control
 
-    monkeypatch.setattr("nextdns_mcp.config.os.getenv", counting_getenv)
+    def counting_parser(*args: str):
+        counts["snapshots"] += 1
+        return cached_parser(*args)
+
+    monkeypatch.setattr(profile_access, "parse_profile_access_control", counting_parser)
     return counts
 
 
@@ -144,7 +145,7 @@ def test_writable_all_grants_read_all(monkeypatch):
 def test_env_is_read_once_per_request(monkeypatch, acl_client):
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
-    counts = _counted_getenv(monkeypatch)
+    counts = _count_acl_snapshot_calls(monkeypatch)
 
     snapshot_calls = []
     real_loader = config.load_profile_access_control
@@ -161,19 +162,19 @@ def test_env_is_read_once_per_request(monkeypatch, acl_client):
 
     assert response.status_code == 200
     assert len(snapshot_calls) == 1, "one request must take exactly one ACL snapshot"
-    assert counts == dict.fromkeys(ACL_ENV_VARS, 1)
+    assert counts["snapshots"] == 1
 
 
 def test_acl_env_read_at_most_once_per_request(monkeypatch, acl_client):
     """Regression for issue #179: one request reads each ACL variable once.
 
-    Asserted purely through the public request path and os.getenv counting, so
+    Asserted purely through the public request path and parser-call counting, so
     it fails against the pre-fix code (which consulted the environment
     repeatedly per request) and passes against the snapshot implementation.
     """
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "abc123")
-    counts = _counted_getenv(monkeypatch)
+    counts = _count_acl_snapshot_calls(monkeypatch)
 
     async def fake_request(self, method, url, **kwargs):
         return httpx.Response(200, json={"ok": True})
@@ -182,8 +183,7 @@ def test_acl_env_read_at_most_once_per_request(monkeypatch, acl_client):
         response = run(acl_client.request("PUT", "/profiles/abc123/settings"))
 
     assert response.status_code == 200
-    for var in ACL_ENV_VARS:
-        assert counts.get(var, 0) <= 1, f"{var} was read {counts.get(var, 0)} times for one request"
+    assert counts["snapshots"] <= 1
 
 
 def test_mid_request_env_change_cannot_desync(monkeypatch, acl_client):
@@ -225,7 +225,7 @@ def test_mid_request_env_change_cannot_desync(monkeypatch, acl_client):
 def test_snapshot_taken_once_for_stream(monkeypatch, acl_client):
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "abc123")
-    counts = _counted_getenv(monkeypatch)
+    counts = _count_acl_snapshot_calls(monkeypatch)
 
     response = httpx.Response(200, json={"ok": True})
     transport = httpx.MockTransport(lambda request: response)
@@ -236,20 +236,20 @@ def test_snapshot_taken_once_for_stream(monkeypatch, acl_client):
             return await resp.aread()
 
     assert run(consume()) == b'{"ok":true}'
-    assert counts == dict.fromkeys(ACL_ENV_VARS, 1)
+    assert counts["snapshots"] == 1
 
 
 def test_collection_checks_use_one_snapshot(monkeypatch, acl_client):
     """Collection endpoints read the environment once too."""
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "abc123")
-    counts = _counted_getenv(monkeypatch)
+    counts = _count_acl_snapshot_calls(monkeypatch)
 
     with patch.object(httpx.AsyncClient, "request", new_callable=AsyncMock) as mock_request:
         mock_request.return_value = httpx.Response(200, json={"ok": True})
         assert run(acl_client.request("GET", "/profiles")).status_code == 200
         assert run(acl_client.request("POST", "/profiles")).status_code == 200
 
-    assert counts == dict.fromkeys(ACL_ENV_VARS, 2)
+    assert counts["snapshots"] == 2
 
 
 def test_collection_write_denied_without_writable(monkeypatch, acl_client):
@@ -291,11 +291,11 @@ def test_read_only_collection_write_denied(monkeypatch, acl_client):
 def test_access_control_logging_uses_one_snapshot(monkeypatch):
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "def456")
-    counts = _counted_getenv(monkeypatch)
+    counts = _count_acl_snapshot_calls(monkeypatch)
 
     config._log_access_control_settings()
 
-    assert counts == dict.fromkeys(ACL_ENV_VARS, 1)
+    assert counts["snapshots"] == 1
 
 
 def test_convenience_wrappers_match_snapshot(monkeypatch):

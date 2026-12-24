@@ -20,9 +20,8 @@ from typing import Any, NamedTuple
 from fastmcp.utilities.openapi import HTTPRoute
 
 from .charts import analytics_range_error, current_time, resolve_time_point, series_budget_error
-from .config import get_rest_max_response_bytes
+from .config import current_server_config, get_rest_max_response_bytes
 from .errors import ErrorCode, error_payload
-from .state import current_server_config
 from .transport import MAX_SERIES_RESPONSE_BYTES, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE
 
 _UNINTERVALLED_FINEST_DEFAULT = 10800

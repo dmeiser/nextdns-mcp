@@ -13,9 +13,9 @@ from typing import Any, Self, cast
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp.errors import ErrorCode
-from nextdns_mcp.lifespan import ServerResources
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects, retention
 

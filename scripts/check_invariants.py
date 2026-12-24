@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""Enforce ADR 0011 repository invariants that pass cleanly in Phase 0.
+"""Enforce ADR 0011 repository invariants (Phases 0 and 1A-1).
 
 Rules still migrating out of legacy code are listed below by target phase:
-- Phase 1: restrict ``os.environ``/``os.getenv`` to ``config.py``, ``__main__.py``,
-  and ``profile_access.py``.
 - Phase 2: ban runtime ``jsonschema`` imports in ``src/nextdns_mcp/`` and private
   FastMCP search hooks (``_make_search_tool``, ``_make_call_tool``,
   ``_search_result_serializer``).
@@ -31,6 +29,18 @@ FILE_LINE_REF_RE = re.compile(r"\b[\w/.-]+\.py:\d+\b")
 # Phase 2 adds _make_search_tool, _make_call_tool, and _search_result_serializer.
 BANNED_PRIVATE_ATTRS = frozenset({"_add_component", "_pyodide", "_ssl_context"})
 
+ENV_ACCESS_ALLOWED_FILES = frozenset(
+    {
+        "src/nextdns_mcp/config.py",
+        "src/nextdns_mcp/__main__.py",
+        "src/nextdns_mcp/profile_access.py",
+    }
+)
+
+
+def _is_os_environ_or_getenv(node: ast.Attribute) -> bool:
+    return isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr in ("environ", "getenv")
+
 
 def _is_direct_api_request(node: ast.Call) -> bool:
     return (isinstance(node.func, ast.Name) and node.func.id == "_api_request") or (
@@ -55,9 +65,14 @@ def _is_private_pyodide_import(node: ast.Import) -> bool:
 
 def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
     is_transport = rel == "src/nextdns_mcp/transport.py"
+    check_env = rel not in ENV_ACCESS_ALLOWED_FILES
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
             errors.append(f"{rel}:{node.lineno}: assert statement forbidden in src/nextdns_mcp")
+        if check_env and isinstance(node, ast.Attribute) and _is_os_environ_or_getenv(node):
+            errors.append(
+                f"{rel}:{node.lineno}: os.environ/os.getenv forbidden outside config, __main__, profile_access"
+            )
         if not is_transport and isinstance(node, ast.Call) and _is_direct_api_request(node):
             errors.append(f"{rel}:{node.lineno}: direct _api_request call outside transport.py")
         if isinstance(node, ast.Attribute) and node.attr in BANNED_PRIVATE_ATTRS:

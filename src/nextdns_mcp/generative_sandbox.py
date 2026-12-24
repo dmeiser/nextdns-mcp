@@ -32,8 +32,10 @@ from uuid import uuid4
 
 import prefab_ui
 
+from .config import process_environ
 from .constants import MAX_RESULT_BYTES
 from .generative_validation import WirePayload, check_json_limits
+from .utils import await_uninterruptibly
 
 PREFAB_SRC = Path(prefab_ui.__file__).resolve().parent
 RUNNER_JS = PREFAB_SRC / "sandbox" / "runner.js"
@@ -105,7 +107,7 @@ def _sandbox_env() -> dict[str, str]:
     """
     return {
         name: value
-        for name, value in os.environ.items()
+        for name, value in process_environ().items()
         if name in _SANDBOX_ENV_ALLOWLIST or name.startswith(_SANDBOX_ENV_PREFIXES)
     }
 
@@ -276,16 +278,6 @@ def _invalidate_sandbox_cache(cache_dir: Path) -> None:
     marker.unlink(missing_ok=True)
 
 
-async def _await_uninterruptible(task: "asyncio.Task[Any]") -> None:
-    """Wait for a started task to finish even if the caller is cancelled repeatedly."""
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
-    await task
-
-
 async def _reap_process_off_loop(process: subprocess.Popen[bytes]) -> None:
     """Reap a worker off the event loop; once started, wait for exit even if cancelled."""
     reap_task = asyncio.create_task(asyncio.to_thread(_reap_process, process))
@@ -294,7 +286,7 @@ async def _reap_process_off_loop(process: subprocess.Popen[bytes]) -> None:
     except BaseException:
         # A cancelled to_thread leaves its OS thread running (or unstarted in a
         # busy executor); never release the cache lock while the worker lives.
-        await _await_uninterruptible(reap_task)
+        await await_uninterruptibly(reap_task)
         raise
 
 
@@ -306,7 +298,9 @@ async def _invalidate_cache_after_seal(seal_task: "asyncio.Task[None] | None", c
             await asyncio.gather(seal_task, return_exceptions=True)
         await asyncio.to_thread(_invalidate_sandbox_cache, cache_dir)
 
-    await _await_uninterruptible(asyncio.create_task(_rollback()))
+    rollback = asyncio.create_task(_rollback())
+    await await_uninterruptibly(rollback)
+    rollback.result()
 
 
 def _create_sandbox_scratch_dir() -> Path:
@@ -983,7 +977,7 @@ class DenoPyodideSandbox:
                 scratch_dir = await asyncio.shield(preparing)
             except asyncio.CancelledError:
                 with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await _await_uninterruptible(preparing)
+                    await await_uninterruptibly(preparing)
                 raise
             return await self._start_with_cache(scratch_dir)
         except (Exception, asyncio.CancelledError):
@@ -1032,7 +1026,7 @@ class DenoPyodideSandbox:
             stopped_reap_done = self._stopped_reap_done
         if not owned:
             if not stopped_reap_done.is_set():
-                await _await_uninterruptible(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
+                await await_uninterruptibly(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
             raise _WorkerGone("Sandbox is shut down")
         try:
             await _reap_process_off_loop(bootstrap.process)
@@ -1065,7 +1059,7 @@ class DenoPyodideSandbox:
             stopped_reap_done = self._stopped_reap_done
         if not owned:
             if not stopped_reap_done.is_set():
-                await _await_uninterruptible(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
+                await await_uninterruptibly(asyncio.create_task(asyncio.to_thread(stopped_reap_done.wait)))
             return
         try:
             await _reap_process_off_loop(process)

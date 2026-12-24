@@ -4,9 +4,8 @@ SPDX-License-Identifier: MIT
 
 The read gate is checked before resolution and again at send time against one
 environment snapshot (issue #179). ADR 0001 records why this composite bypasses
-the REST access-controlled client. The published wrapper forwards every
-argument to ``_dohLookup_impl`` by keyword; ``doh_lookup`` is the send-time gate
-used directly by access-control tests.
+the REST access-controlled client; ``doh_lookup`` is the send-time gate used
+directly by access-control tests.
 """
 
 import logging
@@ -18,17 +17,19 @@ from urllib.parse import urlencode
 
 import httpx
 
-from ..client import log_safe_error
+from ..clients import LazyAsyncClientOwner, log_safe_error, resolve_http_timeout
 from ..coercion import OptionalProfileId
 from ..config import (
     ProfileAccessControl,
     ServerConfig,
+    current_access_control,
+    current_server_config,
     get_doh_max_response_bytes,
-    load_profile_access_control,
+    publish_owner,
+    resolve_owner,
 )
 from ..constants import DNS_STATUS_CODES, VALID_DNS_RECORD_TYPES, escape_control_chars
 from ..errors import ErrorCode, NextDNSResponseTooLargeError, StateOwnershipError, error_payload, http_error_payload
-from ..state import LazyAsyncClientOwner, current_server_config, publish_owner, resolve_http_timeout, resolve_owner
 from ..transport import access_denied_payload, stream_response_capped
 from ..utils import resolve_default_profile
 
@@ -214,17 +215,25 @@ async def doh_lookup(
         )
 
 
-async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> dict[str, Any]:
-    """Implementation of DoH lookup functionality.
+async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> dict[str, Any]:
+    """Perform a DNS-over-HTTPS lookup using a NextDNS profile.
 
-    See dohLookup() for full documentation.
+    Args:
+        domain: The domain name to look up (e.g., "adwords.google.com")
+        profile_id: NextDNS profile ID. If not provided, uses NEXTDNS_DEFAULT_PROFILE.
+        record_type: DNS record type to query (default "A").
+
+    Returns:
+        dict: Wrapper with the raw DNS response under ``data`` and lookup
+        context under ``_metadata``, so the metadata can never collide with
+        a DNS answer whose name is literally ``_metadata``.
     """
     resolved = resolve_default_profile(profile_id)
     if resolved[1] is not None:
         return resolved[1]
     target_profile = resolved[0]
 
-    access = load_profile_access_control()
+    access = current_access_control()
     if not access.can_read(target_profile):
         return _read_denied(target_profile)
 
@@ -250,19 +259,3 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
     )
     logger.debug("DoH lookup: %s (%s) via profile %s", domain, record_type_upper, target_profile)
     return await doh_lookup(doh_url, domain, record_type_upper, target_profile, access)
-
-
-async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> dict[str, Any]:
-    """Perform a DNS-over-HTTPS lookup using a NextDNS profile.
-
-    Args:
-        domain: The domain name to look up (e.g., "adwords.google.com")
-        profile_id: NextDNS profile ID. If not provided, uses NEXTDNS_DEFAULT_PROFILE.
-        record_type: DNS record type to query (default "A").
-
-    Returns:
-        dict: Wrapper with the raw DNS response under ``data`` and lookup
-        context under ``_metadata``, so the metadata can never collide with
-        a DNS answer whose name is literally ``_metadata``.
-    """
-    return await _dohLookup_impl(domain=domain, profile_id=profile_id, record_type=record_type)

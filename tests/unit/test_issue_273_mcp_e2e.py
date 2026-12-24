@@ -32,8 +32,8 @@ import httpx
 import pytest
 from fastmcp import Client
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp.client import AccessControlledClient
+from nextdns_mcp import clients as client_module
+from nextdns_mcp.clients import AccessControlledClient
 from nextdns_mcp.server import build_mcp_server
 
 API_BASE = "https://api.nextdns.io"

@@ -18,10 +18,10 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .client import ProbeClientOwner, RawProbeTransport
+from .clients import ProbeClientOwner, RawProbeTransport
 from .config import ConfigurationError
 from .errors import MissingApiKeyError
-from .lifespan import server_resources
+from .resources import server_resources
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ class ReadinessProber:
     readiness state and never serialize each other's probes.
 
     The prober also holds the server's probe transport owner
-    (:class:`~nextdns_mcp.client.ProbeClientOwner` on its
+    (:class:`~nextdns_mcp.clients.ProbeClientOwner` on its
     ``ServerResources``), so the transport a probe sends through belongs to
     the same server and is closed by the same lifespan.
     """
@@ -95,7 +95,7 @@ class ReadinessProber:
         returns that probe's result, not a stale or duplicate one.
 
         The probe transport comes from this prober's own
-        :class:`~nextdns_mcp.client.ProbeClientOwner` - the one the serving
+        :class:`~nextdns_mcp.clients.ProbeClientOwner` - the one the serving
         server's ``ServerResources`` holds (issue #603's ACL-free transport).
 
         Returns:

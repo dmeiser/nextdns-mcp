@@ -23,10 +23,10 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import config as config_module
-from nextdns_mcp import spec_tools, state, transport
-from nextdns_mcp.lifespan import ServerResources
+from nextdns_mcp import spec_tools, transport
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects
@@ -194,11 +194,8 @@ async def test_direct_rest_call_without_explicit_cap_uses_server_snapshot(
     monkeypatch.setenv("NEXTDNS_REST_MAX_RESPONSE_BYTES", "99999999")
     _ROUTES["/profiles"] = (200, {"Content-Type": "application/json"}, json.dumps({"data": ["y" * 100] * 100}).encode())
 
-    token = state.ambient_resources.set(ServerResources(config=snapshot))
-    try:
-        payload = await transport.api_request_payload("GET", "/profiles")
-    finally:
-        state.ambient_resources.reset(token)
+    monkeypatch.setattr(config_module, "request_resources", lambda: ServerResources(config=snapshot))
+    payload = await transport.api_request_payload("GET", "/profiles")
 
     assert payload["code"] == "response_too_large"
     assert payload["max_response_bytes"] == 4096
@@ -272,17 +269,14 @@ async def test_doh_uses_server_snapshot_ceiling(doh_stream_client: Any, monkeypa
     response, _ = _streaming_response(json.dumps({"Status": 0, "Answer": ["a" * 2000]}).encode())
     doh_stream_client["response"] = response
 
-    token = state.ambient_resources.set(ServerResources(config=snapshot))
-    try:
-        result = await doh_module.doh_lookup(
-            "https://dns.nextdns.io/abc123/dns-query",
-            "example.com",
-            "A",
-            "abc123",
-            config_module.load_profile_access_control(),
-        )
-    finally:
-        state.ambient_resources.reset(token)
+    monkeypatch.setattr(config_module, "request_resources", lambda: ServerResources(config=snapshot))
+    result = await doh_module.doh_lookup(
+        "https://dns.nextdns.io/abc123/dns-query",
+        "example.com",
+        "A",
+        "abc123",
+        config_module.load_profile_access_control(),
+    )
 
     assert result["code"] == "response_too_large"
     assert result["max_response_bytes"] == 512

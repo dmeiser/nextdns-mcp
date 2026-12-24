@@ -345,7 +345,7 @@ class TestCallerSpecs:
         assert _BODY_BOUNDS.max_depth == errors_body.MAX_BODY_DEPTH
 
     def test_the_call_log_spec_matches_the_module_constants(self):
-        from nextdns_mcp.call_log import _PROJECTION_BOUNDS
+        from nextdns_mcp.call_log.projection import _PROJECTION_BOUNDS
 
         assert (
             BoundSpec(
@@ -360,7 +360,7 @@ class TestCallerSpecs:
         )
 
     def test_the_error_path_spec_bounds_keys_and_the_call_log_one_does_not(self):
-        from nextdns_mcp.call_log import _PROJECTION_BOUNDS
+        from nextdns_mcp.call_log.projection import _PROJECTION_BOUNDS
         from nextdns_mcp.errors.body import _BODY_BOUNDS
 
         # The errors caller inlines documents it did not write, so keys are

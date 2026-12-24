@@ -11,15 +11,38 @@ an id. The private-file open lives in dependency-free ``private_fs`` so the
 call log does not inherit this module's server state.
 """
 
+import asyncio
 import math
 import re
 from collections.abc import Mapping
 from typing import Any
 
-from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, get_default_profile
+from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, current_server_config, get_default_profile
 from .constants import PROFILE_ID_HINT, SAFE_PROFILE_ID_PATTERN, sanitize_template_text
 from .errors import ErrorCode, cap_with_marker, error_payload
-from .state import current_server_config
+
+
+async def await_uninterruptibly(task: asyncio.Future[Any]) -> bool:
+    """Wait for ``task`` to finish even if the caller is cancelled repeatedly.
+
+    Returns ``True`` when a cancellation reached the caller while waiting, so
+    the caller can finish its teardown and re-raise cancellation afterwards.
+    Task failures are retrieved (and never raised here) so ``task.exception()``
+    can never warn after teardown.
+    """
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                break
+            cancelled = True
+        except Exception:
+            break
+    if not task.cancelled():
+        task.exception()
+    return cancelled
 
 
 def is_safe_profile_id(value: str | int) -> bool:

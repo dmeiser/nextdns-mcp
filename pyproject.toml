@@ -153,7 +153,7 @@ forbidden_modules = [
     "nextdns_mcp.chart_placement",
     "nextdns_mcp.chart_ui",
     "nextdns_mcp.charts",
-    "nextdns_mcp.client",
+    "nextdns_mcp.clients",
     "nextdns_mcp.coercion",
     "nextdns_mcp.compat",
     "nextdns_mcp.compression",
@@ -163,13 +163,13 @@ forbidden_modules = [
     "nextdns_mcp.generative_sandbox",
     "nextdns_mcp.generative_validation",
     "nextdns_mcp.health",
-    "nextdns_mcp.lifespan",
     "nextdns_mcp.logging_config",
     "nextdns_mcp.openapi",
     "nextdns_mcp.private_fs",
     "nextdns_mcp.profile_access",
     "nextdns_mcp.relaxation",
     "nextdns_mcp.renderer_resource",
+    "nextdns_mcp.resources",
     "nextdns_mcp.run_options",
     "nextdns_mcp.server",
     "nextdns_mcp.server_factory",
@@ -179,7 +179,6 @@ forbidden_modules = [
     "nextdns_mcp.spec_series",
     "nextdns_mcp.spec_tools",
     "nextdns_mcp.spec_validation",
-    "nextdns_mcp.state",
     "nextdns_mcp.tool_search",
     "nextdns_mcp.tool_search_answer",
     "nextdns_mcp.tool_search_rank",
@@ -220,11 +219,11 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "transport, client, config, and profile_access stay free of prefab_ui and sandbox"
+name = "transport, clients, config, and profile_access stay free of prefab_ui and sandbox"
 type = "forbidden"
 source_modules = [
     "nextdns_mcp.transport",
-    "nextdns_mcp.client",
+    "nextdns_mcp.clients",
     "nextdns_mcp.config",
     "nextdns_mcp.profile_access",
 ]
@@ -243,11 +242,35 @@ forbidden_modules = [
     "nextdns_mcp.server",
     "nextdns_mcp.server_factory",
     "nextdns_mcp.transport",
-    "nextdns_mcp.client",
+    "nextdns_mcp.clients",
     "prefab_ui",
     "nextdns_mcp.generative",
     "nextdns_mcp.generative_sandbox",
     "nextdns_mcp.generative_validation",
+]
+
+[[tool.importlinter.contracts]]
+name = "call_log stays free of generative_validation"
+type = "forbidden"
+source_modules = ["nextdns_mcp.call_log"]
+forbidden_modules = ["nextdns_mcp.generative_validation"]
+
+[[tool.importlinter.contracts]]
+name = "generative_validation stays free of spec, transport, clients, config, and profile_access"
+type = "forbidden"
+source_modules = ["nextdns_mcp.generative_validation"]
+forbidden_modules = [
+    "nextdns_mcp.openapi",
+    "nextdns_mcp.spec_arguments",
+    "nextdns_mcp.spec_descriptions",
+    "nextdns_mcp.spec_routes",
+    "nextdns_mcp.spec_series",
+    "nextdns_mcp.spec_tools",
+    "nextdns_mcp.spec_validation",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.clients",
+    "nextdns_mcp.config",
+    "nextdns_mcp.profile_access",
 ]
 
 [[tool.importlinter.contracts]]
@@ -258,7 +281,8 @@ layers = [
     "server",
     "server_factory",
     "transport",
-    "client",
+    "resources",
+    "clients",
     "config",
     "profile_access",
     "errors",

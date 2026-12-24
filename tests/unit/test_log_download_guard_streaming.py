@@ -24,7 +24,7 @@ from typing import Any, Self, cast
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp.errors import ConfigurationError
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import preview, retention, stream
@@ -771,6 +771,70 @@ class TestCsvStreamProcessor:
             assert rows == 1
             with StringIO(out.decode("utf-8"), newline="") as handle:
                 assert list(csv.reader(handle)) == expected
+
+    def test_empty_quoted_prefix_before_unquoted_formula_trigger_is_escaped(self):
+        """Empty quotes ``""`` before an unquoted trigger still parse as a formula cell."""
+        cases = (
+            b'""=cmd\r\n',
+            b'a,""=+1\r\n',
+            b'""+1\r\n',
+            b'""-1\r\n',
+            b'""@SUM(1)\r\n',
+            b'""\t=cmd\r\n',
+            b'""\r=cmd\r\n',
+            b'""=cmd"x\r\n',
+            b'""=cmd',
+            b'""=a,b\r\n',
+            b'""""=cmd\r\n',
+            b'"""=cmd"\r\n',
+            b'""""""=cmd\r\n',
+            b'""\r\n=cmd\r\n',
+        )
+        for body in cases:
+            expected_raw_rows = self._oracle_raw_rows(body)
+            expected_esc = self._oracle_escaped(body)
+            for size in (1, 2, 3, 5, len(body)):
+                chunks = [body[i : i + size] for i in range(0, len(body), size)]
+                _, raw_rows = self._run_processor(chunks, escape_formulas=False)
+                assert raw_rows == expected_raw_rows, f"raw size={size} body={body!r}"
+                out, rows = self._run_processor(chunks, escape_formulas=True)
+                assert rows == len(expected_esc), f"esc rows size={size} body={body!r}"
+                with StringIO(out.decode("utf-8"), newline="") as handle:
+                    got = list(csv.reader(handle))
+                assert got == expected_esc, f"esc size={size} body={body!r}: {got!r} != {expected_esc!r}"
+
+    def test_empty_quoted_prefix_split_across_chunks_matches_csv_reader(self):
+        split_cases = [
+            [b'""', b"=cmd\n"],
+            [b'""', b'""', b"=cmd\r\n"],
+            [b'""', b'""'],
+            [b'""', b"\r", b"\n=cmd\r\n"],
+            [b'a,""', b"=+1\r\n"],
+            [b'"', b'"=cmd\n'],
+        ]
+        for chunks in split_cases:
+            body = b"".join(chunks)
+            expected_esc = self._oracle_escaped(body)
+            out, rows = self._run_processor(chunks, escape_formulas=True)
+            assert rows == len(expected_esc), f"{chunks!r}"
+            with StringIO(out.decode("utf-8"), newline="") as handle:
+                got = list(csv.reader(handle))
+            assert got == expected_esc, f"{chunks!r}: {got!r} != {expected_esc!r}"
+
+    def test_lf_only_and_cr_only_multirow_inputs_match_csv_reader(self):
+        lf_body = b"".join(f"row{i},val{i},=f{i}\n".encode() for i in range(200))
+        cr_body = b"".join(f"row{i},val{i},=f{i}\r".encode() for i in range(200))
+        for body in (lf_body, cr_body):
+            expected_raw_rows = self._oracle_raw_rows(body)
+            expected_esc = self._oracle_escaped(body)
+            _, raw_rows = self._run_processor([body], escape_formulas=False)
+            assert raw_rows == expected_raw_rows
+            out, esc_rows = self._run_processor([body], escape_formulas=True)
+            assert esc_rows == len(expected_esc)
+            with StringIO(out.decode("utf-8"), newline="") as handle:
+                got = list(csv.reader(handle))
+            assert got == expected_esc
+            assert all(cell[0] not in FORMULA_TRIGGERS for row in got for cell in row if cell)
 
     def test_fast_crlf_line_with_wide_multi_field_row_passes_field_limit(self):
         line = (b"a" * 80_000) + b"," + (b"b" * 80_000) + b"\r\n"

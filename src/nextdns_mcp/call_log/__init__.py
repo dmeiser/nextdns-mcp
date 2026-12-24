@@ -19,7 +19,6 @@ parser can drift from the server's own.
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from .projection import _PROJECTION_BOUNDS as _PROJECTION_BOUNDS
 from .projection import (
     OMITTED_ITEMS_KEY,
     PROJECT_MAX_DEPTH,

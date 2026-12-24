@@ -3330,3 +3330,16 @@ async def test_spawn_submission_failure_releases_pending_reap(monkeypatch, tmp_p
     with pytest.raises(OSError, match="executor closed"):
         await sandbox._spawn_and_ready(tmp_path, tmp_path)
     assert sandbox.reap_finished
+
+
+@pytest.mark.asyncio
+async def test_invalidate_cache_after_seal_propagates_rollback_failure(monkeypatch, isolated_sandbox_deno_dir):
+    """A rollback failure is surfaced via ``rollback.result()`` instead of silently dropped."""
+    cache = sandbox_module._sandbox_deno_dir()
+
+    def fail_invalidate(_path):
+        raise RuntimeError("rollback invalidate failed")
+
+    monkeypatch.setattr(sandbox_module, "_invalidate_sandbox_cache", fail_invalidate)
+    with pytest.raises(RuntimeError, match="rollback invalidate failed"):
+        await sandbox_module._invalidate_cache_after_seal(None, cache)

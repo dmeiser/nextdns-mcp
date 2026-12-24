@@ -22,7 +22,7 @@ from contextlib import suppress
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp.config import ConfigurationError
 from nextdns_mcp.errors import MissingApiKeyError
 from nextdns_mcp.health import (
@@ -159,16 +159,19 @@ async def test_probe_build_does_not_survive_a_close_that_lands_mid_build(monkeyp
         async def aclose(self) -> None:
             self.is_closed = True
 
-    built = _FakeTransport()
+    made: list[_FakeTransport] = []
     started = asyncio.Event()
     release = asyncio.Event()
 
     async def blocking_build(func, *args):
-        started.set()
-        await release.wait()
-        return built
+        transport = _FakeTransport()
+        made.append(transport)
+        if len(made) == 1:
+            started.set()
+            await release.wait()
+        return transport
 
-    monkeypatch.setattr("nextdns_mcp.state.asyncio.to_thread", blocking_build)
+    monkeypatch.setattr("nextdns_mcp.clients.asyncio.to_thread", blocking_build)
 
     owner = client_module.ProbeClientOwner()
     build = asyncio.create_task(owner.get_async())
@@ -177,10 +180,12 @@ async def test_probe_build_does_not_survive_a_close_that_lands_mid_build(monkeyp
     await asyncio.sleep(0)
     release.set()
 
-    assert await build is built
+    fresh = await build
     await close
-    assert built.is_closed, "the probe owner stored a transport its close had already passed"
-    assert owner._client is None
+    assert made[0].is_closed, "the retiring transport was not closed"
+    assert fresh is made[1] and not fresh.is_closed and owner._client is fresh
+    await owner.aclose()
+    assert fresh.is_closed
 
 
 @pytest.mark.parametrize("unsupported", [405, 501])

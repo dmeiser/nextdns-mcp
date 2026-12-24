@@ -10,17 +10,19 @@ transport, payload, and fail-closed routing contracts.
 Call sites resolve helpers as module globals so tests can replace them.
 """
 
+import asyncio
 import logging
 import re
 import zlib
 from collections.abc import AsyncIterator, Iterator
+from contextlib import suppress
 from typing import Any
 
 import httpx
 
-from . import client
-from .client import AccessDeniedError, log_safe_error, redacted
-from .config import get_rest_max_response_bytes
+from . import clients
+from .clients import AccessDeniedError, log_safe_error, redacted
+from .config import current_server_config, get_rest_max_response_bytes
 from .errors import (
     ErrorCode,
     NextDNSAuthError,
@@ -34,7 +36,6 @@ from .errors import (
     response_body_text,
 )
 from .payload import has_error_field
-from .state import current_server_config
 
 logger = logging.getLogger(__name__)
 
@@ -317,7 +318,7 @@ def _require_complete_stream(decoder: Any, response: httpx.Response, wire_over: 
     """Fail closed when a compressed stream was cut short by its wire allowance or its upstream.
 
     Per-member ``unused_data`` and trailing bytes are handled in
-    ``_inflate_chunks`` while streaming; by the time the wire is exhausted
+    :class:`_CappedInflater` while streaming; by the time the wire is exhausted
     the live decoder must simply have reached ``eof``.
     """
     if wire_over:
@@ -328,77 +329,71 @@ def _require_complete_stream(decoder: Any, response: httpx.Response, wire_over: 
         raise httpx.DecodingError("Response ended before the compressed stream was complete", request=response.request)
 
 
-def _next_member(state: dict[str, Any], response: httpx.Response, gzip_members: bool) -> None:
-    """Start a fresh member when the live decoder reached eof.
+class _CappedInflater:
+    """Decompress raw chunks under a shared decoded-byte budget.
 
-    A gzip body may concatenate members (RFC 1952 §2.2), so parked bytes
-    after eof are the next member. A deflate stream has no member concept:
-    those bytes are unexpected trailing data.
+    Tracks the live decoder, parked bytes (``unconsumed_tail`` or a follow-on
+    gzip member's bytes after ``eof``), and cumulative output count across
+    concatenated RFC 1952 gzip members.
     """
-    if state["decoder"].eof:
-        if not gzip_members:
-            raise httpx.DecodingError(
-                "Compressed response ended with unexpected trailing data", request=response.request
-            )
-        state["decoder"] = zlib.decompressobj(16 + zlib.MAX_WBITS)
 
+    def __init__(
+        self,
+        decoder: Any,
+        max_bytes: int,
+        response: httpx.Response,
+        *,
+        gzip_members: bool = False,
+    ) -> None:
+        self._decoder: Any = decoder
+        self._max_bytes = max_bytes
+        self._response = response
+        self._gzip_members = gzip_members
+        self._pending = b""
+        self._total = 0
 
-def _decompress_into_state(state: dict[str, Any], max_bytes: int, response: httpx.Response) -> bytes:
-    """Inflate the parked bytes under the remaining budget, advancing ``state``."""
-    decoder = state["decoder"]
-    try:
-        piece: bytes = decoder.decompress(state["pending"], max_bytes + 1 - state["total"])
-    except zlib.error as e:
-        raise httpx.DecodingError("Failed to decompress response body", request=response.request) from e
-    state["total"] += len(piece)
-    state["pending"] = decoder.unconsumed_tail or decoder.unused_data
-    return piece
-
-
-def _drain_members(
-    state: dict[str, Any], max_bytes: int, response: httpx.Response, gzip_members: bool
-) -> Iterator[bytes]:
-    """Inflate everything parked in ``state`` under the shared output budget.
-
-    ``state`` carries the live ``decoder``, the ``pending`` bytes, and the
-    cumulative ``total``, so a member boundary can rebind the decoder
-    without losing the budget across calls. Draining continues while bytes
-    remain parked - an ``unconsumed_tail`` when the output budget limited a
-    call, or a follow-on member's bytes after ``eof``.
-    """
-    while state["pending"] and state["total"] <= max_bytes:
-        _next_member(state, response, gzip_members)
-        piece = _decompress_into_state(state, max_bytes, response)
-        if piece:
-            yield piece
-
-
-async def _inflate_chunks(
-    raw_chunks: AsyncIterator[bytes],
-    decoder: Any,
-    max_bytes: int,
-    response: httpx.Response,
-    wire_over: list[bool],
-    wire_limit: int,
-    *,
-    gzip_members: bool = False,
-) -> AsyncIterator[bytes]:
-    """Decompress raw chunks under a fixed output budget, yielding at most ``max_bytes + 1`` bytes.
-
-    A read that finishes under the budget must have carried a complete
-    compressed stream: a truncated one raises so no caller parses or keeps a
-    partial body. A wire read that crossed its own allowance raises the typed
-    too-large error naming that allowance. Every concatenated gzip member is
-    decoded under the same cumulative output budget.
-    """
-    state: dict[str, Any] = {"decoder": decoder, "pending": b"", "total": 0}
-    async for raw in raw_chunks:
-        state["pending"] += raw
-        for piece in _drain_members(state, max_bytes, response, gzip_members):
-            yield piece
-        if state["total"] > max_bytes:
+    def _advance_member(self) -> None:
+        """Start a fresh gzip member after ``eof``, or reject trailing deflate bytes."""
+        if not self._decoder.eof:
             return
-    _require_complete_stream(state["decoder"], response, bool(wire_over and wire_over[-1]), wire_limit)
+        if not self._gzip_members:
+            raise httpx.DecodingError(
+                "Compressed response ended with unexpected trailing data", request=self._response.request
+            )
+        self._decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+
+    def _decompress_pending(self) -> bytes:
+        """Inflate parked bytes under the remaining output budget."""
+        try:
+            piece: bytes = self._decoder.decompress(self._pending, self._max_bytes + 1 - self._total)
+        except zlib.error as e:
+            raise httpx.DecodingError("Failed to decompress response body", request=self._response.request) from e
+        self._total += len(piece)
+        self._pending = self._decoder.unconsumed_tail or self._decoder.unused_data
+        return piece
+
+    def _drain(self) -> Iterator[bytes]:
+        """Yield inflated chunks while bytes remain parked under the output budget."""
+        while self._pending and self._total <= self._max_bytes:
+            self._advance_member()
+            piece = self._decompress_pending()
+            if piece:
+                yield piece
+
+    async def inflate(
+        self,
+        raw_chunks: AsyncIterator[bytes],
+        wire_over: list[bool],
+        wire_limit: int,
+    ) -> AsyncIterator[bytes]:
+        """Yield at most ``max_bytes + 1`` decoded bytes and fail closed on truncation."""
+        async for raw in raw_chunks:
+            self._pending += raw
+            for piece in self._drain():
+                yield piece
+            if self._total > self._max_bytes:
+                return
+        _require_complete_stream(self._decoder, self._response, bool(wire_over and wire_over[-1]), wire_limit)
 
 
 def _capped_request_headers(headers: dict[str, str] | None) -> dict[str, str]:
@@ -457,9 +452,8 @@ async def iter_decoded_body_capped(
     wire_limit = _wire_ceiling(max_bytes)
     wire_over: list[bool] = []
     raw_chunks = _raw_chunks_bounded(response, wire_limit, wire_over)
-    async for chunk in _inflate_chunks(
-        raw_chunks, decoder, max_bytes, response, wire_over, wire_limit, gzip_members=encoding in ("gzip", "x-gzip")
-    ):
+    inflater = _CappedInflater(decoder, max_bytes, response, gzip_members=encoding in ("gzip", "x-gzip"))
+    async for chunk in inflater.inflate(raw_chunks, wire_over, wire_limit):
         yield chunk
 
 
@@ -528,12 +522,53 @@ async def stream_response_capped(
         return buffered_response(streamed.status_code, streamed.headers, bytes(body), streamed.request)
 
 
+type _SingleflightKey = tuple[int, str, str, tuple[tuple[str, str], ...], int]
+_IN_FLIGHT_GETS: dict[_SingleflightKey, asyncio.Task[httpx.Response]] = {}
+
+
+def _singleflight_key(
+    client: Any, method: str, url: str, params: dict[str, Any] | None, max_response_bytes: int
+) -> _SingleflightKey:
+    query = tuple(sorted(httpx.QueryParams(params).multi_items())) if params is not None else ()
+    return (id(client), method.upper(), url, query, max_response_bytes)
+
+
+def _consume_task_outcome(task: asyncio.Task[httpx.Response]) -> None:
+    with suppress(Exception, asyncio.CancelledError):
+        task.result()
+
+
+async def _singleflight_get(
+    client: Any, method: str, url: str, params: dict[str, Any] | None, max_response_bytes: int
+) -> httpx.Response:
+    """Coalesce concurrent identical GETs into one shared in-flight task with no post-completion cache."""
+    key = _singleflight_key(client, method, url, params, max_response_bytes)
+    task = _IN_FLIGHT_GETS.get(key)
+    if task is None:
+
+        async def _run() -> httpx.Response:
+            try:
+                return await stream_response_capped(
+                    client, method, url, params=params, max_response_bytes=max_response_bytes
+                )
+            finally:
+                _IN_FLIGHT_GETS.pop(key, None)
+
+        task = asyncio.create_task(_run())
+        task.add_done_callback(_consume_task_outcome)
+        _IN_FLIGHT_GETS[key] = task
+    return await asyncio.shield(task)
+
+
 async def _request_capped(
     method: str, url: str, params: dict[str, Any] | None, json_body: Any, max_response_bytes: int
 ) -> httpx.Response:
     """Stream a NextDNS API request under the caller's decoded-byte ceiling."""
+    client = await clients.get_api_client_async()
+    if method.upper() == "GET" and json_body is None:
+        return await _singleflight_get(client, method, url, params, max_response_bytes)
     return await stream_response_capped(
-        await client.get_api_client_async(),
+        client,
         method,
         url,
         params=params,

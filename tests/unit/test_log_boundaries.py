@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "src" / "nextdns_mcp" / "tools" / "logs"
 PACKAGE_DOTTED = "nextdns_mcp.tools.logs"
 
-FETCHER_MODULES = ("nextdns_mcp.client", "nextdns_mcp.transport")
+FETCHER_MODULES = ("nextdns_mcp.clients", "nextdns_mcp.transport")
 
 PACKAGE_MODULES = ("__init__.py", "retention.py", "guard.py", "preview.py", "stream.py", "redirects.py", "tool.py")
 
@@ -172,11 +172,9 @@ def test_guard_fetches_nothing():
 def test_package_surface_is_a_rebind_not_a_copy():
     """Callers resolve these names on the package, so the package must bind the owning module's object."""
     surface = {
-        "_download_registry": retention,
         "cleanup_successful_downloads": retention,
         "download_logs_to_tempfile": tool,
         "MAX_RETAINED_DOWNLOADS": retention,
-        "_download_error_details": tool,
     }
     for name, owner in surface.items():
         assert getattr(logs_module, name) is getattr(owner, name), f"logs.{name} is not retention/tool's own"

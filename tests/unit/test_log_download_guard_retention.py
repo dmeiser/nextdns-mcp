@@ -19,10 +19,11 @@ from typing import Any, Self
 
 import pytest
 
-from nextdns_mcp.client import AccessDeniedError
+from nextdns_mcp.clients import AccessDeniedError
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import retention, stream, tool
+from nextdns_mcp.tools.logs import retention as logs_retention
 from tests.unit._log_download_guard_support import (
     FakeClient as _FakeClient,
 )
@@ -200,13 +201,13 @@ class TestSuccessfulDownloadLifecycle:
         path.write_text("csv")
         with pytest.raises(logs_module.MissingDownloadRegistryError):
             logs_module.note_successful_download(str(path), True)
-        assert logs_module._download_registry.get() is None
+        assert logs_retention._download_registry.get() is None
 
     def test_a_failed_download_is_never_registered(self, tmp_path):
         """``downloaded=False`` records nothing and needs no owning lifespan."""
         path = tmp_path / "nope" / "download.csv"
         logs_module.note_successful_download(str(path), False)
-        assert logs_module._download_registry.get() is None
+        assert logs_retention._download_registry.get() is None
 
     def test_registration_goes_to_the_owning_registry(self, tmp_path):
         """The owning registry is explicit: a standalone session owns one via downloads_owned."""
@@ -391,7 +392,7 @@ class TestFilesystemCallsLeaveTheLoop:
         assert payload["row_count"] == 2
 
     async def test_shutdown_reclaim_runs_off_the_loop(self, monkeypatch):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         loop_thread = threading.get_ident()
         threads: list[bool] = []
@@ -716,7 +717,7 @@ class TestSettlingThroughCancellation:
     """Review findings: cleanup finishes before a cancellation is propagated."""
 
     async def test_shutdown_reclaim_survives_a_cancellation(self, tmp_path, monkeypatch):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         registry = logs_module.DownloadRegistry()
         csv = tmp_path / "download.csv"
@@ -980,7 +981,7 @@ class TestCleanupNeverMasksCancellation:
     """Follow-up review: a failing worker or later close must not hide cancellation."""
 
     async def test_shutdown_cancellation_survives_a_later_close_failure(self, tmp_path, monkeypatch, caplog):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         resources = lifespan_module.ServerResources()
         csv = tmp_path / "download.csv"
@@ -1021,7 +1022,7 @@ class TestCleanupNeverMasksCancellation:
         )
 
     async def test_a_failing_cleanup_worker_still_surfaces_the_cancellation(self, monkeypatch, caplog):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         resources = lifespan_module.ServerResources()
         entered = threading.Event()

@@ -23,8 +23,8 @@ from .compat import register_compat_routes
 from .compression import GzipNegotiationMiddleware
 from .config import ServerConfig
 from .health import register_health_route
-from .lifespan import ServerResources, register_server_resources, server_lifespan
 from .relaxation import StripExtraFieldsMiddleware
+from .resources import ServerResources, register_server_resources, server_lifespan
 from .spec_tools import endpoints_for_routes
 from .tool_search import CallToolShapeMiddleware, build_search_transform
 from .usage import server_instructions
@@ -70,10 +70,12 @@ def create_mcp_server(
 
     mcp.add_middleware(StripExtraFieldsMiddleware(tool_names=tool_names))
 
-    _add_call_log_middleware(mcp, endpoints, snapshot)
+    call_log_mw = _add_call_log_middleware(mcp, endpoints, snapshot)
 
     logger.info("MCP server created successfully")
-    register_server_resources(mcp, ServerResources(config=snapshot))
+    resources = ServerResources(config=snapshot)
+    resources.call_log_middleware = call_log_mw
+    register_server_resources(mcp, resources)
     default_profile = snapshot.default_profile
     if default_profile:
         logger.info("Default profile: %s", default_profile)
@@ -217,7 +219,9 @@ def _build_fastmcp_instance(
     return mcp, endpoints
 
 
-def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, str]], config: ServerConfig) -> None:
+def _add_call_log_middleware(
+    mcp: FastMCP, endpoints: Mapping[str, tuple[str, str]], config: ServerConfig
+) -> CallLogMiddleware | None:
     """Attach the call log when the snapshot configures a path (see ``nextdns_mcp.call_log``).
 
     Record what this server actually executed. A read leaves no trace in the
@@ -232,7 +236,8 @@ def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, st
     """
     log_path = config.call_log_path
     if log_path:
-        mcp.add_middleware(
-            CallLogMiddleware(path=log_path, endpoints=endpoints, default_profile=config.default_profile)
-        )
+        middleware = CallLogMiddleware(path=log_path, endpoints=endpoints, default_profile=config.default_profile)
+        mcp.add_middleware(middleware)
         logger.info("Call log enabled: %s", log_path)
+        return middleware
+    return None

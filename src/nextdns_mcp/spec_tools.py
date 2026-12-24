@@ -24,7 +24,7 @@ from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.openapi import HTTPRoute
 from mcp.types import ToolAnnotations
 
-from .config import get_request_max_bytes
+from .config import current_server_config, get_request_max_bytes
 from .constants import PROFILE_ID_HINT
 from .errors import ErrorCode, error_payload
 from .spec_arguments import PATH_PLACEHOLDER, malformed_profile_id_payload, split_arguments, unsafe_path_arguments
@@ -212,7 +212,8 @@ class SpecApiTool(Tool):
         if body is None:
             return None
         request_bytes = len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
-        max_request_bytes = get_request_max_bytes()
+        config = current_server_config()
+        max_request_bytes = get_request_max_bytes() if config is None else config.request_max_bytes
         if request_bytes <= max_request_bytes:
             return None
         return ToolResult(

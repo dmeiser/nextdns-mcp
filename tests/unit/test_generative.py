@@ -29,7 +29,7 @@ from nextdns_mcp import chart_placement as chart_placement_module
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp import generative_validation as validation_module
-from nextdns_mcp import lifespan as lifespan_module
+from nextdns_mcp import resources as lifespan_module
 from nextdns_mcp.catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from nextdns_mcp.chart_placement import validate_chart_placement
 from nextdns_mcp.chart_ui import RenderedApp

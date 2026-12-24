@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import server, spec_tools
 from nextdns_mcp.errors import (
     MAX_RESPONSE_BODY_CHARS,
@@ -36,7 +36,8 @@ from nextdns_mcp.errors import (
 )
 from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEYS
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.plots import _plot_analytics_series_impl
+from nextdns_mcp.tools.doh import dohLookup
+from nextdns_mcp.tools.plots import plotAnalytics
 from nextdns_mcp.transport import is_error_payload
 
 
@@ -512,7 +513,7 @@ class TestAccessControlErrorContract:
     async def test_plot_read_denial_is_typed_with_reason(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "xyz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
-        result = await server.plotAnalytics("status", "abc123")
+        result = await plotAnalytics("status", "abc123")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.READ_ACCESS_DENIED
         assert result["status_code"] == 403
@@ -626,14 +627,14 @@ class TestPlotAndDohErrorContract:
     @pytest.mark.asyncio
     async def test_plot_unsupported_metric(self, monkeypatch):
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
-        result = await _plot_analytics_series_impl("domains")
+        result = await plotAnalytics("domains")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.UNSUPPORTED_METRIC
 
     @pytest.mark.asyncio
     async def test_plot_invalid_interval(self, monkeypatch):
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
-        result = await _plot_analytics_series_impl("status", interval=30)
+        result = await plotAnalytics("status", interval=30)
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.INVALID_ARGUMENT
 
@@ -642,7 +643,7 @@ class TestPlotAndDohErrorContract:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await _plot_analytics_series_impl("status")
+        result = await plotAnalytics("status")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.NO_DATA
 
@@ -651,7 +652,7 @@ class TestPlotAndDohErrorContract:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": ErrorCode.HTTP_ERROR, "status_code": 500})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await server.plotAnalytics("status")
+        result = await plotAnalytics("status")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.HTTP_ERROR
         assert result["status_code"] == 500
@@ -660,7 +661,7 @@ class TestPlotAndDohErrorContract:
     async def test_doh_unsupported_metric_style_codes(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "zzz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "zzz999")
-        result = await server.dohLookup("example.com", "abc123", "A")
+        result = await dohLookup("example.com", "abc123", "A")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.READ_ACCESS_DENIED
 

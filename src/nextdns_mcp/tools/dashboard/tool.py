@@ -18,27 +18,12 @@ from functools import partial
 from typing import Any, NamedTuple, Protocol, get_args
 
 from fastmcp.tools.base import ToolResult
-from prefab_ui.components import Card, Column
 
-from ...chart_ui import bounded_app_result
 from ...charts import BLOCKED_BAR_COLOR, analytics_range_error
 from ...coercion import OptionalProfileId
 from ...errors import ErrorCode, error_payload
 from ...relaxation import append_content_note
 from ...utils import limit_range_error, normalize_time_value, resolve_default_profile
-from .components import (
-    append_extra_cards,
-    assemble_overview_layout,
-    build_destinations_card,
-    build_devices_card,
-    build_domains_card,
-    build_gafam_card,
-    build_ips_card,
-    build_kpi_app,
-    build_page_app,
-    build_reasons_card,
-    build_security_card,
-)
 from .constants import (
     BLOCKED_DOMAINS_DESCRIPTION,
     BLOCKED_DOMAINS_TITLE,
@@ -76,8 +61,13 @@ from .formatters import (
 )
 
 
-def _wrap_card_result(card: Card, summary_text: str) -> ToolResult | dict[str, Any]:
+def _wrap_card_result(card: Any, summary_text: str) -> ToolResult | dict[str, Any]:
     """Wrap a single visual card into the ToolResult the MCP surface answers with."""
+    from prefab_ui.components import Column
+
+    from ...chart_ui import bounded_app_result
+    from .components import build_page_app
+
     view = Column(gap=4, css_class="p-6", children=[card])
     return bounded_app_result(build_page_app(view), summary_text, "dashboard card")
 
@@ -95,7 +85,7 @@ class _CardSpec:
     summary_title: str
     summary_noun: str
     items: Callable[[list[dict[str, Any]]], list[tuple[str, int]]]
-    build_card: Callable[[list[dict[str, Any]], list[tuple[str, int]], str], Card]
+    build_card: Callable[[Any, list[dict[str, Any]], list[tuple[str, int]], str], Any]
     fetch_extra: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -127,9 +117,11 @@ async def _card_analytics_impl(
     )
     if err is not None:
         return err
+    from . import components
+
     items = spec.items(data)
     summary = format_items_summary(spec.summary_title, spec.summary_noun, items, sum(q for _, q in items))
-    return _wrap_card_result(spec.build_card(data, items, view_type), summary)
+    return _wrap_card_result(spec.build_card(components, data, items, view_type), summary)
 
 
 _RESOLVED_DOMAINS_SPEC = _CardSpec(
@@ -137,7 +129,7 @@ _RESOLVED_DOMAINS_SPEC = _CardSpec(
     summary_title=RESOLVED_DOMAINS_TITLE,
     summary_noun="domains",
     items=lambda data: shape_items(data, domain_label),
-    build_card=lambda _data, items, view_type: build_domains_card(
+    build_card=lambda c, _data, items, view_type: c.build_domains_card(
         RESOLVED_DOMAINS_TITLE,
         RESOLVED_DOMAINS_DESCRIPTION,
         items,
@@ -151,7 +143,7 @@ _BLOCKED_DOMAINS_SPEC = _CardSpec(
     summary_title=BLOCKED_DOMAINS_TITLE,
     summary_noun="domains",
     items=lambda data: shape_items(data, domain_label),
-    build_card=lambda _data, items, view_type: build_domains_card(
+    build_card=lambda c, _data, items, view_type: c.build_domains_card(
         BLOCKED_DOMAINS_TITLE,
         BLOCKED_DOMAINS_DESCRIPTION,
         items,
@@ -166,7 +158,7 @@ _ROOT_DOMAINS_SPEC = _CardSpec(
     summary_title=ROOT_DOMAINS_TITLE,
     summary_noun="domains",
     items=lambda data: shape_items(data, domain_label),
-    build_card=lambda _data, items, view_type: build_domains_card(
+    build_card=lambda c, _data, items, view_type: c.build_domains_card(
         ROOT_DOMAINS_TITLE,
         ROOT_DOMAINS_DESCRIPTION,
         items,
@@ -180,7 +172,7 @@ _REASONS_SPEC = _CardSpec(
     summary_title="Reasons for Blocking",
     summary_noun="blocklists",
     items=lambda data: shape_items(data, reason_label),
-    build_card=lambda _data, items, view_type: build_reasons_card(items, view_type=view_type),
+    build_card=lambda c, _data, items, view_type: c.build_reasons_card(items, view_type=view_type),
 )
 
 _DEVICES_SPEC = _CardSpec(
@@ -188,7 +180,7 @@ _DEVICES_SPEC = _CardSpec(
     summary_title="Device Analytics",
     summary_noun="devices",
     items=lambda data: shape_items(data, device_label),
-    build_card=lambda data, items, view_type: build_devices_card(data, items, view_type=view_type),
+    build_card=lambda c, data, items, view_type: c.build_devices_card(data, items, view_type=view_type),
 )
 
 _IPS_SPEC = _CardSpec(
@@ -196,7 +188,7 @@ _IPS_SPEC = _CardSpec(
     summary_title="IP Analytics",
     summary_noun="IP addresses",
     items=ip_summary_items,
-    build_card=lambda data, items, _view_type: build_ips_card(data, items),
+    build_card=lambda c, data, items, _view_type: c.build_ips_card(data, items),
 )
 
 _COUNTRIES_SPEC = _CardSpec(
@@ -204,7 +196,7 @@ _COUNTRIES_SPEC = _CardSpec(
     summary_title="Traffic Destinations",
     summary_noun="countries",
     items=lambda data: shape_items(data, destination_label),
-    build_card=lambda data, items, view_type: build_destinations_card(data, items, view_type=view_type),
+    build_card=lambda c, data, items, view_type: c.build_destinations_card(data, items, view_type=view_type),
     fetch_extra={"type": "countries"},
 )
 
@@ -222,6 +214,8 @@ async def _gafam_analytics_impl(
     )
     if err is not None:
         return err
+    from .components import build_gafam_card
+
     chart_data, table_rows = gafam_rows(data)
     items = gafam_summary_items(chart_data)
     summary = format_items_summary("GAFAM Dominance", None, items, sum(q for _, q in items))
@@ -241,6 +235,7 @@ async def _security_analytics_impl(
     first_err = enc_err or sec_err
     if first_err:
         return first_err
+    from .components import build_security_card
 
     encryption_rate = calc_rate(payload_data(encryption_payload), "encrypted")
     dnssec_rate = calc_rate(payload_data(dnssec_payload), "validated")
@@ -265,6 +260,9 @@ async def _kpi_analytics_impl(
     data, err = await _unwrap_card_data(fetch_card_data(profile_id, "status", from_time=from_time, to_time=to_time))
     if err is not None:
         return err
+    from ...chart_ui import bounded_app_result
+    from .components import build_kpi_app
+
     kpis = calculate_status_kpis(data)
     summary = (
         f"[Rendered NextDNS KPI Metrics: {kpis['total']:,} queries, {kpis['blocked']:,} blocked ({kpis['rate']:.2f}%)]"
@@ -351,6 +349,9 @@ async def _render_overview_page(
     )
     if payloads.error:
         return payloads.error
+
+    from ...chart_ui import bounded_app_result
+    from .components import append_extra_cards, assemble_overview_layout, build_page_app
 
     kpis = calculate_status_kpis(payload_data(payloads.status))
     series_chart = prepare_queries_series(payloads.series)
@@ -479,38 +480,6 @@ def _append_fixed_layout_note(result: dict[str, Any] | ToolResult, section: str,
         append_content_note(result, note)
 
 
-async def _overview_dashboard_impl(
-    profile_id: OptionalProfileId = None,
-    from_time: str | int = "-30d",
-    to_time: str | int = "now",
-    limit: int = 10,
-    section: DashboardSection = "overview",
-    view_type: DashboardViewType = "auto",
-    domain_view: DomainViewType = "table",
-) -> dict[str, Any] | ToolResult:
-    """Render one dashboard section. See ``overviewDashboard`` for the published documentation."""
-    arg_err = _validate_overview_dashboard_args(section, view_type, domain_view)
-    if arg_err is not None:
-        return arg_err
-    limit_err = limit_range_error(limit)
-    if limit_err is not None:
-        return limit_err
-
-    window = _overview_preflight(profile_id, from_time, to_time)
-    if isinstance(window, _OverviewWindowError):
-        return window.error
-
-    handler = _WIDGET_DISPATCH.get(section)
-    if handler is not None:
-        result = await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
-        _append_fixed_layout_note(result, section, limit, view_type)
-        return result
-
-    return await _render_overview_page(
-        window.profile_id, window.from_time, window.to_time, limit, section, domain_view, view_type
-    )
-
-
 async def overviewDashboard(
     profile_id: OptionalProfileId = None,
     from_time: str | int = "-30d",
@@ -568,12 +537,23 @@ async def overviewDashboard(
     refused with a ``response_too_large`` payload naming its size rather than
     delivered trimmed.
     """
-    return await _overview_dashboard_impl(
-        profile_id=profile_id,
-        from_time=from_time,
-        to_time=to_time,
-        limit=limit,
-        section=section,
-        view_type=view_type,
-        domain_view=domain_view,
+    arg_err = _validate_overview_dashboard_args(section, view_type, domain_view)
+    if arg_err is not None:
+        return arg_err
+    limit_err = limit_range_error(limit)
+    if limit_err is not None:
+        return limit_err
+
+    window = _overview_preflight(profile_id, from_time, to_time)
+    if isinstance(window, _OverviewWindowError):
+        return window.error
+
+    handler = _WIDGET_DISPATCH.get(section)
+    if handler is not None:
+        result = await handler(window.profile_id, window.from_time, window.to_time, limit, view_type)
+        _append_fixed_layout_note(result, section, limit, view_type)
+        return result
+
+    return await _render_overview_page(
+        window.profile_id, window.from_time, window.to_time, limit, section, domain_view, view_type
     )

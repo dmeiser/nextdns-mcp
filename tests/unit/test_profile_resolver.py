@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import spec_tools
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.errors import ErrorCode

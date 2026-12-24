@@ -24,7 +24,8 @@ import pytest
 from fastmcp.exceptions import ToolError
 from prefab_ui.app import PrefabApp
 
-from nextdns_mcp import client, generative_validation, spec_tools
+from nextdns_mcp import clients as client
+from nextdns_mcp import generative_validation, spec_tools
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
@@ -263,7 +264,7 @@ class TestCitedCallSites:
         """``record_type`` is free text from the caller, so its rejection line is the vector."""
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.tools.doh"):
-            payload = await doh._dohLookup_impl("example.com", "abc123", f"A{_FORGED_LINE}")
+            payload = await doh.dohLookup("example.com", "abc123", f"A{_FORGED_LINE}")
 
         assert payload["code"] == "invalid_record_type"
         messages = [record.getMessage() for record in caplog.records]

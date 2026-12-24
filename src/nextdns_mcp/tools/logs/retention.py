@@ -9,7 +9,7 @@ longer accumulate on disk for the life of the container.
 
 Ownership is PER SERVER, not per process. The registry a download registers
 with is the one the current server lifespan owns (the ``download_registry``
-context var, set by ``nextdns_mcp.lifespan.server_lifespan``, or the
+context var, set by ``nextdns_mcp.resources.server_lifespan``, or the
 resources of the FastMCP server serving this request); there is no
 process-global fallback, so a download outside any owner fails fast (see
 ``MissingDownloadRegistryError``). The registries used to be one
@@ -31,8 +31,8 @@ import os
 import threading
 from collections.abc import AsyncGenerator, Callable, Generator
 
+from ...config import publish_owner, resolve_owner
 from ...errors import StateOwnershipError
-from ...state import publish_owner, resolve_owner
 
 logger = logging.getLogger(__name__)
 

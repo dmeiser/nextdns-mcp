@@ -8,9 +8,9 @@ Starlette ``combined_lifespan`` mounting two ``http_app()`` instances - left
 the second server's owners ambient, so requests served by the first server
 resolved the second server's ``X-Api-Key``, clients, and registry.
 
-These tests pin the fixed precedence: (1) an explicit ``*_owned()`` override,
-(2) the resources of the server serving the request, (3) the one ambient
-``ServerResources`` published by the current task's lifespan.
+These tests pin the precedence: (1) an explicit ``*_owned()`` override, then
+(2) the resources of the server serving the request. There is no ambient
+process or task fallback (ADR 0004).
 """
 
 from collections.abc import AsyncIterator, Callable
@@ -25,12 +25,12 @@ from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.server.dependencies import fastmcp_request_ctx
 from starlette.applications import Starlette
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import resources as resources_module
 from nextdns_mcp import server as server_module
-from nextdns_mcp import state
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.errors import StateOwnershipError
-from nextdns_mcp.lifespan import ServerResources, server_lifespan
+from nextdns_mcp.resources import ServerResources, server_lifespan
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools.logs import redirects
 from nextdns_mcp.tools.logs.retention import current_download_registry, download_registry
@@ -115,18 +115,16 @@ async def test_combined_asgi_lifespan_serves_each_servers_own_api_key(monkeypatc
     assert profiles == {"aaa111": {"key-aaaa-0001"}, "bbb222": {"key-bbbb-0002"}}
 
 
-async def test_explicit_owned_override_wins_over_the_serving_request_and_ambient() -> None:
-    """Precedence 1: an explicit ``*_owned()`` owner is never overridden by a lifespan."""
+async def test_explicit_owned_override_wins_over_the_serving_request() -> None:
+    """An explicit ``*_owned()`` owner override is never overridden by a served request."""
     served = ServerResources()
-    sibling = ServerResources()
     standalone_config = ServerConfig.from_env()
     standalone_api = client_module.ApiClientOwner(config=standalone_config)
     standalone_redirect = redirects.RedirectClientOwner(config=standalone_config)
 
     class BoundRequest:
-        lifespan_context: ClassVar[dict[str, Any]] = {state.RESOURCES_LIFESPAN_KEY: served}
+        lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: served}
 
-    token = state.ambient_resources.set(sibling)
     bound = fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
     try:
         with (
@@ -138,20 +136,17 @@ async def test_explicit_owned_override_wins_over_the_serving_request_and_ambient
         assert client_module.current_api_client_owner() is served.api_client
     finally:
         fastmcp_request_ctx.reset(bound)
-        state.ambient_resources.reset(token)
 
 
-async def test_served_request_resolves_its_own_owners_before_the_ambient_lifespan() -> None:
-    """Precedence 2: the serving server's resources beat a sibling's ambient resources."""
+async def test_served_request_resolves_its_own_owners() -> None:
+    """The serving server's lifespan context supplies all four state holders."""
     served = ServerResources()
-    sibling = ServerResources()
 
     class BoundRequest:
-        lifespan_context: ClassVar[dict[str, Any]] = {state.RESOURCES_LIFESPAN_KEY: served}
+        lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: served}
 
     # Clear the per-test fixture's explicit redirect override so the request channel resolves.
     redirect_token = redirects._redirect_client_owner.set(None)
-    ambient_token = state.ambient_resources.set(sibling)
     bound = fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
     try:
         assert client_module.current_api_client_owner() is served.api_client
@@ -160,27 +155,30 @@ async def test_served_request_resolves_its_own_owners_before_the_ambient_lifespa
         assert redirects.current_redirect_client_owner() is served.redirect_client
     finally:
         fastmcp_request_ctx.reset(bound)
-        state.ambient_resources.reset(ambient_token)
         redirects._redirect_client_owner.reset(redirect_token)
 
 
-async def test_same_task_caller_resolves_the_ambient_server_resources() -> None:
-    """Precedence 3: callers running inside the lifespan's own task use its resources."""
-    resources = ServerResources()
+async def test_lifespan_alone_does_not_publish_ambient_resources() -> None:
+    """Outside a served request channel, entering a server lifespan publishes no ambient owner."""
+    mcp = server_module.build_mcp_server(ServerConfig.from_env())
     redirect_token = redirects._redirect_client_owner.set(None)
-    token = state.ambient_resources.set(resources)
     try:
-        assert client_module.current_api_client_owner() is resources.api_client
-        assert doh_module.current_doh_client_owner() is resources.doh_client
-        assert current_download_registry() is resources.downloads
-        assert redirects.current_redirect_client_owner() is resources.redirect_client
+        async with server_lifespan(mcp):
+            assert resources_module.request_resources() is None
+            with pytest.raises(StateOwnershipError):
+                client_module.current_api_client_owner()
+            with pytest.raises(StateOwnershipError):
+                doh_module.current_doh_client_owner()
+            with pytest.raises(StateOwnershipError):
+                current_download_registry()
+            with pytest.raises(StateOwnershipError):
+                redirects.current_redirect_client_owner()
     finally:
-        state.ambient_resources.reset(token)
         redirects._redirect_client_owner.reset(redirect_token)
 
 
 async def test_server_lifespan_does_not_write_the_per_holder_override_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A lifespan publishes one ambient owner, leaving explicit overrides untouched."""
+    """A lifespan publishes only the one lifespan-context entry, leaving explicit overrides untouched."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "dummy-key-0001")
     api_token = client_module.api_client_owner.set(None)
     doh_token = doh_module.doh_client_owner.set(None)
@@ -188,8 +186,8 @@ async def test_server_lifespan_does_not_write_the_per_holder_override_vars(monke
     redirect_token = redirects._redirect_client_owner.set(None)
     try:
         async with server_lifespan(server_module.build_mcp_server()) as yielded:
-            resources = yielded[state.RESOURCES_LIFESPAN_KEY]
-            assert state.ambient_resources.get() is resources
+            resources = yielded[resources_module.RESOURCES_LIFESPAN_KEY]
+            assert resources is not None
             assert client_module.api_client_owner.get() is None
             assert doh_module.doh_client_owner.get() is None
             assert download_registry.get() is None

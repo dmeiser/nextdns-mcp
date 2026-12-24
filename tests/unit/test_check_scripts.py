@@ -387,3 +387,34 @@ def test_check_invariants_strict_adr_status_headings_and_inline_code(tmp_path: P
     assert sum("0002-extra.md" in err and "ADR headings" in err for err in errors) == 1
     assert sum("0003-duplicate.md" in err and "ADR status lines" in err for err in errors) == 1
     assert not any("0004-inline.md" in err for err in errors)
+
+
+def test_check_invariants_phase1_environ_restriction(tmp_path: Path) -> None:
+    src = tmp_path / "src" / "nextdns_mcp"
+    src.mkdir(parents=True)
+    for allowed in ("config.py", "__main__.py", "profile_access.py"):
+        (src / allowed).write_text(
+            "import os\nx = os.environ.get('A')\ny = os.getenv('B')\n",
+            encoding="utf-8",
+        )
+    (src / "allowed_lookalikes.py").write_text(
+        "import os\na = os.name\nb = os.path\nc = other.environ\nd = obj.getenv('X')\n"
+        "class Holder:\n    environ = {}\n",
+        encoding="utf-8",
+    )
+    (src / "bad_env.py").write_text(
+        "import os\nvals = list(os.environ.items())\nv = os.getenv('KEY')\n",
+        encoding="utf-8",
+    )
+    (src / "bad_getenv.py").write_text(
+        "import os\ndef f() -> str:\n    return os.getenv('X', '')\n",
+        encoding="utf-8",
+    )
+    errors = check_invariants.check_invariants(tmp_path)
+    env_errors = [err for err in errors if "os.environ/os.getenv forbidden" in err]
+    assert len(env_errors) == 3
+    assert any("bad_env.py:2:" in err for err in env_errors)
+    assert any("bad_env.py:3:" in err for err in env_errors)
+    assert any("bad_getenv.py:3:" in err for err in env_errors)
+    assert not any("allowed_lookalikes.py" in err for err in env_errors)
+    assert not any("config.py" in err for err in env_errors)

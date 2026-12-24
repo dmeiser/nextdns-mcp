@@ -17,17 +17,20 @@ import os
 import pytest
 from fastmcp import Client, FastMCP
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import clients as clients_module
+from nextdns_mcp import resources as state_module
 from nextdns_mcp import server as server_module
-from nextdns_mcp import state as state_module
-from nextdns_mcp.client import current_api_client_owner
+from nextdns_mcp.clients import current_api_client_owner
 from nextdns_mcp.errors import StateOwnershipError
-from nextdns_mcp.lifespan import ServerResources, server_resources
+from nextdns_mcp.resources import ServerResources, server_resources
 from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.doh import current_doh_client_owner
 from nextdns_mcp.tools.logs import current_download_registry
+from nextdns_mcp.tools.logs import redirects as logs_redirects
+from nextdns_mcp.tools.logs import retention as logs_retention
 
 
 class TestRequestResourcesResolution:
@@ -76,7 +79,7 @@ class TestRequestResourcesResolution:
         context = _Holder({state_module.RESOURCES_LIFESPAN_KEY: own})
         request = _Holder({state_module.RESOURCES_LIFESPAN_KEY: parent})
 
-        monkeypatch.setattr(state_module, "get_context", lambda: context)
+        monkeypatch.setattr("fastmcp.server.dependencies.get_context", lambda: context)
         token = fastmcp_request_ctx.set(request)  # type: ignore[arg-type]
         try:
             assert state_module.request_resources() is own
@@ -96,7 +99,7 @@ class TestRequestResourcesResolution:
         context = _Holder({})
         request = _Holder({state_module.RESOURCES_LIFESPAN_KEY: resources})
 
-        monkeypatch.setattr(state_module, "get_context", lambda: context)
+        monkeypatch.setattr("fastmcp.server.dependencies.get_context", lambda: context)
         token = fastmcp_request_ctx.set(request)  # type: ignore[arg-type]
         try:
             assert state_module.request_resources() is resources
@@ -127,13 +130,13 @@ class TestRequestResourcesResolution:
             def __init__(self, lifespan_context):
                 self.lifespan_context = lifespan_context
 
-        token = logs_module._redirect_client_owner.set(None)
+        token = logs_redirects._redirect_client_owner.set(None)
         bound = fastmcp_request_ctx.set(_BoundRequest({state_module.RESOURCES_LIFESPAN_KEY: resources}))  # type: ignore[arg-type]
         try:
             assert logs_module.current_redirect_client_owner() is resources.redirect_client
         finally:
             fastmcp_request_ctx.reset(bound)
-            logs_module._redirect_client_owner.reset(token)
+            logs_redirects._redirect_client_owner.reset(token)
 
     def test_server_resources_rejects_an_instance_without_them(self):
         class _Bare:
@@ -156,7 +159,7 @@ class TestServerResourcesRegistry:
         """The registry holds no strong reference, so a dead server's state is reclaimable."""
         import gc
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         server = create_mcp_server()
@@ -218,8 +221,7 @@ class TestNoProcessGlobalFallback:
             client_module.get_api_client()
 
     def test_api_client_module_attribute(self):
-        with pytest.raises(StateOwnershipError):
-            _ = client_module.api_client
+        assert not hasattr(client_module, "api_client")
 
     def test_mcp_server_accessor(self):
         token = server_module.mcp_server_owner.set(None)
@@ -238,23 +240,23 @@ class TestNoProcessGlobalFallback:
             doh_module.doh_client_owner.reset(token)
 
     def test_download_registry_accessor(self):
-        token = logs_module._download_registry.set(None)
+        token = logs_retention._download_registry.set(None)
         try:
             with pytest.raises(StateOwnershipError):
                 logs_module.current_download_registry()
         finally:
-            logs_module._download_registry.reset(token)
+            logs_retention._download_registry.reset(token)
 
     def test_missing_download_registry_error_is_a_state_ownership_error(self):
         assert issubclass(logs_module.MissingDownloadRegistryError, StateOwnershipError)
 
     def test_redirect_client_accessor(self):
-        token = logs_module._redirect_client_owner.set(None)
+        token = logs_redirects._redirect_client_owner.set(None)
         try:
             with pytest.raises(StateOwnershipError):
                 logs_module.current_redirect_client_owner()
         finally:
-            logs_module._redirect_client_owner.reset(token)
+            logs_redirects._redirect_client_owner.reset(token)
 
 
 class TestDownloadRegistryOwnership:
@@ -345,7 +347,7 @@ class TestSharedClientOwnerLifecycle:
 
     def test_client_slot_owners_inherit_the_shared_lifecycle(self):
         for owner_type in (client_module.ApiClientOwner, client_module.ProbeClientOwner, doh_module.DohClientOwner):
-            assert issubclass(owner_type, state_module.LazyAsyncClientOwner)
+            assert issubclass(owner_type, clients_module.LazyAsyncClientOwner)
 
     async def test_aclose_clears_the_slot_and_a_second_close_is_a_noop(self, monkeypatch, mock_api_key):
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
@@ -367,11 +369,11 @@ class TestResolveHttpTimeout:
 
     def test_a_config_snapshot_wins_over_the_environment(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "9.0")
-        assert state_module.resolve_http_timeout(ServerResources().config) == ServerResources().config.http_timeout
+        assert clients_module.resolve_http_timeout(ServerResources().config) == ServerResources().config.http_timeout
 
     def test_a_standalone_owner_reads_the_environment(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "9.0")
-        assert state_module.resolve_http_timeout(None) == 9.0
+        assert clients_module.resolve_http_timeout(None) == 9.0
 
 
 class TestServerResources:
@@ -418,3 +420,35 @@ class TestServerResources:
 
         await resources_a.aclose()
         assert a_api_client.is_closed
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pending_build_does_not_abort_drain_and_close():
+    """A cancelled retiring build task must not stop ``client.aclose()`` from running."""
+    import asyncio
+
+    from nextdns_mcp.clients import LazyAsyncClientOwner
+
+    closed: list[object] = []
+
+    class _FakeClient:
+        async def aclose(self) -> None:
+            closed.append(self)
+
+    detached = _FakeClient()
+    owner: LazyAsyncClientOwner[_FakeClient] = LazyAsyncClientOwner(lambda _cfg: _FakeClient())
+
+    async def pending_build() -> _FakeClient:
+        await asyncio.sleep(30)
+        return _FakeClient()
+
+    task = asyncio.create_task(pending_build())
+    owner._build_generations[task] = 0
+    task.cancel()
+    from contextlib import suppress
+
+    with suppress(asyncio.CancelledError):
+        await task
+
+    await owner._drain_and_close(detached, (task,))
+    assert closed == [detached]

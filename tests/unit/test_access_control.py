@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from nextdns_mcp.client import extract_profile_id_from_url
+from nextdns_mcp.clients import extract_profile_id_from_url
 from nextdns_mcp.config import (
     can_read_profile,
     can_write_profile,

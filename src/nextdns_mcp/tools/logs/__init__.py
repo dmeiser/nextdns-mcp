@@ -45,24 +45,12 @@ from .guard import (
     DownloadRedirectRefusedError,
     check_download_redirect_target,
 )
-from .guard import (
-    _is_public_address as _is_public_address,
-)
 from .preview import DOWNLOAD_PREVIEW_MAX_BYTES, DOWNLOAD_PREVIEW_MAX_LINES
-from .redirects import (
-    _MAX_DOWNLOAD_REDIRECTS as _MAX_DOWNLOAD_REDIRECTS,
-)
 from .redirects import (
     RedirectClientOwner,
     close_redirect_client,
     current_redirect_client_owner,
     redirect_client_owned,
-)
-from .redirects import (
-    _follow_redirects_to_tempfile as _follow_redirects_to_tempfile,
-)
-from .redirects import (
-    _redirect_client_owner as _redirect_client_owner,
 )
 from .retention import (
     MAX_CONCURRENT_DOWNLOADS,
@@ -79,19 +67,10 @@ from .retention import (
     note_successful_download,
     remove_temp_file,
 )
-from .retention import (
-    _download_registry as _download_registry,
-)
 from .stream import (
     DownloadTooLargeError,
     settle_task,
     write_stream_to_tempfile,
-)
-from .stream import (
-    _raise_for_streamed_status as _raise_for_streamed_status,
-)
-from .tool import (
-    _download_error_details as _download_error_details,
 )
 from .tool import (
     download_logs_to_tempfile,

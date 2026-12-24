@@ -11,10 +11,11 @@ from prefab_ui.components.charts import ChartSeries
 
 from nextdns_mcp import chart_ui as chart_ui_module
 from nextdns_mcp import charts as charts_module
-from nextdns_mcp import client as client_module
-from nextdns_mcp import server, spec_tools
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import spec_tools
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.tools import plots as plots_module
+from nextdns_mcp.tools.plots import plotAnalytics
 from tests.unit._import_isolation_support import assert_import_excludes
 
 
@@ -674,23 +675,23 @@ def sample_series_payload():
 
 
 class TestPlotAnalyticsSeriesImpl:
-    """Tests for _plot_analytics_series_impl."""
+    """Tests for plotAnalytics."""
 
     @pytest.mark.asyncio
     async def test_unsupported_metric_returns_error(self, clean_env):
-        result = await plots_module._plot_analytics_series_impl("notametric")
+        result = await plots_module.plotAnalytics("notametric")
         assert "error" in result
         assert "Unsupported metric" in result["error"]
 
     @pytest.mark.asyncio
     async def test_domains_metric_returns_error(self, clean_env):
-        result = await plots_module._plot_analytics_series_impl("domains")
+        result = await plots_module.plotAnalytics("domains")
         assert "error" in result
         assert "Unsupported metric" in result["error"]
 
     @pytest.mark.asyncio
     async def test_interval_too_small_returns_error(self, clean_env):
-        result = await plots_module._plot_analytics_series_impl("status", interval=30)
+        result = await plots_module.plotAnalytics("status", interval=30)
         assert "error" in result
         assert "interval must be at least 60" in result["error"]
 
@@ -700,7 +701,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        await plots_module._plot_analytics_series_impl("status", from_time="-1d", interval=3600)
+        await plots_module.plotAnalytics("status", from_time="-1d", interval=3600)
         params = mock_api_client.stream_calls[-1]["params"]
         assert params["interval"] == 3600
         assert params["from"] == "-1d"
@@ -731,7 +732,7 @@ class TestPlotAnalyticsSeriesImpl:
             "partials": "all",
         }
 
-        await plots_module._plot_analytics_series_impl(
+        await plots_module.plotAnalytics(
             "status",
             profile_id="abc123",
             from_time=window["from"],
@@ -770,7 +771,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module._plot_analytics_series_impl("status", from_time="-1y", interval=60)
+        result = await plots_module.plotAnalytics("status", from_time="-1y", interval=60)
 
         assert result["code"] == "invalid_argument"
         assert result["max_points"] == charts_module.PLOT_MAX_POINTS
@@ -790,7 +791,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: now)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module._plot_analytics_series_impl("status", from_time="-10y", interval=2592000)
+        result = await plots_module.plotAnalytics("status", from_time="-10y", interval=2592000)
 
         assert result["code"] == "invalid_argument"
         assert result["max_interval"] == plots_module.PLOT_INTERVAL_MAX
@@ -802,7 +803,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        await plots_module._plot_analytics_series_impl("status", from_time="-1y", interval=86400)
+        await plots_module.plotAnalytics("status", from_time="-1y", interval=86400)
         assert mock_api_client.stream_calls[-1]["params"]["interval"] == 86400
 
     @pytest.mark.parametrize(
@@ -859,7 +860,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module._plot_analytics_series_impl("status", from_time="-1M", to_time="now", interval=60)
+        result = await plots_module.plotAnalytics("status", from_time="-1M", to_time="now", interval=60)
 
         assert result["code"] == "invalid_argument"
         assert "Could not interpret the requested time range" in result["error"]
@@ -888,7 +889,7 @@ class TestPlotAnalyticsSeriesImpl:
         import inspect
 
         assert "limit" not in inspect.signature(plots_module.plotAnalytics).parameters
-        assert "limit" not in inspect.signature(plots_module._plot_analytics_series_impl).parameters
+        assert "limit" not in inspect.signature(plots_module.plotAnalytics).parameters
 
     @pytest.mark.asyncio
     async def test_a_boolean_partials_is_sent_as_the_value_it_means(self, clean_env, mock_api_client, monkeypatch):
@@ -896,7 +897,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        await plots_module._plot_analytics_series_impl("status", from_time="-1d", interval=3600, partials=False)
+        await plots_module.plotAnalytics("status", from_time="-1d", interval=3600, partials=False)
 
         assert mock_api_client.stream_calls[-1]["params"]["partials"] == "none"
 
@@ -912,7 +913,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
 
-        result = await plots_module._plot_analytics_series_impl("status", from_time="-1 month", to_time="now")
+        result = await plots_module.plotAnalytics("status", from_time="-1 month", to_time="now")
 
         assert result["code"] == "invalid_argument"
         assert "Could not interpret the requested time range" in result["error"]
@@ -956,7 +957,7 @@ class TestPlotAnalyticsSeriesImpl:
 
     @pytest.mark.asyncio
     async def test_no_profile_returns_error(self, clean_env):
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert "error" in result
         assert "No profile_id provided" in result["error"]
 
@@ -965,7 +966,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": "http_error"})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert result["code"] == "http_error"
 
     @pytest.mark.asyncio
@@ -973,14 +974,14 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": "internal_error"})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert result["code"] == "internal_error"
 
     @pytest.mark.asyncio
     async def test_empty_data_returns_error(self, clean_env, mock_api_client, monkeypatch):
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert "error" in result
         assert "No time-series data available" in result["error"]
 
@@ -1001,7 +1002,7 @@ class TestPlotAnalyticsSeriesImpl:
         # standardized {"error", "code"} contract every other failure path uses.
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps(payload).encode()
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert result["code"] == "no_data"
 
     @pytest.mark.asyncio
@@ -1013,7 +1014,7 @@ class TestPlotAnalyticsSeriesImpl:
                 "data": [{"name": "x", "queries": [1]}],
             }
         ).encode()
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert result["code"] == "internal_error"
 
     @pytest.mark.asyncio
@@ -1025,7 +1026,7 @@ class TestPlotAnalyticsSeriesImpl:
                 "data": [{"name": "x", "queries": [1]}],
             }
         ).encode()
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
         assert "error" in result
         assert "Error rendering chart" in result["error"]
 
@@ -1034,7 +1035,7 @@ class TestPlotAnalyticsSeriesImpl:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps(sample_series_payload).encode()
 
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
 
         assert isinstance(result, ToolResult)
         assert "NextDNS Analytics: status" in result.content[0].text
@@ -1067,7 +1068,7 @@ class TestPlotAnalyticsToolWrapper:
 
     @pytest.mark.asyncio
     async def test_plot_analytics_wrapper(self, clean_env):
-        result = await server.plotAnalytics("status")
+        result = await plotAnalytics("status")
         assert "error" in result
         assert "No profile_id provided" in result["error"]
 
@@ -1076,7 +1077,7 @@ class TestPlotAnalyticsToolWrapper:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": "http_error"})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await server.plotAnalytics("status")
+        result = await plotAnalytics("status")
         assert result["code"] == "http_error"
 
 
@@ -1112,7 +1113,7 @@ class TestPlotAnalyticsEndToEndRendering:
         }
         mock_api_client.stream_state["body"] = json.dumps(payload).encode()
 
-        result = await server.plotAnalytics("status")
+        result = await plotAnalytics("status")
 
         assert isinstance(result, ToolResult)
         assert result.content[0].text == "NextDNS Analytics: status (400 total queries across 4 intervals)"
@@ -1130,7 +1131,7 @@ class TestPlotAnalyticsEndToEndRendering:
             }
         ).encode()
 
-        result = await server.plotAnalytics("status")
+        result = await plotAnalytics("status")
 
         assert isinstance(result, dict)
         assert result["code"] == "internal_error"
@@ -1184,7 +1185,7 @@ class TestPlotFetchUsesSharedWrapper:
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
 
-        result = await plots_module._plot_analytics_series_impl("status")
+        result = await plots_module.plotAnalytics("status")
 
         assert result["code"] == "no_data"
         wrapped.assert_awaited_once()
@@ -1214,7 +1215,7 @@ class TestRangeReportingAndProfileGuard:
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
 
-        result = await plots_module._plot_analytics_series_impl("status", profile_id="abc123")
+        result = await plots_module.plotAnalytics("status", profile_id="abc123")
         assert result["code"] == "internal_error"
         assert "profile resolution failed" in result["error"].lower()
         wrapped.assert_not_awaited()
@@ -1251,7 +1252,7 @@ class TestReporterIsTotal:
         """
         monkeypatch.setattr(plots_module, "_fetch_series_payload", AsyncMock(return_value=(None, None)))
 
-        result = await plots_module._plot_analytics_series_impl("status", profile_id="abc123")
+        result = await plots_module.plotAnalytics("status", profile_id="abc123")
         assert result["code"] == "internal_error"
         assert "status" in result["error"]
         assert "no payload" in result["error"].lower()

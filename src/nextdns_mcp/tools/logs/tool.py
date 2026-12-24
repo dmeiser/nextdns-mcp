@@ -22,7 +22,7 @@ from typing import Any
 
 import httpx
 
-from ... import client
+from ... import clients as client
 from ...errors import ConfigurationError, ErrorCode, error_payload, http_error_payload
 from ...transport import access_denied_payload_for
 from . import redirects, retention, stream

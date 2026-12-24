@@ -11,7 +11,7 @@ import pytest
 
 import nextdns_mcp.tools.doh as doh_module
 from nextdns_mcp import utils as utils_module
-from nextdns_mcp.tools.doh import _dohLookup_impl as dohLookup
+from nextdns_mcp.tools.doh import dohLookup
 
 
 @pytest.fixture(autouse=True)

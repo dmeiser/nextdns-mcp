@@ -2,22 +2,22 @@
 
 SPDX-License-Identifier: MIT
 
-The only module in the package that knows FastMCP exists. It skips the
-synthetic ``search_tools`` / ``call_tool`` so one disclosed call is not
-double-counted, keeps the call safe (a recording fault is a warning), and
-delegates row construction to ``record.build_row`` and the write to ``store``.
+The only module that knows FastMCP exists. It skips synthetic tools, keeps
+recording faults from failing calls, and delegates to ``record`` and ``store``.
 """
 
 import asyncio
 import logging
 from collections.abc import Collection, Mapping
+from contextlib import suppress
 from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 
 from ..constants import GENERATIVE_UI_CONTENT_TOOL_NAMES, SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
+from ..utils import await_uninterruptibly
 from .record import build_row, result_error
-from .store import append_row, call_log_path
+from .store import CallLogWriter, call_log_path
 
 logger = logging.getLogger(__name__)
 
@@ -54,29 +54,21 @@ class CallLogMiddleware(Middleware):
         self._default_profile = _normalize_default_profile(default_profile)
         self._code_tool_names = _resolve_code_tool_names(code_tool_names)
         self._writes: dict[str, bool] = {}
+        self._writer = CallLogWriter(self._path)
+        self._lock = asyncio.Lock()
 
     def _needs_write_lookup(self, name: str) -> bool:
         """Whether this row still needs the tool's own classification."""
         return bool(self._path) and name not in self._writes
 
     def _cache_endpoint_write(self, name: str) -> None:
-        """A write route settles the flag; a read route leaves it to the tool.
-
-        A write method is a write whatever the tool claims; a read method is not:
-        ``downloadLogs`` is a GET annotated ``read_only_hint=False`` because it
-        writes a CSV, so caching a GET as a read logs a mutation as a read.
-        """
+        """A write route settles the flag; a read route leaves it to the tool (a GET can still write)."""
         endpoint = self._endpoints.get(name)
         if endpoint is not None and is_write_operation(endpoint[0]):
             self._writes[name] = True
 
     async def _note_annotation_write(self, context: MiddlewareContext, name: str) -> None:
-        """Resolve and cache the write flag for a tool with no endpoint.
-
-        The route map cannot speak for local tools; the live catalog can, via
-        the same public classifier the tool-search gate uses. A missing catalog
-        or unknown tool leaves the name uncached so a later call can try again.
-        """
+        """Cache the write flag from the live catalog; leave unknown tools uncached to retry later."""
         self._cache_endpoint_write(name)
         if not self._needs_write_lookup(name):
             return
@@ -113,11 +105,7 @@ class CallLogMiddleware(Middleware):
         return result
 
     async def _record_failure(self, name: str, args: Any, exc: Exception) -> None:
-        """Record a failed call; a recording fault never masks the original error.
-
-        The call's own raise happens in the caller after this returns, so a
-        defect in row construction surfaces as a warning, not a replacement.
-        """
+        """Record a failed call; a recording fault never masks the original error."""
         try:
             await self._record(name, args, ok=False, error=f"{type(exc).__name__}: {exc}")
         # Logging is optional and must never fail the call.
@@ -139,16 +127,24 @@ class CallLogMiddleware(Middleware):
         )
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
-        """Build the row and append it; both off the event loop (``_record`` offloads here)."""
-        append_row(path, self._record_row(tool, args, ok, error, result))
+        """Build the row and append it through the persistent handle (``_record`` offloads here)."""
+        self._writer.write_row(self._record_row(tool, args, ok, error, result))
 
     async def _record(self, tool: str, args: Any, ok: bool, error: str, result: Any = None) -> None:
-        """Append one row off the event loop; a failed write never fails the call.
-
-        The whole row is built on the worker thread: projecting a 2,000-point
-        series is the expensive part, and doing it inline made the log slow the
-        call it merely observes.
-        """
+        """Append one row off the event loop under ``self._lock``; a failed write never fails the call."""
         if not self._path:
             return
-        await asyncio.to_thread(self._record_row_into, self._path, tool, args, ok, error, result)
+        async with self._lock:
+            write = asyncio.to_thread(self._record_row_into, self._path, tool, args, ok, error, result)
+            write_task = asyncio.create_task(write)
+            cancelled = await await_uninterruptibly(write_task)
+            if cancelled:
+                with suppress(Exception, asyncio.CancelledError):
+                    write_task.result()
+                raise asyncio.CancelledError
+            write_task.result()
+
+    async def aclose(self) -> None:
+        """Close the persistent log handle after any in-flight write completes."""
+        async with self._lock:
+            await asyncio.to_thread(self._writer.close)

@@ -176,7 +176,7 @@ class TestFinalCleanupAwaits:
     """The last cleanup awaits must not be the ones that drop a cancellation or a handle."""
 
     async def test_an_interrupt_during_shutdown_is_logged_before_cancellation_wins(self, monkeypatch, caplog):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         resources = lifespan_module.ServerResources()
         entered = threading.Event()
@@ -272,7 +272,7 @@ class TestPlainShutdownCancellation:
     """A cancellation that reaches the stack directly is passed through, not logged as a failure."""
 
     async def test_a_cancellation_before_cleanup_is_not_treated_as_a_close_failure(self, monkeypatch, caplog):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         resources = lifespan_module.ServerResources()
         entered = asyncio.Event()

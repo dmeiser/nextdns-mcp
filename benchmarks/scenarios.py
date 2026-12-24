@@ -915,7 +915,7 @@ async def _per_call_samples_ms_async(awaitable_fn: Callable[[], Awaitable[Any]],
 
 
 async def _b4_get_async_sub(measurer: MeasurerProtocol, count: int) -> dict[str, Any]:
-    mod = _import_any(("nextdns_mcp.state", "nextdns_mcp.clients"))
+    mod = _import_any(("nextdns_mcp.clients",))
     owner_cls = _attr_any(mod, ("LazyAsyncClientOwner",))
     owner = _owner_with_client(owner_cls, _DummyAsyncClient(), lambda _cfg: None)
     for _ in range(2_000):
@@ -1040,6 +1040,7 @@ async def _b4_call_log_sub(measurer: MeasurerProtocol, iterations: int = 100) ->
         sub["rows_written_total_verified"] = iterations * int(sub.get("rounds_actual", 0))
         return sub
     finally:
+        await mw.aclose()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
@@ -1149,7 +1150,7 @@ async def _b5_overview_sub(
 
 
 async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
-    client_mod = _import_any(("nextdns_mcp.client", "nextdns_mcp.clients"))
+    client_mod = _import_any(("nextdns_mcp.clients",))
     acc_cls = _attr_any(client_mod, ("AccessControlledClient",))
     owner_cls = _attr_any(client_mod, ("ApiClientOwner",))
     owner_cm_fn = _attr_any(client_mod, ("api_client_owned",))

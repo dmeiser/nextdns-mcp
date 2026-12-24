@@ -37,27 +37,21 @@ from .catalog import (
 from .catalog import (
     register_generative_ui_provider as register_generative_ui_provider,
 )
-from .client import get_api_client
 from .config import (
     ServerConfig,
+    apply_fastmcp_update_default,
     configure_logging,
     get_api_base,
     get_http_timeout,
+    has_environ_var,
     is_generative_ui_enabled,
+    process_environ,
+    publish_owner,
     validate_configuration,
 )
 from .constants import RENDERER_RESOURCE_URI
 from .errors import StateOwnershipError
 from .renderer_resource import bundled_renderer_csp, bundled_renderer_html
-from .run_options import (
-    _is_loopback_host as _is_loopback_host,
-)
-from .run_options import (
-    _parse_port as _parse_port,
-)
-from .run_options import (
-    _resolve_transport as _resolve_transport,
-)
 from .run_options import (
     get_mcp_run_options as get_mcp_run_options,
 )
@@ -70,7 +64,6 @@ from .spec_tools import (
     spec_tool_names,
     title_of,
 )
-from .state import publish_owner, resolve_state_attribute
 from .tools import logs as _logs
 from .transport import is_error_payload
 from .typed_error_tool import TypedArgumentTool
@@ -353,46 +346,13 @@ def configure() -> FastMCP:
     Returns:
         FastMCP: The shared, configured MCP server instance.
     """
-    os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+    apply_fastmcp_update_default()
     try:
         owner = current_mcp_server_owner()
     except StateOwnershipError:
         owner = McpServerOwner()
         mcp_server_owner.set(owner)
     return get_mcp_server()
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily expose the ``mcp_server``/``mcp`` server and ``api_client`` singletons for backward compatibility.
-
-    The composite tool functions resolve lazily too: they used to be module
-    attributes through the eager imports, and ``server.plotAnalytics`` (and
-    siblings) is read that way. Resolving them here keeps that surface without
-    pulling the Prefab UI component tree into every catalog read (issue #780).
-
-    An absent owner answers as an absent attribute so ``hasattr()`` and
-    ``getattr(..., default)`` stay ordinary probes (issue #1049).
-    """
-    if name in ("mcp_server", "mcp"):
-        return resolve_state_attribute(get_mcp_server, name, __name__)
-    if name == "api_client":
-        return resolve_state_attribute(get_api_client, name, __name__)
-    return _composite_tool_attr(name)
-
-
-def _composite_tool_attr(name: str) -> Any:
-    """Resolve one composite tool function by name, or raise ``AttributeError``."""
-    if name not in composite_tool_names():
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    try:
-        composites = _composite_tools()
-    except ImportError as err:
-        # Convert ImportError so hasattr()/getattr() still see a missing attribute during partial installs.
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from err
-    for composite in composites:
-        if composite.tool.__name__ == name:
-            return composite.tool
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def run_server() -> None:
@@ -407,7 +367,7 @@ def run_server() -> None:
 
 def _reexec_through_package_entrypoint() -> None:  # pragma: no cover
     # os.execvpe replaces the process, so this call cannot return under in-process coverage.
-    os.execvpe(sys.executable, [sys.executable, "-m", "nextdns_mcp", *sys.argv[1:]], os.environ)
+    os.execvpe(sys.executable, [sys.executable, "-m", "nextdns_mcp", *sys.argv[1:]], dict(process_environ()))
 
 
 def _run_module_entrypoint() -> None:
@@ -423,10 +383,10 @@ def _run_module_entrypoint() -> None:
     """
     from dotenv import load_dotenv
 
-    shell_exported_update_check = "FASTMCP_CHECK_FOR_UPDATES" in os.environ
+    shell_exported_update_check = has_environ_var("FASTMCP_CHECK_FOR_UPDATES")
     load_dotenv()
     if not shell_exported_update_check:
-        os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+        apply_fastmcp_update_default()
         _reexec_through_package_entrypoint()
     run_server()
 

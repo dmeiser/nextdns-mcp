@@ -11,7 +11,7 @@ empty set means "allow all". The distinction is documented on
 :func:`parse_profile_list` and pinned by tests rather than re-shaped per call
 site.
 
-The boolean environment parsing (``_parse_bool_env``) lives here because
+The boolean environment parsing (``parse_bool_env``) lives here because
 ``NEXTDNS_READ_ONLY`` is an access-control input, and a single token table
 must serve every boolean environment variable so none of them parses the same
 spelling differently.
@@ -23,6 +23,7 @@ import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 
 from .constants import SAFE_PROFILE_ID_PATTERN
 from .errors import ConfigurationError
@@ -33,10 +34,10 @@ ALLOW_ALL_PROFILES: frozenset[str] = frozenset()
 
 BOOL_TRUE_TOKENS = frozenset(("true", "1", "yes", "on"))
 BOOL_FALSE_TOKENS = frozenset(("false", "0", "no", "off", ""))
-_BOOL_TOKENS = BOOL_TRUE_TOKENS | BOOL_FALSE_TOKENS
+BOOL_TOKENS = BOOL_TRUE_TOKENS | BOOL_FALSE_TOKENS
 
 
-def _parse_bool_env(value: str) -> bool | None:
+def parse_bool_env(value: str) -> bool | None:
     """Parse a boolean environment value.
 
     Returns ``True``/``False`` for recognized tokens and ``None`` for any
@@ -50,18 +51,18 @@ def _parse_bool_env(value: str) -> bool | None:
     return None
 
 
-def _strict_bool_env(name: str, default: str, environ: Mapping[str, str] | None = None) -> bool:
+def strict_bool_env(name: str, default: str, environ: Mapping[str, str] | None = None) -> bool:
     """Read one boolean env variable from ``environ`` (the process environment by default)."""
     raw = os.getenv(name, default) if environ is None else environ.get(name, default)
-    parsed = _parse_bool_env(raw)
+    parsed = parse_bool_env(raw)
     if parsed is None:
-        raise ConfigurationError(f"Invalid {name}: {raw!r}. Expected one of {sorted(_BOOL_TOKENS - {''})}.")
+        raise ConfigurationError(f"Invalid {name}: {raw!r}. Expected one of {sorted(BOOL_TOKENS - {''})}.")
     return parsed
 
 
 def _read_only_from_env(environ: Mapping[str, str] | None = None) -> bool:
     """Read NEXTDNS_READ_ONLY once from ``environ``, failing closed on an unrecognized token."""
-    return _strict_bool_env("NEXTDNS_READ_ONLY", "", environ)
+    return strict_bool_env("NEXTDNS_READ_ONLY", "", environ)
 
 
 def is_read_only(environ: Mapping[str, str] | None = None) -> bool:
@@ -130,20 +131,6 @@ def _profile_list_env(name: str) -> set[str] | None:
         the empty set for allow all, else the normalized ids.
     """
     return parse_profile_list(os.getenv(name, ""))
-
-
-def _profile_ids_env(name: str) -> set[str]:
-    """Read one profile-list environment variable as bare normalized ids.
-
-    For lists that are not allowlists and therefore have no deny-all/allow-all
-    sentinel - the protected-profile denylist reads its members through here so
-    its parsing cannot diverge from the allowlists' (see
-    :func:`normalized_profile_ids`).
-
-    Returns:
-        set[str]: Lowercased ids, empty when the variable is unset or blank.
-    """
-    return normalized_profile_ids(os.getenv(name, ""))
 
 
 @dataclass(frozen=True)
@@ -216,7 +203,12 @@ def get_protected_profiles() -> frozenset[str]:
     Raises:
         ConfigurationError: If any entry is not a valid profile-id shape.
     """
-    ids = _profile_ids_env("NEXTDNS_PROTECTED_PROFILES")
+    return _parse_protected_profiles(os.getenv("NEXTDNS_PROTECTED_PROFILES", ""))
+
+
+def _parse_protected_profiles(protected: str) -> frozenset[str]:
+    """Validate and normalize a raw ``NEXTDNS_PROTECTED_PROFILES`` string."""
+    ids = normalized_profile_ids(protected)
     invalid = sorted(pid for pid in ids if not SAFE_PROFILE_ID_PATTERN.match(pid))
     if invalid:
         raise ConfigurationError(
@@ -226,27 +218,47 @@ def get_protected_profiles() -> frozenset[str]:
     return frozenset(ids)
 
 
-def load_profile_access_control() -> ProfileAccessControl:
-    """Read the profile ACL environment exactly once and return a snapshot.
+@lru_cache(maxsize=16)
+def parse_profile_access_control(read_only: str, readable: str, writable: str, protected: str) -> ProfileAccessControl:
+    """Parse the four raw ACL environment strings into one immutable snapshot.
 
-    Each of NEXTDNS_READ_ONLY, NEXTDNS_READABLE_PROFILES,
-    NEXTDNS_WRITABLE_PROFILES and NEXTDNS_PROTECTED_PROFILES is read once, so
-    all decisions derived from the returned snapshot agree with each other.
-
-    The snapshot is deliberately not cached across requests: it is a
-    per-request value, so the next request re-reads the environment and no
-    invalidation step (or TTL) is needed. Configuration changes therefore take
-    effect on the next request, never retroactively on one already in flight.
+    Pure function of its four string arguments, memoized on those exact strings
+    so unchanged ACL settings reuse one frozen snapshot across requests while
+    any change to a raw string produces a new snapshot immediately.
     """
-    read_only = _read_only_from_env()
-    readable = _profile_list_env("NEXTDNS_READABLE_PROFILES")
-    writable = None if read_only else _profile_list_env("NEXTDNS_WRITABLE_PROFILES")
+    read_only_flag = parse_bool_env(read_only)
+    if read_only_flag is None:
+        raise ConfigurationError(
+            f"Invalid NEXTDNS_READ_ONLY: {read_only!r}. Expected one of {sorted(BOOL_TOKENS - {''})}."
+        )
+    readable_set = parse_profile_list(readable)
+    writable_set = None if read_only_flag else parse_profile_list(writable)
     return ProfileAccessControl(
-        read_only=read_only,
-        readable=_combine_readable(readable, writable),
-        writable=None if writable is None else frozenset(writable),
-        protected=get_protected_profiles(),
+        read_only=read_only_flag,
+        readable=_combine_readable(readable_set, writable_set),
+        writable=None if writable_set is None else frozenset(writable_set),
+        protected=_parse_protected_profiles(protected),
     )
+
+
+def parse_profile_access_from_mapping(environ: Mapping[str, str]) -> ProfileAccessControl:
+    """Build a ``ProfileAccessControl`` from the four ACL keys of a mapping."""
+    return parse_profile_access_control(
+        environ.get("NEXTDNS_READ_ONLY", ""),
+        environ.get("NEXTDNS_READABLE_PROFILES", ""),
+        environ.get("NEXTDNS_WRITABLE_PROFILES", ""),
+        environ.get("NEXTDNS_PROTECTED_PROFILES", ""),
+    )
+
+
+def load_profile_access_control() -> ProfileAccessControl:
+    """Read the four ACL environment strings once and return a snapshot.
+
+    Unchanged environment strings reuse the bounded cached snapshot from
+    :func:`parse_profile_access_control`; a changed string applies on the very
+    next call without any explicit invalidation step.
+    """
+    return parse_profile_access_from_mapping(os.environ)
 
 
 def _combine_readable(readable: set[str] | None, writable: set[str] | None) -> frozenset[str] | None:

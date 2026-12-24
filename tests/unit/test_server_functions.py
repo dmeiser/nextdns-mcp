@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from nextdns_mcp.client import AccessDeniedError, create_nextdns_client
+from nextdns_mcp.clients import AccessDeniedError, create_nextdns_client
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools.doh import (
     _build_doh_metadata,
-    _dohLookup_impl,
     _normalize_and_validate_record_type,
+    dohLookup,
 )
 
 
@@ -166,12 +166,12 @@ class TestBuildDohMetadata:
 
 
 class TestDohLookupImpl:
-    """Tests for _dohLookup_impl function."""
+    """Tests for dohLookup function."""
 
     @pytest.mark.asyncio
     async def test_no_profile_returns_error(self, clean_env):
         """Test returns error when no profile_id and no default."""
-        result = await _dohLookup_impl("example.com", None, "A")
+        result = await dohLookup("example.com", None, "A")
 
         assert "error" in result
         assert "No profile_id provided" in result["error"]
@@ -182,7 +182,7 @@ class TestDohLookupImpl:
         """Test returns error for invalid record type."""
         clean_env("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
-        result = await _dohLookup_impl("example.com", "abc123", "INVALID")
+        result = await dohLookup("example.com", "abc123", "INVALID")
 
         assert "error" in result
         assert "Invalid record type: INVALID" in result["error"]
@@ -192,7 +192,7 @@ class TestDohLookupImpl:
         """Test successful DNS lookup."""
         clean_env("NEXTDNS_HTTP_TIMEOUT", "30")
 
-        result = await _dohLookup_impl("example.com", "abc123", "A")
+        result = await dohLookup("example.com", "abc123", "A")
 
         assert "Status" in result["data"]
         assert "_metadata" in result
@@ -204,7 +204,7 @@ class TestDohLookupImpl:
 
         mock_doh_client.stream = MagicMock(side_effect=httpx.HTTPError("Connection failed"))
 
-        result = await _dohLookup_impl("example.com", "abc123", "A")
+        result = await dohLookup("example.com", "abc123", "A")
 
         assert "error" in result
         assert "HTTP error" in result["error"]

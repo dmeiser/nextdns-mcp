@@ -7,15 +7,7 @@ import logging
 from typing import Any, NamedTuple
 
 from fastmcp.tools.base import ToolResult
-from prefab_ui.app import PrefabApp
-from prefab_ui.components import Column, Heading, Metric, Row
 
-from ..chart_ui import (
-    DASHBOARD_THEME,
-    bounded_app_result,
-    build_chart_series,
-    build_timeseries_area_chart,
-)
 from ..charts import (
     extract_series_fields,
     prepare_chart_series,
@@ -59,6 +51,16 @@ def _build_series_chart(
     series are kept and the rest are summed interval by interval into one
     ``Other`` series, so the plotted totals still match the summary (issue #789).
     """
+    from prefab_ui.app import PrefabApp
+    from prefab_ui.components import Column, Heading, Metric, Row
+
+    from ..chart_ui import (
+        DASHBOARD_THEME,
+        bounded_app_result,
+        build_chart_series,
+        build_timeseries_area_chart,
+    )
+
     chart_data, chart_series_data, total_queries = prepare_chart_series(times, series_data)
     chart_series = build_chart_series(chart_series_data)
 
@@ -173,39 +175,6 @@ async def _fetch_series_payload(
     streaming; the cap stays here because it is what a series endpoint is.
     """
     return await fetch_analytics_payload(url, params, max_response_bytes=MAX_SERIES_RESPONSE_BYTES)
-
-
-async def _plot_analytics_series_impl(
-    metric: str,
-    profile_id: OptionalProfileId = None,
-    from_time: str | int = "-1d",
-    to_time: str | int = "now",
-    interval: int = 3600,
-    alignment: str = "end",
-    timezone: str = "GMT",
-    partials: str | bool = "none",
-) -> dict[str, Any] | ToolResult:
-    """Generate an interactive chart from a NextDNS analytics time-series endpoint."""
-    from_time = normalize_time_value(from_time)
-    to_time = normalize_time_value(to_time)
-    normalized_partials, partials_error = _normalize_and_validate_partials(partials)
-    if partials_error:
-        return partials_error
-
-    validated = _validate_plot_params(metric, interval, profile_id, from_time, to_time)
-    if isinstance(validated, _PlotParamsError):
-        return validated.error
-
-    params: dict[str, Any] = build_series_params(
-        from_time=from_time,
-        to_time=to_time,
-        interval=interval,
-        alignment=alignment,
-        timezone=timezone,
-        partials=normalized_partials,
-    )
-
-    return await _fetch_plot_series(metric, validated.profile_id, params)
 
 
 def _normalize_and_validate_partials(partials: str | bool) -> tuple[Any, dict[str, Any] | None]:
@@ -327,13 +296,23 @@ async def plotAnalytics(
     Returns:
         A FastMCP ToolResult containing an interactive Prefab chart, or an error dict if data is unavailable.
     """
-    return await _plot_analytics_series_impl(
-        metric=metric,
-        profile_id=profile_id,
+    from_time = normalize_time_value(from_time)
+    to_time = normalize_time_value(to_time)
+    normalized_partials, partials_error = _normalize_and_validate_partials(partials)
+    if partials_error:
+        return partials_error
+
+    validated = _validate_plot_params(metric, interval, profile_id, from_time, to_time)
+    if isinstance(validated, _PlotParamsError):
+        return validated.error
+
+    params: dict[str, Any] = build_series_params(
         from_time=from_time,
         to_time=to_time,
         interval=interval,
         alignment=alignment,
         timezone=timezone,
-        partials=partials,
+        partials=normalized_partials,
     )
+
+    return await _fetch_plot_series(metric, validated.profile_id, params)

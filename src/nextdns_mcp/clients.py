@@ -1,16 +1,17 @@
-"""HTTP client with profile access control for NextDNS MCP Server.
+"""HTTP clients with profile access control and lazy per-owner client lifecycle.
 
 SPDX-License-Identifier: MIT
 """
 
+import asyncio
 import functools
 import logging
 import re
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Protocol, Self
 
 import httpx
 
@@ -22,10 +23,12 @@ from .config import (
     get_api_key,
     get_http_timeout,
     load_profile_access_control,
+    publish_owner,
+    resolve_owner,
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
 from .errors import ErrorCode, MissingApiKeyError, StateOwnershipError, error_payload
-from .state import LazyAsyncClientOwner, publish_owner, resolve_owner, resolve_state_attribute
+from .utils import await_uninterruptibly
 
 logger = logging.getLogger(__name__)
 
@@ -429,6 +432,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         transport: Any = None,
         follow_redirects: bool = False,
         configured_base: str | None = None,
+        acl_resolver: Callable[[], ProfileAccessControl] | None = None,
     ) -> None:
         kwargs: dict[str, Any] = {"headers": headers, "follow_redirects": follow_redirects}
         if base_url is not None:
@@ -438,6 +442,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         if transport is not None:
             kwargs["transport"] = transport
         super().__init__(httpx.AsyncClient(**kwargs), configured_base)
+        self._acl_resolver = acl_resolver
 
     @property
     def timeout(self) -> httpx.Timeout:
@@ -545,7 +550,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         request_path = _normalized_request_path(parsed)
         profile_id = _extract_profile_id_from_path(request_path)
 
-        access = load_profile_access_control()
+        access = self._acl_resolver() if self._acl_resolver is not None else load_profile_access_control()
 
         if profile_id:
             self._check_access(profile_id, method, access)
@@ -684,7 +689,10 @@ def create_nextdns_client(config: ServerConfig | None = None) -> AccessControlle
         ConfigurationError: If the API key is absent or empty, or
             NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
     """
-    return AccessControlledClient(**_authenticated_client_kwargs(config))
+    kwargs = _authenticated_client_kwargs(config)
+    if config is not None:
+        return AccessControlledClient(**kwargs, acl_resolver=config.resolve_access_control)
+    return AccessControlledClient(**kwargs)
 
 
 class RawProbeTransport(_WrappedHttpxClient):
@@ -803,6 +811,133 @@ def _create_owned_probe_client(config: ServerConfig | None) -> RawProbeTransport
     return create_raw_probe_client() if config is None else create_raw_probe_client(config)
 
 
+def resolve_http_timeout(config: ServerConfig | None) -> float:
+    """The HTTP timeout from ``config``'s snapshot, or the process environment when there is none."""
+    return config.http_timeout if config is not None else get_http_timeout()
+
+
+class SupportsAclose(Protocol):
+    """The close contract every lazily owned async client implements."""
+
+    async def aclose(self) -> None: ...
+
+
+class _GenerationRetiredError(Exception):
+    """Internal signal that a build's generation retired before storing into the slot."""
+
+
+class LazyAsyncClientOwner[ClientT: SupportsAclose]:
+    """One async client built on first use and closed per generation.
+
+    Warm ``get_async()`` reads the slot and returns synchronously with zero task
+    creation and no lock. Cold builds run the factory in ``asyncio.to_thread``
+    inside a shielded task tracked in ``_pending_builds``. ``aclose()`` increments
+    ``_generation`` and detaches ``_client`` synchronously, so callers arriving
+    after close begins never receive a retiring client and build on the new
+    generation; builds that finish for a retired generation close their client
+    themselves instead of storing it.
+    """
+
+    def __init__(
+        self,
+        factory: Callable[[ServerConfig | None], ClientT],
+        config: ServerConfig | None = None,
+        client: ClientT | None = None,
+    ) -> None:
+        self.config = config
+        self._factory = factory
+        self._client: ClientT | None = client
+        self._build_lock = asyncio.Lock()
+        self._pending_builds: set[asyncio.Task[ClientT]] = set()
+        self._build_generations: dict[asyncio.Task[ClientT], int] = {}
+        self._generation = 0
+
+    def get(self) -> ClientT:
+        """Return this owner's client, creating it synchronously on first use.
+
+        Raises:
+            StateOwnershipError: When the slot is empty and an async build is
+                pending on this owner; async callers must use ``get_async()``.
+        """
+        if self._client is None and self._pending_builds:
+            raise StateOwnershipError(
+                "An async client build is in flight on this owner; call get_async() instead of get()."
+            )
+        if self._client is None:
+            self._client = self._factory(self.config)
+        return self._client
+
+    async def get_async(self) -> ClientT:
+        """Return the warm client synchronously, or build one off-loop for the current generation."""
+        client = self._client
+        if client is not None:
+            return client
+        while True:
+            generation = self._generation
+            task = asyncio.create_task(self._build_for_generation(generation))
+            self._pending_builds.add(task)
+            self._build_generations[task] = generation
+            task.add_done_callback(self._build_done)
+            try:
+                client = await asyncio.shield(task)
+            except _GenerationRetiredError:
+                continue
+            # An aclose() may have detached and closed ``client`` while this caller
+            # was still queued to resume from the completed build task.
+            if self._client is client and self._generation == generation:
+                return client
+
+    async def _build_for_generation(self, generation: int) -> ClientT:
+        """Build under the build lock for ``generation`` unless it retired meanwhile."""
+        async with self._build_lock:
+            if generation != self._generation:
+                raise _GenerationRetiredError
+            if self._client is not None:
+                return self._client
+            client = await asyncio.to_thread(self._factory, self.config)
+            if generation != self._generation:
+                with suppress(Exception):
+                    await client.aclose()
+                raise _GenerationRetiredError
+            self._client = client
+            return client
+
+    def _build_done(self, task: asyncio.Task[ClientT]) -> None:
+        """Untrack a finished build task and mark any exception as retrieved."""
+        self._pending_builds.discard(task)
+        self._build_generations.pop(task, None)
+        if not task.cancelled():
+            task.exception()
+
+    async def _drain_and_close(self, client: ClientT | None, pending: tuple[asyncio.Task[ClientT], ...]) -> None:
+        """Await the retiring generation's builds, then close the detached client."""
+        for task in pending:
+            with suppress(Exception, asyncio.CancelledError):
+                await asyncio.shield(task)
+        if client is not None:
+            await client.aclose()
+
+    async def aclose(self) -> None:
+        """Retire the current generation and close its client, uninterruptibly.
+
+        Callers arriving after this method starts build on the new generation.
+        Cancelling ``aclose`` delays the ``CancelledError`` until every client of
+        the retiring generation has been closed; a later close rebuilds fresh.
+        """
+        generation = self._generation
+        self._generation = generation + 1
+        client = self._client
+        self._client = None
+        pending = tuple(task for task, built_gen in self._build_generations.items() if built_gen <= generation)
+        close_task = asyncio.create_task(self._drain_and_close(client, pending))
+        cancelled = await await_uninterruptibly(close_task)
+        if cancelled:
+            with suppress(Exception):
+                close_task.result()
+            raise asyncio.CancelledError
+        close_task.result()
+
+
 class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
     """Owns one authenticated NextDNS API client for one explicit lifetime.
 
@@ -890,14 +1025,3 @@ async def close_api_client() -> None:
     picking up any updated configuration (such as ``NEXTDNS_HTTP_TIMEOUT``).
     """
     await current_api_client_owner().aclose()
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily expose the ``api_client`` client for backward compatibility.
-
-    An absent owner answers as an absent attribute so ``hasattr()`` and
-    ``getattr(..., default)`` stay ordinary probes (issue #1049).
-    """
-    if name == "api_client":
-        return resolve_state_attribute(get_api_client, name, __name__)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

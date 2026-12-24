@@ -8,13 +8,14 @@ import httpx
 import pytest
 from fastmcp import Client, FastMCP
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp import state
-from nextdns_mcp.lifespan import server_lifespan
+from nextdns_mcp import clients as client_module
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
+from nextdns_mcp.resources import server_lifespan
 from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
+from nextdns_mcp.tools.logs import redirects as logs_redirects
+from nextdns_mcp.tools.logs import retention as logs_retention
 
 
 class TestCreateMcpServer:
@@ -134,34 +135,15 @@ class TestProductionServerTools:
         with pytest.raises(RuntimeError, match="Composite tool registration drifted from the catalog"):
             server_module.build_mcp_server()
 
-    def test_stale_composite_attribute_raises_attribute_error(self, monkeypatch):
-        """A catalogued name with no matching function is still an absent module attribute.
-
-        The lazy attribute surface must honour the module-level ``AttributeError``
-        contract even if the imported function's ``__name__`` drifts from the
-        catalog, so ``hasattr`` and ``getattr(..., default)`` stay usable.
-        """
+    def test_composite_module_attributes_are_not_shims(self):
+        """Composite functions live on their tool modules; server.py has no __getattr__ shim."""
         from nextdns_mcp import server as server_module
+        from nextdns_mcp.tools.plots import plotAnalytics
 
-        monkeypatch.setattr(server_module, "_composite_tools", lambda: ())
-        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'"):
-            _ = server_module.plotAnalytics
+        assert not hasattr(server_module, "__getattr__")
         assert not hasattr(server_module, "plotAnalytics")
         assert getattr(server_module, "plotAnalytics", None) is None
-
-    def test_unimportable_composite_attribute_raises_attribute_error(self, monkeypatch):
-        """An ImportError from the lazy tool layer is an absent module attribute too."""
-        from nextdns_mcp import server as server_module
-
-        def _unimportable():
-            raise ImportError("tool layer unavailable")
-
-        monkeypatch.setattr(server_module, "_composite_tools", _unimportable)
-        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'") as excinfo:
-            _ = server_module.plotAnalytics
-        assert isinstance(excinfo.value.__cause__, ImportError)
-        assert not hasattr(server_module, "plotAnalytics")
-        assert getattr(server_module, "plotAnalytics", None) is None
+        assert plotAnalytics.__name__ == "plotAnalytics"
 
     def test_reading_the_catalog_imports_no_prefab_ui(self):
         """``published_tool_names()`` is metadata: reading it renders nothing (issue #780).
@@ -310,7 +292,7 @@ class TestServerLifespan:
         """Server lifespan exit must close every long-lived client owned by the server."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
@@ -343,11 +325,11 @@ class TestServerLifespan:
         The teardown runs through ``ServerResources.aclose()``'s
         ``AsyncExitStack``: every close is attempted, the first failure is
         re-raised only after the last close has run, and the lifespan's
-        ``finally`` still resets the ambient context var.
+        ``finally`` releases every owned client.
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
@@ -357,26 +339,24 @@ class TestServerLifespan:
 
         monkeypatch.setattr(resources.probe_client, "aclose", boom)
 
-        ambient_redirect_owner = logs_module._redirect_client_owner.get()
+        ambient_redirect_owner = logs_redirects._redirect_client_owner.get()
         with pytest.raises(RuntimeError, match="injected probe close failure"):
             async with server._lifespan_manager():
                 api_client = resources.api_client.get()
                 doh_client = resources.doh_client.get()
                 resources.redirect_client._get_transport()
-                assert state.ambient_resources.get() is resources
                 assert client_module.api_client_owner.get() is None
                 assert doh_module.doh_client_owner.get() is None
-                assert logs_module._download_registry.get() is None
-                assert logs_module._redirect_client_owner.get() is ambient_redirect_owner
+                assert logs_retention._download_registry.get() is None
+                assert logs_redirects._redirect_client_owner.get() is ambient_redirect_owner
 
         assert api_client.is_closed, "the close before the failure must still have run"
         assert doh_client.is_closed, "a failed probe close skipped the DoH client close"
         assert resources.redirect_client._transport is None, "a failed probe close skipped the redirect pool close"
-        assert state.ambient_resources.get() is None
         assert client_module.api_client_owner.get() is None
         assert doh_module.doh_client_owner.get() is None
-        assert logs_module._download_registry.get() is None
-        assert logs_module._redirect_client_owner.get() is ambient_redirect_owner
+        assert logs_retention._download_registry.get() is None
+        assert logs_redirects._redirect_client_owner.get() is ambient_redirect_owner
 
     @pytest.mark.asyncio
     async def test_real_client_session_closes_http_clients_on_disconnect(self, mock_api_key, monkeypatch):
@@ -388,7 +368,7 @@ class TestServerLifespan:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
@@ -413,7 +393,7 @@ class TestServerLifespan:
         """One embedded server's shutdown must not close another live server's clients."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server_a = create_mcp_server()
         server_b = create_mcp_server()
@@ -674,12 +654,29 @@ class TestDownloadOwnershipIsPerServer:
         server_a = create_mcp_server()
         server_b = create_mcp_server()
 
+        from fastmcp.server.dependencies import fastmcp_request_ctx
+
+        from nextdns_mcp.resources import RESOURCES_LIFESPAN_KEY, server_resources
+
+        class _Bound:
+            def __init__(self, res):
+                self.lifespan_context = {RESOURCES_LIFESPAN_KEY: res}
+
         async with server_lifespan(server_a):
-            logs_module.note_successful_download(str(server_a_csv), True)
-            async with server_lifespan(server_b):
-                logs_module.note_successful_download(str(server_b_csv), True)
-            assert not server_b_csv.exists()
-            assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
+            res_a = server_resources(server_a)
+            token_a = fastmcp_request_ctx.set(_Bound(res_a))  # type: ignore[arg-type]
+            try:
+                logs_module.note_successful_download(str(server_a_csv), True)
+                async with server_lifespan(server_b):
+                    token_b = fastmcp_request_ctx.set(_Bound(server_resources(server_b)))  # type: ignore[arg-type]
+                    try:
+                        logs_module.note_successful_download(str(server_b_csv), True)
+                    finally:
+                        fastmcp_request_ctx.reset(token_b)
+                assert not server_b_csv.exists()
+                assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
+            finally:
+                fastmcp_request_ctx.reset(token_a)
 
         assert not server_a_csv.exists()
 

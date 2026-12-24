@@ -232,9 +232,6 @@ class TestServerModuleReExports:
         from nextdns_mcp import run_options
 
         assert server_module.get_mcp_run_options is run_options.get_mcp_run_options
-        assert server_module._resolve_transport is run_options._resolve_transport
-        assert server_module._parse_port is run_options._parse_port
-        assert server_module._is_loopback_host is run_options._is_loopback_host
 
     def test_catalog_helpers_remain_importable_from_server(self):
         import nextdns_mcp.server as server_module

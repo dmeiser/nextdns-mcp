@@ -22,9 +22,11 @@ import httpcore
 import httpx
 import pytest
 
-from nextdns_mcp import state as state_module
+from nextdns_mcp import clients as state_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard, redirects
+from nextdns_mcp.tools.logs import guard as logs_guard
+from nextdns_mcp.tools.logs import redirects as logs_redirects
 from tests.unit._log_download_guard_support import (
     PRIVATE_IPS,
     PUBLIC_IP,
@@ -45,11 +47,11 @@ class TestAddressVetting:
 
     @pytest.mark.parametrize("address", PRIVATE_IPS)
     def test_a_non_public_address_is_not_public(self, address):
-        assert logs_module._is_public_address(address) is False
+        assert logs_guard._is_public_address(address) is False
 
     @pytest.mark.parametrize("address", [PUBLIC_IP, "8.8.4.4", "2606:4700:4700::1111"])
     def test_a_globally_routable_address_is_public(self, address):
-        assert logs_module._is_public_address(address) is True
+        assert logs_guard._is_public_address(address) is True
 
     def test_the_shared_resolver_answers_with_the_real_sockaddr_shape(self):
         """The shared fake-DNS fixture keeps the caller's port and the family's shape.
@@ -547,7 +549,7 @@ class TestUnauthenticatedFollowUp:
             ]
         )
 
-        payload = await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "download.csv"))
+        payload = await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "download.csv"))
 
         assert payload["row_count"] == 2
         assert [url for _, url in follower.calls] == [signed, "https://storage.example/second.csv"]
@@ -584,14 +586,14 @@ class TestUnauthenticatedFollowUp:
         """A cycle cannot hang the call: the hop count is bounded."""
         hops = [
             _FakeResponse(f"https://storage.example/{n}", location=f"https://storage.example/{n + 1}")
-            for n in range(logs_module._MAX_DOWNLOAD_REDIRECTS + 3)
+            for n in range(logs_redirects._MAX_DOWNLOAD_REDIRECTS + 3)
         ]
         client = unauthenticated(hops)
         with pytest.raises(httpx.TooManyRedirects):
-            await logs_module._follow_redirects_to_tempfile(
+            await logs_redirects._follow_redirects_to_tempfile(
                 httpx.URL("https://storage.example/0"), str(tmp_path / "d.csv")
             )
-        assert len(client.calls) == logs_module._MAX_DOWNLOAD_REDIRECTS + 1
+        assert len(client.calls) == logs_redirects._MAX_DOWNLOAD_REDIRECTS + 1
 
     async def test_the_redirect_chain_reuses_one_pool_closed_at_shutdown(self, tmp_path, unauthenticated):
         """Two downloads borrow one persistent pool (issue #656), each with its own
@@ -604,7 +606,7 @@ class TestUnauthenticatedFollowUp:
         )
         owner = redirects.current_redirect_client_owner()
         for name in ("one.csv", "two.csv"):
-            await logs_module._follow_redirects_to_tempfile(
+            await logs_redirects._follow_redirects_to_tempfile(
                 httpx.URL(f"https://storage.example/{name}"), str(tmp_path / name)
             )
         assert len(client.calls) == 2
@@ -809,7 +811,7 @@ class TestUnauthenticatedFollowUp:
             ]
         )
         for name in ("one.csv", "two.csv"):
-            await logs_module._follow_redirects_to_tempfile(
+            await logs_redirects._follow_redirects_to_tempfile(
                 httpx.URL(f"https://storage.example/{name}"), str(tmp_path / name)
             )
         assert client.jars == [{}, {}], f"a download requested with the previous download's cookies: {client.jars}"
@@ -820,7 +822,7 @@ class TestUnauthenticatedFollowUp:
         client = unauthenticated([_FakeResponse("https://storage.example/one.csv", chunks=["a\n"])])
         async with redirects.current_redirect_client_owner().open_chain() as chain_client:
             chain_client.cookies["session"] = "stale"
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/one.csv"), str(tmp_path / "one.csv")
         )
         assert client.jars == [{}], f"the chain started with a cookie from another jar: {client.jars}"
@@ -838,7 +840,7 @@ class TestUnauthenticatedFollowUp:
                 _FakeResponse("https://storage.example/final.csv", chunks=["host,reason\na.com,blocked\n"]),
             ]
         )
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/first.csv"), str(tmp_path / "d.csv")
         )
         assert client.jars == [{}, {"session": "s1"}], "the chain must not clear its own hops' cookies"
@@ -859,11 +861,11 @@ class TestUnauthenticatedFollowUp:
             ]
         )
         monkeypatch.setattr(state_module, "get_http_timeout", lambda: 5.0)
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/one.csv"), str(tmp_path / "one.csv")
         )
         monkeypatch.setattr(state_module, "get_http_timeout", lambda: 9.0)
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/two.csv"), str(tmp_path / "two.csv")
         )
         assert client.timeouts == [5.0, 9.0], f"the request timeout froze at first construction: {client.timeouts}"

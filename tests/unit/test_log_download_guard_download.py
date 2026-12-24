@@ -25,13 +25,15 @@ from typing import Any
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import clients as state_module
 from nextdns_mcp import config
-from nextdns_mcp import state as state_module
-from nextdns_mcp.client import AccessDeniedError
+from nextdns_mcp.clients import AccessDeniedError
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard, preview, stream
+from nextdns_mcp.tools.logs import redirects as logs_redirects
+from nextdns_mcp.tools.logs import stream as logs_stream
 from tests.unit._log_download_guard_support import (
     PUBLIC_IP,
 )
@@ -75,10 +77,7 @@ class TestDownloadTool:
     ):
         """The initial download fetch resolves the owner directly, without client.api_client."""
 
-        def no_shim(name):
-            raise AssertionError(f"the deprecated client.{name} shim was used")
-
-        monkeypatch.setattr(client_module, "__getattr__", no_shim)
+        assert not hasattr(client_module, "__getattr__")
         with owned_fake_api_client(
             _FakeClient(
                 [
@@ -361,7 +360,7 @@ class TestStreamedFailureIsTyped:
             pass
 
         with pytest.raises(httpx.HTTPStatusError):
-            await logs_module._raise_for_streamed_status(response)
+            await logs_stream._raise_for_streamed_status(response)
         assert reads == [], "a consumed body must not be re-read"
 
     async def test_the_error_body_read_is_bounded(
@@ -522,7 +521,7 @@ class TestDiallingTheVettedAddress:
         original = socket.getaddrinfo
         signed = "https://storage.example/f.csv"
         unauthenticated([_FakeResponse(signed, chunks=["a,ok\n"])])
-        await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "a.csv"))
+        await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "a.csv"))
         assert socket.getaddrinfo is original
 
 
@@ -539,14 +538,14 @@ class TestPreviewRespectsRecordBoundaries:
     async def test_a_record_split_across_chunks_is_previewed_whole(self, tmp_path, unauthenticated, monkeypatch):
         signed = "https://storage.example/file.csv"
         unauthenticated([_FakeResponse(signed, chunks=["host,rea", "son\na.co", "m,blocked\n"])])
-        payload = await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
+        payload = await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
         assert payload["preview"]["text"] == "host,reason\na.com,blocked\n"
         assert payload["preview"]["line_count"] == 2
 
     async def test_the_final_unterminated_record_is_previewed(self, tmp_path, unauthenticated, monkeypatch):
         signed = "https://storage.example/file.csv"
         unauthenticated([_FakeResponse(signed, chunks=["a\nb,c"])])
-        payload = await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
+        payload = await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
         assert payload["preview"]["text"] == "a\nb,c"
 
     async def test_a_record_larger_than_the_preview_does_not_grow_the_carry(
@@ -556,7 +555,7 @@ class TestPreviewRespectsRecordBoundaries:
         signed = "https://storage.example/file.csv"
         giant = "x" * (logs_module.DOWNLOAD_PREVIEW_MAX_BYTES * 2 + 1024)
         unauthenticated([_FakeResponse(signed, chunks=[giant[: len(giant) // 2], giant[len(giant) // 2 :] + "\n"])])
-        payload = await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
+        payload = await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "d.csv"))
         assert payload["row_count"] == 1
         assert payload["preview"]["line_count"] <= 1
 
@@ -585,11 +584,11 @@ class TestConcurrentDownloadsDoNotSerialize:
         try:
             with logs_module.redirect_client_owned(owner):
                 task_a = asyncio.create_task(
-                    logs_module._follow_redirects_to_tempfile(httpx.URL(a_url), str(tmp_path / "a.csv"))
+                    logs_redirects._follow_redirects_to_tempfile(httpx.URL(a_url), str(tmp_path / "a.csv"))
                 )
                 await asyncio.wait_for(a_started.wait(), timeout=5)
                 async with asyncio.timeout(2):
-                    result_b = await logs_module._follow_redirects_to_tempfile(
+                    result_b = await logs_redirects._follow_redirects_to_tempfile(
                         httpx.URL(b_url), str(tmp_path / "b.csv")
                     )
                     await sibling.aclose()
@@ -620,7 +619,7 @@ class TestConcurrentDownloadsDoNotSerialize:
             async with asyncio.timeout(5):
                 payloads = await asyncio.gather(
                     *(
-                        logs_module._follow_redirects_to_tempfile(httpx.URL(url), str(tmp_path / f"{index}.csv"))
+                        logs_redirects._follow_redirects_to_tempfile(httpx.URL(url), str(tmp_path / f"{index}.csv"))
                         for index, url in enumerate(urls)
                     )
                 )
@@ -676,7 +675,7 @@ class TestOversizedRecordAtEof:
 def test_download_error_details_url_raises():
     from types import SimpleNamespace
 
-    from nextdns_mcp.tools.logs import _download_error_details
+    from nextdns_mcp.tools.logs.tool import _download_error_details
 
     class Req:
         @property

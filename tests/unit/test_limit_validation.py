@@ -14,7 +14,7 @@ import httpx
 import pytest
 from fastmcp.tools.base import ToolResult
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.tools import dashboard as dash_module
 from nextdns_mcp.tools import plots as plots_module

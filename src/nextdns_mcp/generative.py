@@ -27,7 +27,7 @@ from pydantic import AnyUrl
 
 from .catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from .chart_ui import rendered_app
-from .config import is_read_only
+from .config import current_access_control
 from .constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI
 from .errors import ErrorCode, error_payload
 from .generative_sandbox import (
@@ -49,6 +49,7 @@ from .generative_validation import (
 from .payload import code_sha256
 from .renderer_resource import bundled_renderer_csp, bundled_renderer_html
 from .typed_error_tool import TypedArgumentTool
+from .utils import await_uninterruptibly
 
 logger = logging.getLogger(__name__)
 
@@ -117,29 +118,12 @@ async def _await_worker_stop(stop_task: asyncio.Task[None]) -> bool:
     failed: ``Task.exception()`` raises for it, and letting that escape would
     abort the sweep part-way and abandon the reaps already started (#996).
     """
-    cancelled = await _await_uninterruptibly(stop_task)
+    cancelled = await await_uninterruptibly(stop_task)
     if stop_task.cancelled():
         return True
     error = stop_task.exception()
     if error is not None:
         logger.warning("Failed to stop the Generative UI sandbox subprocess", exc_info=error)
-    return cancelled
-
-
-async def _await_uninterruptibly(task: asyncio.Future[Any]) -> bool:
-    """Wait for ``task`` to finish even if this caller is cancelled repeatedly.
-
-    Teardown work that owns a subprocess cannot be abandoned part-way: the
-    thread running it outlives the await. Returns ``True`` when a cancellation
-    reached the caller, so the caller can finish its work and re-raise it
-    afterwards instead of swallowing it (issue #996).
-    """
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
-        except asyncio.CancelledError:
-            cancelled = True
     return cancelled
 
 
@@ -296,7 +280,7 @@ class PrefabGenerativeUI(Provider):
             # own finally; a second offload would only re-take an empty slot.
             self._active_workers.discard(worker)
             return
-        cancelled = await _await_uninterruptibly(stop_task)
+        cancelled = await await_uninterruptibly(stop_task)
         self._active_workers.discard(worker)
         if not cancelled:
             stop_task.result()
@@ -321,7 +305,7 @@ class PrefabGenerativeUI(Provider):
         if not warm_tasks:
             return False
         join = asyncio.ensure_future(asyncio.gather(*warm_tasks, return_exceptions=True))
-        cancelled = await _await_uninterruptibly(join)
+        cancelled = await await_uninterruptibly(join)
         for result in join.result():
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 logger.warning("Failed to stop a Generative UI sandbox warm-up worker", exc_info=result)
@@ -464,7 +448,7 @@ def _build_generate_tool(
     """The generate_prefab_ui tool: size and placement guards, the sandbox run, then tree validation."""
 
     async def generate_ui(code: str, data: str | dict[str, Any] | None = None) -> PrefabApp | ToolResult:
-        if is_read_only():
+        if current_access_control().read_only:
             # The catalog withholds this tool in read-only mode; this refusal covers a
             # server that registers the provider directly, so the gate is not bypassable.
             logger.warning("generate_prefab_ui refused: read-only mode denies every operation that changes state")
