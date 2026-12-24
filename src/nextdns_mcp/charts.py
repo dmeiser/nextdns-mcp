@@ -2,14 +2,14 @@
 
 Both hand-written analytics surfaces consume this module - ``tools.plots`` plots one
 series, ``tools.dashboard`` renders many - and neither one owns it. The primitives
-used to live in ``tools.plots`` and be imported by name from there, which made a
-rename inside the plotting tool a silent break in the dashboard and left a 1,100-line
-module reaching across a module boundary for ``_``-prefixed names. Public names here
-are the contract; the ``_``-prefixed helpers are this module's own detail.
+live here, not inside either surface: a rename in one surface must not silently
+break the other across a module boundary, and neither surface may reach into the
+other's ``_``-prefixed names. Public names here are the contract; the
+``_``-prefixed helpers are this module's own detail.
 
 Nothing in this module imports the Prefab UI component library. The builders that
 need it - the dashboard theme, the ``ChartSeries`` metadata, the shared
-``AreaChart`` factory - live beside it in ``chart_ui`` (issue #550). The split is
+``AreaChart`` factory - live beside it in ``chart_ui``. The split is
 what lets ``spec_tools``, the door every generated tool stands behind, price a
 series request through this module without pulling the component tree into a
 process that renders nothing.
@@ -35,17 +35,17 @@ PLOT_MAX_POINTS = 2000
 # bound MCP/LLM context size.
 PLOT_CHART_MAX_POINTS = 250
 
-# Browser JSON.parse loses integer precision beyond this range (issue #763).
+# Browser JSON.parse loses integer precision beyond this range.
 _MAX_EXACT_JSON_INTEGER = 2**53 - 1
 
-# A 500-row upstream answer otherwise becomes 500 rendered bars or slices (issue #789).
+# A 500-row upstream answer otherwise becomes 500 rendered bars or slices.
 CHART_MAX_CATEGORIES = 25
 
 CHART_MAX_SERIES = 25
 
 CHART_ROLLUP_LABEL = "Other"
 
-# Shared series palette (issue #1262): the primary series and the blocked
+# Shared series palette: the primary series and the blocked
 # series take these colours on every hand-written analytics surface.
 # They live here, in the UI-free module, so ``chart_ui`` and the dashboard
 # builders reference one definition instead of repeating hex literals;
@@ -84,7 +84,7 @@ def _finite_query_count(value: Any) -> int | float:
     Non-numeric strings, NaN/Infinity, and integers too large to survive JSON
     parsing are upstream data, not plottable counts. Coalescing them to 0 keeps
     the series shape intact without handing a value the chart renderer cannot
-    draw (issue #763).
+    draw.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
@@ -126,8 +126,8 @@ def _with_queries(pair: _PreparedSeries, queries: list[int | float]) -> _Prepare
 def _extract_series_queries(series_data: list[dict[str, Any]]) -> list[list[int | float]]:
     """Read and validate each series' query list once, in series order.
 
-    A missing or null ``queries`` value becomes an empty list here, which is the
-    same coalescing the per-point build used to repeat for every timestamp.
+    A missing or null ``queries`` value becomes an empty list here, so the
+    per-point build never has to repeat that coalescing for every timestamp.
     Every retained entry is a finite number so neither this builder nor the
     bucketer downstream can put an unplottable value in the chart.
     """
@@ -160,8 +160,7 @@ def build_chart_data(
     """Build the list of data rows for the Prefab LineChart.
 
     Each series' query list is extracted before the timestamp loop, so a chart of
-    N intervals over M series reads M query lists instead of N x M of them
-    (issue #434).
+    N intervals over M series reads M query lists instead of N x M of them.
     """
     query_lists = _extract_series_queries(series_data)
     series_keys = [f"series_{idx}" for idx in range(len(query_lists))]
@@ -192,7 +191,7 @@ def _sum_query_bucket(values: Iterable[int | float]) -> int | float:
     Valid counts are JSON-safe integers or finite floats. Adding a large int
     to a float at the edge of the double range can raise during conversion, and
     a sum of finite floats can reach infinity. Either makes the whole bucket
-    unplottable, so it falls back to zero (issue #763). An integer sum past
+    unplottable, so it falls back to zero. An integer sum past
     the JSON exact-integer range likewise falls back to zero.
     """
     return _bounded_total(_sum_validated(values))
@@ -304,7 +303,7 @@ def cap_chart_series(
 
     The series a ``;series`` endpoint returns is bounded only by what upstream
     groups - a devices metric on a large network answers one series per device -
-    and each one costs a value in every chart row (issue #789). The busiest
+    and each one costs a value in every chart row. The busiest
     ``max_series - 1`` series are kept and the omitted ones are summed interval by
     interval into a final rollup series, so the chart still accounts for every
     query it was given. A payload already inside the budget comes back untouched.
@@ -356,8 +355,8 @@ def _relative_offset_seconds(match: re.Match[str]) -> int:
 
     A ``float`` sign converts the amount to a double before the unit multiplies,
     so a ~305-digit offset finishes past the float range and answers
-    ``inf``/``-inf`` with no ``OverflowError`` for the caller to catch
-    (issue #979). Python ints overflow nothing, so only the caller's final
+    ``inf``/``-inf`` with no ``OverflowError`` for the caller to catch. Python
+    ints overflow nothing, so only the caller's final
     ``now + offset`` can raise.
     """
     sign = -1 if match.group(1) else 1
@@ -370,7 +369,7 @@ def _relative_time_seconds(text: str, now: float) -> float | None:
     Total: an offset with a huge digit count (``-9`` + 400 digits + ``d``) is
     syntactically a relative offset but cannot be added to a float - the
     unresolvable-None path covers it, same as an unparseable one. Past
-    CPython's 4300-digit integer-string limit (issue #544) ``int()`` itself
+    CPython's 4300-digit integer-string limit, ``int()`` itself
     raises ``ValueError`` on the same kind of input, and the same None is
     the answer.
 
@@ -498,7 +497,7 @@ def _budget_exceeded_error(start: float, end: float, span: float, interval: int)
     """Typed error naming the point budget the resolved range blows and what to change."""
     max_span = PLOT_MAX_POINTS * interval
     # Two finite endpoints can still subtract to ``inf`` (e.g. -1e308 to +1e308),
-    # so the span gets the same out-of-range honesty as its endpoints (issue #979).
+    # so the span gets the same out-of-range honesty as its endpoints.
     span_text = f"{span:.0f}s" if math.isfinite(span) else "more than 1e308s"
     return error_payload(
         ErrorCode.INVALID_ARGUMENT,
@@ -570,15 +569,14 @@ def series_budget_error(
     it through ``tools.plots._plot_rendered_series`` and ``_build_series_chart``.
     The point budget is enforced where the series request is constructed - as a
     rejection naming the limit, never as a silent substitution of the caller's
-    interval, which would return a different series than the one asked for
-    (issue #267).
+    interval, which would return a different series than the one asked for.
 
     The budget boundary is exact, not approximate: a series answers one point
     per interval *including both endpoints*, so a span of ``n * interval`` is
     ``n + 1`` points. A span must stay strictly under
     ``PLOT_MAX_POINTS * interval`` for the answer to fit inside the
-    ``PLOT_MAX_POINTS`` cap - the old ``<=`` admitted exactly the span that
-    answers 2001 points while naming a 2000-point budget.
+    ``PLOT_MAX_POINTS`` cap: a ``<=`` comparison would admit exactly the span
+    that answers 2001 points while naming a 2000-point budget.
     """
     bounds = _range_bounds_or_error(from_time, to_time, current_time() if now is None else now)
     if isinstance(bounds, dict):
@@ -597,8 +595,8 @@ def extract_series_fields(payload: dict[str, Any]) -> tuple[list[Any], list[Any]
 
     Nulls are normalized with ``or`` rather than ``dict.get(key, default)``:
     the default only applies when a key is *absent*, so a JSON ``null`` from
-    the API would otherwise reach ``.get()`` and raise ``AttributeError``
-    (issue #286). Any other unexpected shape raises and is normalized to an
+    the API would otherwise reach ``.get()`` and raise ``AttributeError``. Any
+    other unexpected shape raises and is normalized to an
     ``internal_error`` payload by the caller, like every other failure path.
     """
     meta = payload.get("meta") or {}

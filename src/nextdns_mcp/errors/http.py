@@ -79,8 +79,8 @@ def http_error_payload(message: str, exc: Exception, fallback_code: str = ErrorC
     If the failed response body is a structured JSON error, its fields are
     surfaced so they are not lost, with every string (top level or nested in
     dicts and lists) bounded at ``MAX_RESPONSE_BODY_CHARS`` and the payload
-    flagged with ``response_body_truncated`` when any value was cut (issue
-    #297). Bodies past ``MAX_ERROR_JSON_BYTES`` or not shaped as a JSON object
+    flagged with ``response_body_truncated`` when any value was cut. Bodies
+    past ``MAX_ERROR_JSON_BYTES`` or not shaped as a JSON object
     are never decoded; the bounded prefix stands in for them. Otherwise a
     generic payload built from ``fallback_code`` is returned, always carrying
     ``status_code`` when the response has one. The composed payload is finally
@@ -163,7 +163,7 @@ def _attach_error_body(payload: dict[str, Any], response: Any) -> None:
 
     An unparseable body is the only case where the text stands in for a
     diagnosis, so it is included - but bounded, because the payload goes into
-    an LLM context and a 2 MB HTML error page does not (issue #297). The
+    an LLM context and a 2 MB HTML error page does not. The
     ``response_body_truncated`` flag covers both ways content was dropped: a
     character cut at the cap, and a byte slice that stopped short of the body.
     """

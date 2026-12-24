@@ -6,7 +6,7 @@ The three hand-written composite operations are named here as static metadata,
 so a reader of the catalog - the initialize instructions, the schema validator,
 the container pre-flight - derives the published names without importing the
 tool modules, whose render path pulls the Prefab UI component tree into the
-process (issue #780).
+process.
 
 Generative-UI tools partitioned by what they answer with. A content tool answers with an
 interactive Prefab UI view, so no payload exists for a schema to describe and schema
@@ -15,11 +15,11 @@ whose shape validation pins, because no endpoint returns it. The partition is th
 classification to make, and it is declared once here, so validation imports it instead of
 restating the names.
 
-This module also owns the two gating decisions ``server.py`` used to make: whether the
-generative-UI names join the published catalog, and whether the ``PrefabGenerativeUI``
+This module also owns the two gating decisions: whether the generative-UI
+names join the published catalog, and whether the ``PrefabGenerativeUI``
 provider is registered on the server. The entry point composes both through
-:func:`enabled_generative_ui_tool_names` and :func:`register_generative_ui_provider` and
-no longer branches on ``is_generative_ui_enabled()`` itself.
+:func:`enabled_generative_ui_tool_names` and :func:`register_generative_ui_provider`
+rather than branching on ``is_generative_ui_enabled()`` itself.
 """
 
 from fastmcp import FastMCP
@@ -81,7 +81,7 @@ def generative_ui_data_tool_names() -> tuple[str, ...]:
 def enabled_generative_ui_tool_names(enabled: bool | None = None, read_only: bool | None = None) -> tuple[str, ...]:
     """The generative-UI names the published catalog includes, decided here.
 
-    The catalog-inclusion gate the entry point used to branch on itself:
+    The catalog-inclusion gate, decided here instead of at the entry point:
     the names join the catalog only when generative UI is enabled, so a
     server built with the feature off publishes exactly the spec and
     composite tools and nothing generative. ``enabled`` is the decision the

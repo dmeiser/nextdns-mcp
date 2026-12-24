@@ -12,9 +12,9 @@ with is the one the current server lifespan owns (the ``download_registry``
 context var, set by ``nextdns_mcp.resources.server_lifespan``, or the
 resources of the FastMCP server serving this request); there is no
 process-global fallback, so a download outside any owner fails fast (see
-``MissingDownloadRegistryError``). The registries used to be one
-process-global set that EVERY server's lifespan emptied, so one embedded
-server deleted another live server's tracked CSVs mid-read.
+``MissingDownloadRegistryError``). One process-global registry would let one
+embedded server's lifespan delete another live server's tracked CSVs
+mid-read.
 Insertion-ordered, so the oldest entry is always first: that order is the
 eviction order (see ``DownloadRegistry.note``).
 
@@ -372,8 +372,7 @@ download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars
     "nextdns_download_registry", default=None
 )
 
-# Compatibility alias for package callers; lifespan uses the public name
-# (issue #783).
+# Compatibility alias for package callers; lifespan uses the public name.
 _download_registry = download_registry
 
 MAX_RETAINED_DOWNLOADS = 8
@@ -459,7 +458,7 @@ def forget_download(path: str) -> None:
     """Undo a registration when the download was cancelled before handoff.
 
     Resolves the owner the same way registration does, so a cancelled download
-    cannot remove another server's entry (issue #642).
+    cannot remove another server's entry.
     """
     with contextlib.suppress(MissingDownloadRegistryError):
         # no owner means there is no registration to undo

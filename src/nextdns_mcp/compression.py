@@ -1,4 +1,4 @@
-"""Accept-Encoding negotiation for the HTTP gzip responder (WORK-492).
+"""Accept-Encoding negotiation for the HTTP gzip responder.
 
 Starlette's ``GZipMiddleware`` picks its responder with a case-sensitive
 substring test (``"gzip" in accept_encoding``), which reads the header neither

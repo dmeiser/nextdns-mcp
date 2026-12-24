@@ -79,7 +79,7 @@ def _fallback_profile_id(tool: str, default_profile: str) -> str:
 
 
 def _bounded_profile_id(arguments: Mapping[str, Any], tool: str = "", default_profile: str = "") -> str:
-    """An unbounded profile_id must not land in the log whole (#766)."""
+    """An unbounded profile_id must not land in the log whole."""
     raw = arguments.get("profile_id")
     if _is_missing_profile_id(raw):
         raw = _fallback_profile_id(tool, default_profile) or raw

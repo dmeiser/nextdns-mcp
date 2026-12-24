@@ -39,7 +39,7 @@ async def _download_logs_controlled(
     Returns a ``(payload, downloaded)`` pair; ``downloaded`` is True only when
     the whole body was written, which is what tells the caller's cleanup guard
     to keep the file. HTTP and unexpected errors are re-raised for the caller's
-    handlers, in the same order the single-function version caught them.
+    handlers.
     """
     try:
         payload = await redirects.stream_download_to_path(profile_id, path, account_bytes)
@@ -62,8 +62,8 @@ async def _download_logs_controlled(
         return error_payload(ErrorCode.DOWNLOAD_TOO_LARGE, str(e)), False
     except TimeoutError:
         # asyncio.timeout raises builtin TimeoutError, not httpx.HTTPError;
-        # without this branch the chain deadline became an empty internal_error
-        # (issue #760).
+        # without this branch the chain deadline would surface as an empty
+        # internal_error.
         logger.error("Timed out while downloading logs")
         return error_payload(ErrorCode.HTTP_ERROR, "Timed out while downloading logs"), False
 

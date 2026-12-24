@@ -15,9 +15,12 @@ Subcommands:
     bump   compute the next version from a baseline and rewrite the four files
     check  verify the four files agree and are ahead of a baseline checkout
 
-The standalone ``--check`` flag verifies the other release-facing artifact:
-that ``CHANGELOG.md`` carries a ``## [<version>]`` heading for the current
-``pyproject.toml`` version.
+The ``check`` subcommand deliberately does not guard ``CHANGELOG.md``: the
+automated release PRs (``version-bumper.yml``, ``weekly-maintenance.yml``)
+bump only the four version files and ``uv.lock``, so a heading requirement
+there would block every one of them forever. The standalone ``--check`` flag
+verifies the other release-facing artifact: that ``CHANGELOG.md`` carries a
+``## [<version>]`` heading for the current ``pyproject.toml`` version.
 """
 
 from __future__ import annotations
@@ -192,18 +195,19 @@ def cmd_bump(args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_version_errors(
-    root: Path, project_version: str, baseline_version: str, versions: dict[str, str | None]
-) -> list[str]:
-    """The list of guard failures for the given versions (empty when clean)."""
+def _collect_version_errors(project_version: str, baseline_version: str, versions: dict[str, str | None]) -> list[str]:
+    """The list of guard failures for the given versions (empty when clean).
+
+    ``CHANGELOG.md`` is deliberately not one of them: the automated release
+    PRs bump the four version files without touching the changelog, and the
+    standalone ``--check`` path owns the heading guard instead.
+    """
     errors: list[str] = []
     if not is_greater(project_version, baseline_version):
         errors.append(f"Version in pyproject.toml ({project_version}) must be greater than main ({baseline_version}).")
     for path, version in versions.items():
         if version != project_version:
             errors.append(f"Mismatch: pyproject.toml ({project_version}) != {path} ({version})")
-    if not changelog_has_version_heading(root, project_version):
-        errors.append(f"CHANGELOG.md has no ## [{project_version}] heading for the pyproject.toml version.")
     return errors
 
 
@@ -234,7 +238,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     for path, version in versions.items():
         print(f"PR {path}: {version}")
 
-    errors = _collect_version_errors(root, project_version, baseline_version, versions)
+    errors = _collect_version_errors(project_version, baseline_version, versions)
 
     if errors:
         print("\n🚨 Version Guard Failed:")

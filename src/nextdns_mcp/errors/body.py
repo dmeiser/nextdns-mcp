@@ -12,7 +12,7 @@ neither this package nor the call log owns.
 
 A name that crosses out of this module is public here (``bound_structured_fields``,
 ``read_response_body_prefix``, ``cap_with_marker``); the ``_``-prefixed helpers are
-this module's own, which is what ``tests/unit/test_error_boundaries.py`` enforces.
+this module's own.
 
 SPDX-License-Identifier: MIT
 """
@@ -123,11 +123,11 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     Every free-form string is capped at ``MAX_RESPONSE_BODY_CHARS`` (dict keys,
     and strings nested in dicts and lists too) and cut strings are flagged with
     ``TRUNCATION_MARKER``, so a multi-hundred-KB upstream ``details`` field
-    cannot crowd the LLM context for a request that already failed (issue
-    #297), and neither can a field whose *name* is the blob (issue #600).
-    Typed fields (``code``, ``error``, ``status_code``) are exempt from the
-    key-count cap because the issue #148 contract has callers branch on them,
-    but their string values and containers are bounded like every other field.
+    cannot crowd the LLM context for a request that already failed, and
+    neither can a field whose *name* is the blob. Typed fields
+    (``code``, ``error``, ``status_code``) are exempt from the key-count cap
+    because callers branch on them, but their string values and containers
+    are bounded like every other field.
 
     Public by name because ``errors.http`` composes the payload this walk bounds.
 
@@ -135,8 +135,8 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     past ``MAX_BODY_DEPTH`` is projected to None, lists keep their leading
     ``MAX_BODY_ITEMS`` items with the dropped ones named, and the document
     keeps its leading ``MAX_BODY_KEYS`` free-form keys, so no upstream
-    document can stall or crash the failure handler with its shape alone
-    (issue #753). Any key, item, or subtree the caps dropped flags the cut,
+    document can stall or crash the failure handler with its shape alone. Any
+    key, item, or subtree the caps dropped flags the cut,
     so the payload's ``response_body_truncated`` marker still names a
     shortened document.
 
@@ -170,9 +170,9 @@ def _split_typed_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[A
     """The typed fields of a structured error document, and the free-form rest.
 
     The typed fields (``_TYPED_STRUCTURED_FIELDS``) survive the key cap
-    whatever their value type - the issue #148 contract has callers branch on
-    them, and ``status_code`` is a number - so they are lifted out before the
-    cap counts. Their values are still bounded at every depth and string length.
+    whatever their value type - callers branch on them, and ``status_code``
+    is a number - so they are lifted out before the cap counts. Their values
+    are still bounded at every depth and string length.
     """
     typed: dict[str, Any] = {}
     free: dict[Any, Any] = {}
@@ -196,8 +196,8 @@ def read_response_body_prefix(response: Any) -> tuple[str | None, bool]:
       must not turn the failure handler into a second crash because the
       failure happened mid-stream (reproduced on a streaming 503). The body is
       then reported as absent.
-    - A large unparseable body (a multi-hundred-KB HTML error page) used to be
-      decoded whole just so the first 2 KB could be sliced off it. The bytes
+    - A large unparseable body (a multi-hundred-KB HTML error page) is never
+      decoded whole just so the first 2 KB can be sliced off it: the bytes
       are sliced first, with a multibyte margin, and only the slice is
       decoded; whatever came after it is never paid for.
 

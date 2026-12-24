@@ -10,7 +10,7 @@ responsibility, one concern per module:
   ``MAX_RETAINED_DOWNLOADS``, shutdown reclaim, and temp-file removal.
 - ``guard`` - SSRF vetting of the redirect chain (https-only, globally
   routable hosts, fail-closed resolution) and the per-connection network
-  backend that dials only the vetted address (issue #266, issue #963).
+  backend that dials only the vetted address.
 - ``preview`` - the pure text accounting for the bounded preview (line and
   byte caps); no httpx, no os, no I/O.
 - ``stream`` - streaming the response body to disk under the total-size cap,
@@ -35,7 +35,7 @@ here would not reach the owning module's global; patch the owning submodule
 instead. The redirect client's
 owner global lives on ``redirects`` for the same reason: only the functions
 and the owner names are re-exported here, never a mutable client singleton -
-the client itself is per-server state on ``ServerResources`` (issue #774).
+the client itself is per-server state on ``ServerResources``.
 """
 
 from ...errors import BODY_SLICE_BYTES

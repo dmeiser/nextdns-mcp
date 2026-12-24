@@ -1,4 +1,4 @@
-"""Regression tests for the standardized structured error contract (issue #148).
+"""Regression tests for the standardized structured error contract.
 
 Every tool failure must surface as a dict of the form ``{"error": <str>, "code":
 <str>, ...}`` - a stable, machine-readable shape LLM callers can predict and
@@ -26,6 +26,7 @@ import pytest
 from fastmcp.tools.base import ToolResult
 
 from nextdns_mcp import clients as client_module
+from nextdns_mcp import errors as errors_package
 from nextdns_mcp import server
 from nextdns_mcp.apps.plots import plotAnalytics
 from nextdns_mcp.errors import (
@@ -1298,3 +1299,56 @@ class TestStructuredErrorBoundingIsPure:
         assert truncated is False
         assert bounded == original
         assert bounded is not original
+
+
+PUBLISHED_SURFACE = (
+    "BODY_SLICE_BYTES",
+    "ErrorCode",
+    "MAX_RESPONSE_BODY_CHARS",
+    "NextDNSAuthError",
+    "NextDNSError",
+    "NextDNSRateLimitError",
+    "NextDNSResponseTooLargeError",
+    "NextDNSServerError",
+    "TRUNCATION_MARKER",
+    "cap_with_marker",
+    "error_payload",
+    "http_error_payload",
+    "response_body_text",
+    "upstream_error_codes",
+    "upstream_error_details",
+)
+
+MODULE_INTERNAL_HELPERS = (
+    "_BODY_BOUNDS",
+    "_add_upstream_diagnosis",
+    "_attach_error_body",
+    "_attach_rate_limit_headers",
+    "_attach_x_ratelimit_metadata",
+    "_bound_structured_fields",
+    "_bound_value",
+    "_cap_with_marker",
+    "_parse_http_date_delay",
+    "_parse_retry_after",
+    "_read_response_body_prefix",
+    "_structured_error_payload",
+    "_upstream_error_items",
+    "_upstream_error_summary",
+)
+
+
+def test_errors_package_publishes_its_whole_surface() -> None:
+    """Callers import these names from the package root, and the root publishes every one."""
+    for name in PUBLISHED_SURFACE:
+        assert hasattr(errors_package, name), f"{name} is no longer reachable from nextdns_mcp.errors"
+        assert name in errors_package.__all__, f"{name} is not in the package root's __all__"
+
+
+def test_errors_package_root_hides_module_internals() -> None:
+    """Each parser's ``_``-prefixed helpers are named in the module that owns them.
+
+    The root resolves only the published surface; a helper surfacing there
+    again is a private name crossing a module boundary.
+    """
+    for name in MODULE_INTERNAL_HELPERS:
+        assert not hasattr(errors_package, name), f"{name} is reachable from the package root again"

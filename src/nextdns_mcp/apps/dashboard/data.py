@@ -34,7 +34,7 @@ from .constants import MAX_TABLE_ROWS
 logger = logging.getLogger(__name__)
 
 # ``section="all"`` fans out to 12 endpoints, so an uncapped aggregate can
-# produce an unbounded PrefabApp (issue #550, follow-up to #424). The widest
+# produce an unbounded PrefabApp. The widest
 # legitimate answer - 500 destination rows with domain samples - fits inside
 # this ceiling, which should trip only on a pathological upstream document.
 MAX_DASHBOARD_RESPONSE_BYTES = 512_000
@@ -82,8 +82,7 @@ def _share_ratio(count: int, total: int) -> float:
     The number stays numeric on purpose: the Share cell is sorted by the client,
     and a pre-formatted ``"12.3%"`` string sorts lexicographically, which puts
     ``10.0%`` before ``2.0%``. Prefab's ``percent`` cell format takes fractional
-    input, so ``0.123`` renders as ``12.3%`` and the display does not change
-    (issue #800).
+    input, so ``0.123`` renders as ``12.3%`` and the display does not change.
     """
     return (count / total) if total > 0 else 0.0
 
@@ -146,7 +145,7 @@ def reason_rows(items: list[tuple[str, int]], total: int) -> list[dict[str, Any]
 
     ``total`` arrives from the caller rather than from ``items``: the share each row
     reports covers every reason in the section, while only the window the table can
-    render is handed here to be formatted (issue #1042).
+    render is handed here to be formatted.
     """
     return [reason_row(name, queries, total) for name, queries in items]
 
@@ -181,7 +180,7 @@ def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]], total:
 
     ``total`` arrives from the caller rather than from ``items``: the share each
     row reports covers every device in the section, while only the window the
-    table can render is handed here to be formatted (issue #1042).
+    table can render is handed here to be formatted.
     """
     return [device_row(item, total, label, queries) for item, (label, queries) in zip(data, items, strict=True)]
 
@@ -243,8 +242,8 @@ def prepare_queries_series(series_payload: dict[str, Any]) -> tuple[list[dict[st
     downsampled through the shared chart budget: a multi-year overview answers
     up to 1,999 intervals, and this card is one of many on the page, so
     full-resolution rows here bloat the whole ``PrefabApp`` rather than one
-    chart result (issue #550). Payload-shape errors degrade to ``None``; any
-    other failure is a programming error and propagates (FUNC-5 / WORK-324).
+    chart result. Payload-shape errors degrade to ``None``; any
+    other failure is a programming error and propagates.
     """
     try:
         times, series_data = extract_series_fields(series_payload)
@@ -390,7 +389,7 @@ class _FanoutStop:
     never be read - a 5xx, a timeout or an over-large body included. The waves
     already in flight are recalled on the same latch: ``gather`` does not hand
     the answer back before they finish, so an error that arrives after one
-    second still waits out every other wave's full timeout (issue #1042).
+    second still waits out every other wave's full timeout.
     """
 
     def __init__(self) -> None:
@@ -454,7 +453,7 @@ async def _bounded_fetch_analytics_payload(
     one whose own request went on to fail differently or to succeed: the overview is
     already decided by the wave that failed first, and a peer reporting its own
     failure instead would let the unpacking layer name whichever error it reads
-    first in its own fixed order (issue #1042).
+    first in its own fixed order.
     """
     async with semaphore:
         if stop.error is not None:
@@ -505,7 +504,7 @@ class PreparedExtraSections(NamedTuple):
 
     ``components.append_extra_cards`` only lays these out: the GAFAM row pairs
     and the security rates are computed here, in the data layer, so the UI
-    module consumes prepared inputs (WORK-339).
+    module consumes prepared inputs.
     """
 
     reasons: list[dict[str, Any]]

@@ -8,9 +8,8 @@ control layer (``client``), the API transport (``transport``), the call log
 definitions, and none of them has to import another to say what a profile id
 looks like, which HTTP methods change state, which tool names belong to the
 disclosure transform, which hosts count as loopback, or which bytes may not
-appear in a log line. A shared home breaks the old ``utils`` -> ``client`` edge
-and keeps the synthetic-tool name set a single definition shared by the log and
-the transform. The control-character class lives here rather than in ``utils``
+appear in a log line. A shared home keeps the synthetic-tool name set a single
+definition shared by the log and the transform. The control-character class lives here rather than in ``utils``
 because the logging layer cannot reach ``utils``: ``utils`` imports ``config``
 and ``config`` imports ``logging_config``, so that edge would close a cycle.
 The DoH answer
@@ -38,7 +37,7 @@ LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 # trailing newline, so ``"abc123\n"`` validated as a profile id. An upstream
 # ``/profiles/abc123%0a/settings`` decodes to exactly that, and the newline keeps
 # the id out of the ``NEXTDNS_PROTECTED_PROFILES`` denylist comparison, so the
-# request was classified against a profile the ACL never named (issue #747).
+# request was classified against a profile the ACL never named.
 SAFE_PROFILE_ID_PATTERN = re.compile(r"\A[a-z0-9]{6,10}\Z")
 
 PROFILE_ID_HINT = "the profile id is 6 to 10 characters; listProfiles() returns the ids this API key can access"
@@ -78,7 +77,7 @@ DNS_STATUS_CODES = {
 CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f]")
 
 # Upstream labels are data, not client formatting: strip invisible bidi/zero-width controls and
-# U+2028/U+2029, which some clients render as line breaks (issue #763).
+# U+2028/U+2029, which some clients render as line breaks.
 _LABEL_BIDI_CHARS_RE = re.compile(
     r"[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
 )

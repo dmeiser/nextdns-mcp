@@ -111,9 +111,8 @@ def _defaulted_profile(profile_id: str | int | None) -> str | int | None:
 def _invalid_profile_id_payload(profile_id: str | int) -> dict[str, Any]:
     """The typed error for a profile id that fails the API-shape check.
 
-    Both resolution paths report a bad format through this one payload (issue
-    #804) so the message and hint cannot drift between the defaulted and the
-    required path.
+    Both resolution paths report a bad format through this one payload so the
+    message and hint cannot drift between the defaulted and the required path.
     """
     return error_payload(
         ErrorCode.INVALID_PROFILE_ID,
@@ -169,11 +168,11 @@ def _resolve_required_profile_id(profile_id: str | int | None) -> tuple[str | No
 def resolve_default_profile(profile_id: str | int | None = None) -> tuple[str, None] | tuple[None, dict[str, Any]]:
     """Resolve a profile id with the ``NEXTDNS_DEFAULT_PROFILE`` fallback, or the payload that stopped it.
 
-    The three composite tools resolve with the fallback and each used to carry
-    its own guard against a resolver that answers with neither an id nor an
-    error. That guard belongs here: a per-tool ``assert`` is stripped by
-    ``python -O`` and the tool then builds a ``/profiles/None/...`` URL, and
-    three copies of the same ``internal_error`` drift apart one tool at a time.
+    The three composite tools resolve with the fallback, and the guard against
+    a resolver that answers with neither an id nor an error belongs here: a
+    per-tool ``assert`` is stripped by ``python -O`` and the tool then builds
+    a ``/profiles/None/...`` URL, and three copies of the same
+    ``internal_error`` drift apart one tool at a time.
     """
     target, error = resolve_profile_id(profile_id, allow_default=True)
     if error is not None:
@@ -224,7 +223,7 @@ def is_usable_integer(value: Any) -> bool:
     being named, and a fractional float sits inside every integer band, so
     ``1.5`` is answered as a request for one and a half of something. A
     direct Python caller reaches these validators without the tool schema
-    in front of it (issue #759).
+    in front of it.
     """
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -262,7 +261,7 @@ def build_series_params(
     The ``/analytics/{metric};series`` endpoints (``getAnalyticsStatusSeries``
     and its metric-specific peers) are read by both ``plotAnalytics`` and the
     dashboard code, so they build the same parameter set through this one
-    helper and cannot drift (issue #267). The ``;series`` endpoints take no
+    helper and cannot drift. The ``;series`` endpoints take no
     ``limit``, so a caller that exposes one (the dashboard) keeps it out of
     this set and validates it on its own.
     """
@@ -340,7 +339,7 @@ def _normalize_time_text(value: Any) -> Any:
     if match:
         # ``NOW_OFFSET_RE`` matches any whitespace between amount and unit, so
         # the rewrite strips all of it - an ASCII-space-only replace left
-        # "now - 1\td" as the "-1\td" the API refuses (issue #979).
+        # "now - 1\td" as the "-1\td" the API refuses.
         return "now" if match.group(1) is None else f"-{re.sub(r'\s+', '', match.group(1))}"
     if BARE_NEGATIVE_RE.match(text):
         return f"{text}s"

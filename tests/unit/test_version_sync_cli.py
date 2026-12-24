@@ -221,14 +221,20 @@ def test_changelog_has_version_heading(tmp_path: Path) -> None:
     assert version_sync.changelog_has_version_heading(bare, "4.2.1") is False
 
 
-def test_cmd_check_fails_without_changelog_heading(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """The check subcommand also guards the CHANGELOG heading for the PR version."""
+def test_cmd_check_never_blocks_on_the_changelog_heading(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The check subcommand does not guard CHANGELOG.md: the automated release
+    PRs (version-bumper, weekly-maintenance) bump only the four version files,
+    so a stale or missing heading must never block them."""
     baseline = _scratch_tree(tmp_path / "base", version="4.2.0")
     root = _scratch_tree(tmp_path / "pr", version="4.2.1", changelog_version="4.0.0")
 
-    assert version_sync.main(["check", "--root", str(root), "--baseline", str(baseline)]) == 1
+    assert version_sync.main(["check", "--root", str(root), "--baseline", str(baseline)]) == 0
+
+    (root / "CHANGELOG.md").unlink()
+    assert version_sync.main(["check", "--root", str(root), "--baseline", str(baseline)]) == 0
     out = capsys.readouterr().out
-    assert "CHANGELOG.md has no ## [4.2.1] heading" in out
+    assert "✅ All version strings are synced and incremented." in out
+    assert "CHANGELOG" not in out
 
 
 def test_main_check_flag_verifies_changelog_heading(

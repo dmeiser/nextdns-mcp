@@ -3,7 +3,7 @@
 SPDX-License-Identifier: MIT
 
 The read gate is checked before resolution and again at send time against one
-environment snapshot (issue #179). ADR 0001 records why this composite bypasses
+environment snapshot. ADR 0001 records why this composite bypasses
 the REST access-controlled client; ``doh_lookup`` is the send-time gate used
 directly by access-control tests.
 """
@@ -43,8 +43,8 @@ def _create_doh_client(config: ServerConfig | None) -> httpx.AsyncClient:
 class DohClientOwner(LazyAsyncClientOwner[httpx.AsyncClient]):
     """Owns one persistent DoH HTTP client for one explicit lifetime.
 
-    Explicit owner for the client state that used to live in the module-global
-    ``_doh_client`` singleton. The client is created lazily on first use and
+    Explicit owner for the DoH client state: the client lives here, never in
+    a module-global singleton. The client is created lazily on first use and
     reused until :meth:`aclose`, and two owners in one process never share a
     client, so one owner's shutdown cannot close another owner's connections.
     An existing client may be adopted (``DohClientOwner(client)``) - the owner
@@ -169,7 +169,7 @@ async def doh_lookup(
     query, against the caller's request snapshot. The decision to query
     upstream and the query itself are therefore always authorized by the same
     environment values, even if the environment changes while the request is
-    in flight (issue #179).
+    in flight.
     """
     if not access.can_read(target_profile):
         return _read_denied(target_profile)

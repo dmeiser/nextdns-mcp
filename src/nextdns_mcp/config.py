@@ -5,8 +5,8 @@ server: the API key, the API base URL, the HTTP timeout, the download size
 cap, the request-body byte ceiling, the tool-search mode, and the startup
 validation that ties them together.
 
-Two concerns used to live here and now have their own modules, re-exported
-below so every existing ``nextdns_mcp.config`` import keeps resolving:
+Two concerns live in their own modules and are re-exported below so every
+``nextdns_mcp.config`` import keeps resolving:
 
 - logging setup — :mod:`nextdns_mcp.logging_config` (``configure_logging``);
 - profile access control — :mod:`nextdns_mcp.profile_access` (read-only

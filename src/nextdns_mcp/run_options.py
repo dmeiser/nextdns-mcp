@@ -8,10 +8,10 @@ live here, outside ``server.py``, so the entry point composes them without
 owning them:
 
 - :func:`_resolve_transport` fails loudly on an unrecognized transport
-  instead of silently downgrading to stdio (issue #294);
+  instead of silently downgrading to stdio;
 - :func:`_parse_port` fails fast with the project's typed error naming the
   variable the operator actually set, rather than a bare ``ValueError`` from
-  ``int()`` at startup (issue #283);
+  ``int()`` at startup;
 - :func:`get_mcp_run_options` assembles the run kwargs and warns when an
   operator opts into a non-loopback HTTP bind, which exposes the
   unauthenticated MCP endpoint on every reachable interface.

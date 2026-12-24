@@ -178,6 +178,17 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "errors leaves are independent and http is their only composer"
+type = "layers"
+containers = ["nextdns_mcp.errors"]
+layers = [
+    "http",
+    # One independent sibling layer: the leaves never import each other, and
+    # only http composes them into payloads.
+    "codes|exceptions|body|rate_limit|upstream",
+]
+
+[[tool.importlinter.contracts]]
 name = "charts module is free of prefab_ui and apps"
 type = "forbidden"
 source_modules = ["nextdns_mcp.charts"]
@@ -231,6 +242,31 @@ source_modules = ["nextdns_mcp.call_log"]
 forbidden_modules = ["nextdns_mcp.apps.generative.validator"]
 
 [[tool.importlinter.contracts]]
+name = "call_log DAG: middleware over the write side over the pure row facts"
+type = "layers"
+containers = ["nextdns_mcp.call_log"]
+layers = [
+    "middleware",
+    "store",
+    "record",
+    # One independent sibling layer: projection and evidence never import
+    # each other, and neither reaches the write side or the hook.
+    "projection|evidence",
+]
+
+[[tool.importlinter.contracts]]
+name = "call_log.record stays pure: no write side, no FastMCP hook, no network stack"
+type = "forbidden"
+source_modules = ["nextdns_mcp.call_log.record"]
+forbidden_modules = [
+    "nextdns_mcp.call_log.store",
+    "nextdns_mcp.call_log.middleware",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.clients",
+    "fastmcp",
+]
+
+[[tool.importlinter.contracts]]
 name = "generative validator stays free of spec, transport, clients, config, and profile_access"
 type = "forbidden"
 source_modules = ["nextdns_mcp.apps.generative.validator"]
@@ -240,6 +276,41 @@ forbidden_modules = [
     "nextdns_mcp.clients",
     "nextdns_mcp.config",
     "nextdns_mcp.profile_access",
+]
+
+[[tool.importlinter.contracts]]
+name = "logs preview stays pure text accounting: no I/O libraries, fetchers, or siblings"
+type = "forbidden"
+source_modules = ["nextdns_mcp.tools.logs.preview"]
+forbidden_modules = [
+    "httpx",
+    "os",
+    # The parent package covers every sibling module, so no per-submodule entries.
+    "nextdns_mcp.tools.logs",
+]
+
+[[tool.importlinter.contracts]]
+name = "logs guard vets destinations without fetchers, streaming, or sibling coupling"
+type = "forbidden"
+source_modules = ["nextdns_mcp.tools.logs.guard"]
+forbidden_modules = [
+    "nextdns_mcp.clients",
+    "nextdns_mcp.transport",
+    # The parent package covers every sibling module, so no per-submodule entries.
+    "nextdns_mcp.tools.logs",
+]
+
+[[tool.importlinter.contracts]]
+name = "logs package DAG: tool over redirects over stream over guard, retention, preview"
+type = "layers"
+containers = ["nextdns_mcp.tools.logs"]
+layers = [
+    "tool",
+    "redirects",
+    "stream",
+    "guard",
+    "retention",
+    "preview",
 ]
 
 [[tool.importlinter.contracts]]

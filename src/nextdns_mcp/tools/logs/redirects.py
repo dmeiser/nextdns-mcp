@@ -4,11 +4,11 @@ The download endpoint answers with a redirect to a signed URL, and the
 follow-up fetch must not carry the ``X-Api-Key`` header to a host the API
 does not control: each chain is fetched with a fresh unauthenticated client
 borrowing its owner's persistent, bounded connection pool, so repeated
-downloads reuse eligible keep-alive connections (issue #656) without sharing
+downloads reuse eligible keep-alive connections without sharing
 a cookie jar across concurrent downloads. Every hop is checked by
 :mod:`.guard` before any request is made to it, and the pool's TCP
 connections resolve, vet, and dial only globally routable addresses per
-connection (issue #963).
+connection.
 
 The client carries no credentials and no default headers, so the API key
 still never crosses to a redirect target. Its cookie jar is created empty
@@ -16,13 +16,13 @@ for the chain, so a ``Set-Cookie`` from one hop still reaches the next hop
 of the same download and never reaches another download. The per-request
 timeout comes from the resolved owner's own config snapshot, which is the
 serving server's snapshot for served traffic and the caller's snapshot for
-a standalone owner (issue #954).
+a standalone owner.
 
 The connection pool is owned per server, not per process: a
 ``RedirectClientOwner`` lives on the server's ``ServerResources`` (see
 ``nextdns_mcp.lifespan``), so one embedded server's shutdown closes only its
 own pool. Shutdown waits for that owner's own in-flight chains to finish
-streaming before closing the pool (issue #774), without holding any
+streaming before closing the pool, without holding any
 process-global lock across a body stream.
 
 SPDX-License-Identifier: MIT
@@ -50,7 +50,7 @@ class _PoolGeneration:
 
     Tracking in-flight chains per pool (rather than per owner) means a chain
     started on a replacement pool after ``aclose()`` never delays retirement
-    of the pool it replaced (issue #963 review).
+    of the pool it replaced.
     """
 
     def __init__(self) -> None:
@@ -73,9 +73,8 @@ class _PoolGeneration:
 class RedirectClientOwner:
     """Owns one persistent redirect connection pool for one explicit lifetime.
 
-    Explicit owner for the client state that used to live in the module-global
-    ``_redirect_client`` singleton (mirrors ``client.ApiClientOwner`` and
-    ``tools.doh.DohClientOwner``): a server lifespan owns one owner per server
+    Explicit owner for the redirect client pool (mirrors ``client.ApiClientOwner``
+    and ``tools.doh.DohClientOwner``): a server lifespan owns one owner per server
     on its ``ServerResources``, and standalone callers build their own. The
     pool is created lazily on first use and reused until :meth:`aclose`, so
     repeated downloads keep their keep-alive connection reuse per owner - and
@@ -87,7 +86,7 @@ class RedirectClientOwner:
     never cross to a redirect target, and an isolated cookie jar per chain.
     Its timeout is taken from this owner's own config snapshot when it has
     one, falling back to the process environment for an owner built without
-    one (issue #954).
+    one.
 
     Clients are built with ``trust_env=False`` so the client never reads
     environment proxy settings at all: an ambient ``HTTPS_PROXY`` or
@@ -181,7 +180,7 @@ def current_redirect_client_owner() -> RedirectClientOwner:
     """Return the owner of the redirect-chain client state for the current context.
 
     Resolution order - the shared :func:`resolve_owner`, never a hand-rolled
-    one (issue #954): an owner published with :func:`redirect_client_owned`,
+    one: an owner published with :func:`redirect_client_owned`,
     then the resources of the FastMCP server serving this request, then the
     resources of the server lifespan this task runs in.
 

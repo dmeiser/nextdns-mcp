@@ -24,7 +24,7 @@ The package is split by responsibility, one concern per module:
 Import the surface from here (``from nextdns_mcp.errors import ErrorCode``); names
 beginning with ``_`` inside the submodules are package-internal, and a helper that
 crosses into another module - here or in another module of the package - does so
-under a public name, which is what ``tests/unit/test_error_boundaries.py`` enforces.
+under a public name.
 The recursive JSON bounder these modules delegate to is not part of this contract:
 it lives in ``nextdns_mcp.json_bounds``, shared with the call log.
 

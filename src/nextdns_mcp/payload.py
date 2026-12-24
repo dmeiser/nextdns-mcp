@@ -1,4 +1,4 @@
-"""Shape predicates and shared helpers for tool payloads across layers (issue #804).
+"""Shape predicates and shared helpers for tool payloads across layers.
 
 SPDX-License-Identifier: MIT
 
@@ -19,9 +19,9 @@ from typing import Any
 def has_error_field(payload: Any) -> bool:
     """True when ``payload`` is a dict carrying an ``error`` key.
 
-    The one ``error``-field inspection behind the error-payload predicates
-    (issue #804): the call log's row builder, the E2E harness and the
-    container runner each used to test the key themselves. A caller that must
+    The one ``error``-field inspection behind the error-payload predicates:
+    the call log's row builder, the E2E harness and the container runner all
+    share it. A caller that must
     tell a missing key from an empty value uses this; ``has_error_field_text``
     tests that without formatting the value, and ``error_field_text`` reports
     its text.

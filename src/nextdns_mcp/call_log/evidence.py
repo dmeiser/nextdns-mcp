@@ -60,7 +60,7 @@ def _walk_identities(node: Any, out: list[dict[str, str]], seen: set[str]) -> No
 
     Iterative (no RecursionError on a deeply nested payload) and bounded by
     ``COMPONENT_MAX_DEPTH``, so a hostile or degenerate tree cannot exhaust
-    the stack the way the old mutual recursion could.
+    the stack.
     """
     stack: list[Any] = [iter([(node, 0)])]
     while stack:

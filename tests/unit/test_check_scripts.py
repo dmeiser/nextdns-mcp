@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 from pathlib import Path
@@ -471,3 +472,230 @@ def test_assignment_target_helper_forms() -> None:
     assert len(check_invariants._assignment_targets(assign)) == 2
     assert len(check_invariants._assignment_targets(ann)) == 1
     assert len(check_invariants._assignment_targets(aug)) == 1
+
+
+def _expression(source: str) -> ast.expr:
+    """The single expression statement of ``source``, for helper-level probes."""
+    stmt = ast.parse(source).body[0]
+    assert isinstance(stmt, ast.Expr)
+    return stmt.value
+
+
+def _call(source: str) -> ast.Call:
+    """The single call expression of ``source``, for helper-level probes."""
+    value = _expression(source)
+    assert isinstance(value, ast.Call)
+    return value
+
+
+def test_check_invariants_logger_call_helper_forms() -> None:
+    """Only INFO-or-above log calls on logger-shaped receivers are log calls."""
+    assert check_invariants._logger_call_method(_call("logger.info('x')")) == "info"
+    assert check_invariants._logger_call_method(_call("app_logger.warning('x')")) == "warning"
+    assert check_invariants._logger_call_method(_call("logger.exception('x')")) == "exception"
+    assert check_invariants._logger_call_method(_call("logger.warn('x')")) == "warn"
+    assert check_invariants._logger_call_method(_call("logger.fatal('x')")) == "fatal"
+    # ``debug`` is the ADR 0010 §5 door: never a log call here.
+    assert check_invariants._logger_call_method(_call("logger.debug('x', url)")) is None
+    # ``log`` counts unless its first level argument is the DEBUG door.
+    assert check_invariants._logger_call_method(_call("logger.log(logging.INFO, 'x')")) == "log"
+    assert check_invariants._logger_call_method(_call("logger.log(logging.DEBUG, 'x')")) is None
+    assert check_invariants._logger_call_method(_call("logger.log(10, 'x')")) is None
+    assert check_invariants._logger_call_method(_call("logger.log()")) == "log"
+    # The logging module itself and its getLogger() are logger receivers.
+    assert check_invariants._logger_call_method(_call("logging.info('x')")) == "info"
+    assert check_invariants._logger_call_method(_call("logging.getLogger(__name__).info('x')")) == "info"
+    # Attribute receivers: self.logger and *.logger shapes.
+    assert check_invariants._logger_call_method(_call("self.logger.warning('x')")) == "warning"
+    assert check_invariants._logger_call_method(_call("app.logger.error('x')")) == "error"
+    assert check_invariants._logger_call_method(_call("self.app.info('x')")) is None
+    assert check_invariants._logger_call_method(_call("make_logger().info('x')")) is None
+    assert check_invariants._logger_call_method(_call("obj.factory().info('x')")) is None
+    assert check_invariants._logger_call_method(_call("choices[0].info('x')")) is None
+    # A non-logger receiver never counts, however the method is spelled.
+    assert check_invariants._logger_call_method(_call("task.exception()")) is None
+    assert check_invariants._logger_call_method(_call("task.log(20, 'x')")) is None
+    # A method outside the INFO-or-above set is not a log call.
+    assert check_invariants._logger_call_method(_call("obj.other_method()")) is None
+    # A bare-name call is not an attribute call at all.
+    assert check_invariants._logger_call_method(_call("_api_request('GET', '/x')")) is None
+
+
+def test_check_invariants_debug_level_helper_forms() -> None:
+    """Only the literal 10 and ``logging.DEBUG`` open the debug door."""
+    assert check_invariants._is_debug_level(_expression("10"))
+    assert check_invariants._is_debug_level(_expression("logging.DEBUG"))
+    assert not check_invariants._is_debug_level(_expression("20"))
+    assert not check_invariants._is_debug_level(_expression("logging.INFO"))
+    assert not check_invariants._is_debug_level(_expression("level"))
+
+
+def test_check_invariants_url_masking_helper_forms() -> None:
+    """``redacted(...)``/``log_safe_error(...)`` mask; nothing else does."""
+    assert check_invariants._is_url_masking_call(_call("redacted(url)"))
+    assert check_invariants._is_url_masking_call(_call("client_mod.log_safe_error(e)"))
+    assert not check_invariants._is_url_masking_call(_call("helper(url)"))
+    assert not check_invariants._is_url_masking_call(_call("client_mod.other(e)"))
+    assert not check_invariants._is_url_masking_call(_call("choices[0](url)"))
+    # A non-call expression is never a masking call.
+    assert not check_invariants._is_url_masking_call(_expression("url"))
+    assert not check_invariants._is_url_masking_call(_expression("response.url"))
+
+
+def test_check_invariants_unredacted_url_helper_forms() -> None:
+    """Raw URL identifiers trip the walk unless a masker wraps them."""
+    assert check_invariants._carries_unredacted_url(_expression("url"))
+    assert check_invariants._carries_unredacted_url(_expression("raw_url"))
+    assert check_invariants._carries_unredacted_url(_expression("request_url"))
+    assert check_invariants._carries_unredacted_url(_expression("target_url"))
+    assert check_invariants._carries_unredacted_url(_expression("download_url"))
+    assert check_invariants._carries_unredacted_url(_expression("url_str"))
+    assert check_invariants._carries_unredacted_url(_expression("response.url"))
+    assert check_invariants._carries_unredacted_url(_expression("f'{url}'"))
+    assert check_invariants._carries_unredacted_url(_call("helper(url)"))
+    assert check_invariants._carries_unredacted_url(_call("client_mod.other(url)"))
+    assert not check_invariants._carries_unredacted_url(_call("redacted(url)"))
+    assert not check_invariants._carries_unredacted_url(_call("client_mod.log_safe_error(e)"))
+    assert not check_invariants._carries_unredacted_url(_expression("f'{redacted(url)}'"))
+    assert not check_invariants._carries_unredacted_url(_expression("logged_path"))
+    assert not check_invariants._carries_unredacted_url(_expression("url_path"))
+    assert not check_invariants._carries_unredacted_url(_expression("urlish"))
+    assert not check_invariants._carries_unredacted_url(_expression("snapshot.api_base"))
+    assert not check_invariants._carries_unredacted_url(_expression("1"))
+
+
+def test_check_invariants_flags_unredacted_url_log_arguments(tmp_path: Path) -> None:
+    """Every INFO-or-above log argument carrying a raw URL identifier is flagged.
+
+    Covers every logger-receiver shape (bare/``*_logger`` names, ``self.logger``,
+    ``*.logger``, the ``logging`` module, and ``logging.getLogger(...)``), the
+    extended method set (``warn``/``fatal``), the ``log()`` level door, and the
+    broadened raw-URL names (``url_str`` and any ``*_url``).
+    """
+    src = tmp_path / "src" / "nextdns_mcp"
+    src.mkdir(parents=True)
+    (src / "loggers.py").write_text(
+        """\
+import logging
+
+import client_mod
+
+logger = logging.getLogger(__name__)
+app_logger = logging.getLogger(__name__)
+
+
+class Holder:
+    'Holds a logger attribute for the receiver-shape probes.'
+
+    def report(self, url, url_str, download_url):
+        self.logger.error("r", url)
+        self.logger.warning("s", url_str)
+        self.logger.info("t", download_url)
+        self.app.info("u", url)
+        return None
+
+
+def collect(url, raw_url, request_url, target_url, response, snapshot, logged_path, helpers, choices):
+    logger.info("a", url)
+    app_logger.warning("b", raw_url)
+    logger.error("c", url=url)
+    logger.critical("d", request_url)
+    logger.exception("e", target_url)
+    logger.info("f", response.url)
+    logger.info("g", helpers(url))
+    logger.info("h", client_mod.other(url))
+    logger.info("i", choices[0](url))
+    logger.info("j", f"{url}")
+    logger.info("q", url=url, request_url=request_url)
+    logger.info("k", redacted(url))
+    logger.info("l", client_mod.log_safe_error(response))
+    logger.info("m", f"{redacted(url)}")
+    logger.info("n", snapshot.api_base)
+    logger.info("o", logged_path)
+    logger.debug("p", url)
+    logger.warn("v", target_url)
+    logger.fatal("w", request_url)
+    logger.log(logging.INFO, "x", url)
+    logger.log(10, "y", url)
+    logger.log(logging.DEBUG, "z", url)
+    logging.info("aa", url)
+    logging.getLogger(__name__).warning("bb", url)
+    holder = Holder()
+    holder.report(url, url, url)
+    logger.exception()
+    return None
+""",
+        encoding="utf-8",
+    )
+    errors = check_invariants.check_invariants(tmp_path)
+    url_errors = [err for err in errors if "unredacted URL argument" in err]
+    # The flagged arguments sit on lines 13-15 (the Holder receiver shapes) and
+    # lines 21-31, 38-40, 43-44 (line 31 counts twice: both keyword values);
+    # every masked, debug-gated, non-logger-receiver, and non-URL-identifier
+    # argument stays clean.
+    flagged_lines = sorted(int(err.split(":")[1]) for err in url_errors)
+    assert flagged_lines == [13, 14, 15, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 31, 38, 39, 40, 43, 44]
+    assert any("logger.info()" in err for err in url_errors)
+    assert any("logger.warning()" in err for err in url_errors)
+    assert any("logger.error()" in err for err in url_errors)
+    assert any("logger.critical()" in err for err in url_errors)
+    assert any("logger.exception()" in err for err in url_errors)
+    assert any("logger.warn()" in err for err in url_errors)
+    assert any("logger.fatal()" in err for err in url_errors)
+    assert any("logger.log()" in err for err in url_errors)
+    assert not any("debug" in err for err in errors)
+
+
+def test_check_invariants_ticket_reference_budget(tmp_path: Path) -> None:
+    """Ticket references in ``src/`` are counted across every file, budget 10."""
+    src = tmp_path / "src" / "nextdns_mcp"
+    src.mkdir(parents=True)
+    (src / "at_budget.py").write_text(
+        "# issue #1\n# issue #2\n# WORK-3\n# WORK-4\n# PR #5\n"
+        "# PR #6\n# issue #7\n# WORK-8\n# PR #9\n# issue #10\nx = 1\n",
+        encoding="utf-8",
+    )
+    assert check_invariants.check_invariants(tmp_path) == []
+
+    (src / "one_over.py").write_text("# issue #11\nx = 2\n", encoding="utf-8")
+    errors = check_invariants.check_invariants(tmp_path)
+    assert any("11 ticket references, over the budget of 10" in err for err in errors)
+
+
+def test_check_invariants_ticket_reference_budget_scopes_to_prose(tmp_path: Path) -> None:
+    """Only comment tokens and docstrings count; code strings never do.
+
+    Ten references in prose (module, class, and async docstrings plus comment
+    tokens) sit exactly at the budget. The code strings below carry two more
+    ``issue #`` shapes that would tip it over if counted, plus a hex color, a
+    single digit, and a markdown heading that the regex itself must reject.
+    """
+    src = tmp_path / "src" / "nextdns_mcp"
+    src.mkdir(parents=True)
+    (src / "prose.py").write_text(
+        '"""Module docstring: closes Issue #101."""\n'
+        'note = "issue #998 and issue #999"\n'
+        "color = '#10b981'\n"
+        "tag = '#1'\n"
+        "heading = '## Notes'\n"
+        "class Thing:\n"
+        '    """Class docstring: see PR #45."""\n'
+        "    async def go(self):\n"
+        '        """Async docstring: (#766) landed."""\n'
+        "        return None\n"
+        "    def plain(self):\n"
+        "        return None\n"
+        "# issue #7 and WORK-8\n"
+        "# PR #9 (#10)\n"
+        "# WORK-12\n"
+        "# issue #13\n"
+        "def f():\n"
+        "    # (#11) in a comment\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+    assert check_invariants.check_invariants(tmp_path) == []
+
+    (src / "one_over_prose.py").write_text("# a bare (#12) reference\nx = 1\n", encoding="utf-8")
+    errors = check_invariants.check_invariants(tmp_path)
+    assert any("11 ticket references, over the budget of 10" in err for err in errors)

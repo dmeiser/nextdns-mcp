@@ -1,4 +1,4 @@
-"""SSRF vetting of the log-download redirect chain and per-connection dialing (issue #266).
+"""SSRF vetting of the log-download redirect chain and per-connection dialing.
 
 The follow-up fetch is unauthenticated, so a ``Location`` from the API
 response is checked before any request is made to it: a hop is refused when
@@ -10,7 +10,7 @@ other than the API origin. The scheme check applies to pinned hosts too, so a
 pin can never allow a plaintext fetch.
 
 Known properties of this reachability check:
-- The vetted address IS the dialled address (issue #266 review, issue #963):
+- The vetted address IS the dialled address:
   ``_PinnedNetworkBackend.connect_tcp`` resolves a hop's host, refuses the
   connection if any answer is not globally routable, and dials one of those
   vetted addresses directly. Resolution and vetting happen per TCP connection
@@ -52,7 +52,7 @@ class DownloadRedirectRefusedError(Exception):
     SSRF guard for the redirect chain: the unauthenticated follow-up fetch is
     never aimed at a non-https or non-globally-routable destination, so a
     compromised or malicious API response cannot use it to reach an internal
-    service such as a cloud metadata endpoint (issue #266). Public destinations
+    service such as a cloud metadata endpoint. Public destinations
     on any host remain reachable.
     """
 
@@ -166,7 +166,7 @@ async def _abort_all(
 
 
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
-    """Vet and dial only public addresses for each new TCP connection (issue #963).
+    """Vet and dial only public addresses for each new TCP connection.
 
     Resolution, vetting, and dialing happen together per connection, closing
     the DNS-rebinding window without a process-global lock or resolver patch.
@@ -211,7 +211,7 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         An immediate refusal (including ``ConnectTimeout``) moves straight to the
         next address; a stalled first dial starts the next address after
         ``_DIAL_STAGGER_SECONDS`` so one blackholed address cannot consume the
-        whole timeout before a reachable alternate is tried (issue #963 review).
+        whole timeout before a reachable alternate is tried.
         """
         addresses = list(dict.fromkeys(info[4][0] for info in infos))
         try:

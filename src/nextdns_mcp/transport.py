@@ -46,7 +46,7 @@ RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE = "enforces_response_cap"
 
 
 def access_denied_payload(code: str, message: str, profile_id: str) -> dict[str, Any]:
-    """Build the standardized error payload for an access denial (issue #178).
+    """Build the standardized error payload for an access denial.
 
     The one builder for every denial the server reports, from either door: the
     transport's (``access_denied_payload_for`` wraps the raised
@@ -700,7 +700,7 @@ def is_error_payload(payload: Any) -> bool:
     """Say whether a payload from ``api_request_payload`` is a typed failure.
 
     The whole classification behind the ``(payload, error)`` convention the
-    analytics tools use (AGENT.md, issue #181): a typed failure carries a
+    analytics tools use (AGENT.md): a typed failure carries a
     ``code`` and an ``error`` and never a ``data`` key; a 2xx body that merely
     happens to carry an ``error`` key is data. It lives here, next to the
     wrapper that produces those payloads, so the analytics fetchers cannot each
@@ -724,7 +724,7 @@ async def fetch_analytics_payload(
     is the caller's decision: ``;series`` endpoints run under
     ``MAX_SERIES_RESPONSE_BYTES`` at every door, and the dashboard's bounded
     analytics endpoints under its own ``MAX_DASHBOARD_RESPONSE_BYTES``
-    (``tools/dashboard/data.py``, issue #550). A caller that names no cap
+    (``apps/dashboard/data.py``). A caller that names no cap
     gets the configured REST ceiling (``NEXTDNS_REST_MAX_RESPONSE_BYTES``).
     """
     payload = await api_request_payload("GET", url, params=params, max_response_bytes=max_response_bytes)

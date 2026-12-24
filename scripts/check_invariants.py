@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Enforce ADR 0011 repository invariants (Phases 0, 1, 2A, and 2B search bans).
+"""Enforce every ADR 0011 §2 repository invariant.
 
-Rules still migrating out of legacy code are listed below by target phase:
-- Phase 3: unredacted URL log arguments.
-- Phase 4: cap security/upstream ticket references in ``src/`` comments at <= 10.
+All rules are active: no ``assert`` in ``src/``, no ``_api_request`` outside
+``transport.py``, no ``os.environ``/``os.getenv`` outside config,
+``__main__``, and the default ACL resolver, no runtime ``jsonschema`` imports
+in ``src/nextdns_mcp/``, no banned private upstream hooks, no
+coverage-exclusion comments without an adjacent reason, no unredacted URL
+log arguments at INFO or above, at most 10 ticket references in ``src/``,
+and the ``AGENT.md`` and ADR prose budgets.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import io
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 AGENT_MAX_LINES = 40
@@ -40,6 +46,22 @@ ENV_ACCESS_ALLOWED_FILES = frozenset(
         "src/nextdns_mcp/profile_access.py",
     }
 )
+
+TICKET_REF_BUDGET = 10
+# A ticket reference lives in prose, not code: ``Issue #123``, ``PR #45``,
+# ``WORK-123``, or a bare ``#766``. The bare-number arm needs two or more
+# digits behind a non-word boundary, so hex colors (``#10b981``), single
+# digits (``#1``), and markdown headings never count.
+TICKET_REF_RE = re.compile(
+    r"(?:issue|pr)\s*#\d+|work-\d+|(?<![0-9A-Fa-f\w])#\d{2,}\b",
+    re.IGNORECASE,
+)
+
+# ADR 0010 §5: URLs, query strings, and merged exception text stay out of
+# records at INFO or above; ``logger.debug`` - and ``log`` at DEBUG - are the
+# one allowed door.
+LOG_METHODS_AT_INFO_OR_ABOVE = frozenset({"info", "warning", "warn", "error", "critical", "fatal", "exception"})
+URL_MASKING_CALLS = frozenset({"redacted", "log_safe_error"})
 
 
 def _is_os_environ_or_getenv(node: ast.Attribute) -> bool:
@@ -97,6 +119,98 @@ def _assignment_targets(node: AssignmentNode) -> list[ast.expr]:
     return [node.target]
 
 
+def _is_raw_url_name(name: str) -> bool:
+    """Whether a bare name reads as a raw URL: ``url``, any ``*_url``, or ``url_str``."""
+    return name == "url" or name.endswith("_url") or name == "url_str"
+
+
+def _is_debug_level(node: ast.expr) -> bool:
+    """Whether a ``log()`` level argument is the DEBUG door: ``logging.DEBUG`` or ``10``."""
+    if isinstance(node, ast.Constant):
+        return node.value == 10
+    return isinstance(node, ast.Attribute) and node.attr == "DEBUG"
+
+
+def _is_logger_receiver(node: ast.expr) -> bool:
+    """Whether a call receiver reads as a logger.
+
+    Accepted shapes: the ``logger``/``*_logger`` name (or the ``logging``
+    module itself), an attribute named ``logger`` or ending in ``_logger``
+    (``self.logger``, ``app_logger``), and a ``logging.getLogger(...)`` call.
+    ``task.exception()`` and friends are not log calls.
+    """
+    if isinstance(node, ast.Name):
+        return node.id in ("logger", "logging") or node.id.endswith("_logger")
+    if isinstance(node, ast.Attribute):
+        return node.attr == "logger" or node.attr.endswith("_logger")
+    if isinstance(node, ast.Call):
+        func = node.func
+        return isinstance(func, ast.Attribute) and func.attr == "getLogger"
+    return False
+
+
+def _logger_call_method(node: ast.Call) -> str | None:
+    """The logging method of an INFO-or-above log call, or None.
+
+    The receiver must read as a logger (see ``_is_logger_receiver``) and the
+    method must be INFO-or-above. ``log`` counts only when its first level
+    argument is not ``logging.DEBUG``/``10`` - the same door ``debug`` gets,
+    because ADR 0010 §5 allows the full URL there.
+    """
+    func = node.func
+    if not isinstance(func, ast.Attribute):
+        return None
+    if func.attr == "log":
+        if not _is_logger_receiver(func.value):
+            return None
+        if node.args and _is_debug_level(node.args[0]):
+            return None
+        return "log"
+    if func.attr not in LOG_METHODS_AT_INFO_OR_ABOVE:
+        return None
+    if not _is_logger_receiver(func.value):
+        return None
+    return func.attr
+
+
+def _is_url_masking_call(node: ast.AST) -> bool:
+    """Whether ``node`` is a ``redacted(...)`` or ``log_safe_error(...)`` call."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id in URL_MASKING_CALLS
+    if isinstance(func, ast.Attribute):
+        return func.attr in URL_MASKING_CALLS
+    return False
+
+
+def _carries_unredacted_url(node: ast.AST) -> bool:
+    """True when ``node``'s subtree passes a raw URL identifier no masker wraps.
+
+    A raw identifier is a ``url`` name, any ``*_url`` name (``raw_url``,
+    ``request_url``, ``target_url``), ``url_str``, or any ``*.url`` attribute;
+    a masking call hides everything under it, so the walk stops there.
+    """
+    if _is_url_masking_call(node):
+        return False
+    if isinstance(node, ast.Name) and _is_raw_url_name(node.id):
+        return True
+    if isinstance(node, ast.Attribute) and node.attr == "url":
+        return True
+    return any(_carries_unredacted_url(child) for child in ast.iter_child_nodes(node))
+
+
+def _check_log_arguments(rel: str, node: ast.Call, method: str, errors: list[str]) -> None:
+    """Flag every INFO-or-above log argument carrying an unredacted URL."""
+    errors.extend(
+        f"{rel}:{node.lineno}: logger.{method}() passes an unredacted URL argument; "
+        "wrap it in redacted() or log_safe_error()"
+        for argument in [*node.args, *(keyword.value for keyword in node.keywords)]
+        if _carries_unredacted_url(argument)
+    )
+
+
 def _check_target_assignment(rel: str, lineno: int, target: ast.expr, errors: list[str]) -> None:
     if not isinstance(target, ast.Attribute):
         return
@@ -118,6 +232,10 @@ def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
             )
         if not is_transport and isinstance(node, ast.Call) and _is_direct_api_request(node):
             errors.append(f"{rel}:{node.lineno}: direct _api_request call outside transport.py")
+        if isinstance(node, ast.Call):
+            method = _logger_call_method(node)
+            if method is not None:
+                _check_log_arguments(rel, node, method, errors)
         if isinstance(node, ast.Attribute) and node.attr in BANNED_PRIVATE_ATTRS:
             errors.append(f"{rel}:{node.lineno}: banned private upstream attribute {node.attr!r}")
         _check_import_node(rel, node, errors)
@@ -135,19 +253,43 @@ def _has_reason_comment(lines: list[str], index: int) -> bool:
     return next_idx < len(lines) and lines[next_idx].lstrip().startswith("#")
 
 
+def _ticket_reference_texts(text: str, tree: ast.AST) -> list[str]:
+    """The comment tokens and docstring literals that may carry ticket references.
+
+    Ticket references live in prose, not code, so only ``#`` comment tokens
+    (via :mod:`tokenize`) and module/class/function docstrings are scanned:
+    a hex color or a version string inside code never enters the budget.
+    """
+    chunks = [
+        token.string for token in tokenize.generate_tokens(io.StringIO(text).readline) if token.type == tokenize.COMMENT
+    ]
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            docstring = ast.get_docstring(node)
+            if docstring:
+                chunks.append(docstring)
+    return chunks
+
+
 def _check_source_files(root: Path, errors: list[str]) -> None:
     src_root = root / "src" / "nextdns_mcp"
     if not src_root.is_dir():
         return
+    ticket_refs = 0
     for path in sorted(src_root.rglob("*.py")):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
         tree = ast.parse(text, filename=rel)
         _check_src_ast(rel, tree, errors)
+        ticket_refs += sum(len(TICKET_REF_RE.findall(chunk)) for chunk in _ticket_reference_texts(text, tree))
         lines = text.splitlines()
         for idx, line in enumerate(lines):
             if "pragma: no cover" in line and not _has_reason_comment(lines, idx):
                 errors.append(f"{rel}:{idx + 1}: '# pragma: no cover' missing adjacent reason comment")
+    if ticket_refs > TICKET_REF_BUDGET:
+        errors.append(
+            f"src/nextdns_mcp carries {ticket_refs} ticket references, over the budget of {TICKET_REF_BUDGET}"
+        )
 
 
 def _check_agent_md(root: Path, errors: list[str]) -> None:

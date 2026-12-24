@@ -763,7 +763,12 @@ async def test_sandbox_reap_and_concurrency_edge_branches(tmp_path: Path) -> Non
     bs_zero = sb._BoundedStdout(_FakePipe(b"a"), limit=-1, on_overflow=lambda: None)
     with pytest.raises(sb.ResultTooLarge):
         bs_zero.readline()
-    with patch.object(subprocess, "Popen", return_value=_fake_popen()) as popen_spy:
+    # The deno binary resolution is faked so this spawn probe stays hermetic
+    # on a host without deno on PATH; the patched Popen never runs the command.
+    with (
+        patch.object(subprocess, "Popen", return_value=_fake_popen()) as popen_spy,
+        patch.object(sb, "_deno_binary", return_value="/usr/bin/deno"),
+    ):
         sb._spawn_worker(tmp_path / "c", tmp_path / "s", False)
     popen_spy.assert_called_once()
 

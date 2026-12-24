@@ -7,8 +7,8 @@ bounds an upstream document before inlining it into the tool result a model
 reads, and ``call_log`` projects a tool result before serializing its row.
 Both walk the same shape — cap a string, rebuild a dict from its values,
 rebuild a list from its items, pass a scalar through — and differ only in the
-numbers and the marks they leave behind. Kept apart, the two descents drifted
-into two conventions for the same job (issue #614), so this module owns the
+numbers and the marks they leave behind. Kept apart, the two descents would
+drift into two conventions for the same job, so this module owns the
 walk and each caller passes in the :class:`BoundSpec` it needs.
 """
 
@@ -41,8 +41,8 @@ class BoundSpec:
 
     ``bound_keys`` applies ``max_string_chars`` to mapping *keys* as well as
     values, which a caller that inlines a document it did not write needs: the
-    document names its own fields, so a key is as much a size cost as a value
-    (issue #600). Cutting is not injective, so a key the cap made equal to one
+    document names its own fields, so a key is as much a size cost as a value.
+    Cutting is not injective, so a key the cap made equal to one
     already in the result is named ``<cut key> [duplicate N]`` rather than
     overwriting it and losing a field the document carried.
     """
@@ -95,7 +95,7 @@ def bound_json(value: Any, spec: BoundSpec, depth: int = 0) -> tuple[Any, bool]:
     at the depth or node cap — every cut a caller flags. A depth or node cut
     flags too: the ``None`` left behind is indistinguishable from a null the
     document carried, so the caller that inlines a document it did not write
-    must be told (issue #753). Non-finite floats are normalized to their
+    must be told. Non-finite floats are normalized to their
     string form during the same walk so the result is strict-JSON safe.
     Containers are rebuilt rather than edited, so the document the caller
     still holds is untouched by the walk.
@@ -231,7 +231,7 @@ def _distinct_key(bounded: dict[Any, Any], key: str, collisions: dict[str, int])
     moves it backwards, so a candidate is formed at most once per walk: the
     search restarts from the last candidate rather than from ``[duplicate 2]``
     on every collision, and the suffix work across one mapping grows at most
-    linearly with its keys instead of quadratically (issue #753). Candidates a
+    linearly with its keys instead of quadratically. Candidates a
     document already carries under a literal ``[duplicate N]`` name are still
     skipped, just never re-probed.
     """

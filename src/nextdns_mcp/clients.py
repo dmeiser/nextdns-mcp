@@ -76,7 +76,7 @@ def _allowed_destination_hosts(configured_base: str = "") -> frozenset[str]:
     keeps sending relative requests to its old host, and it must keep being
     allowed to reach that host; a client created after the change uses and is
     allowed to reach the new one. A client aimed at a base that was never the
-    configured one gains no allowance (issue #262).
+    configured one gains no allowance.
 
     The answer only changes when ``configured_base`` does, so it is memoized
     per base, bounded to the most recent sixteen bases.
@@ -89,7 +89,7 @@ def _allowed_destination_hosts(configured_base: str = "") -> frozenset[str]:
 
 
 def redacted(url: str) -> str:
-    """Return the URL with any query string removed (issue #139).
+    """Return the URL with any query string removed.
 
     Query strings can carry sensitive data (DNS search terms, device IDs, cursor
     tokens), so every log site that runs at INFO or above must use this helper
@@ -97,13 +97,13 @@ def redacted(url: str) -> str:
 
     The remaining path is escaped too: a caller can put CR/LF or an ANSI escape
     in a profile id, and removing only the query would still let one record
-    print as several lines or move the operator's terminal (issue #767).
+    print as several lines or move the operator's terminal.
     """
     return escape_control_chars(str(url).split("?", 1)[0])
 
 
 def log_safe_error(error: Exception) -> str:
-    """Return exception text that is safe to log at INFO or above (issue #139).
+    """Return exception text that is safe to log at INFO or above.
 
     httpx builds ``HTTPStatusError`` messages from the fully merged request
     URL, so only the status is logged for those. Every other message keeps its
@@ -125,7 +125,7 @@ _PROFILE_ROOT = re.compile(r"^/profiles/", re.IGNORECASE)
 def _parse_request_url(url: Any) -> httpx.URL | None:
     """Parse a request URL once, or None when httpx cannot parse it.
 
-    The parse failure is the fail-closed shape of _authorize() (issue #747):
+    The parse failure is the fail-closed shape of _authorize():
     an unparseable URL has no classifiable path and no destination host, so
     both halves of the authorization deny it without raising.
     """
@@ -146,7 +146,7 @@ def _relative_request_path(parsed: httpx.URL | None) -> str | None:
     a different host, and a URL httpx cannot parse (a control character such as
     a decoded "%0a", an invalid port, a broken percent-escape) has no path at
     all. Both are the fail-closed shape in _authorize(); the parse error in
-    particular must not escape as an unhandled INTERNAL_ERROR (issue #747).
+    particular must not escape as an unhandled INTERNAL_ERROR.
 
     Note httpx percent-decodes the path while parsing, so the returned path is
     what the ACL must judge: "/profiles/abc123%0a/settings" arrives here as
@@ -211,14 +211,13 @@ def extract_profile_id_from_url(url: str) -> str | None:
 
 
 class AccessDeniedError(Exception):
-    """Raised when the profile access-control layer denies a request (issue #178).
+    """Raised when the profile access-control layer denies a request.
 
     Carries the ACL denial reason as its message plus the typed error ``code``
     (``read_access_denied`` / ``write_access_denied`` / ``access_denied``) and
-    the denied ``profile_id`` ("" for collection endpoints). This replaces the
-    synthetic 403 ``httpx.Response`` the ACL used to return, which had no
-    transport or stream and made an ACL denial indistinguishable from a real
-    upstream 403.
+    the denied ``profile_id`` ("" for collection endpoints). A synthetic 403
+    ``httpx.Response`` would have no transport or stream and would make an ACL
+    denial indistinguishable from a real upstream 403.
 
     ``payload`` is set only for a refusal whose caller-facing shape predates the
     typed 403 denial (the collection-create refusal): the transport passes it
@@ -248,7 +247,7 @@ def _is_unclassifiable_profiles_path(path: str) -> bool:
     left the case variant with no extracted profile id *and* no unclassifiable
     verdict, so it fell through to the collection checks, which enforce only
     the global any_readable/any_writable gates and never per-profile
-    membership, silently bypassing the profile ACL (issue #285).
+    membership, silently bypassing the profile ACL.
 
     Called from ``_unmatchable_profile_url``, itself part of the single
     ``_authorize()`` decision point that both ``request()`` and ``stream()``
@@ -301,8 +300,8 @@ def _outgoing_destination(
     (such as ``//host/path``) exactly as the send path does. A URL that supplies
     any other scheme is reported with that scheme even though httpx would merge
     its path onto the base, so the guard refuses it instead of silently
-    rewriting it (issue #969). An empty host, or a URL httpx cannot parse or
-    merge at all, yields ``("", "")`` so the caller fails closed (issue #747):
+    rewriting it. An empty host, or a URL httpx cannot parse or merge at
+    all, yields ``("", "")`` so the caller fails closed:
     a merge failure that httpx raises only while joining the base is still a
     denial here, never an unhandled transport error.
     """
@@ -366,7 +365,7 @@ def _check_destination(
 
 
 class _WrappedHttpxClient:
-    """Shared surface of the wrappers that compose a private ``httpx.AsyncClient`` (issue #804).
+    """Shared surface of the wrappers that compose a private ``httpx.AsyncClient``.
 
     Both wrappers - :class:`AccessControlledClient` and :class:`RawProbeTransport` -
     hold the real client privately and forward the same read-only views of it;
@@ -411,16 +410,16 @@ class _WrappedHttpxClient:
 
 
 class AccessControlledClient(_WrappedHttpxClient):
-    """HTTP client that enforces profile access control (issue #639).
+    """HTTP client that enforces profile access control.
 
-    Composition wrapper around a private ``httpx.AsyncClient`` — the ACL
-    client used to subclass the concrete httpx class, which leaked the
-    base's whole public transport surface (``send``, ``build_request``, ...)
-    past the ACL door. Here the wrapped client is private, and the only ways
-    to move a request through this class are :meth:`request` and
-    :meth:`stream` plus the method conveniences built on ``request()``;
-    every one of them runs the single :meth:`_authorize` decision, so the
-    ACL is the one doorway rather than an inheritance-narrowed one.
+    Composition wrapper around a private ``httpx.AsyncClient``: subclassing
+    the concrete httpx class would leak the base's whole public transport
+    surface (``send``, ``build_request``, ...) past the ACL door. Here the
+    wrapped client is private, and the only ways to move a request through
+    this class are :meth:`request` and :meth:`stream` plus the method
+    conveniences built on ``request()``; every one of them runs the single
+    :meth:`_authorize` decision, so the ACL is the one doorway rather than
+    an inheritance-narrowed one.
     """
 
     def __init__(
@@ -622,7 +621,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         applied here as well. When the destination host is not approved or
         access is denied, AccessDeniedError is raised (propagating on
         ``__aenter__``) without any network request, exactly as ``request()``
-        does (issue #262).
+        does.
         """
         logged_path = redacted(url)
         logger.info("HTTP Stream: %s %s", method, logged_path)
@@ -705,7 +704,7 @@ class RawProbeTransport(_WrappedHttpxClient):
     readable-profile configuration) would otherwise be indistinguishable from a
     real NextDNS authentication failure.
 
-    The destination allow-list is still enforced on every request (issue #262):
+    The destination allow-list is still enforced on every request:
     this path carries the X-Api-Key client header just like every other one, so
     the key must never leave for a non-NextDNS host. Only the profile ACL is
     skipped.
@@ -738,7 +737,7 @@ class RawProbeTransport(_WrappedHttpxClient):
 
         Both request shapes here - the buffered :meth:`request` and the status-only
         :meth:`get_status` - call this, so the allow-list stays a single doorway
-        rather than a check each method remembers to make (issue #262).
+        rather than a check each method remembers to make.
         """
         _check_destination(self._client, method, url, self._configured_base, _parse_request_url(url))
 
@@ -941,14 +940,14 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
 class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
     """Owns one authenticated NextDNS API client for one explicit lifetime.
 
-    Explicit owner for the client state that used to live in the module-global
-    ``_client`` singleton: a server lifespan builds one owner per server and
-    publishes it with :func:`api_client_owned`; standalone callers (tests,
-    scripts) build their own. The client is created lazily on first use and
-    reused until :meth:`aclose`, so lazy creation, configuration pickup, and
-    keep-alive connection reuse are preserved per owner - and two owners in
-    one process never share a client, so one owner's shutdown cannot close
-    another owner's connections.
+    Explicit owner for the API client state: there is no module-global client
+    singleton. A server lifespan builds one owner per server and publishes it
+    with :func:`api_client_owned`; standalone callers (tests, scripts) build
+    their own. The client is created lazily on first use and reused until
+    :meth:`aclose`, so lazy creation, configuration pickup, and keep-alive
+    connection reuse are preserved per owner - and two owners in one process
+    never share a client, so one owner's shutdown cannot close another
+    owner's connections.
     """
 
     def __init__(self, config: ServerConfig | None = None) -> None:
@@ -990,8 +989,7 @@ def api_client_owned(owner: ApiClientOwner) -> Generator[ApiClientOwner]:
 class ProbeClientOwner(LazyAsyncClientOwner[RawProbeTransport]):
     """Owns one ACL-free probe transport for one explicit lifetime.
 
-    Explicit owner for the transport state that used to live in the
-    module-global ``_raw_probe_client`` singleton (mirrors
+    Explicit owner for the probe transport state (mirrors
     :class:`ApiClientOwner`): a server lifespan owns one owner per server on
     its ``ServerResources`` and hands it to the ``/health`` route it
     registers, so two servers embedded in one process never share a probe

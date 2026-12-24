@@ -22,6 +22,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from nextdns_mcp import call_log
 from nextdns_mcp.call_log import (
     CALL_LOG_ENV,
     CallLogMiddleware,
@@ -1627,3 +1628,40 @@ async def test_middleware_canonical_lookup_swallows_catalog_error(tmp_path) -> N
     ctx = MagicMock()
     ctx.fastmcp_context = MagicMock(fastmcp=fastmcp)
     assert await mw._resolve_canonical_tool(ctx, "listProfiles") == "listProfiles"
+
+
+PUBLIC_SURFACE = (
+    ("middleware", "CallLogMiddleware"),
+    ("store", "CALL_LOG_ENV"),
+    ("store", "call_log_path"),
+    ("store", "get_call_log"),
+    ("store", "read_call_log_rows"),
+    ("record", "result_error"),
+)
+
+
+@pytest.mark.parametrize(("module", "name"), PUBLIC_SURFACE)
+def test_public_name_resolves_from_the_package_root(module: str, name: str) -> None:
+    """The import path callers use did not move, and each published name has one home.
+
+    ``server_factory.py`` imports ``CallLogMiddleware`` from the package root
+    and the e2e harness reads rows through the same surface; an import that
+    reaches past the package into a submodule would bypass it.
+    """
+    bound = getattr(call_log, name)
+    origin = getattr(bound, "__module__", None)
+    if origin is not None:
+        assert origin == f"nextdns_mcp.call_log.{module}", f"{name} resolves from {origin}, not its owning module"
+    assert name in call_log.__all__, f"{name} is not in the package's public surface"
+
+
+def test_package_root_reports_an_absent_name_as_absent() -> None:
+    """The lazy resolver honours the module ``AttributeError`` contract.
+
+    ``hasattr`` and ``getattr(..., default)`` stay usable on the package root,
+    so a typo is an absent attribute rather than an import attempt.
+    """
+    with pytest.raises(AttributeError, match="has no attribute 'CallLogMiddlewar'"):
+        _ = call_log.CallLogMiddlewar
+    assert not hasattr(call_log, "CallLogMiddlewar")
+    assert getattr(call_log, "CallLogMiddlewar", None) is None

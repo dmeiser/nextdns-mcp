@@ -105,8 +105,7 @@ def _register_doh_tool(server: FastMCP) -> None:
 class McpServerOwner:
     """Owns one lazily built FastMCP server for one explicit lifetime.
 
-    Explicit owner for the server instance that used to live in the
-    module-global ``_mcp_server`` singleton. ``configure()`` publishes one
+    Explicit owner for the server instance. ``configure()`` publishes one
     owner into the calling context, so repeated ``configure()`` calls and the
     ``mcp_server``/``mcp`` compatibility attributes return that same
     instance; embedded servers go through :func:`build_mcp_server` and never
@@ -219,7 +218,7 @@ def get_mcp_server() -> FastMCP:
 def configure() -> FastMCP:
     """Perform this process's server side effects explicitly and return the server.
 
-    Importing this module has no side effects (issue #190): it neither builds
+    Importing this module has no side effects: it neither builds
     a FastMCP instance nor mutates the environment. Callers that actually
     serve traffic - the ``__main__`` entrypoint and the tests - call this to
 
@@ -232,8 +231,8 @@ def configure() -> FastMCP:
        entrypoint re-executes through the package entrypoint to arrange that,
        and ``configure()`` repeats the default here for direct callers. An
        explicit value the operator set is always preserved, and nothing in
-       this function writes to FastMCP's live settings object (issue #643) -
-       that hidden second side channel is gone, and
+       this function writes to FastMCP's live settings object; the
+       environment variable is the only channel, and
     2. publish this context's owner of the shared server instance, building
        the server on purpose instead of at import time.
 
@@ -277,7 +276,7 @@ def _run_module_entrypoint() -> None:
     ``FASTMCP_CHECK_FOR_UPDATES`` was not exported by the parent shell, a
     value from ``.env`` (or the ``"off"`` default) cannot reach those settings
     in this process, so re-exec through the package entrypoint, which applies
-    it before fastmcp is first imported (issue #643). A shell-exported value
+    it before fastmcp is first imported. A shell-exported value
     already took effect at import time and runs here in-process.
     """
     from dotenv import load_dotenv

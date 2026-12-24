@@ -52,7 +52,7 @@ class _HealthFailure(NamedTuple):
     Both fields are reported to the server log (`_log_readiness_failure`) and
     never over ``/health``: the HTTP transport is unauthenticated by design, so
     the class and reason would tell any host that can reach the port whether the
-    configured API key is accepted (issue #603).
+    configured API key is accepted.
 
     Attributes:
         failure_class: ``"auth"`` or ``"unreachable"``.
@@ -69,11 +69,11 @@ class _HealthFailure(NamedTuple):
 class ReadinessProber:
     """Owns the ``/health`` readiness cache and single-flight lock for one server.
 
-    Explicit owner for the probe state that used to live in the module-global
-    ``_health_probe_cache`` singleton and its module-global lock. Each
-    ``FastMCP`` server gets its own prober when its ``/health`` route is
-    registered, so two servers embedded in one process keep independent
-    readiness state and never serialize each other's probes.
+    Explicit owner for the probe state: the readiness cache and its
+    single-flight lock live here, never in module globals. Each ``FastMCP``
+    server gets its own prober when its ``/health`` route is registered, so
+    two servers embedded in one process keep independent readiness state and
+    never serialize each other's probes.
 
     The prober also holds the server's probe transport owner
     (:class:`~nextdns_mcp.clients.ProbeClientOwner` on its
@@ -96,7 +96,7 @@ class ReadinessProber:
 
         The probe transport comes from this prober's own
         :class:`~nextdns_mcp.clients.ProbeClientOwner` - the one the serving
-        server's ``ServerResources`` holds (issue #603's ACL-free transport).
+        server's ``ServerResources`` holds (the ACL-free probe transport).
 
         Returns:
             None when the configured credentials work against NextDNS,
@@ -239,7 +239,7 @@ _CONFIG_ENV_VAR = re.compile(r"NEXTDNS_[A-Z0-9_]+")
 
 Every ConfigurationError the client constructors raise names the setting it
 blames, so the classification reads the variable out of the caught exception
-instead of re-reading os.environ and guessing (issue #785)."""
+instead of re-reading os.environ and guessing."""
 
 
 def _configuration_failure(exc: ConfigurationError) -> _HealthFailure:
