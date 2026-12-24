@@ -361,6 +361,32 @@ def _check_chart_series(series: Any, node_type: str) -> None:
             _reject_tree(f"{node_type}.series.color must be #RRGGBB or var(--chart-1..5)")
 
 
+def _check_slice_chart_data(node: dict[str, Any], node_type: str) -> None:
+    """Slice charts must carry literal rows so every slice label is statically checkable.
+
+    Reactive ``data`` (``Rx``/``{{ }}`` references) resolves client-side after
+    validation, which would let state-carried slice labels bypass the
+    delimiter-free ``_SLICE_LABEL_RE`` gate and inject CSS into the rendered
+    chart; requiring a literal list closes that path.
+    """
+    data = node.get("data")
+    if not isinstance(data, list):
+        _reject_tree(
+            f"{node_type} slice chart data is not a literal list",
+            f"{node_type}.data must be a literal list of row dicts so slice labels can be "
+            "statically checked against CSS delimiters; reactive '{{ }}' data is not allowed "
+            f"on {node_type}",
+        )
+    name_key = node.get("nameKey") or node.get("name_key") or "name"
+    for row in data:
+        if (
+            isinstance(row, dict)
+            and isinstance(row.get(name_key), str)
+            and not _SLICE_LABEL_RE.fullmatch(row[name_key])
+        ):
+            _reject_tree(f"{node_type} slice label contains disallowed characters")
+
+
 def _check_chart_node(node: dict[str, Any], node_type: str) -> None:
     for key in _CHART_COLOR_KEYS:
         val = node.get(key)
@@ -371,15 +397,8 @@ def _check_chart_node(node: dict[str, Any], node_type: str) -> None:
         if val is not None and (not isinstance(val, str) or _SAFE_ID_RE.fullmatch(val) is None):
             _reject_tree(f"{node_type}.{key} must be a safe identifier")
     _check_chart_series(node.get("series"), node_type)
-    if node_type in _SLICE_CHART_TYPES and isinstance(node.get("data"), list):
-        name_key = node.get("nameKey") or node.get("name_key") or "name"
-        for row in node["data"]:
-            if (
-                isinstance(row, dict)
-                and isinstance(row.get(name_key), str)
-                and not _SLICE_LABEL_RE.fullmatch(row[name_key])
-            ):
-                _reject_tree(f"{node_type} slice label contains disallowed characters")
+    if node_type in _SLICE_CHART_TYPES:
+        _check_slice_chart_data(node, node_type)
 
 
 def _check_datatable_columns(node: dict[str, Any]) -> None:

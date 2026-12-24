@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 from prefab_ui.app import PrefabApp
+from prefab_ui.components import Rx
+from prefab_ui.components.charts import PieChart, RadialChart
 from prefab_ui.themes import Theme
 
 from nextdns_mcp.apps.generative import CANONICAL_RECIPES, COMPATIBILITY_FOOTER, GENERATE_DOC, SANDBOX_PRELUDE
@@ -42,14 +44,66 @@ def test_all_ten_canonical_recipes_pass_offline(name: str, code: str, data: dict
 
 
 def test_guide_and_compatibility_footer_contracts() -> None:
+    # ADR 0002 §3 mandates GENERATE_DOC stay inside the 200-250 word budget.
     words = len(GENERATE_DOC.split())
-    assert 120 <= words <= 260
+    assert 200 <= words <= 250
     assert "DataTable(columns=" in GENERATE_DOC
     assert "search=True" in GENERATE_DOC
     assert "SetState" in GENERATE_DOC
+    assert "AppendState" in GENERATE_DOC
+    assert "PopState" in GENERATE_DOC
+    assert "ExpandableRow" in GENERATE_DOC
     assert "Markdown" in GENERATE_DOC
+    assert "PieChart" in GENERATE_DOC and "RadialChart" in GENERATE_DOC
+    assert ".rx" in GENERATE_DOC and "delimiter-free" in GENERATE_DOC
     for token in ("result_key", "CallTool", "fetch", "search=True", "searchable", "SelectOption", "Link", "href"):
         assert token in COMPATIBILITY_FOOTER
+
+
+def test_pie_recipe_drops_renderer_ignored_row_colors() -> None:
+    """prefab-ui 0.21.1 PieChart ignores row ``color`` keys; the recipe must not imply they work."""
+    pie_recipe = next(recipe for recipe in CANONICAL_RECIPES if recipe[0] == "pie_chart_hex_labels")
+    slices: list[dict[str, Any]] = pie_recipe[2]["slices"]
+    assert slices and all("color" not in row for row in slices)
+
+
+def test_slice_charts_require_literal_data() -> None:
+    """Reactive slice-chart data resolves client-side after validation, so state-carried
+    slice labels would bypass the delimiter-free gate and inject CSS (G1 regression).
+    PieChart/RadialChart therefore require literal ``data`` lists."""
+    # Faithful bypass reproduction: state carries the CSS-injection label and the
+    # chart references it reactively, which serializes to "{{ slices }}".
+    app = PrefabApp(state={"slices": [{"name": "x; } body { display: none !important; } /*", "value": 1}]})
+    with app:
+        PieChart(data=Rx("slices"), dataKey="value", nameKey="name")
+    wire = app.to_json()
+    assert wire["view"]["children"][0]["data"] == "{{ slices }}"
+    with pytest.raises(ValueError, match="Generated UI rejected"):
+        validate_generated_tree(wire)
+    # RadialChart is held to the same literal-data rule.
+    radial = PrefabApp(state={"slices": [{"name": "ok", "value": 1}]})
+    with radial:
+        RadialChart(data=Rx("slices"), dataKey="value", nameKey="name")
+    with pytest.raises(ValueError, match="literal list"):
+        validate_generated_tree(radial.to_json())
+    # Literal slice data with delimiter-free labels passes, empty lists included.
+    literal = PrefabApp()
+    with literal:
+        PieChart(
+            data=[{"name": "Allowed", "value": 80}, {"name": "Blocked", "value": 20}],
+            dataKey="value",
+            nameKey="name",
+        )
+    validate_generated_tree(literal.to_json())
+    validate_generated_tree(_wire({"type": "PieChart", "data": [], "dataKey": "v"}))
+    # Missing, reactive, or plain-string data on a slice chart is refused.
+    for bad in [
+        _wire({"type": "PieChart", "dataKey": "v"}),
+        _wire({"type": "PieChart", "data": "{{ slices }}", "dataKey": "v"}),
+        _wire({"type": "RadialChart", "data": "rows", "dataKey": "v"}),
+    ]:
+        with pytest.raises(ValueError, match="Generated UI rejected"):
+            validate_generated_tree(bad)
 
 
 def test_envelope_theme_css_and_state_rules() -> None:
@@ -206,6 +260,10 @@ def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
         _wire({"type": "BarChart", "data": [], "series": [], "xAxis": "a;b"}),
         _wire({"type": "WaterfallChart", "data": [], "increaseColor": "red"}),
         _wire({"type": "PieChart", "data": [{"name": "x};}body{color:red}", "value": 1}], "dataKey": "value"}),
+        # Slice charts refuse reactive/non-literal data (G1): labels must be statically checkable.
+        _wire({"type": "PieChart", "data": "not-a-list", "dataKey": "v"}),
+        _wire({"type": "RadialChart", "data": "{{ rows }}", "dataKey": "v"}),
+        _wire({"type": "PieChart", "dataKey": "v"}),
         _wire({"type": "DataTable", "columns": [{"key": "a", "bad": 1}], "rows": []}),
         _wire({"type": "DataTable", "columns": [{"key": "a", "format": "{{ x }}"}], "rows": []}),
         _wire({"type": "DataTable", "columns": [{"key": "a", "cellClass": "bad;class"}], "rows": []}),
@@ -219,7 +277,6 @@ def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
     validate_generated_tree(_wire({"type": "Markdown", "content": "[ok](https://example.com/a\\(b\\))"}))
     validate_generated_tree(_wire({"type": "Markdown", "content": "[ok](https://example.com/a)"}))
     validate_generated_tree(_wire({"type": "Markdown", "content": "[ok](https://example.com/a\\))"}))
-    validate_generated_tree(_wire({"type": "PieChart", "data": "not-a-list", "dataKey": "v"}))
     validate_generated_tree(_wire({"type": "PieChart", "data": [{"name": 123, "value": 1}], "dataKey": "v"}))
     validate_generated_tree(_wire({"type": "PieChart", "data": [{"name": "Allowed", "value": 1}], "dataKey": "v"}))
     validate_generated_tree(_wire({"type": "Slider", "name": None, "value": 1}))

@@ -19,8 +19,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 from collections import deque
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -99,6 +101,44 @@ def prefab_source_dir() -> Path:
 def lockfile_digest() -> str:
     """Return the 16-hex-char SHA-256 prefix of the vendored ``deno.lock``."""
     return hashlib.sha256(DENO_LOCK.read_bytes()).hexdigest()[:16]
+
+
+@cache
+def prefab_source_digest() -> str:
+    """Return the 16-hex-char SHA-256 prefix of the installed ``prefab_ui`` .py tree.
+
+    Content-addresses the bundle a fast-mount worker consumes so a cache sealed
+    against one ``prefab_ui`` revision can never serve another revision's
+    bytecode/source; the digest is process-stable because the installed package
+    does not change while a server runs.
+    """
+    root = prefab_source_dir()
+    hasher = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        hasher.update(path.relative_to(root).as_posix().encode())
+        hasher.update(path.read_bytes())
+    return hasher.hexdigest()[:16]
+
+
+def _prefab_bundle_path(cache_dir: Path) -> Path:
+    """The content-addressed ``prefab_ui`` bundle a populated cache serves to workers."""
+    return cache_dir / f"prefab_ui-{prefab_source_digest()}.zip"
+
+
+def _write_prefab_bundle(staging_dir: Path) -> Path:
+    """Write the uncompressed ``prefab_ui`` source bundle consumed by single-read workers.
+
+    One ``ZIP_STORED`` archive replaces the 100+ sequential per-file reads a
+    worker otherwise performs at boot; the bootstrap writes it once into the
+    private staging directory before the seal, so rendered workers read a single
+    sealed file and never touch the source tree.
+    """
+    root = prefab_source_dir()
+    bundle = _prefab_bundle_path(staging_dir)
+    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_STORED) as archive:
+        for path in sorted(root.rglob("*.py")):
+            archive.write(path, f"prefab_ui/{path.relative_to(root).as_posix()}")
+    return bundle
 
 
 def sandbox_cache_dir(root: Path | None = None) -> Path:
@@ -373,9 +413,21 @@ def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = 
         raise RuntimeError(
             "Generative UI sandbox requires a POSIX host to enforce the file-size write ceiling (RLIMIT_FSIZE)"
         )
-    prefab_src = prefab_source_dir()
+    # A populated cache serves the content-addressed bundle through one sealed
+    # read; a cache without it (stale or mid-migration) falls back to the
+    # source tree walk and keeps ``prefab_src`` on the read allowlist.
+    bundle = _prefab_bundle_path(cache_dir)
+    if bundle.is_file():
+        mount_arg = str(bundle)
+        read_paths = f"{RUNNER_JS},{DENO_LOCK},{cache_dir},{scratch_dir}"
+    else:
+        prefab_src = prefab_source_dir()
+        mount_arg = str(prefab_src)
+        read_paths = f"{RUNNER_JS},{prefab_src},{DENO_LOCK},{cache_dir},{scratch_dir}"
+    # -S -I skips site.py and PYTHON* environment processing in the rlimit
+    # launcher before it execs Deno, shaving interpreter startup off every boot.
+    launcher = [sys.executable, "-S", "-I", "-c", _RLIMIT_LAUNCHER, str(MAX_SANDBOX_WRITE_BYTES)]
     write_paths = f"{cache_dir},{scratch_dir}" if cache_writable else str(scratch_dir)
-    launcher = [sys.executable, "-c", _RLIMIT_LAUNCHER, str(MAX_SANDBOX_WRITE_BYTES)]
     net_flags = ["--allow-net=cdn.jsdelivr.net:443"] if cache_writable else ["--cached-only"]
     return [
         *launcher,
@@ -386,11 +438,11 @@ def _deno_command(cache_dir: Path, scratch_dir: Path, *, cache_writable: bool = 
         "--frozen",
         "--unstable-detect-cjs",
         "--no-prompt",
-        f"--allow-read={RUNNER_JS},{prefab_src},{DENO_LOCK},{cache_dir},{scratch_dir}",
+        f"--allow-read={read_paths}",
         f"--allow-write={write_paths}",
         *net_flags,
         str(RUNNER_JS),
-        str(prefab_src),
+        mount_arg,
     ]
 
 
@@ -807,6 +859,9 @@ class DenoPyodideSandbox:
         seal_task: asyncio.Task[None] | None = None
         try:
             await asyncio.to_thread(_ensure_cache_root, staging_dir)
+            # The bundle lands in staging before the bootstrap worker boots, so the
+            # bootstrap itself mounts through the single-read fast path too.
+            await asyncio.to_thread(_write_prefab_bundle, staging_dir)
             bootstrap = await self._spawn_and_ready(staging_dir, scratch_dir, cache_writable=True)
             await self._settle_bootstrap_teardown(bootstrap)
             seal_task = asyncio.create_task(
@@ -971,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":  # pragma: no cover
-    # CLI entry point for Docker image builds; main() is tested in-process.
+if __name__ == "__main__":
+    # CLI entry point for Docker image builds; the unit tests exercise this block
+    # in-process via runpy with a pre-populated cache.
     raise SystemExit(main())

@@ -6,8 +6,11 @@ import asyncio
 import io
 import json
 import os
+import runpy
 import stat
 import subprocess
+import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -104,6 +107,11 @@ def test_env_allowlist_and_deno_command(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert "--frozen" in exec_cmd
     assert "--no-config" in exec_cmd
     assert str(sb.RUNNER_JS) in exec_cmd
+    # The rlimit launcher skips site.py and PYTHON* processing before exec'ing Deno.
+    assert exec_cmd[:3] == [sys.executable, "-S", "-I"]
+    # Without a bundle the worker mounts the source tree and reads it explicitly.
+    assert exec_cmd[-1] == str(sb.prefab_source_dir())
+    assert str(sb.prefab_source_dir()) in next(arg for arg in exec_cmd if arg.startswith("--allow-read="))
 
     boot_cmd = sb._deno_command(tmp_path / "cache", tmp_path / "scratch", cache_writable=True)
     assert "--allow-net=cdn.jsdelivr.net:443" in boot_cmd
@@ -114,6 +122,35 @@ def test_env_allowlist_and_deno_command(monkeypatch: pytest.MonkeyPatch, tmp_pat
     with pytest.raises(RuntimeError, match="RLIMIT_FSIZE"):
         sb._deno_command(tmp_path / "cache", tmp_path / "scratch")
     assert sb._cache_owner_uid() is None
+
+
+def test_prefab_bundle_is_content_addressed_and_stored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The bundle a fast-mount worker consumes is one ZIP_STORED archive keyed by
+    the prefab_ui source content, so a sealed cache can never serve a stale tree."""
+    monkeypatch.setattr(sb, "_deno_binary_path", "/usr/bin/deno")
+    digest = sb.prefab_source_digest()
+    assert len(digest) == 16
+    assert sb.prefab_source_digest() == digest  # process-stable content address
+
+    bundle = sb._write_prefab_bundle(tmp_path)
+    assert bundle == sb._prefab_bundle_path(tmp_path)
+    assert bundle.is_file()
+    with zipfile.ZipFile(bundle) as archive:
+        names = archive.namelist()
+        assert "prefab_ui/__init__.py" in names
+        assert len(names) == len(list(sb.prefab_source_dir().rglob("*.py")))
+        assert all(info.compress_type == zipfile.ZIP_STORED for info in archive.infolist())
+
+    # A populated cache serves the bundle through one sealed read; the source
+    # tree leaves the read allowlist entirely.
+    bundle_cmd = sb._deno_command(tmp_path, tmp_path / "scratch")
+    assert bundle_cmd[-1] == str(bundle)
+    assert not any(str(sb.prefab_source_dir()) in arg for arg in bundle_cmd)
+    assert str(tmp_path) in next(arg for arg in bundle_cmd if arg.startswith("--allow-read="))
+
+    # A cache without the bundle (stale or mid-migration) falls back to the walk.
+    fallback_cmd = sb._deno_command(tmp_path / "missing", tmp_path / "scratch")
+    assert fallback_cmd[-1] == str(sb.prefab_source_dir())
 
 
 def test_deno_binary_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -459,6 +496,8 @@ async def test_sandbox_full_lifecycle_bootstrap_and_run(tmp_path: Path) -> None:
     assert sandbox.closed is True
     assert sandbox.reap_finished is True
     assert sb._sandbox_cache_is_populated(sb.sandbox_cache_dir(tmp_path)) is True
+    # Bootstrap publishes the content-addressed bundle alongside the cache.
+    assert sb._prefab_bundle_path(sb.sandbox_cache_dir(tmp_path)).is_file()
 
     # Already-stopped sandbox refuses run/start cleanly.
     with pytest.raises(sb.SandboxFailure, match="shut down"):
@@ -476,6 +515,19 @@ def test_sandbox_main_cli_prebake_existing(tmp_path: Path) -> None:
     cache_dir.mkdir(parents=True)
     (cache_dir / ".populated").write_text("populated\n", encoding="utf-8")
     assert sb.main(["--prebake", str(tmp_path)]) == 0
+
+
+def test_sandbox_module_main_entrypoint(tmp_path: Path) -> None:
+    """The ``__main__`` CLI block (Docker pre-bake entry) runs main() and exits 0."""
+    cache_dir = sb.sandbox_cache_dir(tmp_path)
+    cache_dir.mkdir(parents=True)
+    (cache_dir / ".populated").write_text("populated\n", encoding="utf-8")
+    with (
+        patch.object(sys, "argv", ["nextdns-mcp-sandbox", "--prebake", str(tmp_path)]),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        runpy.run_module("nextdns_mcp.apps.generative.sandbox", run_name="__main__")
+    assert exit_info.value.code == 0
 
 
 @pytest.mark.asyncio

@@ -80,6 +80,47 @@ async def test_live_negative_usability_and_adversarial_rejections() -> None:
 
 @requires_deno
 @pytest.mark.asyncio
+async def test_live_slice_chart_reactive_data_rejected() -> None:
+    """G1 end-to-end: reactive slice-chart data resolves client-side *after*
+    validation, so state-carried labels would bypass the delimiter-free gate
+    and inject CSS. PieChart/RadialChart must demand literal ``data`` lists
+    through the full sandbox path, not just in unit tests."""
+    provider = PrefabGenerativeUI()
+    tool = await _gen_tool(provider)
+
+    reactive = await tool.fn(
+        code=(
+            'with PrefabApp(state={"slices": [{"name": "x};}body{color:red}", "value": 1}]}) as app:\n'
+            '    PieChart(data=Rx("slices"), data_key="value", name_key="name")\n'
+        )
+    )
+    assert reactive.is_error is True, f"reactive slice data slipped through: {reactive.structured_content}"
+    assert reactive.structured_content["code"] == "invalid_argument"
+    assert "literal" in reactive.structured_content["error"]
+
+    # RadialChart is held to the same rule.
+    radial = await tool.fn(
+        code=(
+            'with PrefabApp(state={"rows": [{"name": "ok", "value": 1}]}) as app:\n'
+            '    RadialChart(data=Rx("rows"), data_key="value", name_key="name")\n'
+        )
+    )
+    assert radial.is_error is True and "literal" in radial.structured_content["error"]
+
+    # Literal slice data still renders through the sandbox untouched.
+    literal = await tool.fn(
+        code=(
+            "with PrefabApp() as app:\n"
+            '    PieChart(data=[{"name": "Allowed", "value": 80}, {"name": "Blocked", "value": 20}], '
+            'data_key="value", name_key="name")\n'
+        )
+    )
+    assert literal.is_error is False, f"literal pie chart failed: {literal.structured_content}"
+    assert literal.structured_content["$prefab"] == {"version": "0.3"}
+
+
+@requires_deno
+@pytest.mark.asyncio
 async def test_live_oversized_result_and_near_limit_bounds() -> None:
     provider = PrefabGenerativeUI()
     tool = await _gen_tool(provider)

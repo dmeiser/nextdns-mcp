@@ -13,35 +13,49 @@ import { walk } from "https://deno.land/std@0.224.0/fs/walk.ts";
 const realLog = console.log;
 console.log = (...args) => console.error("[pyodide]", ...args);
 
+const prefabSrc = Deno.args[0];
+if (!prefabSrc) {
+  console.error("Usage: runner.js <path-to-prefab_ui-source-or-.zip-bundle>");
+  Deno.exit(1);
+}
+
+const sitePackages = "/lib/python3.12/site-packages";
+const isBundle = prefabSrc.endsWith(".zip");
+// Kick the bundle read off before the WASM boot so the two overlap; the
+// await below lands after loadPackage has had the same window.
+const bundleRead = isBundle ? Deno.readFile(prefabSrc) : null;
+
 const pyodide = await loadPyodide({
   stdout: () => {},
   stderr: () => {},
   enableRunUntilComplete: false,
 });
-await pyodide.loadPackage(["pydantic"]);
+const packageLoad = pyodide.loadPackage(["pydantic"]);
 
 console.log = realLog;
 
-const prefabSrc = Deno.args[0];
-if (!prefabSrc) {
-  console.error("Usage: runner.js <path-to-prefab_ui-source>");
-  Deno.exit(1);
-}
-
-const sitePackages = "/lib/python3.12/site-packages";
-const createdDirs = new Set();
-
-for await (const entry of walk(prefabSrc, { exts: [".py"] })) {
-  if (!entry.isFile) continue;
-  const relPath = entry.path.slice(prefabSrc.length).replaceAll("\\", "/");
-  const target = `${sitePackages}/prefab_ui${relPath}`;
-  const dir = target.slice(0, target.lastIndexOf("/"));
-  if (!createdDirs.has(dir)) {
-    pyodide.FS.mkdirTree(dir);
-    createdDirs.add(dir);
+if (isBundle && bundleRead) {
+  // One sealed read + one in-FS unpack replaces 100+ sequential per-file reads.
+  const bytes = await bundleRead;
+  pyodide.FS.mkdirTree(sitePackages);
+  pyodide.FS.chdir(sitePackages);
+  pyodide.unpackArchive(bytes, "zip");
+  pyodide.FS.chdir("/");
+} else {
+  const createdDirs = new Set();
+  for await (const entry of walk(prefabSrc, { exts: [".py"] })) {
+    if (!entry.isFile) continue;
+    const relPath = entry.path.slice(prefabSrc.length).replaceAll("\\", "/");
+    const target = `${sitePackages}/prefab_ui${relPath}`;
+    const dir = target.slice(0, target.lastIndexOf("/"));
+    if (!createdDirs.has(dir)) {
+      pyodide.FS.mkdirTree(dir);
+      createdDirs.add(dir);
+    }
+    pyodide.FS.writeFile(target, await Deno.readTextFile(entry.path));
   }
-  pyodide.FS.writeFile(target, await Deno.readTextFile(entry.path));
 }
+await packageLoad;
 
 await pyodide.runPythonAsync("import prefab_ui");
 

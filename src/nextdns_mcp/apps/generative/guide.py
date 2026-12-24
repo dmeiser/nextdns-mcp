@@ -26,12 +26,12 @@ COMPATIBILITY_FOOTER = (
 GENERATE_DOC = (
     "Execute Prefab Python code in a disposable Pyodide sandbox and return a validated UI.\n\n"
     "Contract:\n"
-    "- Returns a completed UI tree (no streaming). Use `PrefabApp` outermost; `data` injects Python globals, "
-    "`PrefabApp(state=...)` initializes client state.\n"
+    "- Returns a completed UI tree (no streaming). Use `PrefabApp` outermost; `data` injects read-only "
+    "Python globals before execution, and `PrefabApp(state=...)` initializes client state.\n"
     "- Local client-side state only (`SetState`, `ToggleState`, `AppendState`, `PopState`, `.rx`). "
     "No MCP `CallTool`, `fetch`, `Embed`, `Slot`, `DropZone`, `Svg`, `Mermaid`, or media components. "
     "Fetch data with plain JSON tools first and pass it via `data`.\n"
-    "- `Markdown` is literal text with `https://` links only; put reactive expressions in `Text`/`Metric`.\n\n"
+    "- `Markdown` is literal text with `https://` links only; put reactive expressions in `Text`/`Metric` `.rx`.\n\n"
     "Recipe 1 (data, theme, searchable table):\n"
     "```python\n"
     'with PrefabApp(state={"rows": rows}, theme=Theme(accent=220)) as app:\n'
@@ -49,8 +49,12 @@ GENERATE_DOC = (
     "`CardHeader`/`CardContent`/`CardFooter` (never mix).\n"
     "- Use `Select(name=...)` with `SelectOption` children; pass `DataTable(columns=..., rows=...)` by keyword "
     "with `search=True`.\n"
+    "- `ExpandableRow(row_dict, detail=Component(...))` adds a drill-in detail pane to `DataTable` rows; "
+    "`AppendState`/`PopState` grow and shrink state lists for log-style views.\n"
     f"- Place charts ({_CHART_NAMES}) outside `Tab`/`TabsTrigger` with `ChartSeries(data_key=..., label=...)` "
     "and `#RRGGBB` hex colors only.\n"
+    "- `PieChart`/`RadialChart` require literal `data` lists: every slice label must be delimiter-free "
+    "(no `{{ }}`, `;`, `:`, backslashes, or quotes); use `DataTable` for reactive row sets.\n"
 )
 
 CANONICAL_RECIPES: tuple[tuple[str, str, dict[str, Any]], ...] = (
@@ -198,9 +202,11 @@ CANONICAL_RECIPES: tuple[tuple[str, str, dict[str, Any]], ...] = (
             "    )\n"
         ),
         {
+            # prefab-ui 0.21.1 PieChart ignores row "color" keys; hex colors belong on
+            # ChartSeries for non-slice charts only.
             "slices": [
-                {"label": "Allowed", "value": 80, "color": "#10b981"},
-                {"label": "Blocked", "value": 20, "color": "#ef4444"},
+                {"label": "Allowed", "value": 80},
+                {"label": "Blocked", "value": 20},
             ]
         },
     ),
