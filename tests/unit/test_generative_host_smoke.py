@@ -25,12 +25,13 @@ import pytest
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp.chart_placement import validate_chart_placement
+from nextdns_mcp.constants import MAX_RESULT_BYTES
 from nextdns_mcp.generative import (
     WORKER_POOL_SIZE,
     PrefabGenerativeUI,
     _build_renderer_resource,
 )
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, MAX_WIRE_LINE_BYTES, SANDBOX_START_TIMEOUT
+from nextdns_mcp.generative_sandbox import MAX_WIRE_LINE_BYTES, SANDBOX_START_TIMEOUT
 from nextdns_mcp.renderer_resource import bundled_renderer_csp
 
 requires_deno = pytest.mark.skipif(
@@ -105,7 +106,11 @@ async def test_host_smoke_rejects_active_generated_trees() -> None:
     gen_ui = PrefabGenerativeUI()
     gen_tool = await _generate_tool(gen_ui)
 
-    embed_code = 'from prefab_ui.components import Embed\nwith PrefabApp() as app:\n    Embed(html="<script>alert(1)</script>")\n'
+    embed_code = (
+        "from prefab_ui.components import Embed\n"
+        "with PrefabApp() as app:\n"
+        '    Embed(html="<script>alert(1)</script>")\n'
+    )
     embed_result = await gen_tool.fn(code=embed_code)
     assert embed_result.is_error is True
     assert embed_result.structured_content["code"] == "invalid_argument"

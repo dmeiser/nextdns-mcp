@@ -327,8 +327,8 @@ def _normalize_time_text(value: Any) -> Any:
 PARTIALS_VALUES = ("none", "all")
 # Empty string is not a partials value; unlike environment flags, it must not become "none".
 _PARTIALS_ALIASES = {
-    **{token: "none" for token in sorted(BOOL_FALSE_TOKENS - {""})},
-    **{token: "all" for token in sorted(BOOL_TRUE_TOKENS)},
+    **dict.fromkeys(sorted(BOOL_FALSE_TOKENS - {""}), "none"),
+    **dict.fromkeys(sorted(BOOL_TRUE_TOKENS), "all"),
 }
 
 

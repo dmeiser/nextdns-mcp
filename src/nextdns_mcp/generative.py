@@ -10,7 +10,7 @@ SPDX-License-Identifier: MIT
 import asyncio
 import logging
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -19,8 +19,9 @@ from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
 from fastmcp.resources.base import Resource
 from fastmcp.server.providers.base import Provider
 from fastmcp.tools import Tool
-from fastmcp.tools.base import ToolAnnotations, ToolResult
+from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
+from mcp.types import ToolAnnotations
 from prefab_ui.app import PrefabApp
 from pydantic import AnyUrl
 
@@ -223,7 +224,7 @@ class PrefabGenerativeUI(Provider):
         return list(self._resources)
 
     @asynccontextmanager
-    async def lifespan(self) -> AsyncIterator[None]:
+    async def lifespan(self) -> AsyncGenerator[None]:
         """Own every worker this provider starts for exactly one server runtime.
 
         FastMCP enters each provider's lifespan inside the lifespan of the

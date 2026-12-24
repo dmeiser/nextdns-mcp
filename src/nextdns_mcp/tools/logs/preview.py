@@ -14,11 +14,11 @@ DOWNLOAD_PREVIEW_MAX_LINES = 20
 DOWNLOAD_PREVIEW_MAX_BYTES = 256 * 1024
 
 
-def _preview_full(preview: list[str], preview_bytes: int) -> bool:
+def preview_full(preview: list[str], preview_bytes: int) -> bool:
     return len(preview) >= DOWNLOAD_PREVIEW_MAX_LINES or preview_bytes >= DOWNLOAD_PREVIEW_MAX_BYTES
 
 
-def _append_preview(preview: list[str], preview_bytes: int, text: str) -> tuple[int, bool]:
+def append_preview(preview: list[str], preview_bytes: int, text: str) -> tuple[int, bool]:
     """Add this chunk's leading lines to the preview, within the line and byte caps.
 
     Returns ``(new_preview_bytes, byte_capped)``. A preview that already hit
@@ -29,10 +29,10 @@ def _append_preview(preview: list[str], preview_bytes: int, text: str) -> tuple[
     preview accumulation permanently instead of splicing later shorter lines
     after the omitted row.
     """
-    if _preview_full(preview, preview_bytes):
+    if preview_full(preview, preview_bytes):
         return preview_bytes, False
     for line in text.splitlines(keepends=True):
-        if _preview_full(preview, preview_bytes):
+        if preview_full(preview, preview_bytes):
             return preview_bytes, False
         line_bytes = len(line.encode("utf-8"))
         if preview_bytes + line_bytes > DOWNLOAD_PREVIEW_MAX_BYTES:
@@ -81,7 +81,7 @@ class PreviewCarry:
         self._nbytes = 0
 
 
-def _previewable(carry: PreviewCarry, text: str) -> str:
+def previewable(carry: PreviewCarry, text: str) -> str:
     """Fold one chunk into ``carry`` and return the whole lines it completes.
 
     A chunk boundary is not a record boundary: only whole lines reach the
@@ -97,7 +97,7 @@ def _previewable(carry: PreviewCarry, text: str) -> str:
     return whole
 
 
-def _flush_tail(
+def flush_tail(
     preview: list[str], preview_bytes: int, carry: PreviewCarry, open_line: bool, preview_capped: bool
 ) -> tuple[int, int, bool]:
     """The stream's final unterminated record: extra rows, preview size, and capped flag.
@@ -110,5 +110,5 @@ def _flush_tail(
     """
     byte_capped = False
     if carry.nbytes and not preview_capped:
-        preview_bytes, byte_capped = _append_preview(preview, preview_bytes, carry.join())
+        preview_bytes, byte_capped = append_preview(preview, preview_bytes, carry.join())
     return (1 if open_line else 0), preview_bytes, preview_capped or byte_capped

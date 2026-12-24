@@ -13,7 +13,7 @@ import asyncio
 import json
 import math
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -56,7 +56,7 @@ __all__ = [
 
 
 @asynccontextmanager
-async def open_session(endpoint: str) -> AsyncIterator[ClientSession]:
+async def open_session(endpoint: str) -> AsyncGenerator[ClientSession]:
     """Open an initialized MCP session against the served container."""
     async with (
         streamable_http_client(endpoint) as (read_stream, write_stream),
@@ -71,7 +71,7 @@ _READINESS_TIMEOUT_SECONDS = 2.0
 
 
 @asynccontextmanager
-async def readiness_client() -> AsyncIterator[httpx.AsyncClient]:
+async def readiness_client() -> AsyncGenerator[httpx.AsyncClient]:
     """One HTTP client for the endpoint wait and the ``/health`` probe that follows it.
 
     The wait polls once a second for up to 30 attempts, and each attempt used to

@@ -1242,9 +1242,9 @@ class TestTableOnlyLimitCapping:
     async def test_limit_below_cap_is_unchanged(self, recorded):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="all")
         assert isinstance(res, ToolResult)
-        assert self._limits(recorded) == {
-            k: 50 for k in ("resolved", "blocked", "root", "countries", "ips", "reasons", "devices", "gafam")
-        }
+        assert self._limits(recorded) == dict.fromkeys(
+            ("resolved", "blocked", "root", "countries", "ips", "reasons", "devices", "gafam"), 50
+        )
 
 
 class TestDockerfileLayerOrder:

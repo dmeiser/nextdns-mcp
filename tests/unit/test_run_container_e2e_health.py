@@ -354,7 +354,8 @@ def test_runner_startup_fails_when_a_published_read_has_no_response_schema(tmp_p
     """
     spec = tmp_path / "one-read.yaml"
     spec.write_text(
-        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n      responses:\n        '200': {}\n",
+        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n"
+        "      operationId: getLogs\n      responses:\n        '200': {}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", spec)

@@ -22,7 +22,6 @@ from prefab_ui.components import Text as PrefabText
 from prefab_ui.components.base import Component
 
 from nextdns_mcp import chart_ui
-from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_validation as validation_module
 from nextdns_mcp.generative import PrefabGenerativeUI
 from nextdns_mcp.generative_validation import (
@@ -661,7 +660,10 @@ with PrefabApp(state={"threshold": threshold}) as app:
                 Text(f"{slider.rx}")
             with Tab("Detail"):
                 DataTable(
-                    columns=[DataTableColumn(header="Domain", key="domain"), DataTableColumn(header="Type", key="type")],
+                    columns=[
+                        DataTableColumn(header="Domain", key="domain"),
+                        DataTableColumn(header="Type", key="type"),
+                    ],
                     rows=[ExpandableRow({"domain": "example.com", "type": "A"}, detail=Text("queried 12 times"))],
                 )
         with Form(on_submit=ShowToast("sent")):
@@ -1242,7 +1244,7 @@ async def test_generate_ui_rejects_active_tree_from_sandbox():
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     active = _wire_app({"view": {"type": "Embed", "html": "<script>alert(1)</script>"}})
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = active
@@ -1265,7 +1267,7 @@ async def test_generate_ui_rejected_tree_warning_omits_url_query(caplog: pytest.
     )
     with (
         caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = rejected
@@ -1333,7 +1335,7 @@ async def test_generate_ui_returns_validated_passive_tree():
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     passive = _passive_app()
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = passive

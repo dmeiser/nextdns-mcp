@@ -311,7 +311,7 @@ def test_section_endpoint_map_matches_single_endpoint_card_dispatch():
         if isinstance(handler, partial) and handler.args
     }
     assert card_endpoints
-    assert DASHBOARD_SECTION_ENDPOINTS == card_endpoints
+    assert card_endpoints == DASHBOARD_SECTION_ENDPOINTS
 
 
 def test_section_endpoint_map_import_stays_free_of_prefab_ui():

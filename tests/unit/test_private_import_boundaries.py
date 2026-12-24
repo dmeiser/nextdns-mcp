@@ -167,29 +167,15 @@ LEGACY_CROSS_MODULE_PRIVATES: dict[str, dict[str, frozenset[str]]] = {
     "config.py": {"profile_access": frozenset({"_BOOL_TOKENS", "_parse_bool_env", "_strict_bool_env"})},
     "server.py": {
         "run_options": frozenset({"_is_loopback_host", "_parse_port", "_resolve_transport"}),
-        "tools.logs": frozenset({"_download_logs_to_tempfile"}),
     },
     "tools/logs/__init__.py": {
-        "tools.logs.guard": frozenset({"_check_download_redirect_target", "_is_public_address"}),
+        "tools.logs.guard": frozenset({"_is_public_address"}),
         "tools.logs.redirects": frozenset(
             {"_MAX_DOWNLOAD_REDIRECTS", "_follow_redirects_to_tempfile", "_redirect_client_owner"}
         ),
-        "tools.logs.retention": frozenset({"_download_registry", "_note_successful_download", "_remove_temp_file"}),
-        "tools.logs.stream": frozenset({"_raise_for_streamed_status", "_write_stream_to_tempfile"}),
-        "tools.logs.tool": frozenset({"_download_error_details", "_download_logs_to_tempfile"}),
-    },
-    "tools/logs/redirects.py": {
-        "tools.logs.guard": frozenset({"_BorrowedTransport", "_PinnedTransport", "_check_download_redirect_target"}),
-        "tools.logs.stream": frozenset({"_write_stream_to_tempfile"}),
-    },
-    "tools/logs/stream.py": {
-        "tools.logs.preview": frozenset({"_append_preview", "_flush_tail", "_preview_full", "_previewable"})
-    },
-    "tools/logs/tool.py": {
-        "tools.logs.redirects": frozenset({"_stream_download_to_path"}),
-        "tools.logs.retention": frozenset(
-            {"_commit_download", "_forget_download", "_note_successful_download", "_remove_temp_file"}
-        ),
+        "tools.logs.retention": frozenset({"_download_registry"}),
+        "tools.logs.stream": frozenset({"_raise_for_streamed_status"}),
+        "tools.logs.tool": frozenset({"_download_error_details"}),
     },
 }
 

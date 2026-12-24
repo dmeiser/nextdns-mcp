@@ -381,11 +381,14 @@ def _final_text_part(run: Any) -> list[str]:
 
 def _attempt_text(error: str, reason: str, run: Any, server_calls: list[dict[str, Any]]) -> str:
     return " ".join(
-        [error, reason]
-        + _extract_error_events(run)
-        + _call_result_texts(run)
-        + _server_error_texts(server_calls)
-        + _final_text_part(run)
+        [
+            error,
+            reason,
+            *_extract_error_events(run),
+            *_call_result_texts(run),
+            *_server_error_texts(server_calls),
+            *_final_text_part(run),
+        ]
     ).lower()
 
 
@@ -667,7 +670,7 @@ async def _run_one_step(state: _RunState, client: Any, i: int, step: Any) -> Non
     if step.section != "profiles" and state.pid:
         await _heal_profile(state, client)
     prompt, prompt_pid = _render_step_prompt(state, step)
-    attempts_by_kind = {kind: 0 for kind in TRANSIENT_ATTEMPTS}
+    attempts_by_kind = dict.fromkeys(TRANSIENT_ATTEMPTS, 0)
     transients: list[str] = []
     att, attempt = await _attempt_all(state, client, i, step, prompt, prompt_pid, transients, attempts_by_kind)
     _note_outage(state, att.run)
@@ -870,4 +873,5 @@ async def run_harness(api_key: str, config: HarnessConfig) -> Report:
     another in-process run's actor I/O or step deadlines.
     """
     async with _RUN_HARNESS_LOCK:
-        return await run_harness_scoped(api_key, config)
+        report: Report = await run_harness_scoped(api_key, config)
+        return report

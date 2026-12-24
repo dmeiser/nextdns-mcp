@@ -30,7 +30,7 @@ from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
 from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
+    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
 
 _REAL_OPEN_PRIVATE = stream._open_private
@@ -45,7 +45,7 @@ class TestSuccessfulDownloadLifecycle:
         path = tmp_path / tag / "download.csv"
         path.parent.mkdir(parents=True)
         path.write_text("csv")
-        logs_module._note_successful_download(str(path), True)
+        logs_module.note_successful_download(str(path), True)
         return str(path)
 
     def test_retention_is_bounded_by_evicting_the_oldest_download(self, tmp_path):
@@ -76,7 +76,7 @@ class TestSuccessfulDownloadLifecycle:
         entered = threading.Event()
         release = threading.Event()
 
-        real_commit = retention._commit_download
+        real_commit = retention.commit_download
 
         def gated_commit(path: str, abort: Any = None) -> bool:
             entered.set()
@@ -85,7 +85,7 @@ class TestSuccessfulDownloadLifecycle:
             # read: it sees the abort the cancellation set and refuses the path.
             return real_commit(path, abort)
 
-        monkeypatch.setattr(retention, "_commit_download", gated_commit)
+        monkeypatch.setattr(retention, "commit_download", gated_commit)
         created: list[str] = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -103,7 +103,7 @@ class TestSuccessfulDownloadLifecycle:
             ),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS), "the commit never started"
             assert created, "the streamed download created no temp directory"
             assert os.path.exists(os.path.join(created[0], "download.csv")), "the finished CSV is missing"
@@ -130,7 +130,7 @@ class TestSuccessfulDownloadLifecycle:
         entered = threading.Event()
         release = threading.Event()
 
-        real_commit = retention._commit_download
+        real_commit = retention.commit_download
 
         def gated_commit(path: str, abort: Any = None) -> bool:
             entered.set()
@@ -139,7 +139,7 @@ class TestSuccessfulDownloadLifecycle:
             # abort it: the path moves into the retained set for real.
             return real_commit(path, None)
 
-        monkeypatch.setattr(retention, "_commit_download", gated_commit)
+        monkeypatch.setattr(retention, "commit_download", gated_commit)
         created: list[str] = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -157,7 +157,7 @@ class TestSuccessfulDownloadLifecycle:
             ),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS), "the commit never started"
             assert created, "the streamed download created no temp directory"
             download_csv = os.path.join(created[0], "download.csv")
@@ -181,7 +181,7 @@ class TestSuccessfulDownloadLifecycle:
             blocker = tmp_path / "blocker"
             blocker.mkdir()
             blocked = str(blocker)
-            logs_module._note_successful_download(blocked, True)
+            logs_module.note_successful_download(blocked, True)
             gone = self._register(tmp_path, "gone")
 
             with caplog.at_level("WARNING"):
@@ -199,13 +199,13 @@ class TestSuccessfulDownloadLifecycle:
         path.parent.mkdir(parents=True)
         path.write_text("csv")
         with pytest.raises(logs_module.MissingDownloadRegistryError):
-            logs_module._note_successful_download(str(path), True)
+            logs_module.note_successful_download(str(path), True)
         assert logs_module._download_registry.get() is None
 
     def test_a_failed_download_is_never_registered(self, tmp_path):
         """``downloaded=False`` records nothing and needs no owning lifespan."""
         path = tmp_path / "nope" / "download.csv"
-        logs_module._note_successful_download(str(path), False)
+        logs_module.note_successful_download(str(path), False)
         assert logs_module._download_registry.get() is None
 
     def test_registration_goes_to_the_owning_registry(self, tmp_path):
@@ -219,7 +219,7 @@ class TestSuccessfulDownloadLifecycle:
     def test_a_never_written_path_is_removed_without_a_trace(self, tmp_path):
         """FileNotFoundError means there is nothing to remove and nothing to report."""
         missing = str(tmp_path / "nope" / "download.csv")
-        assert logs_module._remove_temp_file(missing) is True
+        assert logs_module.remove_temp_file(missing) is True
 
     def test_a_shared_parent_directory_survives_removal(self, tmp_path):
         """The mkdtemp parent is removed only when empty; a parent another file
@@ -229,7 +229,7 @@ class TestSuccessfulDownloadLifecycle:
         registered = parent / "download.csv"
         registered.write_text("csv")
         (parent / "other").write_text("still here")
-        assert logs_module._remove_temp_file(str(registered)) is True
+        assert logs_module.remove_temp_file(str(registered)) is True
         assert not registered.exists()
         assert parent.exists(), "a parent another file lives in must survive"
 
@@ -239,7 +239,7 @@ class TestSuccessfulDownloadLifecycle:
         with logs_module.downloads_owned() as registry:
             blocker = tmp_path / "blocker"
             blocker.mkdir()
-            logs_module._note_successful_download(str(blocker), True)
+            logs_module.note_successful_download(str(blocker), True)
             # 1 blocker + (cap + 1) removable files => 2 excess entries to evict.
             paths = [self._register(tmp_path, f"dl{i}") for i in range(logs_module.MAX_RETAINED_DOWNLOADS + 1)]
             assert str(blocker) in registry, "the failed eviction must stay registered"
@@ -256,7 +256,7 @@ class TestSuccessfulDownloadLifecycle:
             for i in range(cap):
                 blocker = tmp_path / f"blocker{i}"
                 blocker.mkdir()
-                logs_module._note_successful_download(str(blocker), True)
+                logs_module.note_successful_download(str(blocker), True)
             assert len(registry) == cap
             newest = self._register(tmp_path, "newest")
             assert Path(newest).exists(), "the triggering sweep deleted the CSV it must hand out"
@@ -275,7 +275,7 @@ class TestSuccessfulDownloadLifecycle:
             for i in range(cap + 2):
                 blocker = tmp_path / f"blocker{i}"
                 blocker.mkdir()
-                logs_module._note_successful_download(str(blocker), True)
+                logs_module.note_successful_download(str(blocker), True)
                 blockers.append(str(blocker))
             assert len(registry) == cap + 2
             assert all(blocker in registry for blocker in blockers)
@@ -322,7 +322,7 @@ class TestFilesystemCallsLeaveTheLoop:
             ),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
 
         assert {name for name, _ in calls} == {"mkdtemp", "open"}
         assert not any(on_loop for _, on_loop in calls), calls
@@ -356,7 +356,7 @@ class TestFilesystemCallsLeaveTheLoop:
                 )
 
         with owned_fake_api_client(Denied()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
 
         assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
         assert len(removed) == 2, "both the CSV and its parent must be reclaimed"
@@ -385,7 +385,7 @@ class TestFilesystemCallsLeaveTheLoop:
             ),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
 
         assert notes == [False, False], "registration and its committed eviction must both run on a worker"
         assert payload["row_count"] == 2
@@ -421,7 +421,7 @@ class TestFilesystemCallsLeaveTheLoop:
         monkeypatch.setattr(os.path, "getsize", refuse_stat)
         chunks = ["a.com,blocked\n", "bb.com,blocked\n"]
         path = str(tmp_path / "download.csv")
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert payload["size"] == sum(len(chunk) for chunk in chunks)
         assert payload["size"] == os.stat(path).st_size
 
@@ -451,7 +451,7 @@ class TestOffloadedCallsSurviveCancellation:
             return made
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", slow_mkdtemp)
-        download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS), (
             "the download never reached the temp-directory call"
         )
@@ -507,7 +507,7 @@ class TestOffloadedCallsSurviveCancellation:
         sink = _ParkingOpen()
         monkeypatch.setattr(stream, "_open_private", sink)
         download = asyncio.create_task(
-            stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
+            stream.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
         )
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS), "the download never reached the open"
         download.cancel()
@@ -527,17 +527,17 @@ class TestOffloadedCallsSurviveCancellation:
         monkeypatch.setattr(retention, "MAX_RETAINED_DOWNLOADS", 1)
         with logs_module.downloads_owned() as registry:
             observed: list[bool] = []
-            real_remove = retention._remove_temp_file
+            real_remove = retention.remove_temp_file
 
             def watch(path: str) -> bool:
                 observed.append(registry._lock.locked())
                 return real_remove(path)
 
-            monkeypatch.setattr(retention, "_remove_temp_file", watch)
+            monkeypatch.setattr(retention, "remove_temp_file", watch)
             for index in range(logs_module.MAX_RETAINED_DOWNLOADS + 1):
                 csv = tmp_path / f"dl{index}.csv"
                 csv.write_text("csv")
-                logs_module._note_successful_download(str(csv), True)
+                logs_module.note_successful_download(str(csv), True)
             registry.cleanup()
 
         assert observed, "no eviction or reclaim ran, so the locking claim is unproven"
@@ -574,11 +574,11 @@ class TestOffloadedCallsSurviveCancellation:
             others.append(other)
             return True
 
-        monkeypatch.setattr(retention, "_remove_temp_file", probing_remove)
+        monkeypatch.setattr(retention, "remove_temp_file", probing_remove)
         with logs_module.downloads_owned() as registry:
             first = tmp_path / "first.csv"
-            logs_module._note_successful_download(str(first), True)
-            logs_module._note_successful_download(str(tmp_path / "evicted.csv"), True)
+            logs_module.note_successful_download(str(first), True)
+            logs_module.note_successful_download(str(tmp_path / "evicted.csv"), True)
 
         for other in others:
             other.join(_RELEASE_SECONDS)
@@ -602,7 +602,7 @@ class TestOffloadedCallsSurviveCancellation:
             created.append(made)
             return made
 
-        monkeypatch.setattr(retention, "_note_successful_download", refuse_note)
+        monkeypatch.setattr(retention, "note_successful_download", refuse_note)
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with (
@@ -612,7 +612,7 @@ class TestOffloadedCallsSurviveCancellation:
             ),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
 
         assert payload["code"] == ErrorCode.INTERNAL_ERROR
         assert "could not be handed out" in payload["error"]
@@ -662,7 +662,7 @@ class TestCancelledRegistrationKeepsOwnership:
             ),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             await asyncio.wait_for(started.wait(), _WRITE_START_SECONDS)
             assert created and os.path.exists(os.path.join(created[0], "download.csv")), (
                 "the download finished writing before registration was cancelled"
@@ -683,7 +683,7 @@ class TestCancelledRegistrationKeepsOwnership:
         entered_removal = threading.Event()
         release_removal = threading.Event()
         real_mkdtemp = tempfile.mkdtemp
-        real_removal = retention._remove_temp_file
+        real_removal = retention.remove_temp_file
 
         def slow_mkdtemp(*args: Any, **kwargs: Any) -> str:
             made = real_mkdtemp(*args, **kwargs)
@@ -698,8 +698,8 @@ class TestCancelledRegistrationKeepsOwnership:
             real_removal(path)
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", slow_mkdtemp)
-        monkeypatch.setattr(retention, "_remove_temp_file", slow_removal)
-        download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        monkeypatch.setattr(retention, "remove_temp_file", slow_removal)
+        download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         assert await asyncio.to_thread(entered_mkdtemp.wait, _WRITE_START_SECONDS)
         download.cancel()
         release_mkdtemp.set()
@@ -768,7 +768,7 @@ class TestSettlingThroughCancellation:
         sink = _ParkingOpen()
         monkeypatch.setattr(stream, "_open_private", sink)
         download = asyncio.create_task(
-            stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
+            stream.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
         )
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
         download.cancel()
@@ -874,7 +874,7 @@ class TestSettlingThroughCancellation:
 
         monkeypatch.setattr(stream, "_open_private", _ParkingOpen())
         download = asyncio.create_task(
-            stream._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
+            stream.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n"]), path)
         )
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
         download.cancel()
@@ -888,14 +888,14 @@ class TestSettlingThroughCancellation:
         path = str(csv)
         entered = threading.Event()
         release = threading.Event()
-        real_removal = retention._remove_temp_file
+        real_removal = retention.remove_temp_file
 
         def slow_removal(target: str) -> bool:
             entered.set()
             release.wait(_RELEASE_SECONDS)
             return real_removal(target)
 
-        monkeypatch.setattr(retention, "_remove_temp_file", slow_removal)
+        monkeypatch.setattr(retention, "remove_temp_file", slow_removal)
         cleaning = asyncio.create_task(tool._finish_abandoned_download(str(path), None))
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
         cleaning.cancel()
@@ -922,7 +922,7 @@ class TestSettlingThroughCancellation:
         path = str(csv)
         entered = threading.Event()
         release = threading.Event()
-        real_removal = retention._remove_temp_file
+        real_removal = retention.remove_temp_file
 
         def slow_removal(target: str) -> bool:
             entered.set()
@@ -948,7 +948,7 @@ class TestSettlingThroughCancellation:
             def note_failed_reclaim(self, target: str) -> None:
                 raise AssertionError(f"a completed reclaim parked its bytes: {target}")
 
-        monkeypatch.setattr(retention, "_remove_temp_file", slow_removal)
+        monkeypatch.setattr(retention, "remove_temp_file", slow_removal)
         settling = asyncio.create_task(tool._release_after_cleanup(path, [], [], _Ledger()))
         assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
         settling.cancel()
@@ -967,7 +967,7 @@ class TestSettlingThroughCancellation:
         def refuse_forget(target: str) -> None:
             raise RuntimeError("registry unavailable")
 
-        monkeypatch.setattr(retention, "_forget_download", refuse_forget)
+        monkeypatch.setattr(retention, "forget_download", refuse_forget)
         registration: asyncio.Future[dict[str, Any] | None] = asyncio.get_running_loop().create_future()
         registration.set_result(None)
         with pytest.raises(RuntimeError, match="registry unavailable"):
@@ -1058,7 +1058,7 @@ class TestCleanupNeverMasksCancellation:
         download = asyncio.create_task(
             tool._create_download_path_and_write("https://x/file.csv", str(tmp_path / "out.csv"))
             if hasattr(tool, "_create_download_path_and_write")
-            else stream._write_stream_to_tempfile(
+            else stream.write_stream_to_tempfile(
                 _FakeResponse("https://x/file.csv", chunks=[]), str(tmp_path / "out.csv")
             )
         )
@@ -1089,16 +1089,16 @@ class TestCleanupNeverMasksCancellation:
         async def too_large(profile_id: str, path: str, account_bytes: Any = None) -> None:
             raise stream.DownloadTooLargeError("too large")
 
-        monkeypatch.setattr(tool.redirects, "_stream_download_to_path", too_large)
+        monkeypatch.setattr(tool.redirects, "stream_download_to_path", too_large)
         calls: list[str] = []
-        real_forget = retention._forget_download
+        real_forget = retention.forget_download
 
         def watch_forget(path: str) -> None:
             calls.append(path)
             real_forget(path)
 
-        monkeypatch.setattr(retention, "_forget_download", watch_forget)
-        payload = await tool._download_logs_to_tempfile("abc123")
+        monkeypatch.setattr(retention, "forget_download", watch_forget)
+        payload = await tool.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.DOWNLOAD_TOO_LARGE
         assert not calls, f"a failed download paid for an unregister of a path it never registered: {calls}"
 

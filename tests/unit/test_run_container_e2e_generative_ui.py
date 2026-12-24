@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from mcp.types import TextContent
 
+from scripts.container_e2e_validation import parse_response_content
 from scripts.run_container_e2e import (
     PREFAB_UI_TOOL,
     PREFAB_VIEW_CODE,
@@ -28,7 +29,6 @@ from scripts.run_container_e2e import (
     _missing_generative_ui_tools,
     _search_components_failure,
     parse_args,
-    parse_response_content,
 )
 from tests.unit._run_container_e2e_support import make_runner_config as _make_config
 
@@ -57,7 +57,7 @@ class TestRateLimitPacingAndFullBackoff:
     async def test_default_max_retries_walks_entire_backoff_table(self, tmp_path: Path, monkeypatch):
         from scripts.run_container_e2e import DEFAULT_MAX_RETRIES, RATE_LIMIT_BACKOFF
 
-        assert DEFAULT_MAX_RETRIES == len(RATE_LIMIT_BACKOFF) + 1
+        assert len(RATE_LIMIT_BACKOFF) + 1 == DEFAULT_MAX_RETRIES
         sleep_calls: list[float] = []
 
         async def _fake_sleep(secs: float) -> None:

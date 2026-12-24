@@ -24,7 +24,7 @@ import pytest
 from fastmcp.exceptions import ToolError
 from prefab_ui.app import PrefabApp
 
-from nextdns_mcp import client, generative, spec_tools
+from nextdns_mcp import client, generative_validation, spec_tools
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
 from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
@@ -330,7 +330,7 @@ class TestSecurityRefusalWarnings:
         app = PrefabApp.from_json({"view": {"type": "Link", "content": "docs", "href": href}})
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative.validate_generated_tree(app)
+            generative_validation.validate_generated_tree(app)
 
         # The caller-facing refusal still names the rejected URL.
         assert "Generated UI rejected:" in str(excinfo.value)
@@ -351,7 +351,7 @@ class TestSecurityRefusalWarnings:
         app = PrefabApp.from_json(wire)
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative.validate_generated_tree(app)
+            generative_validation.validate_generated_tree(app)
 
         assert self._TOKEN_ID in str(excinfo.value)
         warnings = [

@@ -12,7 +12,7 @@ SPDX-License-Identifier: MIT
 
 import contextvars
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -52,7 +52,7 @@ def begin_fallback_answer(fell_back: bool) -> None:
 
 
 @asynccontextmanager
-async def fallback_answer_scope() -> AsyncIterator[None]:
+async def fallback_answer_scope() -> AsyncGenerator[None]:
     """Restore the answer state this task published when the entry point exits.
 
     Scoping the whole call (rather than resetting inside the serializer)

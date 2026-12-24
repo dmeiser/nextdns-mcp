@@ -139,7 +139,8 @@ def variant_words(query: str, vocabulary: set[str], exclude: set[str] | frozense
 # and `profile facade` are made entirely of hex digits, so the hex branch
 # requires a decimal digit or an explicit `0x` prefix.
 _SCOPE_MENTION = re.compile(
-    r"""(?i)\b([a-z][a-z0-9_-]*)([\s :=/#'.\-]{0,3})(?:0x(?:[0-9a-f]{5,}|\d{4,})|(?=[0-9a-f]*\d)[0-9a-f]{5,}|\d{4,})['\"]?"""
+    r"""(?i)\b([a-z][a-z0-9_-]*)([\s :=/#'.\-]{0,3})"""
+    r"""(?:0x(?:[0-9a-f]{5,}|\d{4,})|(?=[0-9a-f]*\d)[0-9a-f]{5,}|\d{4,})['\"]?"""
 )
 
 

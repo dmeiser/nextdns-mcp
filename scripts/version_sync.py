@@ -133,7 +133,8 @@ def apply_version(root: Path, version: str) -> None:
             raise VersionError(f"{version_file.path} carries no version matching {version_file.pattern.pattern!r}")
         if len(matches) != 1:
             raise VersionError(
-                f"{version_file.path} carries {len(matches)} versions matching {version_file.pattern.pattern!r}, expected exactly one"
+                f"{version_file.path} carries {len(matches)} versions matching "
+                f"{version_file.pattern.pattern!r}, expected exactly one"
             )
         replacement = version_file.template.format(version=version)
         new = version_file.pattern.sub(replacement, old, count=1)

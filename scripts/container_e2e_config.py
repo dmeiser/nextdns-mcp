@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -61,7 +61,7 @@ def log_error(msg: str) -> None:
     print(f"{RED}[ERROR]{NC} {msg}", file=sys.stderr)
 
 
-class RunMode(str, Enum):
+class RunMode(StrEnum):
     """Which container E2E check the run executes."""
 
     SUITE = "suite"

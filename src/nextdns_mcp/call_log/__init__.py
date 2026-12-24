@@ -59,8 +59,8 @@ def __getattr__(name: str) -> Any:
     ``from nextdns_mcp.call_log import CallLogMiddleware`` works exactly as
     before.
     """
-    _LAZY_MIDDLEWARE = {"CallLogMiddleware": "middleware"}
-    module = _LAZY_MIDDLEWARE.get(name)
+    lazy_middleware = {"CallLogMiddleware": "middleware"}
+    module = lazy_middleware.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return getattr(importlib.import_module(f".{module}", __name__), name)

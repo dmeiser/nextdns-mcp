@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, get_args
 
-from nextdns_mcp.config import get_api_base
+from nextdns_mcp.config import get_api_base as get_api_base
 from nextdns_mcp.payload import error_field_text
 from nextdns_mcp.private_fs import open_private_file
 from nextdns_mcp.tools.metrics import PlotMetric
@@ -737,9 +737,12 @@ def _readable_rows(rest_resp: Any) -> list[Any] | None:
     if not _rest_ok(rest_resp):
         return None
     body = rest_resp.get("body")
-    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+    if not isinstance(body, dict):
         return None
-    return body["data"]
+    data = body.get("data")
+    if not isinstance(data, list):
+        return None
+    return data
 
 
 def _confirmed_gone(rest_resp: Any) -> bool:

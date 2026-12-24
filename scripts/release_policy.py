@@ -50,11 +50,7 @@ def _bump_error(bump_count: int, no_release: bool) -> str | None:
 def _policy_errors(bump_count: int, no_release: bool) -> tuple[str, ...]:
     """Return every violated rule, in the guard's reporting priority order."""
     bump_error = _bump_error(bump_count, no_release)
-    errors: tuple[str, ...]
-    if no_release and bump_count > 0:
-        errors = (ERROR_NO_RELEASE_WITH_BUMP,)
-    else:
-        errors = ()
+    errors: tuple[str, ...] = (ERROR_NO_RELEASE_WITH_BUMP,) if no_release and bump_count > 0 else ()
     if bump_error is not None:
         errors += (bump_error,)
     return errors

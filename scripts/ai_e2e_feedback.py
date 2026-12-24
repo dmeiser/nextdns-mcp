@@ -213,7 +213,7 @@ def _provider_outage(run: ActorRun) -> bool:
     # actor's event stream, not in stderr.
     if run.tool_calls:
         return False
-    blob = " ".join(_extract_error_events(run) + [run.stderr or "", run.final_text or ""]).lower()
+    blob = " ".join([*_extract_error_events(run), run.stderr or "", run.final_text or ""]).lower()
     return any(marker in blob for marker in _PROVIDER_OUTAGE_MARKERS)
 
 

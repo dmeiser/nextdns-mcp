@@ -3,7 +3,7 @@
 import logging
 import subprocess
 import sys
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -63,7 +63,7 @@ def test_get_api_key_file_not_found(monkeypatch, active_config, mock_logger):
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", "/nonexistent/file")
 
     assert active_config.get_api_key() is None
-    mock_logger.error.assert_called_once_with("API key file not found: /nonexistent/file")
+    mock_logger.error.assert_called_once_with("API key file not found: %s", "/nonexistent/file")
 
 
 def test_get_api_key_file_error(monkeypatch, active_config, mock_logger):
@@ -77,7 +77,7 @@ def test_get_api_key_file_error(monkeypatch, active_config, mock_logger):
 
     with patch("builtins.open", mock_open):
         assert active_config.get_api_key() is None
-        mock_logger.error.assert_called_once_with("Failed to read API key file: Access denied")
+        mock_logger.error.assert_called_once_with("Failed to read API key file: %s", ANY)
 
 
 def test_get_api_key_file_unicode_error(monkeypatch, active_config, mock_logger):

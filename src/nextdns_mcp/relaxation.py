@@ -355,7 +355,8 @@ def _subschema_items_schema(prop_schema: dict[str, Any]) -> dict[str, Any] | Non
     subschemas = list(prop_schema.get("anyOf", [])) + list(prop_schema.get("oneOf", []))
     for subschema in subschemas:
         if isinstance(subschema, dict) and isinstance(subschema.get("items"), dict):
-            return subschema["items"]
+            items: dict[str, Any] = subschema["items"]
+            return items
     return None
 
 
@@ -630,7 +631,7 @@ class StripExtraFieldsMiddleware(Middleware):
         filtered_args = {k: v for k, v in arguments.items() if k in known_params}
         stripped_keys = set(arguments) - known_params
         if stripped_keys:
-            logger.debug(f"Tool '{tool_name}': Stripped unknown fields: {stripped_keys}")
+            logger.debug("Tool '%s': Stripped unknown fields: %s", tool_name, stripped_keys)
         coerced_args, coerced_changed = self._coerce_arguments(tool_name, properties, filtered_args)
         return coerced_args, sorted(stripped_keys), bool(stripped_keys) or coerced_changed
 
@@ -654,7 +655,7 @@ class StripExtraFieldsMiddleware(Middleware):
             changed = changed or value_changed
         if not changed:
             return filtered_args, False
-        logger.debug(f"Tool '{tool_name}': Coerced types in arguments")
+        logger.debug("Tool '%s': Coerced types in arguments", tool_name)
         return coerced_args, True
 
     async def on_call_tool(
@@ -717,11 +718,12 @@ class StripExtraFieldsMiddleware(Middleware):
         target falls back to the called tool's name.
         """
         arguments = context.message.arguments
-        if context.message.name != "call_tool" or not isinstance(arguments, dict):
-            return context.message.name
+        name: str = context.message.name
+        if name != "call_tool" or not isinstance(arguments, dict):
+            return name
         target = arguments.get("name")
         if not isinstance(target, str) or await self._tool_parameters(server, target) is None:
-            return context.message.name
+            return name
         return target
 
     async def _own_property_names(self, server: FastMCP, tool_name: str) -> tuple[str, ...]:

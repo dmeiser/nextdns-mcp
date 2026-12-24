@@ -30,8 +30,9 @@ from collections.abc import Callable
 from typing import Any
 
 from fastmcp.tools.base import ToolResult
-from prefab_ui.app import PrefabApp, Theme
+from prefab_ui.app import PrefabApp
 from prefab_ui.components.charts import AreaChart, ChartSeries
+from prefab_ui.themes import Theme
 from pydantic import PrivateAttr
 
 from .charts import BLOCKED_BAR_COLOR, DEFAULT_BAR_COLOR

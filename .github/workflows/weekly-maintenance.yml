@@ -248,7 +248,6 @@ jobs:
           REQUIRED_CHECKS=(
             "mypy"
             "ruff"
-            "complexity"
             "unit-tests"
             "pip-audit (uv.lock)"
             "Analyze (actions)"

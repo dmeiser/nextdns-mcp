@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 import functools
 import logging
 import re
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from types import TracebackType
@@ -335,7 +335,7 @@ def _check_destination(
     method: str,
     url: Any,
     configured_base: str = "",
-    parsed: httpx.URL | None | _NoParsedUrl = _NO_PARSED_URL,
+    parsed: httpx.URL | _NoParsedUrl | None = _NO_PARSED_URL,
 ) -> None:
     """Refuse a request whose outgoing destination host or scheme is not approved.
 
@@ -573,8 +573,8 @@ class AccessControlledClient(_WrappedHttpxClient):
             Response from the API
         """
         logged_path = redacted(url)
-        logger.info(f"HTTP Request: {method} {logged_path}")
-        logger.debug(f"HTTP Request: {method} {url}")
+        logger.info("HTTP Request: %s %s", method, logged_path)
+        logger.debug("HTTP Request: %s %s", method, url)
 
         self._authorize(method, url)
 
@@ -610,7 +610,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         return await self.request("OPTIONS", url, **kwargs)
 
     @asynccontextmanager
-    async def stream(self, method: str, url: Any, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+    async def stream(self, method: str, url: Any, **kwargs: Any) -> AsyncGenerator[httpx.Response]:
         """Stream a response with the destination allow-list and access control checks.
 
         httpx's ``stream()`` does not call ``request()``, so the guards are
@@ -620,7 +620,7 @@ class AccessControlledClient(_WrappedHttpxClient):
         does (issue #262).
         """
         logged_path = redacted(url)
-        logger.info(f"HTTP Stream: {method} {logged_path}")
+        logger.info("HTTP Stream: %s %s", method, logged_path)
 
         self._authorize(method, url)
 
@@ -834,7 +834,7 @@ def current_api_client_owner() -> ApiClientOwner:
         StateOwnershipError: When no owner is active. Code reached outside a
             server lifespan must publish one with :func:`api_client_owned`.
     """
-    owner = resolve_owner(
+    return resolve_owner(
         api_client_owner,
         lambda resources: resources.api_client,
         lambda: StateOwnershipError(
@@ -843,11 +843,10 @@ def current_api_client_owner() -> ApiClientOwner:
             "`with client_module.api_client_owned(client_module.ApiClientOwner()):`."
         ),
     )
-    return owner
 
 
 @contextmanager
-def api_client_owned(owner: ApiClientOwner) -> Iterator[ApiClientOwner]:
+def api_client_owned(owner: ApiClientOwner) -> Generator[ApiClientOwner]:
     """Publish ``owner`` as the current context's API client owner for the block."""
     with publish_owner(api_client_owner, owner) as published:
         yield published

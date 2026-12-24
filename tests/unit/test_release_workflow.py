@@ -172,9 +172,11 @@ def test_every_checkout_less_gh_call_names_the_repo() -> None:
         if any("actions/checkout" in str(step.get("uses", "")) for step in steps):
             continue
         for step in steps:
-            for command in logical_lines(str(step.get("run", ""))):
-                if re.search(r"\bgh (pr|issue|release|workflow|run)\b", command) and "--repo" not in command:
-                    offenders.append(f"{job_name} / {step.get('name')}: {command[:90]}")
+            offenders.extend(
+                f"{job_name} / {step.get('name')}: {command[:90]}"
+                for command in logical_lines(str(step.get("run", "")))
+                if re.search(r"\bgh (pr|issue|release|workflow|run)\b", command) and "--repo" not in command
+            )
     assert not offenders, "checkout-less gh calls missing --repo: " + "; ".join(offenders)
 
 

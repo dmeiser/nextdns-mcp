@@ -50,7 +50,7 @@ def is_ip_literal(host: str) -> bool:
 
 
 class FakeResponse:
-    """A streaming response shaped the way ``_write_stream_to_tempfile`` reads one."""
+    """A streaming response shaped the way ``write_stream_to_tempfile`` reads one."""
 
     def __init__(
         self,
@@ -215,7 +215,7 @@ def unauthenticated(monkeypatch: pytest.MonkeyPatch):
             assert kwargs.get("follow_redirects") is False
             assert kwargs.get("trust_env") is False, "the chain must not read ambient proxy/credential settings"
             assert not kwargs.get("headers")
-            assert isinstance(kwargs.get("transport"), guard._BorrowedTransport)
+            assert isinstance(kwargs.get("transport"), guard.BorrowedTransport)
             client = FakeUnauthenticatedClient(shared)
             shared.clients.append(client)
             return client
@@ -273,10 +273,7 @@ def public_dns(monkeypatch: pytest.MonkeyPatch):
         # an AF_INET6 sockaddr is the 4-tuple (host, port, flowinfo, scopeid).
         resolved_port = 0 if port is None else port
         sockaddr: Any
-        if family == socket.AF_INET6:
-            sockaddr = (address, resolved_port, 0, 0)
-        else:
-            sockaddr = (address, resolved_port)
+        sockaddr = (address, resolved_port, 0, 0) if family == socket.AF_INET6 else (address, resolved_port)
         return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)

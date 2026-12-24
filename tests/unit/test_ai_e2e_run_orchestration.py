@@ -359,7 +359,7 @@ def test_record_attempt_and_transient_decision(harness: Any, tmp_path: Path, mon
     assert state.last_stderr == "warn" and list(state.all_raw) == ["line1", "line2"]
     assert state.created_ids == {"c1"}
 
-    attempts: dict[str, int] = {k: 0 for k in harness.TRANSIENT_ATTEMPTS}
+    attempts: dict[str, int] = dict.fromkeys(harness.TRANSIENT_ATTEMPTS, 0)
     transients: list[str] = []
     assert run_mod._transient_decision("", "why", attempts, transients) is False
     assert run_mod._transient_decision("unknown-tool", "why", attempts, transients) is True
@@ -409,7 +409,7 @@ async def test_attempt_step_verdict_and_transient_flag(
         lambda m, t, pid, s: asyncio.sleep(0, result=("passed", "", "", {})),
     )
 
-    attempts: dict[str, int] = {k: 0 for k in harness.TRANSIENT_ATTEMPTS}
+    attempts: dict[str, int] = dict.fromkeys(harness.TRANSIENT_ATTEMPTS, 0)
     # Expected call fails -> overall status flips to failed, but not a transient actor failure.
     _p(
         monkeypatch,

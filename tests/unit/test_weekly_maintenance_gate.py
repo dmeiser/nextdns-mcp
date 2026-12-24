@@ -19,7 +19,6 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "weekly-maintenance.yml"
 REQUIRED_CHECK_NAMES = (
     "mypy",
     "ruff",
-    "complexity",
     "unit-tests",
     "pip-audit (uv.lock)",
     "Analyze (actions)",

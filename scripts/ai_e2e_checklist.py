@@ -340,7 +340,7 @@ def _substituted(values: list[Any], pid: str) -> list[str]:
 def _matches(record: dict[str, Any], wanted: dict[str, Any]) -> bool:
     if wanted["endpoints"]:
         return str(record.get("endpoint", "")) in wanted["endpoints"]
-    return record.get("tool") == wanted["tool"]
+    return bool(record.get("tool") == wanted["tool"])
 
 
 def _no_match_reason(records: list[dict[str, Any]], wanted: dict[str, Any]) -> str:

@@ -83,7 +83,7 @@ def open_private_file(path: str | os.PathLike[str], mode: Literal["w", "a", "wb"
 
 def open_private_reader(path: str | os.PathLike[str], errors: str = "strict") -> TextIO:
     """Open ``path`` read-only as UTF-8 text after the shared regular-file guard."""
-    return open(os.fspath(path), "r", encoding="utf-8", errors=errors, opener=_private_opener(truncate=False))
+    return open(os.fspath(path), encoding="utf-8", errors=errors, opener=_private_opener(truncate=False))
 
 
 def open_private_binary(path: str | os.PathLike[str]) -> BinaryIO:

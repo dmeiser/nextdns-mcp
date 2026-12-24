@@ -28,7 +28,7 @@ from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
 from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
+    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
 from tests.unit.test_log_download_guard_retention import (
     _REAL_OPEN_PRIVATE,
@@ -41,7 +41,7 @@ class TestRegistryFailureEdges:
     """The two registry error branches stay covered after failed downloads skip registration."""
 
     def test_forgetting_without_an_owner_is_a_no_op(self):
-        retention._forget_download("/tmp/no-owner.csv")
+        retention.forget_download("/tmp/no-owner.csv")
 
     async def test_registering_an_unsuccessful_download_is_a_no_op(self):
         assert await tool._register_successful_download("/tmp/failed.csv", False) is None
@@ -50,7 +50,7 @@ class TestRegistryFailureEdges:
         def explode(path: str, downloaded: bool) -> None:
             raise RuntimeError("registry down")
 
-        monkeypatch.setattr(retention, "_note_successful_download", explode)
+        monkeypatch.setattr(retention, "note_successful_download", explode)
         with logs_module.downloads_owned():
             rejection = await tool._register_successful_download("/tmp/download.csv", True)
         assert rejection is not None
@@ -98,7 +98,7 @@ class TestCancellationAtRetentionCap:
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
 
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             await asyncio.wait_for(started.wait(), _WRITE_START_SECONDS)
             download.cancel()
             gate.set_result(None)
@@ -119,7 +119,7 @@ class TestCancellationDuringCommit:
         entered = threading.Event()
         release = threading.Event()
         aborts: list[threading.Event] = []
-        original_commit = retention._commit_download
+        original_commit = retention.commit_download
 
         def parked_commit(path: str, abort: Any | None = None) -> bool:
             if abort is not None:
@@ -131,7 +131,7 @@ class TestCancellationDuringCommit:
                 return True
             return original_commit(path, abort)
 
-        monkeypatch.setattr(retention, "_commit_download", parked_commit)
+        monkeypatch.setattr(retention, "commit_download", parked_commit)
         created: list[str] = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -156,7 +156,7 @@ class TestCancellationDuringCommit:
                 returned.append(csv)
 
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
             if aborts:
@@ -235,7 +235,7 @@ class TestFinalCleanupAwaits:
 
         monkeypatch.setattr(stream, "_open_private", _ParkingOpen())
         download = asyncio.create_task(
-            stream._write_stream_to_tempfile(
+            stream.write_stream_to_tempfile(
                 _FakeResponse("https://x/file.csv", chunks=["host,reason\na.com,blocked\n"]),
                 str(tmp_path / "download.csv"),
             )
@@ -312,7 +312,7 @@ class TestInFlightRegistrationsAreNotRetained:
             committed = tmp_path / "committed.csv"
             committed.write_text("csv")
             registry.note(str(committed), True, evict=False)
-            retention._commit_download(str(committed))
+            retention.commit_download(str(committed))
 
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS + 1
             assert not returned[0].exists(), "the committing download did not evict exactly one old CSV"
@@ -353,7 +353,7 @@ class TestCleanupLeavesInFlightAlone:
             assert in_flight.exists(), "cleanup deleted a CSV whose download had not handed it back"
             assert str(in_flight) in registry
 
-            retention._commit_download(str(in_flight))
+            retention.commit_download(str(in_flight))
             assert in_flight.exists(), "a handoff committed after cleanup returned a deleted file"
 
 
@@ -366,7 +366,7 @@ class TestCancellationBeforeCommitStarts:
         entered = threading.Event()
         release = threading.Event()
         aborts: list[threading.Event] = []
-        original_commit = retention._commit_download
+        original_commit = retention.commit_download
 
         def parked_commit(path: str, abort: Any | None = None) -> bool:
             if abort is not None:
@@ -378,7 +378,7 @@ class TestCancellationBeforeCommitStarts:
                 return True
             return original_commit(path, abort)
 
-        monkeypatch.setattr(retention, "_commit_download", parked_commit)
+        monkeypatch.setattr(retention, "commit_download", parked_commit)
         created: list[str] = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -403,7 +403,7 @@ class TestCancellationBeforeCommitStarts:
                 returned.append(csv)
 
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
             if aborts:

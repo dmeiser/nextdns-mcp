@@ -27,7 +27,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -116,7 +116,7 @@ class ServerResources:
         finally:
             # Deliver cancellation only after every close, so a later callback failure cannot replace it.
             if any(absorbed):
-                raise asyncio.CancelledError()
+                raise asyncio.CancelledError
 
 
 _server_resources: WeakKeyDictionary[FastMCP, ServerResources] = WeakKeyDictionary()
@@ -146,7 +146,7 @@ def server_resources(mcp: FastMCP) -> ServerResources:
 
 
 @asynccontextmanager
-async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+async def server_lifespan(server: FastMCP) -> AsyncGenerator[dict[str, Any]]:
     """Manage server lifespan: own the server's state explicitly, release it on shutdown.
 
     Own the state THIS server hands out: the API client, probe transport, DoH

@@ -216,7 +216,7 @@ class TestDelegationGuardsRunFirst:
             calls.append({"profile_id": profile_id})
             return {"ok": True}
 
-        monkeypatch.setattr(logs_module, "_download_logs_to_tempfile", fake_download)
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", fake_download)
         return spec_tools.SpecApiTool(
             {r.operation_id: r for r in spec_tools.spec_routes()}["downloadLogs"],
             delegated_handler=server_module._DELEGATED_HANDLERS["downloadLogs"],
@@ -254,7 +254,7 @@ class TestDelegationGuardsRunFirst:
             calls.append({"profile_id": profile_id})
             return {"code": "http_error", "error": "HTTP error while downloading logs"}
 
-        monkeypatch.setattr(logs_module, "_download_logs_to_tempfile", failing_download)
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", failing_download)
         tool = spec_tools.SpecApiTool(
             {r.operation_id: r for r in spec_tools.spec_routes()}["downloadLogs"],
             delegated_handler=server_module._DELEGATED_HANDLERS["downloadLogs"],

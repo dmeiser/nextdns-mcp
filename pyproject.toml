@@ -13,16 +13,18 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "fastmcp>=4.1.8",
+    "fastmcp==4.2.9",
     "httpx>=0.28.1",
     # Transitive via fastmcp/mcp; floor excludes the releases affected by
     # CVE-2026-126360 (GHSA-mf5v-w3w3-f6cg), so a fresh resolve from
     # pyproject.toml alone can no longer pick a vulnerable version.
     "opentelemetry-api>=1.45.2",
+    "pydantic>=2.12,<3",
+    "pydantic-core>=2.41,<3",
     "pyyaml>=6.0.3",
     "python-dotenv>=1.2.2",
     "jsonschema>=4.23",
-    "prefab-ui>=0.21.1,<0.22",
+    "prefab-ui==0.21.1",
 ]
 
 [build-system]
@@ -54,23 +56,213 @@ target-version = "py312"
 extend-exclude = [".worktrees"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
-extend-select = ["I", "RUF100"]
+preview = true
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "ASYNC",
+    "C4",
+    "PIE",
+    "PERF",
+    "RET",
+    "RSE",
+    "RUF",
+    "LOG",
+    "G",
+    "C901",
+    "SLF001",
+    "PLC2701",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 # Entry points bootstrap the repo root and src/ onto sys.path before package imports.
-"scripts/ai_e2e_harness.py" = ["E402"]
-"scripts/run_container_e2e.py" = ["E402"]
+"scripts/ai_e2e_harness.py" = ["E402", "SLF001"]
 "scripts/validate_schema.py" = ["E402"]
+# Implements httpcore.AsyncNetworkBackend, whose signature requires a `timeout` parameter.
+"src/nextdns_mcp/tools/logs/guard.py" = ["ASYNC109"]
+# Live E2E harness scripts share private helpers across sibling modules.
+"scripts/ai_e2e_cli.py" = ["SLF001"]
+"scripts/ai_e2e_config.py" = ["SLF001"]
+"scripts/ai_e2e_measure.py" = ["SLF001"]
+"scripts/ai_e2e_run.py" = ["SLF001"]
+"scripts/ai_e2e_steps.py" = ["SLF001"]
+"scripts/ai_e2e_verify.py" = ["SLF001"]
+"scripts/container_e2e_phases.py" = ["SLF001"]
+"scripts/container_e2e_validation.py" = ["SLF001", "ASYNC109"]
+"scripts/run_container_e2e.py" = ["E402", "SLF001"]
+# Tests exercise internal helpers, async stubs, tmp_path fixtures, and exact literal checks.
+"tests/**" = [
+    "SLF001",
+    "PLC2701",
+    "RUF029",
+    "ASYNC109",
+    "ASYNC110",
+    "ASYNC119",
+    "ASYNC240",
+    "RUF069",
+    "RUF043",
+    "RUF027",
+    "C901",
+    "B903",
+    "RUF012",
+]
 
 [tool.mypy]
 python_version = "3.12"
 files = ["src", "scripts", "tests"]
 mypy_path = "src"
+# Global-only strict flag; per-module strict overrides below avoid mypy's
+# quirk where `strict = true` in an override leaks globally into tests/.
+warn_redundant_casts = true
 
 [[tool.mypy.overrides]]
 module = ["nextdns_mcp.*", "scripts.*"]
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
 disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+warn_unused_ignores = true
+warn_return_any = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
+
+[tool.importlinter]
+root_package = "nextdns_mcp"
+include_external_packages = true
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "errors package imports only pure helpers (no framework, I/O, or UI modules)"
+type = "forbidden"
+source_modules = ["nextdns_mcp.errors"]
+forbidden_modules = [
+    "nextdns_mcp.call_log",
+    "nextdns_mcp.catalog",
+    "nextdns_mcp.chart_placement",
+    "nextdns_mcp.chart_ui",
+    "nextdns_mcp.charts",
+    "nextdns_mcp.client",
+    "nextdns_mcp.coercion",
+    "nextdns_mcp.compat",
+    "nextdns_mcp.compression",
+    "nextdns_mcp.config",
+    "nextdns_mcp.constants",
+    "nextdns_mcp.generative",
+    "nextdns_mcp.generative_sandbox",
+    "nextdns_mcp.generative_validation",
+    "nextdns_mcp.health",
+    "nextdns_mcp.lifespan",
+    "nextdns_mcp.logging_config",
+    "nextdns_mcp.openapi",
+    "nextdns_mcp.private_fs",
+    "nextdns_mcp.profile_access",
+    "nextdns_mcp.relaxation",
+    "nextdns_mcp.renderer_resource",
+    "nextdns_mcp.run_options",
+    "nextdns_mcp.server",
+    "nextdns_mcp.server_factory",
+    "nextdns_mcp.spec_arguments",
+    "nextdns_mcp.spec_descriptions",
+    "nextdns_mcp.spec_routes",
+    "nextdns_mcp.spec_series",
+    "nextdns_mcp.spec_tools",
+    "nextdns_mcp.spec_validation",
+    "nextdns_mcp.state",
+    "nextdns_mcp.tool_search",
+    "nextdns_mcp.tool_search_answer",
+    "nextdns_mcp.tool_search_rank",
+    "nextdns_mcp.tool_search_shape",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.typed_error_tool",
+    "nextdns_mcp.usage",
+    "nextdns_mcp.utils",
+    "prefab_ui",
+    "fastmcp",
+    "httpx",
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+name = "charts module is free of prefab_ui"
+type = "forbidden"
+source_modules = ["nextdns_mcp.charts"]
+forbidden_modules = ["prefab_ui"]
+
+[[tool.importlinter.contracts]]
+name = "spec and openapi modules are free of prefab_ui, chart_ui, and generative sandbox"
+type = "forbidden"
+source_modules = [
+    "nextdns_mcp.openapi",
+    "nextdns_mcp.spec_arguments",
+    "nextdns_mcp.spec_descriptions",
+    "nextdns_mcp.spec_routes",
+    "nextdns_mcp.spec_series",
+    "nextdns_mcp.spec_tools",
+    "nextdns_mcp.spec_validation",
+]
+forbidden_modules = [
+    "prefab_ui",
+    "nextdns_mcp.chart_ui",
+    "nextdns_mcp.generative",
+    "nextdns_mcp.generative_sandbox",
+]
+
+[[tool.importlinter.contracts]]
+name = "transport, client, config, and profile_access stay free of prefab_ui and sandbox"
+type = "forbidden"
+source_modules = [
+    "nextdns_mcp.transport",
+    "nextdns_mcp.client",
+    "nextdns_mcp.config",
+    "nextdns_mcp.profile_access",
+]
+forbidden_modules = [
+    "prefab_ui",
+    "nextdns_mcp.chart_ui",
+    "nextdns_mcp.generative",
+    "nextdns_mcp.generative_sandbox",
+]
+
+[[tool.importlinter.contracts]]
+name = "spec_routes is independent of server, transport, and UI"
+type = "forbidden"
+source_modules = ["nextdns_mcp.spec_routes"]
+forbidden_modules = [
+    "nextdns_mcp.server",
+    "nextdns_mcp.server_factory",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.client",
+    "prefab_ui",
+    "nextdns_mcp.generative",
+    "nextdns_mcp.generative_sandbox",
+    "nextdns_mcp.generative_validation",
+]
+
+[[tool.importlinter.contracts]]
+name = "server and transport layering"
+type = "layers"
+containers = ["nextdns_mcp"]
+layers = [
+    "server",
+    "server_factory",
+    "transport",
+    "client",
+    "config",
+    "profile_access",
+    "errors",
+]
 
 [tool.uv]
 # Rolling 7-day dependency cooldown: ignore releases published within the
@@ -80,12 +272,13 @@ exclude-newer = "1 week"
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.3",
     "types-jsonschema>=4.26.0.20261006",
-    "xenon>=0.9.3",
     "pytest>=9.0.0",
     "pytest-asyncio>=1.2.0",
+    "pytest-benchmark>=5.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.10",
-    "mypy>=1.20.1",
+    "mypy>=2.4,<3",
     "types-pyyaml>=6.0.12.20250915",
 ]

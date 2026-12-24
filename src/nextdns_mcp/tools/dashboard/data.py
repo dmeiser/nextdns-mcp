@@ -467,7 +467,7 @@ async def _bounded_fetch_analytics_payload(
 def _first_error(*errs: Any) -> dict[str, Any] | None:
     """Return the first non-None error tuple from a gather result."""
     for err in errs:
-        if err:
+        if isinstance(err, dict):
             return err
     return None
 

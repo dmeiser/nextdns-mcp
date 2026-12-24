@@ -16,11 +16,9 @@ import pytest
 from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import chart_ui
-from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
-from nextdns_mcp.constants import json_wire_bytes
+from nextdns_mcp.constants import MAX_RESULT_BYTES, json_wire_bytes
 from nextdns_mcp.generative import PrefabGenerativeUI
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES
 from nextdns_mcp.generative_validation import MAX_DATA_BYTES, WirePayload, validated_payload
 from tests.unit._generative_support import (
     stub_worker as _stub_worker,
@@ -136,7 +134,7 @@ async def test_generate_ui_serializes_the_response_payload_once():
         return real_to_json(self, tool_resolver=tool_resolver)
 
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
         patch.object(PrefabApp, "to_json", counting_to_json),
     ):
@@ -240,7 +238,7 @@ async def test_result_cap_boundary_holds_for_a_rendered_app(delta: int, accepted
     gen_ui = PrefabGenerativeUI()
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = app

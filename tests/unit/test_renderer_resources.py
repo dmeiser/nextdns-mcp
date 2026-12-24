@@ -131,7 +131,7 @@ async def test_catalog_publishes_one_renderer_document(mock_api_key, monkeypatch
     assert listed == [_RENDERER_URI], f"resources/list publishes {sorted(listed)}"
 
     read_bytes = sum(len(payload.encode("utf-8")) for payload in payloads)
-    distinct_documents = {payload for payload in payloads}
+    distinct_documents = set(payloads)
     assert len(distinct_documents) == 1, "every advertised renderer URI resolves to the same bytes"
     assert read_bytes == len(distinct_documents.pop().encode("utf-8")) > 1024 * 1024, (
         "one read of the bundled renderer, and it is the bundle"

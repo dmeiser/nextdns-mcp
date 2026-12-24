@@ -28,8 +28,8 @@ from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import generative as generative_module
 from nextdns_mcp import generative_sandbox as sandbox_module
+from nextdns_mcp.constants import MAX_RESULT_BYTES
 from nextdns_mcp.generative import MAX_CONCURRENT_SANDBOXES, PrefabGenerativeUI
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES
 from nextdns_mcp.generative_validation import MAX_JSON_DEPTH, result_size_bytes
 from tests.unit._generative_support import (
     passive_app as _passive_app,
@@ -140,7 +140,7 @@ async def test_render_concurrency_is_bounded_by_the_worker_capacity():
         release_reaps.set()
         waiting_result = await asyncio.wait_for(waiting_render, timeout=10)
         assert isinstance(waiting_result, PrefabApp)
-        for index, render in enumerate(renders):
+        for _index, render in enumerate(renders):
             result = await asyncio.wait_for(render, timeout=10)
             assert isinstance(result, PrefabApp)
 
@@ -1873,7 +1873,12 @@ async def test_real_sandbox_removes_per_call_scratch_after_execution(isolated_sa
         return real_spawn(cache, scratch, cache_writable=cache_writable)
 
     monkeypatch.setattr(sandbox_module, "_spawn_deno", recording_spawn)
-    code = 'from prefab_ui.app import PrefabApp\nfrom prefab_ui.components import Text\nwith PrefabApp() as app:\n    Text("ok")'
+    code = (
+        "from prefab_ui.app import PrefabApp\n"
+        "from prefab_ui.components import Text\n"
+        "with PrefabApp() as app:\n"
+        '    Text("ok")'
+    )
 
     first = await sandbox_module.DenoPyodideSandbox().run(code)
     second = await sandbox_module.DenoPyodideSandbox().run(code)

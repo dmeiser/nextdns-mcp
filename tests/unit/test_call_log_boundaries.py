@@ -320,14 +320,14 @@ def _reader_import_forms() -> tuple[list[str], list[str]]:
                 alias.name == "read_call_log_rows" for alias in node.names
             ):
                 submodule_imports.append(f"{path.name}: from {node.module} import read_call_log_rows")
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Attribute)
-                and node.attr == "read_call_log_rows"
-                and isinstance(node.value, ast.Name)
-                and node.value.id in aliased
-            ):
-                submodule_imports.append(f"{path.name}: read through the imported {node.value.id} submodule")
+        submodule_imports.extend(
+            f"{path.name}: read through the imported {node.value.id} submodule"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute)
+            and node.attr == "read_call_log_rows"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in aliased
+        )
     return root_imports, submodule_imports
 
 

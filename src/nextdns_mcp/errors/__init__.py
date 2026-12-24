@@ -97,7 +97,7 @@ def __getattr__(name: str) -> Any:
     surface is unchanged - ``from nextdns_mcp.errors import http_error_payload``
     works exactly as before.
     """
-    _LAZY_PARSERS = {
+    lazy_parsers = {
         "BODY_SLICE_BYTES": "body",
         "MAX_RESPONSE_BODY_CHARS": "body",
         "TRUNCATION_MARKER": "body",
@@ -108,7 +108,7 @@ def __getattr__(name: str) -> Any:
         "upstream_error_codes": "upstream",
         "upstream_error_details": "upstream",
     }
-    module = _LAZY_PARSERS.get(name)
+    module = lazy_parsers.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return getattr(importlib.import_module(f".{module}", __name__), name)

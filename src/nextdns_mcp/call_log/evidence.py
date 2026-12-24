@@ -175,8 +175,7 @@ def _walk_component_node(
 ) -> None:
     """One node of the component walk: lists fan out, dicts name and push children."""
     if isinstance(current, list):
-        for item in current:
-            stack.append((item, depth + 1))
+        stack.extend((item, depth + 1) for item in current)
         return
     if not isinstance(current, dict):
         return
@@ -275,7 +274,7 @@ def _walk_defs(structured: dict[str, Any], types: set[str], actions: set[str]) -
 def _created_id_of(data: Any) -> str:
     """The id a create answer carries, bounded; empty when it does not."""
     if isinstance(data, dict) and isinstance(data.get("id"), str):
-        return data["id"][:EVIDENCE_MAX_ID_CHARS]
+        return str(data["id"])[:EVIDENCE_MAX_ID_CHARS]
     return ""
 
 

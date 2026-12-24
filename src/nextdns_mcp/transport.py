@@ -13,7 +13,7 @@ Call sites resolve helpers as module globals so tests can replace them.
 import logging
 import re
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import httpx
@@ -98,7 +98,8 @@ async def _api_request(
     429 or circuit-breaking for 5xx. Callers that want payloads await
     ``api_request_payload``, where the denial becomes
     ``{"error": ..., "code": "read_access_denied" | "write_access_denied" | "access_denied", "status_code": 403, ...}``.
-    ``NextDNSError`` is the base exception, with subclasses ``NextDNSAuthError`` (401/403), ``NextDNSRateLimitError`` (429), and ``NextDNSServerError`` (5xx).
+    ``NextDNSError`` is the base exception, with subclasses ``NextDNSAuthError`` (401/403),
+    ``NextDNSRateLimitError`` (429), and ``NextDNSServerError`` (5xx).
     For non-HTTP failures, a ``NextDNSError`` is raised with status_code=None.
     Tools that report failures as payloads should await ``api_request_payload``,
     which applies this conversion.
@@ -113,16 +114,16 @@ async def _api_request(
             method, url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
         )
     except AccessDeniedError as e:
-        logger.warning(f"Access denied in {method} {redacted(url)}: {log_safe_error(e)}")
+        logger.warning("Access denied in %s %s: %s", method, redacted(url), log_safe_error(e))
         raise
     except NextDNSError:
         # Keep the typed status and response out of the generic error wrappers.
         raise
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error in {method} {redacted(url)}: {log_safe_error(e)}")
+        logger.error("HTTP error in %s %s: %s", method, redacted(url), log_safe_error(e))
         raise _typed_http_error(f"HTTP error in {method} {url}: {e}", *_http_error_parts(e)) from e
     except Exception as e:
-        logger.error(f"Unexpected error in {method} {redacted(url)}: {log_safe_error(e)}")
+        logger.error("Unexpected error in %s %s: %s", method, redacted(url), log_safe_error(e))
         raise NextDNSError(f"Unexpected error in {method} {url}: {e}", status_code=None) from e
 
 
@@ -147,7 +148,7 @@ async def _api_request_json(
     response.raise_for_status()
     if _is_empty_success(response):
         return {"success": True}
-    data = response.json()
+    data: dict[str, Any] = response.json()
     _reject_error_document(method, url, response, data)
     return data
 
@@ -222,12 +223,12 @@ class _DeflateDecoder:
 
     @property
     def unconsumed_tail(self) -> bytes:
-        tail = self._decoder.unconsumed_tail
+        tail: bytes = self._decoder.unconsumed_tail
         return tail + bytes(self._stashed) if self._stashed else tail
 
     @property
     def unused_data(self) -> bytes:
-        return self._decoder.unused_data
+        return bytes(self._decoder.unused_data)
 
     def _settle_wrapped(self) -> None:
         """Commit to zlib-wrapped framing and stop retaining the head."""
@@ -252,13 +253,13 @@ class _DeflateDecoder:
             # so the stash must not be exposed again - that would hand the
             # same bytes to the decoder twice.
             self._stashed.clear()
-            return self._decoder.decompress(data, max_length)
+            return bytes(self._decoder.decompress(data, max_length))
         room = _FRAMING_PROBE_BYTES - len(self._probe)
         head, excess = data[:room], data[room:]
         self._probe += head
         self._stashed += excess
         try:
-            piece = self._decoder.decompress(head, max_length)
+            piece: bytes = self._decoder.decompress(head, max_length)
         except zlib.error as e:
             return self._retry_as_raw(max_length, e)
         if piece or excess:
@@ -346,7 +347,7 @@ def _decompress_into_state(state: dict[str, Any], max_bytes: int, response: http
     """Inflate the parked bytes under the remaining budget, advancing ``state``."""
     decoder = state["decoder"]
     try:
-        piece = decoder.decompress(state["pending"], max_bytes + 1 - state["total"])
+        piece: bytes = decoder.decompress(state["pending"], max_bytes + 1 - state["total"])
     except zlib.error as e:
         raise httpx.DecodingError("Failed to decompress response body", request=response.request) from e
     state["total"] += len(piece)
@@ -354,9 +355,9 @@ def _decompress_into_state(state: dict[str, Any], max_bytes: int, response: http
     return piece
 
 
-async def _drain_members(
+def _drain_members(
     state: dict[str, Any], max_bytes: int, response: httpx.Response, gzip_members: bool
-) -> AsyncIterator[bytes]:
+) -> Iterator[bytes]:
     """Inflate everything parked in ``state`` under the shared output budget.
 
     ``state`` carries the live ``decoder``, the ``pending`` bytes, and the
@@ -393,7 +394,7 @@ async def _inflate_chunks(
     state: dict[str, Any] = {"decoder": decoder, "pending": b"", "total": 0}
     async for raw in raw_chunks:
         state["pending"] += raw
-        async for piece in _drain_members(state, max_bytes, response, gzip_members):
+        for piece in _drain_members(state, max_bytes, response, gzip_members):
             yield piece
         if state["total"] > max_bytes:
             return

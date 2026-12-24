@@ -40,7 +40,7 @@ class _Response:
             raise self._body
         return self._body
 
-    def __enter__(self) -> "_Response":
+    def __enter__(self) -> _Response:
         return self
 
     def __exit__(self, *exc: object) -> None:
@@ -136,7 +136,9 @@ def test_index_media_types_and_transient_status() -> None:
 
 
 def test_open_fetch_headers_and_json_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(db.urllib.request, "urlopen", lambda req, timeout: _Response(b'{"token": "tok"}'))
+    monkeypatch.setattr(
+        "scripts.docker_base.urllib.request.urlopen", lambda req, timeout: _Response(b'{"token": "tok"}')
+    )
     assert db._fetch_json_body("https://example", {}) == {"token": "tok"}
     with db._open("https://example", {}) as resp:
         assert resp.headers.get("docker-content-digest") is None
@@ -149,23 +151,31 @@ def test_open_fetch_headers_and_json_body(monkeypatch: pytest.MonkeyPatch) -> No
         OSError("reset"),
         http.client.HTTPException("bad"),
     ):
-        monkeypatch.setattr(db.urllib.request, "urlopen", lambda req, timeout, e=err: (_ for _ in ()).throw(e))
+        monkeypatch.setattr(
+            "scripts.docker_base.urllib.request.urlopen", lambda req, timeout, e=err: (_ for _ in ()).throw(e)
+        )
         with pytest.raises(db.RegistryWeatherError):
             db._fetch_json_body("https://example", {})
 
-    monkeypatch.setattr(db.urllib.request, "urlopen", lambda req, timeout: (_ for _ in ()).throw(_http_error(503)))
+    monkeypatch.setattr(
+        "scripts.docker_base.urllib.request.urlopen", lambda req, timeout: (_ for _ in ()).throw(_http_error(503))
+    )
     with pytest.raises(db.RegistryWeatherError):
         db._fetch_headers("https://example", {})
-    monkeypatch.setattr(db.urllib.request, "urlopen", lambda req, timeout: (_ for _ in ()).throw(_http_error(404)))
+    monkeypatch.setattr(
+        "scripts.docker_base.urllib.request.urlopen", lambda req, timeout: (_ for _ in ()).throw(_http_error(404))
+    )
     with pytest.raises(db.RegistryPermanentError):
         db._fetch_headers("https://example", {})
 
     # Truncated transport reads are weather; malformed JSON is permanent.
-    monkeypatch.setattr(db.urllib.request, "urlopen", lambda req, timeout: _Response(http.client.HTTPException("cut")))
+    monkeypatch.setattr(
+        "scripts.docker_base.urllib.request.urlopen", lambda req, timeout: _Response(http.client.HTTPException("cut"))
+    )
     with pytest.raises(db.RegistryWeatherError, match="incomplete response"):
         db._fetch_json_body("https://example", {})
     for bad_body in (b"{not-json", b"\xff\xfe"):
-        monkeypatch.setattr(db.urllib.request, "urlopen", lambda req, timeout, b=bad_body: _Response(b))
+        monkeypatch.setattr("scripts.docker_base.urllib.request.urlopen", lambda req, timeout, b=bad_body: _Response(b))
         with pytest.raises(db.RegistryPermanentError, match="not valid JSON"):
             db._fetch_json_body("https://example", {})
 

@@ -17,6 +17,7 @@ import pytest
 from scripts import ai_e2e_cli as cli
 from scripts import ai_e2e_run
 from scripts.ai_e2e_common import CheckResult, Report
+from scripts.ai_e2e_reporting import write_report
 from tests.unit._ai_e2e_support import install_probe_httpx_stub
 
 
@@ -107,7 +108,7 @@ def test_defaults_leave_config_fields_unchanged(harness: Any, passed_run: AsyncM
 
 def test_summarize_exits_before_any_run(harness: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
     for idx, status in enumerate(("failed", "failed")):
-        cli.write_report(
+        write_report(
             Report(results=[CheckResult("s1", "lists", "add", status, error="boom")]),
             str(tmp_path / f"r{idx}.jsonl"),
         )

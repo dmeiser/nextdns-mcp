@@ -29,7 +29,7 @@ import contextvars
 import logging
 import os
 import threading
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator
 
 from ...errors import StateOwnershipError
 from ...state import publish_owner, resolve_owner
@@ -56,7 +56,7 @@ MAX_IN_FLIGHT_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_UNRECLAIMED_DOWNLOADS = MAX_CONCURRENT_DOWNLOADS
 
 
-def _remove_temp_file(path: str) -> bool:
+def remove_temp_file(path: str) -> bool:
     """Best-effort removal of a download temp file AND its mkdtemp parent.
 
     Returns True when the file is gone (or never existed) and False when the
@@ -75,14 +75,12 @@ def _remove_temp_file(path: str) -> bool:
     except FileNotFoundError:
         removed = True
     except OSError:
-        logger.warning(f"Failed to remove temp log file: {path}")
+        logger.warning("Failed to remove temp log file: %s", path)
         removed = False
     else:
         removed = True
-    try:
+    with contextlib.suppress(OSError):
         os.rmdir(os.path.dirname(path))
-    except OSError:
-        pass
     return removed
 
 
@@ -186,7 +184,9 @@ class DownloadRegistry:
             return self._semaphore
 
     @contextlib.asynccontextmanager
-    async def download_slot(self, per_download_cap: int = 0) -> AsyncIterator[Callable[[str], Callable[[int], None]]]:
+    async def download_slot(
+        self, per_download_cap: int = 0
+    ) -> AsyncGenerator[Callable[[str], Callable[[int], None]], None]:
         """Hold one per-server concurrency slot; bytes are reserved per path.
 
         The slot is acquired before any temp directory exists, so a queued
@@ -257,7 +257,7 @@ class DownloadRegistry:
         with self._bytes_lock:
             paths = list(self._failed_reclaims)
         for path in paths:
-            if not _remove_temp_file(path):
+            if not remove_temp_file(path):
                 continue
             with self._bytes_lock:
                 self._failed_reclaims.pop(path, None)
@@ -324,7 +324,7 @@ class DownloadRegistry:
         for oldest in list(self._paths):
             if len(self._paths) <= MAX_RETAINED_DOWNLOADS or oldest == protected:
                 break
-            if not _remove_temp_file(oldest):
+            if not remove_temp_file(oldest):
                 continue  # cannot evict this entry: keep it for shutdown reclaim and keep sweeping
             self._paths.pop(oldest, None)
 
@@ -341,7 +341,7 @@ class DownloadRegistry:
         """
         with self._lock:
             for path in list(self._paths):
-                if _remove_temp_file(path):
+                if remove_temp_file(path):
                     self._paths.pop(path, None)
         # Outside the registration lock: ``retry_failed_reclaims`` takes the
         # byte lock, and ``threading.Lock`` is not reentrant.
@@ -394,7 +394,7 @@ def current_download_registry() -> DownloadRegistry:
             the caller is told instead of the path joining an unowned
             registry.
     """
-    owned = resolve_owner(
+    return resolve_owner(
         download_registry,
         lambda resources: resources.downloads,
         lambda: MissingDownloadRegistryError(
@@ -403,11 +403,10 @@ def current_download_registry() -> DownloadRegistry:
             "standalone callers must wrap the work in `downloads_owned()`."
         ),
     )
-    return owned
 
 
 @contextlib.contextmanager
-def downloads_owned(registry: DownloadRegistry | None = None) -> Iterator[DownloadRegistry]:
+def downloads_owned(registry: DownloadRegistry | None = None) -> Generator[DownloadRegistry, None, None]:
     """Publish a download registry owner for the block (a standalone session).
 
     Yields the registry so the caller can inspect it; cleanup stays the
@@ -431,14 +430,14 @@ def cleanup_successful_downloads() -> None:
     current_download_registry().cleanup()
 
 
-def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True) -> None:
+def note_successful_download(path: str, downloaded: bool, *, evict: bool = True) -> None:
     """Register a fully-written CSV for lifespan reclaim; failures stay unregistered.
 
     Registration is insertion-ordered, and past ``MAX_RETAINED_DOWNLOADS`` the
     oldest CSV is evicted and unlinked, so disk use stays bounded across a
     long server lifetime even when shutdown (the other reclaim point) is far
     away or never comes (SIGKILL). The download tool defers that eviction to
-    ``_commit_download`` so a cancelled registration cannot evict a CSV that
+    ``commit_download`` so a cancelled registration cannot evict a CSV that
     was already handed to another caller.
 
     Raises:
@@ -451,18 +450,17 @@ def _note_successful_download(path: str, downloaded: bool, *, evict: bool = True
     current_download_registry().note(path, downloaded, evict=evict)
 
 
-def _commit_download(path: str, abort: threading.Event | None = None) -> bool:
+def commit_download(path: str, abort: threading.Event | None = None) -> bool:
     """Commit a successful handoff by evicting the retained CSVs past the cap."""
     return current_download_registry().commit(path, abort)
 
 
-def _forget_download(path: str) -> None:
+def forget_download(path: str) -> None:
     """Undo a registration when the download was cancelled before handoff.
 
     Resolves the owner the same way registration does, so a cancelled download
     cannot remove another server's entry (issue #642).
     """
-    try:
+    with contextlib.suppress(MissingDownloadRegistryError):
+        # no owner means there is no registration to undo
         current_download_registry().forget(path)
-    except MissingDownloadRegistryError:
-        pass  # no owner means there is no registration to undo

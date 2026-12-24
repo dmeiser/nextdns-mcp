@@ -30,7 +30,7 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import contextvars
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
@@ -54,7 +54,7 @@ class _PoolGeneration:
     """
 
     def __init__(self) -> None:
-        self.transport = guard._PinnedTransport()
+        self.transport = guard.PinnedTransport()
         self.in_flight = 0
         self.drained = asyncio.Event()
         self.drained.set()
@@ -105,7 +105,7 @@ class RedirectClientOwner:
         self._retiring: set[asyncio.Task[None]] = set()
 
     @property
-    def _transport(self) -> guard._PinnedTransport | None:
+    def _transport(self) -> guard.PinnedTransport | None:
         return self._generation.transport if self._generation is not None else None
 
     def _ensure_generation(self) -> _PoolGeneration:
@@ -113,12 +113,12 @@ class RedirectClientOwner:
             self._generation = _PoolGeneration()
         return self._generation
 
-    def _get_transport(self) -> guard._PinnedTransport:
+    def _get_transport(self) -> guard.PinnedTransport:
         return self._ensure_generation().transport
 
-    def _client_for(self, transport: guard._PinnedTransport) -> httpx.AsyncClient:
+    def _client_for(self, transport: guard.PinnedTransport) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            transport=guard._BorrowedTransport(transport),
+            transport=guard.BorrowedTransport(transport),
             timeout=resolve_http_timeout(self.config),
             follow_redirects=False,
             trust_env=False,
@@ -139,7 +139,7 @@ class RedirectClientOwner:
         return generation
 
     @asynccontextmanager
-    async def open_chain(self) -> AsyncIterator[httpx.AsyncClient]:
+    async def open_chain(self) -> AsyncGenerator[httpx.AsyncClient, None]:
         """Open one redirect chain with its own cookie jar, tracked until its body finishes."""
         generation = self._chain_started()
         try:
@@ -189,7 +189,7 @@ def current_redirect_client_owner() -> RedirectClientOwner:
         StateOwnershipError: When no owner is active. Code reached outside a
             server lifespan must publish one with :func:`redirect_client_owned`.
     """
-    owner = resolve_owner(
+    return resolve_owner(
         _redirect_client_owner,
         lambda resources: resources.redirect_client,
         lambda: StateOwnershipError(
@@ -198,11 +198,10 @@ def current_redirect_client_owner() -> RedirectClientOwner:
             "`with redirects.redirect_client_owned(redirects.RedirectClientOwner()):`."
         ),
     )
-    return owner
 
 
 @contextmanager
-def redirect_client_owned(owner: RedirectClientOwner) -> Iterator[RedirectClientOwner]:
+def redirect_client_owned(owner: RedirectClientOwner) -> Generator[RedirectClientOwner, None, None]:
     """Publish ``owner`` as the current context's redirect client owner for the block."""
     with publish_owner(_redirect_client_owner, owner) as published:
         yield published
@@ -243,7 +242,7 @@ async def _follow_redirects_to_tempfile(
     async with asyncio.timeout(timeout * (_MAX_DOWNLOAD_REDIRECTS + 1)):
         async with owner.open_chain() as unauthenticated:
             while True:
-                guard._check_download_redirect_target(next_url)
+                guard.check_download_redirect_target(next_url)
                 async with unauthenticated.stream(
                     "GET",
                     next_url,
@@ -258,10 +257,10 @@ async def _follow_redirects_to_tempfile(
                             )
                         next_url = response.request.url.join(response.headers["location"])
                         continue
-                    return await stream._write_stream_to_tempfile(response, path, account_bytes)
+                    return await stream.write_stream_to_tempfile(response, path, account_bytes)
 
 
-async def _stream_download_to_path(
+async def stream_download_to_path(
     profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
 ) -> dict[str, Any]:
     """Stream the log download for ``profile_id`` into ``path`` and return the payload."""
@@ -269,6 +268,6 @@ async def _stream_download_to_path(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:
         if not initial.has_redirect_location or initial.is_error:
-            return await stream._write_stream_to_tempfile(initial, path, account_bytes)
+            return await stream.write_stream_to_tempfile(initial, path, account_bytes)
         redirect_url = initial.request.url.join(initial.headers["location"])
     return await _follow_redirects_to_tempfile(redirect_url, path, account_bytes)

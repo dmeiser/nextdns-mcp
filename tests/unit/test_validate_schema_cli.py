@@ -51,7 +51,7 @@ def test_validation_errors_handles_non_dict_unresolvable_and_recursion(monkeypat
         def iter_errors(self, data: Any) -> Any:
             raise Unresolvable("missing target")
 
-    monkeypatch.setattr(vs.jsonschema, "Draft202012Validator", _UnresolvableValidator)
+    monkeypatch.setattr("scripts.validate_schema.jsonschema.Draft202012Validator", _UnresolvableValidator)
     assert vs._validation_errors(spec, "unresolvable", {"$ref": "#/missing"}, {}) == [
         "$: unresolvable schema reference: missing target"
     ]
@@ -63,7 +63,7 @@ def test_validation_errors_handles_non_dict_unresolvable_and_recursion(monkeypat
         def iter_errors(self, data: Any) -> Any:
             raise RecursionError("cycle")
 
-    monkeypatch.setattr(vs.jsonschema, "Draft202012Validator", _RecursiveValidator)
+    monkeypatch.setattr("scripts.validate_schema.jsonschema.Draft202012Validator", _RecursiveValidator)
     assert vs._validation_errors(spec, "recursive", {"type": "object"}, {}) == [
         "$: schema reference recurses back to itself without descending into the instance"
     ]

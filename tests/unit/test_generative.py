@@ -33,9 +33,9 @@ from nextdns_mcp import lifespan as lifespan_module
 from nextdns_mcp.catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from nextdns_mcp.chart_placement import validate_chart_placement
 from nextdns_mcp.chart_ui import RenderedApp
-from nextdns_mcp.constants import RENDERER_RESOURCE_URI
+from nextdns_mcp.constants import MAX_RESULT_BYTES, RENDERER_RESOURCE_URI
 from nextdns_mcp.generative import WORKER_POOL_SIZE, PrefabGenerativeUI, _build_renderer_resource
-from nextdns_mcp.generative_sandbox import MAX_RESULT_BYTES, DenoPyodideSandbox
+from nextdns_mcp.generative_sandbox import DenoPyodideSandbox
 from nextdns_mcp.generative_validation import (
     MAX_CODE_BYTES,
     MAX_DATA_BYTES,
@@ -452,7 +452,13 @@ def test_chart_parent_rebound_to_container_is_accepted():
 
 def test_chart_parent_parameter_shadows_tab_binding_is_accepted():
     """A same-named parameter in another function is not the earlier Tab binding."""
-    code = "def build():\n    t = Tab('Charts')\n    return t\ndef panel(t):\n    return AreaChart(data=[], series=[], parent=t)\n"
+    code = (
+        "def build():\n"
+        "    t = Tab('Charts')\n"
+        "    return t\n"
+        "def panel(t):\n"
+        "    return AreaChart(data=[], series=[], parent=t)\n"
+    )
     validate_chart_placement(code)
 
 
@@ -471,7 +477,13 @@ def test_chart_parent_never_bound_name_is_accepted():
 
 def test_method_parent_skips_class_scope_and_sees_enclosing_tab():
     """Methods do not close over class-body names; the enclosing module Tab applies."""
-    code = "t = Tab('Charts')\nclass Panel:\n    t = Column()\n    def build(self):\n        return AreaChart(data=[], series=[], parent=t)\n"
+    code = (
+        "t = Tab('Charts')\n"
+        "class Panel:\n"
+        "    t = Column()\n"
+        "    def build(self):\n"
+        "        return AreaChart(data=[], series=[], parent=t)\n"
+    )
     with pytest.raises(ValueError, match="Recharts chart components"):
         validate_chart_placement(code)
 
@@ -503,7 +515,13 @@ def test_module_tab_parent_is_not_shadowed_by_parameter_in_uncalled_function():
 
 def test_nested_function_closes_over_tab_binding():
     """A real closure still resolves the enclosing scope's Tab binding."""
-    code = "def outer():\n    t = Tab('Charts')\n    def inner():\n        return AreaChart(data=[], series=[], parent=t)\n    return inner\n"
+    code = (
+        "def outer():\n"
+        "    t = Tab('Charts')\n"
+        "    def inner():\n"
+        "        return AreaChart(data=[], series=[], parent=t)\n"
+        "    return inner\n"
+    )
     with pytest.raises(ValueError, match="Recharts chart components"):
         validate_chart_placement(code)
 
@@ -710,7 +728,7 @@ def test_chart_names_come_from_one_shared_constant():
     names = chart_placement_module.CHART_COMPONENT_NAMES
     joined = ", ".join(names)
 
-    assert chart_placement_module._CHART_NAMES == frozenset(names)
+    assert frozenset(names) == chart_placement_module._CHART_NAMES
 
     with pytest.raises(ValueError, match=joined):
         validate_chart_placement("with Tab('Charts'):\n    PieChart(data=[])")
@@ -850,7 +868,7 @@ async def test_prefab_generative_ui_publishes_its_tools():
     worker = _stub_worker()
     fake_app = _passive_app()
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=worker),
     ):
         mock_exec.return_value = fake_app
@@ -1157,7 +1175,7 @@ async def test_pooled_prestarted_worker_is_used_once_without_request_cold_start(
 
     with (
         patch.object(gen_ui, "_new_worker", side_effect=make_worker),
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(
             generative_module, "_start_within_budget", wraps=generative_module._start_within_budget
         ) as start_spy,
@@ -1218,7 +1236,7 @@ async def test_empty_pool_falls_back_to_request_cold_start():
     with (
         patch.object(gen_ui, "_new_worker", side_effect=make_worker),
         patch.object(generative_module, "_start_within_budget", side_effect=gated_start),
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
     ):
         mock_exec.return_value = _passive_app()
         async with gen_ui.lifespan():
@@ -1568,7 +1586,7 @@ async def test_dead_pooled_worker_boots_on_the_startup_budget_not_the_execution_
         caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
         patch.object(gen_ui, "_new_worker", side_effect=make_worker),
         patch.object(generative_module, "EXECUTION_TIMEOUT", 0.05),
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
     ):
         mock_exec.return_value = _passive_app()
         async with gen_ui.lifespan():
@@ -1609,7 +1627,7 @@ async def test_warmup_failure_is_discarded_and_render_cold_starts(error: Excepti
     with (
         caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"),
         patch.object(gen_ui, "_new_worker", side_effect=[*bad_workers, good_worker]),
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
     ):
         mock_exec.return_value = _passive_app()
         async with gen_ui.lifespan():
@@ -1810,7 +1828,7 @@ async def test_generate_ui_serializes_valid_dict_data_once():
     gen_tool = (await _tool_map(gen_ui))["generate_prefab_ui"]
 
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
         patch("nextdns_mcp.generative_validation.json") as mock_json,
     ):
@@ -1933,7 +1951,7 @@ async def test_generate_ui_result_size_limit():
             return {"payload": "x" * (MAX_RESULT_BYTES + 1)}
 
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = OversizedApp()
@@ -2141,7 +2159,7 @@ async def test_generate_ui_accepts_utf8_result_under_cap():
 
     app = UnicodeApp()
     with (
-        patch.object(generative_module.prefab_generative, "execute", new_callable=AsyncMock) as mock_exec,
+        patch("prefab_ui.generative.execute", new_callable=AsyncMock) as mock_exec,
         patch.object(gen_ui, "_new_worker", return_value=_stub_worker()),
     ):
         mock_exec.return_value = app

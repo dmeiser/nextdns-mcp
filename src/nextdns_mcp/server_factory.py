@@ -76,7 +76,7 @@ def create_mcp_server(
     register_server_resources(mcp, ServerResources(config=snapshot))
     default_profile = snapshot.default_profile
     if default_profile:
-        logger.info(f"Default profile: {default_profile}")
+        logger.info("Default profile: %s", default_profile)
 
     register_health_route(mcp)
     register_compat_routes(mcp)
@@ -130,7 +130,7 @@ def _has_middleware(middleware: list[Middleware], cls: type[Any]) -> bool:
 
 def _is_negotiation(item: Middleware) -> bool:
     """Tell whether a middleware entry is the Accept-Encoding negotiation step."""
-    return item.cls is GzipNegotiationMiddleware
+    return getattr(item, "cls", None) is GzipNegotiationMiddleware
 
 
 def _negotiation_first(middleware: list[Middleware]) -> list[Middleware]:

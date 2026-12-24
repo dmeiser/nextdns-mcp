@@ -263,7 +263,7 @@ class TestBuildSeriesChart:
         result = plots_module._build_series_chart("status", times, series_data)
         assert isinstance(result, ToolResult)
         assert len(result.content) == 1
-        assert "NextDNS Analytics: status (43 total queries across 2 intervals)" == result.content[0].text
+        assert result.content[0].text == "NextDNS Analytics: status (43 total queries across 2 intervals)"
         assert isinstance(result.structured_content, dict)
         assert "$prefab" in result.structured_content
         assert "view" in result.structured_content
@@ -1094,7 +1094,7 @@ class TestPlotAnalyticsEndToEndRendering:
         # Real series payloads are not guaranteed to carry fractional seconds:
         # a mix of whole-second, timezone-offset, fractional and 'Z' stamps
         # must all render a chart rather than surfacing a parse error.
-        _payload = {
+        payload = {
             "meta": {
                 "series": {
                     "times": [
@@ -1110,12 +1110,12 @@ class TestPlotAnalyticsEndToEndRendering:
                 {"status": "allowed", "queries": [88, 80, 85, 91]},
             ],
         }
-        mock_api_client.stream_state["body"] = json.dumps(_payload).encode()
+        mock_api_client.stream_state["body"] = json.dumps(payload).encode()
 
         result = await server.plotAnalytics("status")
 
         assert isinstance(result, ToolResult)
-        assert "NextDNS Analytics: status (400 total queries across 4 intervals)" == result.content[0].text
+        assert result.content[0].text == "NextDNS Analytics: status (400 total queries across 4 intervals)"
         assert isinstance(result.structured_content, dict)
         assert "$prefab" in result.structured_content
         assert "view" in result.structured_content
@@ -1143,7 +1143,8 @@ class TestPlotFetchUsesSharedWrapper:
     Before the fix ``_fetch_series_payload`` called the raw
     ``client.api_client.get(...)`` directly, bypassing the transport's payload
     wrapper (``api_request_payload``) and its error handling/logging - a
-    parallel wrapper of its own stayed a second copy of that contract. (and any future retry/rate-limit/telemetry). These
+    parallel wrapper of its own stayed a second copy of that contract (and any
+    future retry/rate-limit/telemetry). These
     mock-level assertions pin the wrapped path so a raw-client regression is
     caught: the shared wrapper is awaited and the raw transport is not.
     """

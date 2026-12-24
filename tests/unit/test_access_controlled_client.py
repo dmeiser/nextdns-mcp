@@ -695,7 +695,9 @@ class TestAccessControlledClientRequestLogging:
         clean_env("NEXTDNS_READABLE_PROFILES", "ALL")
         monkeypatch.setattr(AccessControlledClient, "stream", MagicMock(side_effect=raised))
 
-        expected = AccessDeniedError if isinstance(raised, AccessDeniedError) else transport.NextDNSError
+        from nextdns_mcp.errors import NextDNSError
+
+        expected = AccessDeniedError if isinstance(raised, AccessDeniedError) else NextDNSError
         with (
             caplog.at_level(logging.DEBUG, logger="nextdns_mcp.transport"),
             pytest.raises(expected),
@@ -782,10 +784,12 @@ class TestAccessControlledClientRequestLogging:
         else:
             pytest.fail(f"{status_code} did not raise")
 
+        from nextdns_mcp.errors import NextDNSAuthError, NextDNSRateLimitError, NextDNSServerError
+
         expected_error = {
-            401: transport.NextDNSAuthError,
-            429: transport.NextDNSRateLimitError,
-            503: transport.NextDNSServerError,
+            401: NextDNSAuthError,
+            429: NextDNSRateLimitError,
+            503: NextDNSServerError,
         }[status_code]
 
         with (

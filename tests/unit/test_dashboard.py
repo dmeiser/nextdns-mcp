@@ -648,13 +648,13 @@ class TestDashboardFetchAndValidation:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         upstream_err = {"code": "http_error", "error": "failed"}
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", AsyncMock(return_value=(None, upstream_err)))
-        _data, err = await data_mod.fetch_card_data("abc123", "endpoint")
+        data, err = await data_mod.fetch_card_data("abc123", "endpoint")
         assert err == upstream_err
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", AsyncMock(return_value=({"data": []}, None)))
-        _data, err = await data_mod.fetch_card_data("abc123", "endpoint")
+        data, err = await data_mod.fetch_card_data("abc123", "endpoint")
         assert err is None
-        assert _data == []
+        assert data == []
 
     @pytest.mark.asyncio
     async def test_fetch_analytics_payload_error_classification(self, monkeypatch):
@@ -735,7 +735,7 @@ class TestDashboardToolsExecution:
         res = await dash_module.overviewDashboard(profile_id="abc123", domain_view="bar")
         assert isinstance(res, ToolResult)
         assert "$prefab" in res.structured_content
-        # Full-tree substring is insufficient – check resolved domains explicitly
+        # Full-tree substring is insufficient - check resolved domains explicitly
         content = str(res.structured_content)
         assert content.count("BarChart") >= 2
 
@@ -1395,7 +1395,7 @@ class TestLabelShapingReuse:
     @staticmethod
     def _count_domain_labels(monkeypatch) -> list[str]:
         seen: list[str] = []
-        original = tool_mod.domain_label
+        original = data_mod.domain_label
 
         def counting(item, key_name: str = "domain") -> str:
             seen.append(str(item.get(key_name) or "-"))

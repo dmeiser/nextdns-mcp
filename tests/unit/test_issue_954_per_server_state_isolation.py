@@ -22,6 +22,7 @@ import httpx
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.server.dependencies import fastmcp_request_ctx
 from starlette.applications import Starlette
 
 from nextdns_mcp import client as client_module
@@ -126,7 +127,7 @@ async def test_explicit_owned_override_wins_over_the_serving_request_and_ambient
         lifespan_context: ClassVar[dict[str, Any]] = {state.RESOURCES_LIFESPAN_KEY: served}
 
     token = state.ambient_resources.set(sibling)
-    bound = state.fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
+    bound = fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
     try:
         with (
             client_module.api_client_owned(standalone_api),
@@ -136,7 +137,7 @@ async def test_explicit_owned_override_wins_over_the_serving_request_and_ambient
             assert redirects.current_redirect_client_owner() is standalone_redirect
         assert client_module.current_api_client_owner() is served.api_client
     finally:
-        state.fastmcp_request_ctx.reset(bound)
+        fastmcp_request_ctx.reset(bound)
         state.ambient_resources.reset(token)
 
 
@@ -151,14 +152,14 @@ async def test_served_request_resolves_its_own_owners_before_the_ambient_lifespa
     # Clear the per-test fixture's explicit redirect override so the request channel resolves.
     redirect_token = redirects._redirect_client_owner.set(None)
     ambient_token = state.ambient_resources.set(sibling)
-    bound = state.fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
+    bound = fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
     try:
         assert client_module.current_api_client_owner() is served.api_client
         assert doh_module.current_doh_client_owner() is served.doh_client
         assert current_download_registry() is served.downloads
         assert redirects.current_redirect_client_owner() is served.redirect_client
     finally:
-        state.fastmcp_request_ctx.reset(bound)
+        fastmcp_request_ctx.reset(bound)
         state.ambient_resources.reset(ambient_token)
         redirects._redirect_client_owner.reset(redirect_token)
 

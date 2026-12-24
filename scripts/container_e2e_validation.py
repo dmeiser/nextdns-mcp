@@ -497,9 +497,10 @@ def _input_schema(tool: Any) -> dict[str, Any]:
     are read here.
     """
     schema = getattr(tool, "input_schema", None)
-    if schema is not None:
+    if isinstance(schema, dict):
         return schema
-    return getattr(tool, "inputSchema", None) or {}
+    fallback = getattr(tool, "inputSchema", None)
+    return fallback if isinstance(fallback, dict) else {}
 
 
 def _skips_schema_validation(spec: dict[str, Any], parsed_json: Any) -> bool:

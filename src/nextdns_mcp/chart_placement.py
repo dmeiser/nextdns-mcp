@@ -207,10 +207,7 @@ def _attaches_to_tab(node: ast.AST, ctx: _PlacementContext) -> bool:
     """True if the call attaches itself to a Tab via its parent= keyword."""
     if not isinstance(node, ast.Call):
         return False
-    for keyword in node.keywords:
-        if keyword.arg == "parent" and _is_tab_ref(_unwrap_named(keyword.value), ctx):
-            return True
-    return False
+    return any(keyword.arg == "parent" and _is_tab_ref(_unwrap_named(keyword.value), ctx) for keyword in node.keywords)
 
 
 def _opens_tab_scope(node: ast.AST, ctx: _PlacementContext) -> bool:

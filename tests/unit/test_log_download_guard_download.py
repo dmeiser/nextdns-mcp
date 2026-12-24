@@ -42,7 +42,7 @@ from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
 from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
+    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
 
 
@@ -63,7 +63,7 @@ class TestDownloadTool:
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
 
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["row_count"] == 2
         assert os.path.exists(payload["file_path"])
         assert payload["preview"]["text"].startswith("host,reason")
@@ -89,7 +89,7 @@ class TestDownloadTool:
                 ]
             )
         ):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["row_count"] == 2
         logs_module.cleanup_successful_downloads()
 
@@ -110,7 +110,7 @@ class TestDownloadTool:
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
 
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert os.path.exists(payload["file_path"])
         assert payload["file_path"] in owned_registry
         logs_module.cleanup_successful_downloads()
@@ -143,7 +143,7 @@ class TestDownloadTool:
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
 
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.INTERNAL_ERROR
         assert "could not be handed out" in payload["error"]
         assert "no server lifespan" in payload["error"].lower()
@@ -161,7 +161,7 @@ class TestDownloadTool:
                 )
 
         with owned_fake_api_client(Denied()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
         assert "Read access denied for profile: abc123" in payload["error"]
 
@@ -178,7 +178,7 @@ class TestDownloadTool:
                 )
 
         with owned_fake_api_client(Denied()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
 
         assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
         assert any("Access denied downloading logs" in record.getMessage() for record in caplog.records)
@@ -196,7 +196,7 @@ class TestDownloadTool:
                 )
 
         with owned_fake_api_client(Redirect()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
 
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert any("Refusing log download redirect" in record.getMessage() for record in caplog.records)
@@ -213,7 +213,7 @@ class TestDownloadTool:
                 )
 
         with owned_fake_api_client(Redirect()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert "non-https" in payload["error"] or "non-public" in payload["error"]
 
@@ -229,7 +229,7 @@ class TestDownloadTool:
                 )
 
         with owned_fake_api_client(Stream()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.DOWNLOAD_TOO_LARGE
         assert "NEXTDNS_DOWNLOAD_MAX_BYTES" in payload["error"]
 
@@ -243,7 +243,7 @@ class TestDownloadTool:
                 raise httpx.ConnectError("connection refused")
 
         with owned_fake_api_client(Down()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] is None
 
@@ -274,7 +274,7 @@ class TestDownloadTool:
         with owned_fake_api_client(
             _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
         ):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload == {"error": "Timed out while downloading logs", "code": ErrorCode.HTTP_ERROR}
         assert created and not os.path.exists(created[0]), "a timed-out download must leave no temp directory"
 
@@ -297,7 +297,7 @@ class TestDownloadTool:
                 raise RuntimeError("upstream is down")
 
         with owned_fake_api_client(Boom()):
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.INTERNAL_ERROR
         assert created and not os.path.exists(created[0])
 
@@ -336,7 +336,7 @@ class TestStreamedFailureIsTyped:
                 ]
             )
 
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] == 503
         assert "upstream down" in payload.get("response_body", ""), "the error document must ride along"
@@ -377,7 +377,7 @@ class TestStreamedFailureIsTyped:
             huge = ["<html>" + ("x" * 5000), "x" * 5000 + "</html>"]
             unauthenticated([_FakeResponse(signed, status_code=503, chunks=huge)])
 
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload.get("response_body_truncated") is True
         assert len(payload.get("response_body", "")) <= logs_module.BODY_SLICE_BYTES + len(" [truncated]")
@@ -396,14 +396,14 @@ class TestByteAccountingAndPartialCodepoints:
     async def test_a_split_codepoint_decodes_across_chunks(self, tmp_path):
         pieces = ["名前,値\n".encode(), b"ok", "é行".encode()]
         tail = "é行".encode()
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[pieces[0], pieces[1], tail[:1], tail[1:]]), str(tmp_path / "d.csv")
         )
         assert Path(payload["file_path"]).read_bytes() == pieces[0] + pieces[1] + tail
         assert "é行" in payload["preview"]["text"]
 
     async def test_a_truncated_codepoint_is_replaced_not_a_crash(self, tmp_path):
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[b"row\n", b"\xc3"]),
             str(tmp_path / "d.csv"),
         )
@@ -429,7 +429,7 @@ class TestByteAccountingAndPartialCodepoints:
         """The limit applies to the bytes read, so accounting cannot drift from the file."""
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "6")
         with pytest.raises(logs_module.DownloadTooLargeError):
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=["一二三".encode()]),
                 str(tmp_path / "d.csv"),
             )
@@ -501,7 +501,7 @@ class TestDiallingTheVettedAddress:
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port_arg))]
 
         monkeypatch.setattr(guard, "_resolve_public_addresses", fake_resolve)
-        transport = guard._PinnedTransport()
+        transport = guard.PinnedTransport()
         try:
             async with httpx.AsyncClient(transport=transport, timeout=10.0) as client:
                 response = await client.get(f"http://pin.example:{port}/file.csv")
@@ -533,7 +533,7 @@ class TestPreviewRespectsRecordBoundaries:
         """No later text is split or appended once either preview cap is reached."""
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_LINES", 1)
         lines = ["first\n"]
-        assert preview._append_preview(lines, 6, "second\nthird\n") == (6, False)
+        assert preview.append_preview(lines, 6, "second\nthird\n") == (6, False)
         assert lines == ["first\n"]
 
     async def test_a_record_split_across_chunks_is_previewed_whole(self, tmp_path, unauthenticated, monkeypatch):
@@ -638,7 +638,7 @@ class TestOversizedRecordsDropWhole:
         text to the preview would show a fragment and imply a record that
         never existed."""
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["A" * 30, "AAAA\nreal,row\n"]), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["text"] == ""
@@ -648,7 +648,7 @@ class TestOversizedRecordsDropWhole:
 
     async def test_an_oversized_record_spanning_several_chunks_stays_dropped(self, tmp_path, monkeypatch):
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["A" * 30, "more", "tail\nx,y\n"]), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["text"] == ""
@@ -660,11 +660,11 @@ class TestOversizedRecordAtEof:
     """The dropped record's final tail stays dropped when the stream just ends."""
 
     async def test_an_unterminated_oversized_record_stays_out_of_the_preview_at_eof(self, tmp_path, monkeypatch):
-        """The carry survives into EOF mid-dropped-record; _flush_tail must not
+        """The carry survives into EOF mid-dropped-record; flush_tail must not
         preview it (it is the same record already excluded), while the row
         itself still counts - it exists on disk."""
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["A" * 30, "xyz"]), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["text"] == ""
@@ -715,7 +715,7 @@ class TestStreamedFailureStatusPreserved:
             _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
         ):
             unauthenticated([error_response])
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] == 503
 
@@ -732,7 +732,7 @@ class TestStreamedFailureStatusPreserved:
             _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
         ):
             unauthenticated([error_response])
-            payload = await logs_module._download_logs_to_tempfile("abc123")
+            payload = await logs_module.download_logs_to_tempfile("abc123")
         assert payload["code"] == ErrorCode.HTTP_ERROR
         assert payload["status_code"] == 503
 

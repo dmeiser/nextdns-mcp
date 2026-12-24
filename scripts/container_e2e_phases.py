@@ -286,7 +286,8 @@ def substitute(template: dict[str, Any], profile_id: str, ts: int) -> dict[str, 
     ``e2e-{ts}-replace.example.com`` upstream, and the API answered ``invalid``
     for the braces (proven live by the first run that carried nested bodies).
     """
-    return fill(template, profile_id, ts)
+    filled: dict[str, Any] = fill(template, profile_id, ts)
+    return filled
 
 
 async def _add_and_delete_rewrite(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, ts: int) -> None:

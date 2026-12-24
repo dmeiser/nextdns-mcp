@@ -56,7 +56,7 @@ def _counted_getenv(monkeypatch) -> dict[str, int]:
             counts[key] = counts.get(key, 0) + 1
         return real_getenv(key, default)
 
-    monkeypatch.setattr(config.os, "getenv", counting_getenv)
+    monkeypatch.setattr("nextdns_mcp.config.os.getenv", counting_getenv)
     return counts
 
 
@@ -161,7 +161,7 @@ def test_env_is_read_once_per_request(monkeypatch, acl_client):
 
     assert response.status_code == 200
     assert len(snapshot_calls) == 1, "one request must take exactly one ACL snapshot"
-    assert counts == {var: 1 for var in ACL_ENV_VARS}
+    assert counts == dict.fromkeys(ACL_ENV_VARS, 1)
 
 
 def test_acl_env_read_at_most_once_per_request(monkeypatch, acl_client):
@@ -236,7 +236,7 @@ def test_snapshot_taken_once_for_stream(monkeypatch, acl_client):
             return await resp.aread()
 
     assert run(consume()) == b'{"ok":true}'
-    assert counts == {var: 1 for var in ACL_ENV_VARS}
+    assert counts == dict.fromkeys(ACL_ENV_VARS, 1)
 
 
 def test_collection_checks_use_one_snapshot(monkeypatch, acl_client):
@@ -249,7 +249,7 @@ def test_collection_checks_use_one_snapshot(monkeypatch, acl_client):
         assert run(acl_client.request("GET", "/profiles")).status_code == 200
         assert run(acl_client.request("POST", "/profiles")).status_code == 200
 
-    assert counts == {var: 2 for var in ACL_ENV_VARS}
+    assert counts == dict.fromkeys(ACL_ENV_VARS, 2)
 
 
 def test_collection_write_denied_without_writable(monkeypatch, acl_client):
@@ -295,7 +295,7 @@ def test_access_control_logging_uses_one_snapshot(monkeypatch):
 
     config._log_access_control_settings()
 
-    assert counts == {var: 1 for var in ACL_ENV_VARS}
+    assert counts == dict.fromkeys(ACL_ENV_VARS, 1)
 
 
 def test_convenience_wrappers_match_snapshot(monkeypatch):

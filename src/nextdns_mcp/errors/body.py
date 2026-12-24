@@ -271,8 +271,7 @@ def _essential_payload(payload: dict[str, Any]) -> dict[str, Any]:
     bounded = _bound_essentials(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
     if _payload_size(bounded) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
         return bounded
-    tightened = _bound_essentials(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
-    return tightened
+    return _bound_essentials(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
 
 
 def _fit_payload_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:

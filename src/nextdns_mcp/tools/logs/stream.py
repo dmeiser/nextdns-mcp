@@ -91,7 +91,7 @@ def _unlink_if_present(path: str) -> None:
     except FileNotFoundError:
         pass
     except OSError:
-        logger.warning(f"Failed to remove an abandoned log CSV copy: {path}")
+        logger.warning("Failed to remove an abandoned log CSV copy: %s", path)
 
 
 def _csv_terminate_record(carried: int, index: int, chunk: str) -> tuple[int, int, int]:
@@ -352,7 +352,7 @@ def _escaped_rows(src: io.TextIOWrapper) -> Iterator[list[str]]:
 def _staged_bytes(dst: io.TextIOWrapper, raw_dst: Any) -> int:
     """Bytes staged so far: flush the text layer, then ask the buffered writer where it is."""
     dst.flush()
-    return raw_dst.tell()
+    return int(raw_dst.tell())
 
 
 def _check_staged_budget(
@@ -548,7 +548,7 @@ def _account_preview(
     if preview_capped:
         preview_carry.clear()
         return preview_bytes, True
-    piece = _preview._previewable(preview_carry, text)
+    piece = _preview.previewable(preview_carry, text)
     # Resolve the piece first: its whole lines precede preview_carry in stream
     # order, so an overflowing carry must not mark them as a dropped record.
     if preview_carry.nbytes > _preview.DOWNLOAD_PREVIEW_MAX_BYTES:
@@ -556,7 +556,7 @@ def _account_preview(
         # cap so later shorter lines are never spliced after the omitted row.
         preview_carry.clear()
         preview_capped = True
-    preview_bytes, byte_capped = _preview._append_preview(preview_lines, preview_bytes, piece)
+    preview_bytes, byte_capped = _preview.append_preview(preview_lines, preview_bytes, piece)
     return preview_bytes, preview_capped or byte_capped
 
 
@@ -661,12 +661,12 @@ async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | N
     while not task.done():
         try:
             await asyncio.shield(task)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             absorbed = True
             _record_absorbed_cancellation(absorbed_sink)
             current = asyncio.current_task()
             if current is None:
-                raise RuntimeError("settle_task lost the calling task while waiting out a worker")
+                raise RuntimeError("settle_task lost the calling task while waiting out a worker") from exc
             current.uncancel()
     return (None if task.cancelled() else task.result(), absorbed)
 
@@ -737,7 +737,7 @@ def _check_chunk_budget(
         account_bytes(written_bytes + raw_len)
 
 
-async def _write_stream_to_tempfile(
+async def write_stream_to_tempfile(
     response: httpx.Response,
     path: str,
     account_bytes: Callable[[int], None] | None = None,
@@ -796,7 +796,7 @@ async def _write_stream_to_tempfile(
     preview_capped = False
 
     def preview_needs_text() -> bool:
-        return not (preview_capped or _preview._preview_full(preview_lines, preview_bytes))
+        return not (preview_capped or _preview.preview_full(preview_lines, preview_bytes))
 
     # Private mode, off the loop, shielded: see ``_open_private_on_pool``.
     out = await _open_private_on_pool(path)
@@ -823,7 +823,7 @@ async def _write_stream_to_tempfile(
         # hold the buffered writer's lock, and waiting for it on the event loop
         # would stall the loop.
         await _close_offloaded(out.close)
-    extra_rows, preview_bytes, preview_capped = _preview._flush_tail(
+    extra_rows, preview_bytes, preview_capped = _preview.flush_tail(
         preview_lines, preview_bytes, preview_carry, open_line, preview_capped
     )
     row_count += extra_rows
@@ -873,4 +873,4 @@ async def _close_offloaded(close: Callable[[], None]) -> None:
             raise
         logger.debug("Closing the offloaded log CSV failed", exc_info=True)
     if absorbed_sink:
-        raise asyncio.CancelledError()
+        raise asyncio.CancelledError

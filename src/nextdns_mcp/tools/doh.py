@@ -10,7 +10,7 @@ used directly by access-control tests.
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -73,7 +73,7 @@ def current_doh_client_owner() -> DohClientOwner:
         StateOwnershipError: When no owner is active. Code reached outside a
             server lifespan must publish one with :func:`doh_client_owned`.
     """
-    owner = resolve_owner(
+    return resolve_owner(
         doh_client_owner,
         lambda resources: resources.doh_client,
         lambda: StateOwnershipError(
@@ -82,11 +82,10 @@ def current_doh_client_owner() -> DohClientOwner:
             "`with doh_module.doh_client_owned(doh_module.DohClientOwner()):`."
         ),
     )
-    return owner
 
 
 @contextmanager
-def doh_client_owned(owner: DohClientOwner) -> Iterator[DohClientOwner]:
+def doh_client_owned(owner: DohClientOwner) -> Generator[DohClientOwner]:
     """Publish ``owner`` as the current context's DoH client owner for the block."""
     with publish_owner(doh_client_owner, owner) as published:
         yield published
@@ -157,7 +156,7 @@ def _doh_success_payload(
     """Wrap a decoded DoH answer with its lookup metadata."""
     metadata = _build_doh_metadata(target_profile, domain, record_type, doh_url, result.get("Status"))
     if result.get("Status") is not None:
-        logger.debug(f"DoH lookup result: {domain} -> {metadata['status_description']}")
+        logger.debug("DoH lookup result: %s -> %s", domain, metadata["status_description"])
     return {"data": result, "_metadata": metadata}
 
 
@@ -198,13 +197,13 @@ async def doh_lookup(
             type=record_type,
         )
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error during DoH lookup: {log_safe_error(e)}")
+        logger.error("HTTP error during DoH lookup: %s", log_safe_error(e))
         logger.debug("HTTP error during DoH lookup for %s", domain)
         payload = http_error_payload(f"HTTP error during DoH lookup: {e!s}", e, fallback_code=ErrorCode.HTTP_ERROR)
         payload.update(profile_id=target_profile, domain=domain, type=record_type)
         return payload
     except Exception as e:
-        logger.error(f"Unexpected error during DoH lookup: {log_safe_error(e)}")
+        logger.error("Unexpected error during DoH lookup: %s", log_safe_error(e))
         logger.debug("Unexpected error during DoH lookup for %s", domain)
         return error_payload(
             ErrorCode.INTERNAL_ERROR,

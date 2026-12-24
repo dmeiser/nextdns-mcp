@@ -85,8 +85,8 @@ __all__ = [
     "get_tool_search_mode",
     "get_writable_profiles",
     "get_writable_profiles_set",
-    "is_generative_ui_enabled",
     "is_download_escape_formulas_enabled",
+    "is_generative_ui_enabled",
     "is_read_only",
     "load_profile_access_control",
     "parse_profile_list",
@@ -196,13 +196,13 @@ def get_api_base(environ: Mapping[str, str] | None = None) -> str:
 def _read_api_key_file(key_file: str) -> str | None:
     """Read a Docker-secret API key file; an empty/blank file reads as unset."""
     try:
-        logger.debug(f"Reading API key from file: {key_file}")
-        with open(key_file, "r") as f:
+        logger.debug("Reading API key from file: %s", key_file)
+        with open(key_file) as f:
             return f.read().strip() or None
     except FileNotFoundError:
-        logger.error(f"API key file not found: {key_file}")
+        logger.error("API key file not found: %s", key_file)
     except (OSError, UnicodeDecodeError) as e:
-        logger.error(f"Failed to read API key file: {e}")
+        logger.error("Failed to read API key file: %s", e)
     return None
 
 
@@ -514,11 +514,11 @@ def _log_profile_access(profile_set: Collection[str] | None, access_type: str) -
     to decide which of the three sentences to log, so it needs no mutable copy.
     """
     if profile_set is None:
-        logger.info(f"No profiles are {access_type} (deny all by default)")
+        logger.info("No profiles are %s (deny all by default)", access_type)
     elif not profile_set:
-        logger.info(f"All profiles are {access_type} (no restrictions)")
+        logger.info("All profiles are %s (no restrictions)", access_type)
     else:
-        logger.info(f"{access_type.capitalize()} profiles restricted to: {sorted(profile_set)}")
+        logger.info("%s profiles restricted to: %s", access_type.capitalize(), sorted(profile_set))
 
 
 def _log_protected_profiles(access: ProfileAccessControl) -> None:
@@ -531,7 +531,7 @@ def _log_protected_profiles(access: ProfileAccessControl) -> None:
     ``validate_configuration``).
     """
     if access.protected:
-        logger.info(f"Protected profiles (writes denied even under ALL): {', '.join(sorted(access.protected))}")
+        logger.info("Protected profiles (writes denied even under ALL): %s", ", ".join(sorted(access.protected)))
 
 
 def _log_access_control_settings() -> None:

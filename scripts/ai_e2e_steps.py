@@ -249,41 +249,41 @@ def _rewrite_steps(targets: TaskTargets) -> list[Step]:
         {"name": f"ai-e2e-aaaa-{tag}.example.com", "content": "2001:db8::dead"},
         {"name": f"ai-e2e-cname-{tag}.example.com", "content": f"ai-e2e-target-{tag}.example.com"},
     ]
-    for rec in rewrite_records:
-        steps.append(
-            Step(
-                id=f"rewrites.add.{rec['name'].split('-')[2]}",
-                section="rewrites",
-                tool="addRewrite",
-                description=f"add rewrite {rec['name']!r} -> {rec['content']!r}",
-                # Phrased as a mapping, not "A -> B": the small model read the arrow
-                # as a sequence of two actions and reported having "added and then
-                # deleted" the record - it undid its own successful write.
-                prompt=_step_prompt(
-                    f"Add a DNS rewrite record for profile '{{profile_id}}' so that the hostname "
-                    f"'{rec['name']}' resolves to '{rec['content']}'."
-                ),
-                verify="rewrite_add",
-                vdata={"record": rec},
-                expect=_expect(_endpoint("addRewrite"), args=(rec["name"], rec["content"])),
-            )
+    steps.extend(
+        Step(
+            id=f"rewrites.add.{rec['name'].split('-')[2]}",
+            section="rewrites",
+            tool="addRewrite",
+            description=f"add rewrite {rec['name']!r} -> {rec['content']!r}",
+            # Phrased as a mapping, not "A -> B": the small model read the arrow
+            # as a sequence of two actions and reported having "added and then
+            # deleted" the record - it undid its own successful write.
+            prompt=_step_prompt(
+                f"Add a DNS rewrite record for profile '{{profile_id}}' so that the hostname "
+                f"'{rec['name']}' resolves to '{rec['content']}'."
+            ),
+            verify="rewrite_add",
+            vdata={"record": rec},
+            expect=_expect(_endpoint("addRewrite"), args=(rec["name"], rec["content"])),
         )
-    for rec in rewrite_records:
-        steps.append(
-            Step(
-                id=f"rewrites.delete.{rec['name'].split('-')[2]}",
-                section="rewrites",
-                tool="deleteRewrite",
-                description=f"delete rewrite {rec['name']!r}",
-                prompt=_step_prompt(f"Delete the DNS rewrite record '{rec['name']}' from profile '{{profile_id}}'."),
-                verify="rewrite_delete",
-                vdata={"record": rec},
-                # The entry id is only knowable from a prior list, so the step
-                # pins the record by name; the id the server answered with for
-                # that name counts as the same identifier (_identifiers_from_answers).
-                expect=_expect(_endpoint("deleteRewrite"), args=(rec["name"],)),
-            )
+        for rec in rewrite_records
+    )
+    steps.extend(
+        Step(
+            id=f"rewrites.delete.{rec['name'].split('-')[2]}",
+            section="rewrites",
+            tool="deleteRewrite",
+            description=f"delete rewrite {rec['name']!r}",
+            prompt=_step_prompt(f"Delete the DNS rewrite record '{rec['name']}' from profile '{{profile_id}}'."),
+            verify="rewrite_delete",
+            vdata={"record": rec},
+            # The entry id is only knowable from a prior list, so the step
+            # pins the record by name; the id the server answered with for
+            # that name counts as the same identifier (_identifiers_from_answers).
+            expect=_expect(_endpoint("deleteRewrite"), args=(rec["name"],)),
         )
+        for rec in rewrite_records
+    )
     return steps
 
 
@@ -354,25 +354,24 @@ def _doh_step() -> list[Step]:
 
 def _plot_steps() -> list[Step]:
     """plots: every metric."""
-    steps: list[Step] = []
-    for metric in PLOT_METRICS:
-        steps.append(
-            Step(
-                id=f"plots.{metric}",
-                section="plots",
-                tool="plotAnalytics",
-                description=f"plotAnalytics {metric} (chart)",
-                prompt=_step_prompt(
-                    f"Generate an analytics plot for profile '{{profile_id}}' for metric '{metric}' over the last day (interactive chart)."
-                ),
-                verify="plots",
-                vdata={"metric": metric},
-                # The chart is the payload: the record has to say it answered
-                # with chart content, not just that the tool ran.
-                expect=_expect_local("plotAnalytics", args=(metric,), result=("AreaChart",), profile=PLOT_PROFILE),
-            )
+    return [
+        Step(
+            id=f"plots.{metric}",
+            section="plots",
+            tool="plotAnalytics",
+            description=f"plotAnalytics {metric} (chart)",
+            prompt=_step_prompt(
+                f"Generate an analytics plot for profile '{{profile_id}}' for metric '{metric}' "
+                "over the last day (interactive chart)."
+            ),
+            verify="plots",
+            vdata={"metric": metric},
+            # The chart is the payload: the record has to say it answered
+            # with chart content, not just that the tool ran.
+            expect=_expect_local("plotAnalytics", args=(metric,), result=("AreaChart",), profile=PLOT_PROFILE),
         )
-    return steps
+        for metric in PLOT_METRICS
+    ]
 
 
 # "all" is an aggregate section exercised via the individual widgets; no
@@ -386,7 +385,8 @@ _DASHBOARD_SPECS = (
     (
         "dashboard.kpi",
         "kpi",
-        "Show me the top KPI metrics dashboard widget (queries, blocked queries, block rate) for profile '{profile_id}'.",
+        "Show me the top KPI metrics dashboard widget (queries, blocked queries, block rate) "
+        "for profile '{profile_id}'.",
     ),
     (
         "dashboard.domains",

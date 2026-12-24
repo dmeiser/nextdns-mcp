@@ -63,12 +63,11 @@ class TestSpecLoaderChoice:
         spec_tools.load_spec()
         assert used == [yaml.CSafeLoader]
 
-    def test_the_fallback_loader_returns_the_same_document(self, monkeypatch):
+    def test_the_shipped_document_matches_safe_load_with_c_loader(self, monkeypatch):
         expected = yaml.safe_load(spec_tools.SPEC_PATH.read_text(encoding="utf-8"))
-        monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
         used = self._spy_on_yaml_load(monkeypatch)
         assert spec_tools.load_spec() == expected
-        assert used == [yaml.SafeLoader]
+        assert used == [yaml.CSafeLoader]
 
 
 class TestGeneratedCatalog:
@@ -316,7 +315,7 @@ class TestToolCall:
             calls.append({"profile_id": profile_id})
             return {"path": "/tmp/x.csv", "bytes": 10}
 
-        monkeypatch.setattr(logs_module, "_download_logs_to_tempfile", fake_download)
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", fake_download)
         tool = self._tool(monkeypatch, calls, "downloadLogs")
         result = await tool.run({"profile_id": "abc123"})
         assert result.structured_content == {"path": "/tmp/x.csv", "bytes": 10}

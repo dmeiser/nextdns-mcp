@@ -154,8 +154,8 @@ def test_log_access_control_all_access(mock_logger, patch_env):
 
         config._log_access_control_settings()
 
-    mock_logger.info.assert_any_call("All profiles are readable (no restrictions)")
-    mock_logger.info.assert_any_call("All profiles are writable (no restrictions)")
+    mock_logger.info.assert_any_call("All profiles are %s (no restrictions)", "readable")
+    mock_logger.info.assert_any_call("All profiles are %s (no restrictions)", "writable")
 
 
 def test_log_access_control_read_only(mock_logger, patch_env):
@@ -179,8 +179,5 @@ def test_log_access_control_restricted(mock_logger, patch_env):
 
         config._log_access_control_settings()
 
-    readable_msg = "Readable profiles restricted to: ['profile1', 'profile2']"
-    writable_msg = "Writable profiles restricted to: ['profile2']"
-
-    mock_logger.info.assert_any_call(readable_msg)
-    mock_logger.info.assert_any_call(writable_msg)
+    mock_logger.info.assert_any_call("%s profiles restricted to: %s", "Readable", ["profile1", "profile2"])
+    mock_logger.info.assert_any_call("%s profiles restricted to: %s", "Writable", ["profile2"])

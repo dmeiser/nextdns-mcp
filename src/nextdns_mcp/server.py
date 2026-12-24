@@ -7,7 +7,7 @@ import inspect
 import logging
 import os
 import sys
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -19,13 +19,23 @@ from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from mcp.types import ToolAnnotations
 
-from .catalog import (  # noqa: F401
-    composite_tool_names,
-    enabled_generative_ui_tool_names,
-    generative_ui_content_tool_names,
-    generative_ui_data_tool_names,
-    generative_ui_tool_names,
-    register_generative_ui_provider,
+from .catalog import (
+    composite_tool_names as composite_tool_names,
+)
+from .catalog import (
+    enabled_generative_ui_tool_names as enabled_generative_ui_tool_names,
+)
+from .catalog import (
+    generative_ui_content_tool_names as generative_ui_content_tool_names,
+)
+from .catalog import (
+    generative_ui_data_tool_names as generative_ui_data_tool_names,
+)
+from .catalog import (
+    generative_ui_tool_names as generative_ui_tool_names,
+)
+from .catalog import (
+    register_generative_ui_provider as register_generative_ui_provider,
 )
 from .client import get_api_client
 from .config import (
@@ -39,11 +49,17 @@ from .config import (
 from .constants import RENDERER_RESOURCE_URI
 from .errors import StateOwnershipError
 from .renderer_resource import bundled_renderer_csp, bundled_renderer_html
-from .run_options import (  # noqa: F401
-    _is_loopback_host,
-    _parse_port,
-    _resolve_transport,
-    get_mcp_run_options,
+from .run_options import (
+    _is_loopback_host as _is_loopback_host,
+)
+from .run_options import (
+    _parse_port as _parse_port,
+)
+from .run_options import (
+    _resolve_transport as _resolve_transport,
+)
+from .run_options import (
+    get_mcp_run_options as get_mcp_run_options,
 )
 from .server_factory import create_mcp_server
 from .spec_tools import (
@@ -85,7 +101,7 @@ def _delegate_download_logs(profile_id: str) -> Awaitable[dict[str, Any]]:
     tests that replace it on ``tools.logs`` would then be patching a name
     nobody calls.
     """
-    return _logs._download_logs_to_tempfile(profile_id)
+    return _logs.download_logs_to_tempfile(profile_id)
 
 
 _DELEGATED_HANDLERS: dict[str, DelegatedHandler] = {"downloadLogs": _delegate_download_logs}
@@ -147,8 +163,8 @@ def _with_error_flag(tool_fn: Any) -> Any:
     SUCCESSFUL result, so every one of those failure payloads used to reach
     callers with ``isError=False``. The generated SpecApiTool sets the flag
     explicitly via ``transport.is_error_payload``; this wrapper applies the same rule
-    to the three composite tools (plotAnalytics, dohLookup, overviewDashboard), so a refusal or failure never masquerades
-    as a normal answer.
+    to the three composite tools (plotAnalytics, dohLookup, overviewDashboard), so a refusal or failure never
+    masquerades as a normal answer.
     """
 
     @wraps(tool_fn)
@@ -243,7 +259,7 @@ def current_mcp_server_owner() -> McpServerOwner:
 
 
 @contextmanager
-def mcp_server_owned(owner: McpServerOwner) -> Iterator[McpServerOwner]:
+def mcp_server_owned(owner: McpServerOwner) -> Generator[McpServerOwner]:
     """Publish ``owner`` as the current context's MCP server owner for the block."""
     with publish_owner(mcp_server_owner, owner) as published:
         yield published
@@ -258,16 +274,17 @@ def published_tool_names(generative_ui_enabled: bool | None = None, read_only: b
     decision it already made so the setting is not read again here, and the
     read-only decision for the same reason.
     """
-    names = [
+    return [
         *spec_tool_names(),
         *composite_tool_names(),
         *enabled_generative_ui_tool_names(generative_ui_enabled, read_only),
     ]
-    return names
 
 
 def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
-    """Create the MCP server: one tool per NextDNS API operation, plus the three composite tools (plotAnalytics, dohLookup, overviewDashboard).
+    """Create the MCP server: one tool per OpenAPI operation, plus the three composite tools.
+
+    Publishes ``plotAnalytics``, ``dohLookup``, and ``overviewDashboard`` alongside the spec tools.
 
     The catalog is generated from the shipped OpenAPI document by ``spec_tools`` — a
     tool per operation, named by its ``operationId``, with the spec's own description
@@ -382,8 +399,8 @@ def run_server() -> None:
     """Validate configuration and start the MCP server (blocking)."""
     configure_logging()
     logger.info("Starting NextDNS MCP Server...")
-    logger.info(f"  Base URL: {get_api_base()}")
-    logger.info(f"  Timeout: {get_http_timeout()}s")
+    logger.info("  Base URL: %s", get_api_base())
+    logger.info("  Timeout: %ss", get_http_timeout())
     validate_configuration()
     configure().run(**get_mcp_run_options())
 

@@ -32,6 +32,7 @@ SPDX-License-Identifier: MIT
 import asyncio
 import ipaddress
 import socket
+import ssl
 from collections.abc import Coroutine, Iterable
 from typing import Any
 
@@ -298,17 +299,16 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._delegate.sleep(seconds)
 
 
-class _PinnedTransport(httpx.AsyncHTTPTransport):
+class PinnedTransport(httpx.AsyncHTTPTransport):
     """An httpx connection pool that vets and dials public IPs per TCP connection."""
 
     def __init__(self) -> None:
         super().__init__()
         # httpx takes no network_backend; rebuild its pool with the pinned
-        # backend before any connection is opened, keeping httpx's trust
-        # context (including SSL_CERT_FILE / SSL_CERT_DIR) and idle expiry.
-        # private httpx/httpcore attribute `_ssl_context`: re-check on dependency bumps.
+        # backend before any connection is opened, using stdlib default TLS
+        # roots (honoring SSL_CERT_FILE / SSL_CERT_DIR) and idle expiry.
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        ssl_context = self._pool._ssl_context
+        ssl_context = ssl.create_default_context()
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
             max_connections=limits.max_connections,
@@ -318,10 +318,10 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
         )
 
 
-class _BorrowedTransport(httpx.AsyncBaseTransport):
+class BorrowedTransport(httpx.AsyncBaseTransport):
     """A per-download view of an owner's pool that leaves pool lifetime to the owner."""
 
-    def __init__(self, shared: _PinnedTransport) -> None:
+    def __init__(self, shared: PinnedTransport) -> None:
         self._shared = shared
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -331,7 +331,7 @@ class _BorrowedTransport(httpx.AsyncBaseTransport):
         """Per-download clients never close the shared pool."""
 
 
-def _check_download_redirect_target(next_url: httpx.URL) -> None:
+def check_download_redirect_target(next_url: httpx.URL) -> None:
     """Vet one redirect hop's scheme before any request is made to it.
 
     Host resolution and public-address vetting happen per connection in

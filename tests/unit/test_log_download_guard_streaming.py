@@ -35,7 +35,7 @@ from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
 from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
+    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
 
 
@@ -87,7 +87,7 @@ class TestStreamingToDisk:
     async def test_the_file_is_written_and_only_a_preview_returned(self, tmp_path):
         path = str(tmp_path / "download.csv")
         rows = [f"host{n}.com,blocked\n" for n in range(60)]
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=rows, content_type="text/csv"), path
         )
         assert payload["file_path"] == path
@@ -139,7 +139,7 @@ class TestStreamingToDisk:
 
         path = str(tmp_path / "download.csv")
         chunks = [f"row{i},host\n" for i in range(28)] + ["名前,値", "last"]
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
 
         expected_bytes = "".join(chunks).encode("utf-8")
         assert Path(path).read_bytes() == expected_bytes
@@ -175,7 +175,7 @@ class TestStreamingToDisk:
             "b" * 5,
             "c" * 3,
         ]
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
 
         expected_bytes = "".join(chunks).encode("utf-8")
         assert Path(path).read_bytes() == expected_bytes
@@ -185,7 +185,7 @@ class TestStreamingToDisk:
         assert b"".join(writes) == expected_bytes
 
     async def test_a_final_line_without_a_newline_is_counted(self, tmp_path):
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["a\n", "b"]), str(tmp_path / "d.csv")
         )
         assert payload["row_count"] == 2
@@ -195,13 +195,13 @@ class TestStreamingToDisk:
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "40")
         path = str(tmp_path / "download.csv")
         with pytest.raises(logs_module.DownloadTooLargeError, match="aborted after 30 bytes"):
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/file.csv", chunks=["x" * 30, "y" * 30]), path
             )
 
     async def test_an_error_status_surfaces_as_an_http_error(self, tmp_path):
         with pytest.raises(httpx.HTTPStatusError):
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/file.csv", status_code=503), str(tmp_path / "d.csv")
             )
 
@@ -212,7 +212,7 @@ class TestStreamingToDisk:
         reported row count disagree with the file on disk.
         """
         path = str(tmp_path / "d.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["a.com,blocked\n", "", "b.com,blocked\n"]), path
         )
         assert payload["row_count"] == 2
@@ -226,7 +226,7 @@ class TestStreamingToDisk:
         to a model; a single large chunk must not be able to blow past it.
         """
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_LINES", 2)
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["l1\nl2\nl3\nl4\nl5\n"]), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["line_count"] == 2
@@ -236,7 +236,7 @@ class TestStreamingToDisk:
     async def test_the_preview_stops_at_the_byte_cap(self, tmp_path, monkeypatch):
         """A line that would cross the byte cap is left out rather than truncated in half."""
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 8)
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=["abcdefgh\n"]), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["text"] == ""
@@ -255,7 +255,7 @@ class TestStreamingToDisk:
         oversized = "x" * (logs_module.DOWNLOAD_PREVIEW_MAX_BYTES + 10)
         chunks = ["timestamp,domain\n" + oversized, "tail\nnext,line\n"]
         path = str(tmp_path / "d.csv")
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert Path(path).read_text(encoding="utf-8") == "".join(chunks)
         assert payload["preview"]["text"] == "timestamp,domain\n"
         assert payload["preview"]["line_count"] == 1
@@ -265,7 +265,7 @@ class TestStreamingToDisk:
     async def test_the_preview_is_a_window_on_a_file_larger_than_both_caps(self, tmp_path):
         """Truncation is flagged against the file's size, not the preview's."""
         rows = ["x" * 200 + "\n" for _ in range(200)]
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=rows), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["truncated"] is True
@@ -284,7 +284,7 @@ class TestStreamingToDisk:
         raw = ("😀" * 5).encode("utf-8")
         chunks = [raw[:2], raw[2:], "tail\nreal,row\n"]
         path = str(tmp_path / "d.csv")
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert Path(path).read_bytes() == b"".join(c.encode("utf-8") if isinstance(c, str) else c for c in chunks)
         assert payload["preview"]["text"] == ""
         assert payload["preview"]["line_count"] == 0
@@ -296,7 +296,7 @@ class TestStreamingToDisk:
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
         chunks = ["hdr\n" + "x" * 20 + "\n", "short\n"]
         path = str(tmp_path / "d.csv")
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert Path(path).read_text(encoding="utf-8") == "".join(chunks)
         assert payload["preview"]["text"] == "hdr\n"
         assert payload["preview"]["line_count"] == 1
@@ -308,7 +308,7 @@ class TestStreamingToDisk:
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 25)
         chunks = [b"\xff" * 7 + b"\n", b"abcdefgh\n"]
         path = str(tmp_path / "d.csv")
-        payload = await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+        payload = await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
         assert payload["size"] == 17
         assert payload["preview"]["bytes"] == 22
         assert payload["row_count"] == 2
@@ -320,7 +320,7 @@ class TestStreamingToDisk:
         monkeypatch.setattr(preview, "DOWNLOAD_PREVIEW_MAX_BYTES", 16)
         raw = "a,😀,b".encode()
         split = raw.index("😀".encode()) + 2
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/file.csv", chunks=[raw[:split], raw[split:]]), str(tmp_path / "d.csv")
         )
         assert payload["preview"]["text"] == "a,😀,b"
@@ -343,10 +343,10 @@ class TestPreviewCarry:
 
     def test_previewable_joins_buffered_fragments_only_when_a_newline_arrives(self):
         carry = preview.PreviewCarry()
-        assert preview._previewable(carry, "first,") == ""
-        assert preview._previewable(carry, "second") == ""
+        assert preview.previewable(carry, "first,") == ""
+        assert preview.previewable(carry, "second") == ""
         assert carry.nbytes == len("first,second")
-        assert preview._previewable(carry, "\nthird") == "first,second\n"
+        assert preview.previewable(carry, "\nthird") == "first,second\n"
         assert carry.join() == "third"
 
     def test_account_preview_drops_multibyte_overflow_while_char_count_is_under_cap(self, monkeypatch):
@@ -458,7 +458,7 @@ class TestDiskWritesDoNotStallTheLoop:
         thread.start()
         try:
             download = asyncio.create_task(
-                logs_module._write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
+                logs_module.write_stream_to_tempfile(_FakeResponse("https://x/file.csv", chunks=chunks), path)
             )
             other = asyncio.create_task(_second_request(progress))
             payload = await download
@@ -595,7 +595,7 @@ class TestCancellationDuringAWrite:
         loop_progress = threading.Event()
         watcher = _CancellationWatcher(sink, cancel_requested, loop_progress, loop)
         download = asyncio.create_task(
-            logs_module._write_stream_to_tempfile(_FakeResponse("https://x/f.csv", chunks=sink.chunks), path)
+            logs_module.write_stream_to_tempfile(_FakeResponse("https://x/f.csv", chunks=sink.chunks), path)
         )
         other = asyncio.create_task(_progress_after(cancel_requested, loop_progress))
         watcher.attach(download)
@@ -642,7 +642,7 @@ class TestCancellationDuringAWrite:
         cancel_requested = threading.Event()
         loop_progress = threading.Event()
         watcher = _CancellationWatcher(sink, cancel_requested, loop_progress, loop)
-        download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         other = asyncio.create_task(_progress_after(cancel_requested, loop_progress))
         watcher.attach(download)
         thread = threading.Thread(target=watcher.run, name="cancellation-watcher", daemon=True)
@@ -924,7 +924,7 @@ class TestSpreadsheetSafeExport:
     async def test_safe_export_neutralises_every_formula_trigger_cell(self, tmp_path):
         """``escape_formulas=True`` leaves no cell opening with a formula trigger."""
         path = str(tmp_path / "safe.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]),
             path,
             escape_formulas=True,
@@ -950,7 +950,7 @@ class TestSpreadsheetSafeExport:
     async def test_raw_export_stays_byte_identical_by_default(self, tmp_path):
         """The default export is the upstream body, byte for byte."""
         path = str(tmp_path / "raw.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]), path
         )
         assert Path(path).read_bytes() == FORMULA_TRIGGER_ROW.encode()
@@ -972,7 +972,7 @@ class TestSpreadsheetSafeExport:
         assert len(body) > stream._FORMULA_ESCAPE_MAX_LINE_CHARS
         path = str(tmp_path / "safe.csv")
         with pytest.raises(logs_module.DownloadTooLargeError) as exc_info:
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
             )
         assert "record over" in str(exc_info.value)
@@ -982,9 +982,7 @@ class TestSpreadsheetSafeExport:
         """The opt-in is reachable from the environment, not only from a caller."""
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "true")
         path = str(tmp_path / "safe.csv")
-        await logs_module._write_stream_to_tempfile(
-            _FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]), path
-        )
+        await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/f.csv", chunks=[FORMULA_TRIGGER_ROW]), path)
         cells = _csv_cells(path)
         assert [cell for cell in cells if cell and cell[0] in FORMULA_TRIGGERS] == []
         assert "'=cmd|' /C calc'!A0" in cells
@@ -992,7 +990,7 @@ class TestSpreadsheetSafeExport:
     async def test_safe_export_keeps_the_bytes_the_stream_never_decoded(self, tmp_path):
         """An undecodable byte round-trips instead of failing a finished download."""
         path = str(tmp_path / "safe.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[b'"domain","device"\n"=\xffbroken","laptop"\n']),
             path,
             escape_formulas=True,
@@ -1007,7 +1005,7 @@ class TestSpreadsheetSafeExport:
         body = '"' + "a" * (stream._FORMULA_ESCAPE_MAX_LINE_CHARS + 8) + '"\n'
         path = str(tmp_path / "huge-line.csv")
         with pytest.raises(stream.DownloadTooLargeError) as exc_info:
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
             )
         assert "record over" in str(exc_info.value)
@@ -1018,7 +1016,7 @@ class TestSpreadsheetSafeExport:
         body = '"' + "a" * 200_000 + '"\n'
         path = str(tmp_path / "huge-field.csv")
         with pytest.raises(stream.DownloadTooLargeError) as exc_info:
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
             )
         assert "csv reader" in str(exc_info.value)
@@ -1030,7 +1028,7 @@ class TestSpreadsheetSafeExport:
         body = ",".join(f'"{field}"' for _ in range(11)) + "\n"  # one record over the ceiling
         path = str(tmp_path / "huge-record.csv")
         with pytest.raises(stream.DownloadTooLargeError) as exc_info:
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
             )
         assert "record over" in str(exc_info.value)
@@ -1041,7 +1039,7 @@ class TestSpreadsheetSafeExport:
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "4")
         path = str(tmp_path / "budget.csv")
         with pytest.raises(stream.DownloadTooLargeError) as exc_info:
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[b"=a\n"]), path, escape_formulas=True
             )
         assert "Rewritten CSV exceeds" in str(exc_info.value)
@@ -1059,7 +1057,7 @@ class TestSpreadsheetSafeExport:
         body = '"' + "a" * (stream._FORMULA_ESCAPE_MAX_LINE_CHARS + 8) + '"\n'
         path = str(tmp_path / "early.csv")
         with pytest.raises(stream.DownloadTooLargeError):
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
             )
         assert called["csv_reader"] is False, "the guard ran after the parser consumed the record"
@@ -1069,7 +1067,7 @@ class TestSpreadsheetSafeExport:
         rows = ['"2026-12-13T01:00:00Z","=cmd|calc","dev"' for _ in range(60_000)]
         body = "\r".join(rows) + "\r"  # over 2 MiB, CR-delimited throughout
         path = str(tmp_path / "cr.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
         )
         parsed = _csv_rows(payload["file_path"])
@@ -1137,7 +1135,7 @@ class TestSpreadsheetSafeExport:
         """
         body = b"\xef\xbb\xbf=cmd|calc,x\n"
         path = str(tmp_path / "bom.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
         )
         written = Path(payload["file_path"]).read_bytes()
@@ -1153,7 +1151,7 @@ class TestSpreadsheetSafeExport:
         body = "".join(f'a"b,row{index}\n' for index in range(120_000))
         assert len(body) > stream._FORMULA_ESCAPE_MAX_LINE_CHARS
         path = str(tmp_path / "quotes.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[body]), path, escape_formulas=True
         )
         rows = _csv_rows(payload["file_path"])
@@ -1165,7 +1163,7 @@ class TestSpreadsheetSafeExport:
         monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "maybe")
         path = str(tmp_path / "flag.csv")
         with pytest.raises(ConfigurationError):
-            await logs_module._write_stream_to_tempfile(_FakeResponse("https://x/f.csv", chunks=[b"a,b\n"]), path)
+            await logs_module.write_stream_to_tempfile(_FakeResponse("https://x/f.csv", chunks=[b"a,b\n"]), path)
         assert not os.path.exists(path)
 
     async def test_the_staged_copy_is_charged_to_the_in_flight_byte_budget(self, tmp_path):
@@ -1173,7 +1171,7 @@ class TestSpreadsheetSafeExport:
         raw = FORMULA_TRIGGER_ROW.encode()
         charged: list[int] = []
         path = str(tmp_path / "safe.csv")
-        payload = await logs_module._write_stream_to_tempfile(
+        payload = await logs_module.write_stream_to_tempfile(
             _FakeResponse("https://x/f.csv", chunks=[raw]),
             path,
             account_bytes=charged.append,
@@ -1193,7 +1191,7 @@ class TestSpreadsheetSafeExport:
 
         path = str(tmp_path / "safe.csv")
         with pytest.raises(retention.DownloadBudgetExceededError):
-            await logs_module._write_stream_to_tempfile(
+            await logs_module.write_stream_to_tempfile(
                 _FakeResponse("https://x/f.csv", chunks=[raw]),
                 path,
                 account_bytes=account,

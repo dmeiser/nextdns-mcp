@@ -20,7 +20,7 @@ def register_compat_routes(mcp: FastMCP) -> None:
         mcp: The FastMCP server to attach the routes to.
     """
 
-    async def v1_models(_request: Request) -> JSONResponse:
+    async def v1_models(_request: Request) -> JSONResponse:  # ruff: ignore[unused-async]
         """Answer OpenWebUI's automatic model-discovery probe to prevent noisy 404 logs."""
         return JSONResponse({"object": "list", "data": []})
 

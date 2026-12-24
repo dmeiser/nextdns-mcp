@@ -132,12 +132,12 @@ def test_import_graph_is_acyclic():
     visiting, done = set(), set()
 
     def visit(node: str, path: tuple[str, ...]) -> None:
-        assert node not in visiting, f"import cycle: {' -> '.join(path + (node,))}"
+        assert node not in visiting, f"import cycle: {' -> '.join((*path, node))}"
         if node in done:
             return
         visiting.add(node)
         for nxt in edges.get(node, set()):
-            visit(nxt, path + (node,))
+            visit(nxt, (*path, node))
         visiting.discard(node)
         done.add(node)
 
@@ -174,7 +174,7 @@ def test_package_surface_is_a_rebind_not_a_copy():
     surface = {
         "_download_registry": retention,
         "cleanup_successful_downloads": retention,
-        "_download_logs_to_tempfile": tool,
+        "download_logs_to_tempfile": tool,
         "MAX_RETAINED_DOWNLOADS": retention,
         "_download_error_details": tool,
     }

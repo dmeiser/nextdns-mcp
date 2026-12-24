@@ -68,7 +68,7 @@ def test_log_access_control_settings_restricted(monkeypatch, active_config, mock
 
     expected_calls = [
         call("Read-only mode is ENABLED - all write operations are disabled"),
-        call("Readable profiles restricted to: ['profile1', 'profile2']"),
+        call("%s profiles restricted to: %s", "Readable", ["profile1", "profile2"]),
     ]
 
     for expected_call in expected_calls:
@@ -84,8 +84,8 @@ def test_log_access_control_settings_unrestricted(monkeypatch, active_config, mo
     active_config._log_access_control_settings()
 
     expected_calls = [
-        call("All profiles are readable (no restrictions)"),
-        call("All profiles are writable (no restrictions)"),
+        call("All profiles are %s (no restrictions)", "readable"),
+        call("All profiles are %s (no restrictions)", "writable"),
     ]
 
     for expected_call in expected_calls:
@@ -103,8 +103,8 @@ def test_log_access_control_settings_default_deny(monkeypatch, active_config, mo
     active_config._log_access_control_settings()
 
     expected_calls = [
-        call("No profiles are readable (deny all by default)"),
-        call("No profiles are writable (deny all by default)"),
+        call("No profiles are %s (deny all by default)", "readable"),
+        call("No profiles are %s (deny all by default)", "writable"),
     ]
 
     for expected_call in expected_calls:
@@ -120,8 +120,8 @@ def test_log_access_control_settings_writable_restricted(monkeypatch, active_con
     active_config._log_access_control_settings()
 
     expected_calls = [
-        call("Readable profiles restricted to: ['profile1', 'profile2']"),
-        call("Writable profiles restricted to: ['profile2']"),
+        call("%s profiles restricted to: %s", "Readable", ["profile1", "profile2"]),
+        call("%s profiles restricted to: %s", "Writable", ["profile2"]),
     ]
 
     for expected_call in expected_calls:
@@ -157,7 +157,7 @@ def test_validate_configuration_logs_settings(monkeypatch, active_config, mock_l
     active_config.validate_configuration()
 
     assert call("Read-only mode is ENABLED - all write operations are disabled") in mock_logger.info.mock_calls
-    assert call("All profiles are readable (no restrictions)") in mock_logger.info.mock_calls
+    assert call("All profiles are %s (no restrictions)", "readable") in mock_logger.info.mock_calls
 
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
 

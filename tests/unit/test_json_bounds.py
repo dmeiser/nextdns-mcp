@@ -347,13 +347,16 @@ class TestCallerSpecs:
     def test_the_call_log_spec_matches_the_module_constants(self):
         from nextdns_mcp.call_log import _PROJECTION_BOUNDS
 
-        assert _PROJECTION_BOUNDS == BoundSpec(
-            max_string_chars=call_log.PROJECT_MAX_STRING_CHARS,
-            max_items=call_log.PROJECT_MAX_ITEMS,
-            omitted_key=call_log.OMITTED_ITEMS_KEY,
-            max_keys=call_log.PROJECT_MAX_KEYS,
-            max_depth=call_log.PROJECT_MAX_DEPTH,
-            max_nodes=call_log.PROJECT_MAX_NODES,
+        assert (
+            BoundSpec(
+                max_string_chars=call_log.PROJECT_MAX_STRING_CHARS,
+                max_items=call_log.PROJECT_MAX_ITEMS,
+                omitted_key=call_log.OMITTED_ITEMS_KEY,
+                max_keys=call_log.PROJECT_MAX_KEYS,
+                max_depth=call_log.PROJECT_MAX_DEPTH,
+                max_nodes=call_log.PROJECT_MAX_NODES,
+            )
+            == _PROJECTION_BOUNDS
         )
 
     def test_the_error_path_spec_bounds_keys_and_the_call_log_one_does_not(self):

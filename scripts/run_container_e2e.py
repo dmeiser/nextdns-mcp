@@ -19,7 +19,7 @@ import argparse
 import asyncio
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -338,7 +338,7 @@ class ContainerE2ERunner:
         return self._finish()
 
     @asynccontextmanager
-    async def _open_session(self) -> AsyncIterator[ClientSession]:
+    async def _open_session(self) -> AsyncGenerator[ClientSession]:
         """Open an initialized MCP session against the served container."""
         async with open_session(self.endpoint) as session:
             yield session
@@ -535,7 +535,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_const",
         dest="mode",
         const=RunMode.GENERATIVE_UI_ONLY,
-        help="Run only the enabled-container generative-UI check: tools/list plus a real call to each generative-UI tool",
+        help=(
+            "Run only the enabled-container generative-UI check: tools/list plus a real call to each generative-UI tool"
+        ),
     )
     parser.set_defaults(mode=_env_mode(parser))
     return parser.parse_args(argv)

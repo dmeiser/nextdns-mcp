@@ -30,10 +30,14 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from uuid import uuid4
 
-from prefab_ui.sandbox._pyodide import DENO_LOCK, PREFAB_SRC, RUNNER_JS
+import prefab_ui
 
 from .constants import MAX_RESULT_BYTES
 from .generative_validation import WirePayload, check_json_limits
+
+PREFAB_SRC = Path(prefab_ui.__file__).resolve().parent
+RUNNER_JS = PREFAB_SRC / "sandbox" / "runner.js"
+DENO_LOCK = PREFAB_SRC / "sandbox" / "deno.lock"
 
 logger = logging.getLogger(__name__)
 
@@ -170,10 +174,8 @@ def _unseal_sandbox_cache(path: Path) -> None:
 def _remove_sandbox_tree(path: Path) -> None:
     """Remove a sandbox directory, unsealing read-only subdirectories first."""
     if path.is_dir():
-        try:
+        with contextlib.suppress(OSError):
             _unseal_sandbox_cache(path)
-        except OSError:
-            pass
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -401,10 +403,8 @@ def _close_pipe(stream: Any) -> None:
     """Close one pipe, ignoring an already-broken descriptor so the rest still close."""
     if stream is None:
         return
-    try:
+    with contextlib.suppress(OSError):
         stream.close()
-    except OSError:
-        pass
 
 
 def _reap_process(process: subprocess.Popen[bytes]) -> None:
@@ -594,7 +594,7 @@ async def _read_startup_line(proc_stderr: Any) -> str:
         raise _startup_error(_diagnostic_lines(diagnostics))
     # A byte cap can end in the middle of a multi-byte character; keep the
     # diagnostics instead of failing startup on a decode error.
-    return line.decode(errors="replace").rstrip()
+    return str(line.decode(errors="replace").rstrip())
 
 
 async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
@@ -703,7 +703,7 @@ def _round_trip(stdin: Any, stdout: Any, frame: bytes) -> bytes:
     """
     stdin.write(frame)
     stdin.flush()
-    return stdout.readline()
+    return bytes(stdout.readline())
 
 
 class _Worker(NamedTuple):
@@ -1197,4 +1197,5 @@ def _decode_response(line: bytes, request_id: str) -> dict[str, Any]:
     if isinstance(error, str):
         # The worker's error text is surfaced for execute() to map.
         raise RuntimeError(error)
-    return response["result"]
+    result: dict[str, Any] = response["result"]
+    return result

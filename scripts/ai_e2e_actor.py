@@ -472,10 +472,8 @@ async def _reap_killed_process(proc: asyncio.subprocess.Process) -> None:
     swallowed, but cancellation or KeyboardInterrupt still propagates so the
     caller tears the drain tasks down before returning.
     """
-    try:
+    with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=5)
-    except TimeoutError:
-        pass
 
 
 async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
@@ -498,6 +496,45 @@ async def _teardown_after_timeout(proc: asyncio.subprocess.Process, drains: list
         raise
 
 
+async def _drain_actor_stdout(stream: asyncio.StreamReader | None, capture: _StreamCapture) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            try:
+                chunk = await stream.readline()
+            except ValueError:
+                # One line exceeded the StreamReader limit: readline() has
+                # already dropped that line (LimitOverrunError, or a plain
+                # ValueError on newer Pythons). Skip only that line and
+                # keep parsing the rest of the stream.
+                capture.truncated = True
+                continue
+            if not chunk:
+                return
+            capture.feed_stdout(chunk)
+    except Exception as exc:  # the gather swallows task errors; surface them on the run
+        capture.note_stream_error(exc)
+        capture.truncated = True
+        await _drain_remainder(stream)
+
+
+async def _drain_actor_stderr(stream: asyncio.StreamReader | None, capture: _StreamCapture) -> None:
+    if stream is None:
+        return
+    while True:
+        try:
+            chunk = await stream.read(65536)
+        except Exception as exc:  # record, then keep the pipe drained
+            capture.note_stderr_error(exc)
+            capture.stderr_truncated = True
+            await _drain_remainder(stream)
+            return
+        if not chunk:
+            return
+        capture.feed_stderr(chunk)
+
+
 async def _collect_streams(
     proc: asyncio.subprocess.Process, timeout_s: float, spool: BinaryIO | None = None
 ) -> tuple[_StreamCapture, bool]:
@@ -514,47 +551,9 @@ async def _collect_streams(
     teardown to keep writing state or call records.
     """
     capture = _StreamCapture(spool)
-
-    async def _drain_stdout(stream: asyncio.StreamReader | None) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                try:
-                    chunk = await stream.readline()
-                except ValueError:
-                    # One line exceeded the StreamReader limit: readline() has
-                    # already dropped that line (LimitOverrunError, or a plain
-                    # ValueError on newer Pythons). Skip only that line and
-                    # keep parsing the rest of the stream.
-                    capture.truncated = True
-                    continue
-                if not chunk:
-                    return
-                capture.feed_stdout(chunk)
-        except Exception as exc:  # the gather swallows task errors; surface them on the run
-            capture.note_stream_error(exc)
-            capture.truncated = True
-            await _drain_remainder(stream)
-
-    async def _drain_stderr(stream: asyncio.StreamReader | None) -> None:
-        if stream is None:
-            return
-        while True:
-            try:
-                chunk = await stream.read(65536)
-            except Exception as exc:  # record, then keep the pipe drained
-                capture.note_stderr_error(exc)
-                capture.stderr_truncated = True
-                await _drain_remainder(stream)
-                return
-            if not chunk:
-                return
-            capture.feed_stderr(chunk)
-
     drains = [
-        asyncio.create_task(_drain_stdout(proc.stdout)),
-        asyncio.create_task(_drain_stderr(proc.stderr)),
+        asyncio.create_task(_drain_actor_stdout(proc.stdout, capture)),
+        asyncio.create_task(_drain_actor_stderr(proc.stderr, capture)),
     ]
     timed_out = False
     try:

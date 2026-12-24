@@ -112,14 +112,15 @@ def get_mcp_run_options() -> dict[str, Any]:
     if transport_mode == "http":
         host = os.getenv("MCP_HOST", "127.0.0.1")
         port = _parse_port()
-        logger.info(f"  Transport: HTTP streamable on {host}:{port}")
-        logger.info(f"  MCP endpoint: http://{host}:{port}/mcp")
+        logger.info("  Transport: HTTP streamable on %s:%s", host, port)
+        logger.info("  MCP endpoint: http://%s:%s/mcp", host, port)
         if not _is_loopback_host(host):
             logger.warning(
-                f"  SECURITY: binding to {host} exposes the MCP endpoint on all "
+                "  SECURITY: binding to %s exposes the MCP endpoint on all "
                 "reachable interfaces with NO authentication. This is an explicit "
                 "opt-in. Put a reverse proxy with authentication in front, or keep "
-                "the bind loopback-only (127.0.0.1) for local use."
+                "the bind loopback-only (127.0.0.1) for local use.",
+                host,
             )
         return {"transport": "http", "host": host, "port": port, "json_response": True}
 

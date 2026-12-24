@@ -10,6 +10,7 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -333,12 +334,10 @@ class TestEffectiveChildEnvironment:
             for override, expected in (("{env:CHILD_KEY}", "sk-via-other-name"), ("", "")):
                 cfg = harness.HarnessConfig()
                 cfg.server["env"] = {"NEXTDNS_API_KEY": override}
-                try:
+                with contextlib.suppress(_StopRun):
                     # An explicit empty override must not fall back to the
                     # ambient argument handed to run_harness.
                     asyncio.run(harness.run_harness("sk-ambient", cfg))
-                except _StopRun:
-                    pass
                 assert seen["probe"] == expected
                 assert seen["client"] == expected
         finally:
@@ -731,7 +730,7 @@ class TestEffectiveChildEnvironment:
         monkeypatch.delenv("NEXTDNS_PROTECTED_PROFILES", raising=False)
         # one page per probe call: run 1, run 2, and the two operator-declared runs
         account = [{"id": "dataprofile"}, {"id": "keepme"}]
-        grew = account + [{"id": "newprofile"}]
+        grew = [*account, {"id": "newprofile"}]
         calls = _paging_pages(
             monkeypatch,
             [{"data": account}, {"data": grew}, {"data": grew}, {"data": grew}],

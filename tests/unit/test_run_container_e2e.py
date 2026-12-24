@@ -554,9 +554,9 @@ def test_generative_ui_tool_names_come_from_the_server_catalog():
     from nextdns_mcp import server as mcp_server
     from scripts import run_container_e2e as e2e
 
-    assert e2e.GENERATIVE_UI_TOOLS == mcp_server.generative_ui_tool_names()
-    assert e2e.GENERATIVE_UI_CONTENT_TOOLS == mcp_server.generative_ui_content_tool_names()
-    assert e2e.GENERATIVE_UI_DATA_TOOLS == mcp_server.generative_ui_data_tool_names()
+    assert mcp_server.generative_ui_tool_names() == e2e.GENERATIVE_UI_TOOLS
+    assert mcp_server.generative_ui_content_tool_names() == e2e.GENERATIVE_UI_CONTENT_TOOLS
+    assert mcp_server.generative_ui_data_tool_names() == e2e.GENERATIVE_UI_DATA_TOOLS
     assert e2e.PREFAB_UI_TOOL in mcp_server.generative_ui_content_tool_names()
 
 
@@ -1225,7 +1225,7 @@ async def test_run_write_checks_issues_the_documented_sequence(runner: Container
     calls = [(call.args[0], call.kwargs["arguments"]) for call in session.call_tool.call_args_list]
     assert [name for name, _ in calls] == [name for name, _, _ in WRITE_ORACLE] + WRITE_TAIL
 
-    for (name, arguments), (_, entry_name, pattern) in zip(calls, WRITE_ORACLE):
+    for (name, arguments), (_, entry_name, pattern) in zip(calls, WRITE_ORACLE, strict=False):
         assert arguments["profile_id"] == "profile-123", name
         if entry_name is None:
             continue

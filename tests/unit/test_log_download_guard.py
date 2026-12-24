@@ -36,7 +36,7 @@ from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
 from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
+    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
 
 
@@ -115,14 +115,14 @@ class TestRedirectRefusal:
 
     def test_a_plaintext_target_is_refused(self):
         with pytest.raises(logs_module.DownloadRedirectRefusedError, match="scheme not allowed"):
-            logs_module._check_download_redirect_target(httpx.URL("http://downloads.example/file.csv"))
+            logs_module.check_download_redirect_target(httpx.URL("http://downloads.example/file.csv"))
 
     def test_a_non_http_target_is_refused(self):
         with pytest.raises(logs_module.DownloadRedirectRefusedError):
-            logs_module._check_download_redirect_target(httpx.URL("file:///etc/passwd"))
+            logs_module.check_download_redirect_target(httpx.URL("file:///etc/passwd"))
 
     def test_a_public_https_target_is_accepted(self):
-        logs_module._check_download_redirect_target(httpx.URL("https://storage.example/file.csv"))
+        logs_module.check_download_redirect_target(httpx.URL("https://storage.example/file.csv"))
 
 
 class _RecordingNetworkBackend(httpcore.AsyncNetworkBackend):
@@ -505,7 +505,7 @@ class TestPinnedTransport:
         ca_file = tmp_path / "ca.pem"
         ca_file.write_text(_TEST_CA_PEM)
         monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
-        transport = guard._PinnedTransport()
+        transport = guard.PinnedTransport()
         try:
             assert transport._pool._keepalive_expiry == 5.0
             ssl_context = transport._pool._ssl_context
@@ -648,7 +648,7 @@ class TestUnauthenticatedFollowUp:
         await owner.aclose()
 
     @staticmethod
-    def _record_pool_close(transport: guard._PinnedTransport) -> asyncio.Event:
+    def _record_pool_close(transport: guard.PinnedTransport) -> asyncio.Event:
         """Wrap a pool's ``aclose`` so tests can await the actual close call."""
         closed = asyncio.Event()
         original_close = transport.aclose
@@ -760,7 +760,7 @@ class TestUnauthenticatedFollowUp:
         try:
             first = owner.get()
             second = owner.get()
-            assert isinstance(first._transport, guard._BorrowedTransport)
+            assert isinstance(first._transport, guard.BorrowedTransport)
             assert first._transport._shared is second._transport._shared
             await first.aclose()
             await second.aclose()
@@ -782,7 +782,7 @@ class TestUnauthenticatedFollowUp:
     async def test_an_ambient_proxy_does_not_take_over_the_redirect_client(self, monkeypatch):
         """``HTTPS_PROXY``/``ALL_PROXY`` must not become download egress behind
         the owner's back (issue #971): a proxy resolves and dials the host
-        itself, outside the vetted-address dial in ``guard._PinnedTransport``.
+        itself, outside the vetted-address dial in ``guard.PinnedTransport``.
         The client is built with ``trust_env=False`` and mounts no proxy
         transport, so the redirect target resolves to the owner's pooled
         transport."""
@@ -875,7 +875,7 @@ class TestTempFileCleanup:
     def test_a_file_that_was_never_written_is_not_an_error(self, tmp_path, caplog):
         """The ACL can refuse before a byte is written, so there is nothing to unlink."""
         missing = str(tmp_path / "download.csv")
-        logs_module._remove_temp_file(missing)
+        logs_module.remove_temp_file(missing)
         assert "Failed to remove" not in caplog.text
 
     def test_a_file_that_cannot_be_removed_is_reported(self, tmp_path, monkeypatch, caplog):
@@ -888,7 +888,7 @@ class TestTempFileCleanup:
 
         monkeypatch.setattr(os, "unlink", refuse)
         with caplog.at_level("WARNING"):
-            logs_module._remove_temp_file(str(path))
+            logs_module.remove_temp_file(str(path))
         assert "Failed to remove temp log file" in caplog.text
 
     def test_a_parent_directory_that_cannot_be_removed_is_not_fatal(self, tmp_path, monkeypatch):
@@ -905,5 +905,5 @@ class TestTempFileCleanup:
             raise OSError("not empty")
 
         monkeypatch.setattr(os, "rmdir", refuse)
-        logs_module._remove_temp_file(str(path))
+        logs_module.remove_temp_file(str(path))
         assert not path.exists()

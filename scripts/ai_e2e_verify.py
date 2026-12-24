@@ -206,7 +206,8 @@ def _list_update_check(rest: Any, verify_data: dict[str, Any], endpoint: str) ->
     ok = verdict == common.ENTRY_FOUND and flag is False
     return _outcome(
         ok,
-        f"list {verify_data['name']} entry {verify_data['values'][0]!r} did not read back inactive ({verdict}: active={flag!r})",
+        f"list {verify_data['name']} entry {verify_data['values'][0]!r} "
+        f"did not read back inactive ({verdict}: active={flag!r})",
         {
             "endpoint": endpoint,
             "verified_inactive": ok,

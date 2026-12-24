@@ -675,9 +675,9 @@ class TestDownloadOwnershipIsPerServer:
         server_b = create_mcp_server()
 
         async with server_lifespan(server_a):
-            logs_module._note_successful_download(str(server_a_csv), True)
+            logs_module.note_successful_download(str(server_a_csv), True)
             async with server_lifespan(server_b):
-                logs_module._note_successful_download(str(server_b_csv), True)
+                logs_module.note_successful_download(str(server_b_csv), True)
             assert not server_b_csv.exists()
             assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
 

@@ -39,21 +39,30 @@ the client itself is per-server state on ``ServerResources`` (issue #774).
 """
 
 from ...errors import BODY_SLICE_BYTES
+from ...transport import read_body_capped as read_body_capped
 from .guard import (
     ALLOWED_DOWNLOAD_HOSTS,
     DownloadRedirectRefusedError,
-    _check_download_redirect_target,  # noqa: F401
-    _is_public_address,  # noqa: F401
+    check_download_redirect_target,
+)
+from .guard import (
+    _is_public_address as _is_public_address,
 )
 from .preview import DOWNLOAD_PREVIEW_MAX_BYTES, DOWNLOAD_PREVIEW_MAX_LINES
 from .redirects import (
-    _MAX_DOWNLOAD_REDIRECTS,  # noqa: F401
+    _MAX_DOWNLOAD_REDIRECTS as _MAX_DOWNLOAD_REDIRECTS,
+)
+from .redirects import (
     RedirectClientOwner,
-    _follow_redirects_to_tempfile,  # noqa: F401
-    _redirect_client_owner,  # noqa: F401
     close_redirect_client,
     current_redirect_client_owner,
     redirect_client_owned,
+)
+from .redirects import (
+    _follow_redirects_to_tempfile as _follow_redirects_to_tempfile,
+)
+from .redirects import (
+    _redirect_client_owner as _redirect_client_owner,
 )
 from .retention import (
     MAX_CONCURRENT_DOWNLOADS,
@@ -63,24 +72,29 @@ from .retention import (
     DownloadBudgetExceededError,
     DownloadRegistry,
     MissingDownloadRegistryError,
-    _download_registry,  # noqa: F401
-    _note_successful_download,  # noqa: F401
-    _remove_temp_file,  # noqa: F401
     cleanup_successful_downloads,
     current_download_registry,
     download_registry,
     downloads_owned,
+    note_successful_download,
+    remove_temp_file,
+)
+from .retention import (
+    _download_registry as _download_registry,
 )
 from .stream import (
     DownloadTooLargeError,
-    _raise_for_streamed_status,  # noqa: F401
-    _write_stream_to_tempfile,  # noqa: F401
-    read_body_capped,
     settle_task,
+    write_stream_to_tempfile,
+)
+from .stream import (
+    _raise_for_streamed_status as _raise_for_streamed_status,
 )
 from .tool import (
-    _download_error_details,  # noqa: F401
-    _download_logs_to_tempfile,  # noqa: F401
+    _download_error_details as _download_error_details,
+)
+from .tool import (
+    download_logs_to_tempfile,
 )
 
 __all__ = [
@@ -98,13 +112,18 @@ __all__ = [
     "DownloadTooLargeError",
     "MissingDownloadRegistryError",
     "RedirectClientOwner",
+    "check_download_redirect_target",
     "cleanup_successful_downloads",
     "close_redirect_client",
     "current_download_registry",
     "current_redirect_client_owner",
+    "download_logs_to_tempfile",
     "download_registry",
     "downloads_owned",
+    "note_successful_download",
     "read_body_capped",
     "redirect_client_owned",
+    "remove_temp_file",
     "settle_task",
+    "write_stream_to_tempfile",
 ]

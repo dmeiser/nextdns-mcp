@@ -77,7 +77,7 @@ class TestCatalogSizeDecidesWhatIsAdvertised:
         """78 OpenAPI operations plus 3 composite tools must all be named under disclosure."""
         shipped_catalog = [*spec_tool_names(), *composite_tool_names()]
         assert len(shipped_catalog) == 81
-        assert ADVERTISE_CATALOG_MAX_TOOLS >= len(shipped_catalog)
+        assert len(shipped_catalog) <= ADVERTISE_CATALOG_MAX_TOOLS
         text = server_instructions("bm25", shipped_catalog)
         for name in shipped_catalog:
             assert f"`{name}`" in text, f"{name} should be named in the shipped catalog"

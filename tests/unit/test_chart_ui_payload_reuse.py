@@ -19,7 +19,8 @@ from prefab_ui.app import PrefabApp
 from prefab_ui.components import Card, CardContent, CardHeader, CardTitle, Column, Text
 
 from nextdns_mcp import chart_ui
-from nextdns_mcp.chart_ui import MAX_RESULT_BYTES, bounded_app_result
+from nextdns_mcp.chart_ui import bounded_app_result
+from nextdns_mcp.constants import MAX_RESULT_BYTES
 
 
 def _analytics_app() -> PrefabApp:

@@ -43,7 +43,8 @@ from nextdns_mcp.server import (
     generative_ui_data_tool_names,
     published_tool_names,
 )
-from nextdns_mcp.spec_tools import SPEC_PATH, WITHHELD_OPERATIONS, load_spec, spec_tool_names
+from nextdns_mcp.spec_tools import SPEC_PATH, load_spec, spec_tool_names
+from nextdns_mcp.spec_tools import WITHHELD_OPERATIONS as WITHHELD_OPERATIONS
 
 
 def local_tool_names() -> frozenset[str]:
@@ -123,7 +124,7 @@ def _success_response_schema(operation: dict[str, Any]) -> dict[str, Any] | None
         content = responses.get(success_code, {}).get("content", {})
         for media_type in ("application/json", "text/csv"):
             schema = content.get(media_type, {}).get("schema")
-            if schema:
+            if isinstance(schema, dict):
                 return schema
     return None
 
@@ -484,7 +485,7 @@ def _non_consuming_ref_cycle(spec: dict[str, Any], schema: Any, chain: tuple[Any
     """
     if not isinstance(schema, dict) or _visited(chain, schema):
         return None
-    chain = chain + (schema,)
+    chain = (*chain, schema)
     ref = _ref_name(schema)
     if ref is not None:
         return _ref_cycle(spec, ref, chain)
@@ -556,8 +557,7 @@ def _validation_report(
         if not errors:
             return "VALID", []
         all_errors.append(f"{op_id}:")
-        for error in errors:
-            all_errors.append(f"  - {error}")
+        all_errors.extend(f"  - {error}" for error in errors)
     return "INVALID", all_errors
 
 

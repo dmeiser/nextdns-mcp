@@ -36,7 +36,7 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Protocol
@@ -94,10 +94,8 @@ def request_resources() -> Any | None:
     an active ``Context`` fall back to the transport request context.
     """
     context: Context | None = None
-    try:
+    with suppress(RuntimeError):
         context = get_context()
-    except RuntimeError:
-        pass
     if context is not None:
         resources = _resources_in(context.lifespan_context)
         if resources is not None:
@@ -144,7 +142,7 @@ def resolve_owner[OwnerT](
 
 
 @contextmanager
-def publish_owner[OwnerT](var: ContextVar[OwnerT | None], owner: OwnerT) -> Iterator[OwnerT]:
+def publish_owner[OwnerT](var: ContextVar[OwnerT | None], owner: OwnerT) -> Generator[OwnerT]:
     """Publish ``owner`` into ``var`` for the block, restoring the previous owner on exit."""
     token = var.set(owner)
     try:

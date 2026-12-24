@@ -12,6 +12,7 @@ changed state whatever the tool was called.
 SPDX-License-Identifier: MIT
 """
 
+import contextlib
 import json
 import os
 import stat
@@ -29,7 +30,7 @@ from nextdns_mcp.call_log import (
     result_error,
 )
 from nextdns_mcp.call_log.store import append_row
-from nextdns_mcp.client import is_write_operation
+from nextdns_mcp.constants import is_write_operation
 from nextdns_mcp.server import build_mcp_server
 
 
@@ -841,10 +842,8 @@ class TestLogPathIsNotFollowed:
             finished.append("write")
 
         def read() -> None:
-            try:
+            with contextlib.suppress(OSError):
                 read_call_log_rows(str(fifo))
-            except OSError:
-                pass
             finished.append("read")
 
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
