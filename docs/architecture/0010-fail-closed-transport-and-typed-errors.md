@@ -1,86 +1,39 @@
-# ADR 0010 — Fail-closed transport boundaries and typed tool errors
+# ADR 0010 — Fail-closed transport and typed tool errors
 
-Status: accepted (issue #181 and subsequent access-control hardening). Applies to
-`src/nextdns_mcp/transport.py`, `src/nextdns_mcp/errors/`,
-`src/nextdns_mcp/relaxation.py`, profile-id resolution in composite tools, and
-the request guards in the generated-tool path.
-
-Amended in part by [ADR 0011](0011-unified-input-validation-and-server-config.md) (reportable relaxation as pure in-tool normalization and one compiled validator per route). The fail-closed profile and ACL invariants here are unchanged.
+Status: accepted
 
 ## Context
 
-MCP tools need structured failures they can return to callers, while internal
-transport and authorization failures must remain exceptions until that boundary.
-Calling the raw request helper directly leaks an exception; catching it separately
-in each tool creates divergent payloads and loses contract details such as the
-404 profile/entry hint.
-
-Fail-open behavior is especially dangerous around profile identifiers. An
-`assert` used to narrow a missing identifier disappears under `python -O`, which
-can turn it into a request for a literal `/profiles/None/...` URL. A URL whose
-profile cannot be classified must not be fetched, and an unsafe generated-tool
-identifier must become a typed error rather than a request.
-
-Upstream failures also do not map cleanly onto HTTP status alone. NextDNS reports
-a plural `{"errors": [{"code": ...}]}` document behind most 4xx responses, but
-some endpoints return the same document behind 2xx (observed on `POST /allowlist`
-for an existing entry). Treating status alone as success can publish an upstream
-failure as data.
+MCP callers need structured failures they can branch on, while ACL denials and transport failures must never leak credentials, reach unintended endpoints, or produce divergent ad hoc payload shapes. Concurrent identical reads should coalesce in flight without introducing stale-read caches.
 
 ## Decision
 
-**Use one exception-to-payload boundary, deny requests whose target cannot be
-validated, normalize upstream error documents regardless of status, and make
-input relaxation visible to the caller.**
+**Use one transport error boundary, fail-closed per-request authorization, in-flight-only read coalescing, and immutable typed `ToolResult` refusals.**
 
-1. **One tool-facing transport boundary.** Tools call `api_request_payload()` in
-   `src/nextdns_mcp/transport.py`. It awaits `_api_request()` and converts the
-   ACL's `AccessDeniedError` (typed denial code and profile id) and typed
-   `NextDNSError` hierarchy (auth 401/403, rate limit 429, and server 5xx, each
-   carrying `status_code`/`response_body`) into the standard payloads from
-   `src/nextdns_mcp/errors/`. `_api_request()` raises for every failure,
-   including access denial; only the payload boundary returns an error value.
-   New tool code must not add a private try/except around `_api_request()`.
-2. **One raw-result path and one predicate.** Analytics callers that need the raw
-   `(payload, error)` split use `fetch_analytics_payload()` and classify it with
-   `is_error_payload()`. A typed failure carries `code` and `error` and never a
-   `data` key. Tools must not reproduce that predicate or bypass the wrapper and
-   lose `_note_404_on_a_profile_path`'s hint.
-3. **Public error-package seams.** `errors/codes.py` owns typed codes and
-   `error_payload`; `body.py` owns the bounded response-body read; `upstream.py`
-   owns the upstream `errors` document; `rate_limit.py` owns 429 header metadata;
-   `exceptions.py` owns the typed hierarchy; and `http.py` composes them through
-   `http_error_payload()`. Names beginning with `_` are module-internal, so a
-   helper crossing a module boundary uses a public name, enforced by
-   `tests/unit/test_error_boundaries.py`.
-4. **Status-independent upstream errors.** `_api_request()` normalizes error
-   documents returned with either 2xx or 4xx into the same typed failure.
-   `http_error_payload()` copies upstream codes into
-   `upstream_code`/`upstream_codes`, so callers branch on structured values
-   instead of parsing an inlined response body.
-5. **Closed profile routing.** A composite that resolves a profile id before
-   constructing a URL returns `internal_error` when resolution produces neither
-   an id nor an error; it never narrows with `assert`. The access-controlled
-   client denies a URL whose profile cannot be classified, and generated tools
-   return a typed payload for a missing or unsafe id without issuing a request.
-6. **Silent input traps are normalized centrally.** The concrete analytics-window and
-   blank-path behavior is declared in
-   [ADR 0001](0001-openapi-spec-generated-tools.md). New rewrites for silent upstream
-   traps belong in `spec_tools`' `_QUERY_NORMALIZERS` and path guards, not tool prose.
-7. **Relaxation must be reportable.** `StripExtraFieldsMiddleware` may drop
-   unknown top-level tool arguments and coerce string-typed values, but its result
-   carries `ignored_arguments` and a `hint` naming what was not applied. Silent
-   dropping would let a model believe arguments such as `privacy={...}` changed
-   settings when they were ignored. Every new relaxation must preserve that
-   visibility.
+1. Route every tool REST request through `api_request_payload()` in `src/nextdns_mcp/transport.py`. Only `transport.py` calls the raising `_api_request()` helper: never call `_api_request()` from tools or wrap it in private try/except blocks.
+2. Keep one raw analytics pair `fetch_analytics_payload()` and `is_error_payload()` for callers that need the raw result before building views. Treat a payload as an error iff it is a dict carrying `code` and `error` and no `data` key; use `is_error_payload()` everywhere rather than duplicating predicates. Keep error helpers public across module boundaries.
+3. Convert expected failures into the single error payload builder `error_payload(code, message, **extra)` in `src/nextdns_mcp/errors/`, returning `ToolResult(structured_content=payload, is_error=True)` with `structured_content` always populated and never bare `ToolError` exceptions for expected refusals:
+   - `missing_required_argument`: a required argument (including `profile_id` after `NEXTDNS_DEFAULT_PROFILE` fallback) is absent or blank. Use this code uniformly on generated, composite, and delegated tools.
+   - `invalid_profile_id`: a `profile_id` is malformed or contains path/query/fragment separators (`/`, `\`, `?`, `#`, `..`, `%`, whitespace, braces).
+   - `invalid_entry_id`: an `entry_id`/`id` path parameter is unsafe for URL substitution.
+   - `access_denied`, `read_access_denied`, `write_access_denied`: destination or profile ACL refusal.
+   - `internal_error`: an internal resolver returns neither value nor error, or an invariant fails. Never narrow a nullable resolver result with `assert`.
+   - `response_too_large`: response or render body exceeds its configured byte ceiling.
+4. Fail closed on every request in `AccessControlledClient`:
+   - Authorize destination host (`https` and configured NextDNS host allowlist) and profile ACL (`NEXTDNS_READ_ONLY`, `NEXTDNS_READABLE_PROFILES`, `NEXTDNS_WRITABLE_PROFILES`, `NEXTDNS_PROTECTED_PROFILES`) from one `ProfileAccessControl` snapshot per request obtained through the server's ACL resolver in [ADR 0004](0004-lazy-singletons-and-server-lifespan.md).
+   - Refuse `/profiles/...` URLs whose profile segment cannot be classified with `access_denied`; never issue an unclassifiable `/profiles/` request.
+   - Enforce ACL identically for UI callbacks (`visibility=["app"]`), direct `call_tool` calls, and `SpecApiTool` calls. Tool `visibility` metadata never grants authorization.
+5. Stream and bound response bodies under their configured byte ceilings (`rest_max_response_bytes` for REST, 512 KiB for `;series` endpoints, DoH cap for DoH, `request_max_bytes` for request bodies) using bounded decoded-byte accounting. Reject incomplete compressed streams and unexpected `Content-Encoding` values as typed transport failures; never buffer an unbounded body before checking size. Log URLs only via `redacted(url)` and exceptions only via `log_safe_error(error)`; never log query strings or `HTTPStatusError` merged-URL text at `INFO` or above.
+6. Normalize upstream `{"errors": [...]}` documents on both 2xx and 4xx responses into the same typed failure, copying upstream codes to `upstream_code` and `upstream_codes` so callers branch on fields rather than parsing response text. Preserve actionable hints for profile 404s without echoing large upstream bodies.
+7. Coalesce concurrent identical reads in flight inside `transport.py` with a small singleflight helper:
+   - Key the map on the resolved `AccessControlledClient` identity plus canonical `(method, url, sorted query parameter items)` and only for `GET` requests.
+   - Store one shared `asyncio.Task` and `await asyncio.shield(task)` so one caller's cancellation never cancels the shared fetch for other callers.
+   - Remove the map entry in `finally` when the task finishes. Cache nothing after completion. Never add TTL read caches or per-profile write-invalidation caches.
+8. Never mutate an incoming `ToolResult` or its `structured_content` to attach `ignored_arguments` or hints. Construct a shallow-copied payload dict and return a fresh `ToolResult(content=result.content, structured_content=copied, meta=result.meta, is_error=result.is_error)`. Apply `ignored_arguments` annotation from the in-tool normalizer or tool wrapper before returning, preserving existing summary text in `content` per [ADR 0001](0001-openapi-spec-generated-tools.md).
 
 ## Consequences
 
-- Expected tool failures have one typed shape, while internal callers retain
-  exceptions until the explicit payload boundary.
-- Missing, malformed, or unclassifiable profile targets fail before a request can
-  reach an unintended URL.
-- Upstream 2xx error documents cannot masquerade as successful data, and callers
-  can act on structured upstream codes.
-- Input compatibility behavior remains visible and testable instead of becoming
-  silent mutation or silent omission.
+- Callers can rely on one typed JSON error shape and exact codes on every surface — generated tools, composites, disclosure proxies, and UI callbacks alike.
+- Profile targeting cannot fail open through unclassified URLs, `assert` removal, or audience-metadata assumptions.
+- Concurrent read bursts share upstream requests without stale-read risk; the transport remains stateless after each request completes.
+- Verified by transport boundary contract tests, cancellation tests on singleflight, and redaction tests at `INFO` and above.

@@ -6,17 +6,16 @@ A Model Context Protocol (MCP) server for the NextDNS API, built with FastMCP an
 
 This project provides an MCP server that exposes NextDNS API operations as tools that can be used by AI assistants and other MCP clients. The bundled OpenAPI document is the tool contract: the server generates one tool per operation in it, named for the operation itself (`getAllowlist`, `addToDenylist`, `getAnalyticsDevices`) and taking that endpoint's own arguments, plus the three composite tools — `overviewDashboard`, `plotAnalytics`, and `dohLookup`.
 
-By default the server discloses those tools progressively: `tools/list` returns only
-the synthetic `search_tools` + `call_tool` pair, and a client discovers the catalog by
-searching it and calls what the search returned. The operation tools stay callable
-either way — the listing is what changes, not the access. Set
-`NEXTDNS_TOOL_SEARCH=off` to advertise all 81 tools in `tools/list` instead (see
-[configuration](docs/configuration.md)).
+By default the server discloses tools progressively: `tools/list` lists
+`overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`, and `search_tools`
+finds the remaining operations by query. All tools stay callable by exact name; the
+listing changes, not access. Set `NEXTDNS_TOOL_SEARCH=off` to advertise the full catalog
+in `tools/list` instead (see [configuration](docs/configuration.md)).
 
 ## Features
 
 - **One tool per API operation** — 78 tools named for the operation itself, each taking that endpoint's own arguments, so the name says what the call does and there is no operation argument to choose
-- **Progressive tool disclosure** — by default `tools/list` exposes only `search_tools` + `call_tool` and the model finds the operation tools by searching; `NEXTDNS_TOOL_SEARCH=off` advertises the full catalog
+- **Progressive tool disclosure** — by default `tools/list` exposes `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`, and `search_tools` finds the other operations; `NEXTDNS_TOOL_SEARCH=off` advertises the full catalog
 - **Profile Management**: Full CRUD operations - create, read, update, and delete profiles
 - **Profile Access Control**: Fine-grained read/write restrictions per profile, read-only mode, and a protected-profile denylist that refuses writes to named profiles even under `ALL`
 - **Interactive Dashboards & Analytics**: Native Prefab UI dashboards (`overviewDashboard`), interactive area charts (`plotAnalytics`), and comprehensive DNS query analytics and statistics
@@ -43,11 +42,10 @@ Complete documentation can be found in [docs/index.md](docs/index.md).
   endpoint's own arguments; there is no operation to choose, and the three composite
   operations (`overviewDashboard`, `plotAnalytics`, `dohLookup`) are named for what they do.
 - **Disclosure is on by default.** `NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so
-  `tools/list` answers with only `search_tools` + `call_tool`. A client that expects to
-  see every tool in the listing needs `NEXTDNS_TOOL_SEARCH=off`.
+  `tools/list` answers with `overviewDashboard`, `plotAnalytics`, `search_tools`, and
+  `call_tool`. A client that expects every tool in the listing needs `NEXTDNS_TOOL_SEARCH=off`.
 - **Two error codes are gone.** `UNSUPPORTED_OPERATION` and `UNSUPPORTED_PARAMETER` were
-  removed with the surface that produced them. Nothing the server can no longer do is
-  addressable as a tool any more, and a rejected argument value answers
+  removed with the grouped surface. Removed operations are not published as tools, and a rejected argument value answers
   `invalid_argument` (or `missing_required_argument` when a required one is absent) while
   an upstream refusal answers `http_error` with the upstream error document. Extra
   top-level arguments are not an error at all: they are dropped and named back in
@@ -76,7 +74,7 @@ Complete documentation can be found in [docs/index.md](docs/index.md).
 2. Edit `.env` and set your NextDNS API key:
    ```env
    NEXTDNS_API_KEY=your_api_key_here
-   NEXTDNS_DEFAULT_PROFILE=your_profile_id  # Optional; overviewDashboard, dohLookup, and plotAnalytics only
+   NEXTDNS_DEFAULT_PROFILE=your_profile_id  # Optional; default profile for tools when profile_id is omitted
 
    # Optional: Profile access control (see docs/configuration.md).
    # There is no separate test-profile variable for writes: list a dedicated
@@ -87,8 +85,8 @@ Complete documentation can be found in [docs/index.md](docs/index.md).
    # NEXTDNS_READ_ONLY=false
    ```
 
-   `NEXTDNS_DEFAULT_PROFILE` is used only by `overviewDashboard`, `dohLookup`, and `plotAnalytics`;
-   every generated operation tool requires an explicit `profile_id`.
+   `NEXTDNS_DEFAULT_PROFILE` supplies `profile_id` for any profile-scoped tool when
+   `profile_id` is omitted or blank; an explicit `profile_id` always takes precedence.
 
 ### Running with Docker
 

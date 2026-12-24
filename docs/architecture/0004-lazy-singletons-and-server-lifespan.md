@@ -1,148 +1,31 @@
-# ADR 0004 — Lazy per-server resources and one shutdown point per server
+# ADR 0004 — Per-server resources, configuration, and client lifecycle
 
-Status: accepted (3.x; the pattern predates the 4.0.0 tool-surface rewrite and now
-holds explicit per-server owners). Applies to `src/nextdns_mcp/server.py`,
-`src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`,
-`src/nextdns_mcp/lifespan.py`, and the server wiring in `src/nextdns_mcp/server_factory.py`.
-
-Amended in part by [ADR 0011](0011-unified-input-validation-and-server-config.md) (explicit dynamic-vs-frozen ACL mode and retiring compatibility `__getattr__` shims), [ADR 0012](0012-fastmcp-ui-tiers-and-generative-composition.md) (single renderer registration), and [ADR 0013](0013-generative-sandbox-cache-pool-and-performance-budgets.md) (client-owner lifecycle fast path). Live code follows this ADR until those implementation PRs land.
+Status: accepted
 
 ## Context
 
-Three objects in a server runtime are expensive or awkward to create more than once:
-the FastMCP server (one parse of the shipped document and 81 tool registrations), the
-authenticated API client (a connection pool to api.nextdns.io), and the DoH client (the
-same, to dns.nextdns.io).
-
-They were originally module-level objects built at import time (issue #150), and that
-shape cost four things, each found the hard way:
-
-- Importing the package built a server, built a client, and ran logging configuration —
-  any importer, test or library consumer alike, paid for all three and had its
-  environment mutated (issue #150, then #190 for the env mutation).
-- Importing the server loaded whatever `.env` file the working directory happened to sit
-  near (issue #177), because `load_dotenv()` walked upward from the cwd at module import.
-- Configuration set after import was invisible: the client had already read the key and
-  the timeout, so a test that set `NEXTDNS_HTTP_TIMEOUT` was testing a client built from
-  the old value.
-- Nothing owned teardown. The clients were never closed, and their by-products — the
-  downloaded CSVs — were tracked in one process-global set that every embedded server's
-  shutdown emptied, deleting a live sibling's files mid-read (issue #277).
-
-The other side of the ledger is keep-alive: dozens of tools that each open a fresh TLS
-connection are slower and noisier than one pooled client. The DoH client states its
-reason for existing at all: persistence for connection reuse, now held by one
-`DohClientOwner` per server and mirroring `ApiClientOwner`
-(`src/nextdns_mcp/tools/doh.py`).
+Two servers built in one process must never share HTTP connection pools, credentials, ACL policy, or shutdown lifecycle. Lazy construction avoids import side effects and cold-start connections, but warm lookups, concurrent first builds, cancellation, and shutdown races must have one deterministic owner.
 
 ## Decision
 
-**One server and one set of long-lived clients per server runtime, each created on
-first use and held by an explicit owner; construction is triggered explicitly, never by
-import; shutdown has exactly one owner — that server's lifespan.**
+**Own all mutable runtime state in one per-server `ServerResources` instance, resolve it through FastMCP's lifespan context, and make warm client lookup allocation-free.**
 
-- **The server** is held by a `McpServerOwner` whose `_server` starts `None` and is built
-  by `get_mcp_server()` on first use; `configure()` publishes the entrypoint's owner into
-  its context and defaults `FASTMCP_CHECK_FOR_UPDATES` before returning that server
-  (`src/nextdns_mcp/server.py`). Embedded servers call
-  `build_mcp_server()` and hold their own instance. Importing the module builds no server,
-  loads no `.env`, and mutates no environment (issues #177 and #190), and that is pinned
-  by `tests/unit/test_server_dotenv.py` and `tests/unit/test_lazy_factories.py`.
-  FastMCP constructs its settings at import time and reads the update-check variable only
-  then. `python -m nextdns_mcp.server` therefore re-executes through the package
-  entrypoint when the variable was not shell-exported, so `__main__.py` can apply `.env`
-  or the default before FastMCP loads. `configure()` sets the process-environment default
-  but never mutates FastMCP's already-built live settings (issue #643).
-- **The clients** are held by `ApiClientOwner` and `DohClientOwner`, one of each attached
-  to every `FastMCP` instance as `ServerResources` by `create_mcp_server()`
-  (`src/nextdns_mcp/server_factory.py`, `src/nextdns_mcp/lifespan.py`). Each `get()`
-  builds lazily on first use and reuses its client until `aclose()`; the owner clears its
-  slot *before* awaiting the close, so a call arriving during teardown builds a fresh
-  client rather than joining one that is shutting down
-  (`src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`).
-  `close_api_client()` and `close_doh_client()` close the current owner's client
-  (`src/nextdns_mcp/client.py`, `src/nextdns_mcp/tools/doh.py`). Served
-  requests resolve the owner from the FastMCP lifespan context; standalone callers
-  publish one in the task context, and an absent owner fails loudly instead of silently
-  sharing a process-global client (`src/nextdns_mcp/client.py`,
-  `src/nextdns_mcp/tools/doh.py`).
-- **Legacy spellings keep working without an import-time object.** `client.api_client` and
-  `server.mcp_server`/`server.mcp` are served through module `__getattr__` and resolve
-  through the current context's owner accessors (`src/nextdns_mcp/client.py`,
-  `src/nextdns_mcp/server.py`). When no owner is active, the `__getattr__` shim raises
-  `StateOwnershipAttributeError`, which is both a `StateOwnershipError` (a plain attribute
-  read stays loud) and an `AttributeError`, so `hasattr()` and `getattr(..., default)`
-  answer `False`/default instead of propagating the ownership failure; the explicit
-  `get_*()` accessors keep their plain `StateOwnershipError` (`src/nextdns_mcp/state.py`,
-  `src/nextdns_mcp/errors/exceptions.py`, issue #1049).
-- **One shutdown point per server.** `create_mcp_server()` registers one
-  `ServerResources` for each `FastMCP` instance in a weak-key registry rather than
-  attaching state to the third-party object. It owns the authenticated API client, raw
-  probe transport, DoH client, persistent log-download redirect connection pool,
-  and download registry. `server_lifespan` resolves those resources and, in `finally`,
-  calls `ServerResources.aclose()` before resetting the ambient context var. `aclose()` attempts
-  every close even when one fails (issue #774). Any new long-lived client must gain the
-  same explicit owner and shutdown path. The redirect client's bounded pool, per-download
-  cookie isolation, and owner-scoped in-flight stream tracking live in
-  `src/nextdns_mcp/tools/logs/redirects.py`; shutdown waits for that pool's own active
-  chains to finish streaming before closing it, without blocking sibling servers or
-  chains on a replacement pool, and without a process-global lock (issue #963). Pool
-  retirement runs in a shielded task so cancelling a caller's wait on `aclose()` never
-  strands the detached pool. The optional provider's sandbox is stopped by
-  `PrefabGenerativeUI.lifespan()` before this lifespan unwinds, so one server's shutdown
-  does not reach a sibling's subprocess.
-- **State that belongs to one server runtime is published per lifespan, not per process.**
-  `server_lifespan` publishes the one `ServerResources` owner both into the ambient
-  `nextdns_mcp.state.ambient_resources` context var for same-task callers and into the
-  FastMCP lifespan context, because the lifespan task's context vars do not propagate
-  into request tasks. It never writes the per-holder override vars (`*_owned()`):
-  `resolve_owner` resolves an explicit override first, then the serving request's
-  resources, then the ambient `ServerResources`, so a second server entered in the same
-  task cannot make the first server's requests resolve the second server's owners
-  (issue #954). Shutdown reclaims only the downloads that server handed
-  out (issue #277), and the generative sandbox is owned by the provider that mounted it,
-  not by a process-global set (issue #542).
-
-## What lazy does *not* freeze
-
-The owner fixes the connection pool, the key-derived headers, and the timeout built at
-construction (`src/nextdns_mcp/client.py`). The per-request access-control
-decision is not frozen: `_authorize()` re-reads the environment and takes one snapshot
-per request (issue #179, `src/nextdns_mcp/client.py`). So changing a profile
-allowlist takes effect on the next call; changing the key or `NEXTDNS_HTTP_TIMEOUT` does
-not take effect until that owner's client is rebuilt — which shutdown, or an explicit
-close, does.
+1. Keep module imports side-effect-free. Importing `nextdns_mcp` or `nextdns_mcp.server` must not load `.env`, mutate `os.environ`, construct a server or HTTP client, or import `prefab_ui`, `generative_sandbox`, or generative wire validation into `sys.modules`. Apply `FASTMCP_CHECK_FOR_UPDATES="off"` via `os.environ.setdefault` only in `configure()` and the `__main__` entrypoint before `fastmcp` is first imported; re-exec once through `python -m nextdns_mcp` only when needed to apply that default before FastMCP settings load. Never mutate FastMCP's live settings object.
+2. Hold every per-server mutable dependency in `ServerResources` (`src/nextdns_mcp/resources.py`, absorbing `lifespan.py` and `state.py` ownership helpers): API client owner, readiness probe client owner, DoH client owner, download byte-budget registry, redirect client owner, and immutable `ServerConfig`. Publish it in `server_lifespan` under one key in `Context.lifespan_context`. Resolve it with one function `request_resources()` checking active FastMCP `Context.lifespan_context` first, then transport `fastmcp_request_ctx.get().lifespan_context` for non-tool HTTP routes.
+3. Never use module-level `__getattr__` singleton shims (`mcp`, `mcp_server`, `api_client`), `ambient_resources` context variables, process-global client dictionaries, or `*_owned` context-var registries. Standalone scripts and tests pass `ServerResources` or a `transport` callable directly into constructors. Build embedded servers with `build_mcp_server(config)` so two servers in one process own disjoint `ServerResources`.
+4. Make `ServerConfig` an immutable snapshot with defensive `MappingProxyType(dict(_environ))` copying in `__post_init__` on every construction path. Include `dynamic_acl: bool`:
+   - `ServerConfig.from_env()` sets `dynamic_acl=True` for the CLI process server: `_authorize` resolves ACL per request by calling `parse_profile_access_control(read_only, readable, writable, protected)` decorated with `@lru_cache(maxsize=16)` on the four raw `os.environ` strings. Unchanged strings reuse the cached `ProfileAccessControl`; changed strings apply on the next request.
+   - Explicit `ServerConfig(mapping)` sets `dynamic_acl=False`: compute `ProfileAccessControl` once from the mapping at construction and return that frozen value on every request. Embedded servers never read process `os.environ` for ACL decisions.
+   - Validate all boolean and numeric env values strictly at snapshot creation (`ConfigurationError` on unknown tokens). Pass `ServerConfig` into `AccessControlledClient`, DoH client, and request byte-cap checks; never call `os.environ` inside `_authorize`, tool bodies, or middleware.
+5. Implement `LazyAsyncClientOwner` (`src/nextdns_mcp/clients.py`) with a synchronous warm fast path:
+   - `get_async()` starts with `client = self._client; if client is not None: return client` — zero `asyncio.create_task` calls and no lock acquisition when warm.
+   - On an empty slot, build the client factory (which may read key files) in `asyncio.to_thread` inside one locked build task tracked in `_pending_builds` and awaited through `asyncio.shield` so caller cancellation never abandons an unowned client.
+   - Track an integer `_generation` incremented at the start of `aclose()`. `aclose()` marks the generation retiring, awaits pending build tasks from that generation uninterruptibly with `asyncio.shield` (suppressing build exceptions), detaches `_client` before awaiting `client.aclose()`, and closes any client built for the retiring generation. Callers arriving after `aclose()` begins build on the new generation and never receive a client being closed. `aclose()` is idempotent and concurrent with `get()`/`get_async()`.
+6. Close resources deterministically in `server_lifespan` using `contextlib.AsyncExitStack` so every registered client closes even when an earlier close raises. Drain in-flight redirect chains before closing the redirect client, and stop only subprocesses owned by the closing server instance. Never use a process-global sandbox or client registry to clean up one server's resources.
+7. Build non-UI modules (`spec/`, `charts.py`, `transport.py`, `clients.py`, `call_log/`) without importing `prefab_ui` or generative validator modules; verify via a fresh-subprocess `sys.modules` test and `import-linter` contracts in [ADR 0011](0011-deterministic-gates.md). Enforce the warm `get_async` latency and race budgets in [ADR 0011](0011-deterministic-gates.md).
 
 ## Consequences
 
-**Gained**
-
-- Importing the package is free and non-destructive: no `.env` walk, no environment
-  mutation, no server or client construction.
-- Tests set the environment and then call `configure()`, and see a server built from
-  what they set.
-- One API connection pool and one DoH connection pool per owner serve every generated
-  tool and composite that server publishes — keep-alive reuse against the same host,
-  without a sibling's shutdown closing them.
-- Each server's teardown has one place to look, one rule to extend, and close-then-reset
-  means a configuration change applies after a close without restarting the process.
-
-**Accepted costs**
-
-- A creation-order dependency on configuration: the first caller in an owner's context
-  wins for the key and the timeout until that client is closed (see "What lazy does not
-  freeze").
-- The API, DoH, raw probe, and redirect clients are per-owner, not process-wide. A
-  standalone caller must publish an owner and an absent one fails loudly rather than
-  silently sharing a client across independent servers; embedding two servers gives each
-  its own pools. The raw probe transport is ACL-free but still belongs to its server's
-  `ServerResources`. The download registry and the sandbox are per-server too, so one
-  shutdown cannot reclaim a sibling's downloads or process.
-- A long-lived resource added later has to remember the shutdown rule; forgetting it
-  leaks a pool, and no unit test fails on the leak.
-- The compat `__getattr__` shims keep an old spelling of each singleton alive, so code
-  holding `from nextdns_mcp import server; server.mcp` still resolves — through a path
-  that hides which owner accessor it depends on.
-- Each `/health` route owns a `ReadinessProber` created during registration
-  (`src/nextdns_mcp/health.py`), so embedded servers do not share probe state.
-  [ADR 0009](0009-readiness-probe-disclosure.md) owns the probe and cache contract.
+- Warm API lookups cost one attribute read, and cold builds cannot leak unclosed clients across cancellation or shutdown races.
+- CLI operators keep next-request ACL env updates; embedded multi-server hosts get strict per-server ACL and client isolation.
+- Import-time side effects and lazy module shims are impossible without failing contract tests or `import-linter`.

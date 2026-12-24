@@ -6,12 +6,11 @@ Fix common setup and runtime issues.
 
 **Problem:** AI clients (like OpenAI) or CLI tools may send extra/unknown fields with tool arguments that don't match the tool's input schema, causing validation errors like "Unexpected keyword argument".
 
-**Solution:** The server runs a middleware (`StripExtraFieldsMiddleware`) on every tool call that filters out fields the tool's published schema does not declare, before the arguments are validated. This approach:
+**Solution:** Every tool normalizes arguments in-tool with `normalize_arguments` (`src/nextdns_mcp/spec/normalize.py`) before running its compiled `pydantic_core` validator. This guarantees:
 
-- **Drops extra fields and reports them** (no error): the answer carries `ignored_arguments` naming every field that was not applied, with a `hint` pointing at the tool that does declare the name. Nothing is dropped silently — a call that carried a field this endpoint has no use for says so
-- **Maintains type safety** for known/required fields, coercing the obvious string spellings of a boolean, integer or number field at the top level (`"true"`, `"86400"`)
-- **Works with every published tool**, including those generated from the OpenAPI document
-- **Logs stripped fields** at DEBUG level for troubleshooting
+- **Extra top-level fields are dropped and reported** (no error): the result carries `ignored_arguments` naming every field that was not applied, plus a `hint` naming which tool or surface accepts that field. Nothing is dropped silently
+- **Type safety is maintained** for known fields through strict validation after top-level string-scalar coercion (`"true"`, `"86400"`); nested body fields are never coerced or stripped
+- **Behavior is identical** across generated, composite, and disclosure-proxied calls because normalization runs inside the tool boundary rather than middleware
 
 The middleware inspects each tool's parameter schema and removes any arguments that aren't defined in the schema. For example:
 
@@ -23,8 +22,8 @@ The middleware inspects each tool's parameter schema and removes any arguments t
 #   {"ignored_arguments": ["extra", "schema_hint"], "hint": "these arguments are not parameters of this tool and were not applied …"}
 ```
 
-See `src/nextdns_mcp/relaxation.py` for implementation details (class `StripExtraFieldsMiddleware`).
-The middleware only filters top-level tool arguments; fields nested inside an argument value are not checked.
+See [ADR 0001](architecture/0001-openapi-spec-generated-tools.md) and [ADR 0010](architecture/0010-fail-closed-transport-and-typed-errors.md) for the normalization and typed-error contracts.
+Normalization removes unknown top-level tool arguments; nested body objects are validated strictly against their schema without dropping fields.
 
 ## "NEXTDNS_API_KEY is required" or 401 errors
 - Set `NEXTDNS_API_KEY` in your environment.
@@ -38,8 +37,8 @@ The middleware only filters top-level tool arguments; fields nested inside an ar
 - If the message is `Forbidden URL: <url>`, the access-control layer could not classify the request URL against a profile you may reach — normally an id in the URL that is not a valid profile id (6 to 10 lowercase alphanumeric characters; `listProfiles()` returns the valid ones).
 - If the message is `Blocked request to non-NextDNS host: <host>`, the request targeted a host outside the client's destination allow-list and was refused before any request was sent. See [safety.md](safety.md).
 
-## Only `search_tools` and `call_tool` are listed
-That is the default, not a broken server. `NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so `tools/list` advertises the synthetic discovery pair and every operation tool is found by searching: call `search_tools` with what you want to do, then `call_tool` with the name the search returned. The hidden tools are still callable — disclosure hides the listing, it does not restrict access. Set `NEXTDNS_TOOL_SEARCH=off` to advertise all 81 tools in the listing instead (see [configuration.md](configuration.md)).
+## Only four tools are listed
+That is the default, not a broken server. `NEXTDNS_TOOL_SEARCH` defaults to `bm25`, so `tools/list` advertises `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`. Call `search_tools` with what you want to do to get exact names and input schemas, or pass a known exact tool name directly to `call_tool`. Every tool remains callable — disclosure filters the listing, never access. Set `NEXTDNS_TOOL_SEARCH=off` to list the full catalog instead (see [configuration.md](configuration.md)).
 
 ## Log download refused
 - If `downloadLogs` returns `Refusing log download redirect to a non-public or non-https destination`, the download endpoint pointed its redirect at a destination that is not https on a globally routable host, and the redirect was refused before that target was contacted. See [safety.md](safety.md).
@@ -56,8 +55,7 @@ That is the default, not a broken server. `NEXTDNS_TOOL_SEARCH` defaults to `bm2
 - Ensure outbound HTTPS to `api.nextdns.io` and `dns.nextdns.io`.
 - Increase `NEXTDNS_HTTP_TIMEOUT` if needed, then restart the server process: the timeout is read when the HTTP clients are built, so an in-place change has no effect (see [configuration.md](configuration.md)).
 
-## No default profile
-- `overviewDashboard`, `dohLookup`, and `plotAnalytics` accept an optional `profile_id`; if omitted, set `NEXTDNS_DEFAULT_PROFILE` or pass `profile_id` explicitly.
-- Every other profile-scoped tool — all the generated operation tools (`getProfile`, `updateDenylistEntry`, `getAnalyticsStatus`, …) — requires `profile_id` and never falls back to `NEXTDNS_DEFAULT_PROFILE`; only `overviewDashboard`, `dohLookup`, and `plotAnalytics` use the default.
-- A missing argument is named in each surface's own terms, and the codes are distinct. A generated tool answers `missing_required_argument`, listing what the endpoint still needs and where it comes from (for `profile_id` the hint reads `listProfiles()`); `overviewDashboard`, `dohLookup`, and `plotAnalytics` answer `missing_profile_id` for the same omission.
-- A malformed `profile_id` — wrong length or characters — answers `invalid_profile_id` with the rejected value quoted back, and a value that could address a different endpoint (`a/b`, `..`, a `#` fragment) is refused with the same code before the request path is built. Profile ids are 6 to 10 lowercase alphanumeric characters; `listProfiles()` returns the ones this API key can reach.
+## Missing or invalid profile
+- Every tool with a `profile_id` parameter falls back to `NEXTDNS_DEFAULT_PROFILE` when `profile_id` is omitted or blank. Set `NEXTDNS_DEFAULT_PROFILE` in the environment, or pass `profile_id` explicitly on the call; an explicit value always wins.
+- If neither supplies a profile ID, every tool returns the same typed error code `missing_required_argument` naming `profile_id` with a hint to call `listProfiles()`. Composites and generated tools never use different codes for the same omission.
+- A malformed `profile_id` (wrong length or characters) or a path-unsafe value (`a/b`, `..`, `%`, or a `#` fragment) returns `invalid_profile_id` before the request path is built. Profile IDs are 6 to 10 lowercase alphanumeric characters; `listProfiles()` returns the IDs this API key can reach.

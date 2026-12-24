@@ -1,49 +1,22 @@
 # ADR 0009 — Readiness probes upstream without disclosing credential validity
 
-Status: accepted (issue #603). Applies to `src/nextdns_mcp/health.py`, the raw
-probe transport owned by `src/nextdns_mcp/lifespan.py`, and the `/health` HTTP
-route.
+Status: accepted
 
 ## Context
 
-A constant successful response would make `/health` a liveness endpoint, not a
-readiness check: callers need to know whether the configured credentials can
-reach NextDNS. A real probe, however, can distinguish accepted credentials from
-rejected ones. The HTTP transport is unauthenticated by design
-([docs/safety.md](../safety.md)), so every host that can reach the port can read
-the response. Returning an `auth` class and upstream reason would expose a
-credential-validity oracle.
-
-Polling creates a second constraint: each health request must not become a new
-upstream request, and a local profile ACL denial must not be misreported as an
-upstream authentication failure.
+`/health` must verify that the configured API key can reach NextDNS rather than report a constant liveness response. Because the HTTP endpoint is unauthenticated, distinguishing `auth` failures from network failures in the response body would expose a credential-validity oracle. Unbounded polling must not become an upstream request amplifier.
 
 ## Decision
 
-**Probe NextDNS with the configured API key, expose only a binary readiness
-result, and keep diagnostic detail on the operator side of the boundary.**
+**Probe NextDNS over a dedicated raw probe transport, return only a binary HTTP result, and put diagnostics only in the operator log.**
 
-- Return `200 OK` with exactly `{ "status": "ok" }` only when the upstream probe
-  succeeds. Every failure returns `503` with exactly `{ "status": "error" }`.
-  Neither the failure class (`auth` or `unreachable`) nor its reason appears in
-  the response body.
-- Log the failure class and reason at WARNING once per real probe, not once per
-  poll. Build those fields from configuration state, status codes, and exception
-  type names rather than credentials, response bodies, URLs, or merged exception
-  text.
-- Use a 5-second probe timeout and cache the result for 30 seconds. Concurrent
-  cache misses share one in-flight probe.
-- Send through the server's raw probe transport, bypassing profile access
-  control so a local ACL denial cannot mask upstream authentication state. The
-  transport, cache, and single-flight state belong to the server that registered
-  the route and follow the ownership rules in
-  [ADR 0004](0004-lazy-singletons-and-server-lifespan.md).
+- Return HTTP `200` with exact JSON body `{"status": "ok"}` only when the upstream probe succeeds. Return HTTP `503` with exact JSON body `{"status": "error"}` on every failure. Never include failure `class` (`auth` vs `unreachable`), `reason`, status codes, URLs, or upstream bodies in the HTTP response body.
+- Log one operator `WARNING` record per uncached probe on failure containing `class` (`auth` or `unreachable`) and a short `reason` built only from configuration state (key present/absent), HTTP status code, and exception type name. Never log API keys, URLs, upstream response bodies, or merged `httpx` exception strings, and keep `httpx`/`httpcore` loggers at `WARNING`.
+- Set a 5-second timeout and cache the probe result for 30 seconds per server. Coalesce concurrent cache misses into one shared in-flight probe task so parallel polls issue one upstream request.
+- Send probes through the server's `RawProbeTransport`, which skips profile access control so a local `NEXTDNS_READABLE_PROFILES` denial is never reported as an upstream authentication failure, while enforcing the configured API host destination allowlist and `https` scheme.
+- Own the probe transport, 30-second cache, and in-flight task on that server's `ServerResources` and close the transport in `server_lifespan` per [ADR 0004](0004-lazy-singletons-and-server-lifespan.md). Never share a probe cache across two embedded servers.
 
 ## Consequences
 
-- Readiness reflects actual upstream access without revealing credential
-  validity to unauthenticated HTTP callers.
-- Operators retain actionable failure detail in logs, bounded upstream traffic,
-  and an authentication result independent of local profile policy.
-- Cached readiness can be stale for up to 30 seconds; this is the accepted cost
-  of bounding probe traffic.
+- Unauthenticated HTTP callers learn readiness without gaining a credential-validity oracle.
+- Operators get actionable failure class and reason in server logs while upstream probe load stays bounded to at most one request per 30 seconds per server under polling.

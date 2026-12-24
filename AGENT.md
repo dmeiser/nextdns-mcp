@@ -1,35 +1,35 @@
-# AGENT.md — Rules for AI agents and contributors
+# AGENT.md — Directive rules for agents and contributors
 
-Canonical contributor guide. Tool settings live in `pyproject.toml` and CI, not duplicated here. ADRs are `docs/architecture/NNNN-*.md`; read the ADR for the area you touch. ADRs 0011–0014 record accepted target architecture; their `Implementation status` sections state what is live now versus landing in phased PRs. Never write code for an unlanded target rule that breaks current tests.
+Follow these rules on every change. Gate settings live in `pyproject.toml` and CI. ADRs in `docs/architecture/NNNN-*.md` are binding specifications; read the ADR for your change area first.
 
 ## Git and pull requests
 
-- Never push to `main`. Work on a feature branch and open a PR. Never approve or merge PRs; humans review, approve, and merge.
-- Open PRs with one release label, `no-release`. Only the repository owner sets `bump-*` labels; never add or edit them yourself.
-- Never commit secrets. Keep changes small and self-contained. Preserve README and CI content; update README run/test docs if adding a top-level file.
+- Work on a feature branch and open a pull request. Never push to `main`, never approve a PR, and never merge a PR; humans review, approve, and merge.
+- Open PRs with the single release label `no-release`. Never add or modify `bump-*` labels; only the repository owner sets release bump labels.
+- Never commit secrets. Keep changes minimal and self-contained. Do not weaken a lint, type, coverage, or benchmark gate to make a change pass.
 
-## Architecture and safety intent
+## Architecture and safety directives
 
-- **Generated tools (ADRs 0001, 0011):** generate from `src/nextdns_mcp/nextdns-openapi.yaml` with FastMCP's parser and our transport. Never use `FastMCP.from_openapi()` or hand-write a parallel endpoint surface. Composites are `plotAnalytics`, `dohLookup`, and `overviewDashboard`. Do not add parallel argument validators.
-- **Typed errors and profile IDs (ADRs 0010, 0011):** tools call `api_request_payload()`, never `_api_request()` or private wrappers around it. Raw analytics callers use `fetch_analytics_payload()` and `is_error_payload()`. Cross-module error helpers use public names. A resolver returning neither ID nor error must yield `internal_error`, never `assert`. Add new profile-resolution call sites to the site tables in `tests/unit/test_profile_resolver.py` while those tests apply.
-- **Writes and logs:** enforce profile IDs, `NEXTDNS_WRITABLE_PROFILES`, `NEXTDNS_READ_ONLY`, and protected profiles on every write (`docs/safety.md`). Never log URL query strings or API keys at INFO or above: use `redacted()` and `log_safe_error()` from `src/nextdns_mcp/client.py` and keep `httpx`/`httpcore` loggers at WARNING.
-- **Config and resources (ADRs 0004, 0009):** imports never load `.env`, mutate env, or build servers/clients. Use `configure()` and per-server `ServerResources`. Register every long-lived client with its server and close all in `server_lifespan`, draining redirect pools. Keep `/health` a binary readiness probe with no credential-validity details.
-- **Disclosure and call log (ADR 0003):** each executed call yields exactly one call-log row under the real tool name. Keep current middleware order until ADR 0011's in-tool normalizer lands. Dropped or coerced arguments must stay reported (`ignored_arguments` and hint).
-- **UI and boundaries (ADRs 0005, 0002, 0012, 0013):** keep plain JSON tools alongside App tools. Keep `charts.py` free of `prefab_ui` and dashboard boundaries per current tests. Do not add new `_impl` wrappers or module `__getattr__` shims; existing wrappers pass current forwarding tests until retired. Model-written Python runs only in the hermetic server sandbox with server-side wire validation. Never bump FastMCP or `prefab-ui` in unrelated PRs; ADR 0012 sets exact pins in its implementation cutover. Container channels follow ADRs 0006 and 0007.
+- **Tools and validation (ADRs 0001, 0010):** generate one tool per OpenAPI `operationId` with FastMCP's parser and our `AccessControlledClient` transport. Never use `FastMCP.from_openapi()` or add parallel endpoint tools. Normalize and validate every tool call through `normalize_arguments` and that tool's compiled `pydantic_core.SchemaValidator` — never import `jsonschema` in `src/` or add a second validator. Never write `_impl` forwarding wrappers or module `__getattr__` shims.
+- **Typed errors and profile IDs (ADRs 0001, 0010):** call `api_request_payload()` for REST (use `fetch_analytics_payload()` plus `is_error_payload()` for raw analytics). Return expected refusals as fresh `ToolResult` payloads with `is_error=True`, `structured_content` set, and the codes defined in ADR 0010. Never raise bare `ToolError` for expected refusals, never narrow with `assert`, and always report dropped arguments in `ignored_arguments`.
+- **Access control and logs (ADRs 0004, 0010):** enforce `NEXTDNS_READ_ONLY`, `NEXTDNS_READABLE_PROFILES`, `NEXTDNS_WRITABLE_PROFILES`, and `NEXTDNS_PROTECTED_PROFILES` on every write and profile ACL on every read, regardless of tool `visibility`. Never log URL query strings, API keys, or merged `httpx` exception URLs at INFO or above; use `redacted()` and `log_safe_error()`.
+- **State and lifecycle (ADRs 0004, 0009):** keep imports side-effect-free (no `.env` loading, env mutation, or client/server creation). Store mutable state per server in `ServerResources`, honor the `ServerConfig` ACL mode, keep warm `get_async()` synchronous, and close every long-lived client in `server_lifespan`. Keep `/health` binary per ADR 0009.
+- **Disclosure and call log (ADR 0003):** use stock `BM25SearchTransform` with its public `search_result_serializer`, the pinned `always_visible` UI tools, and the two-middleware chain (`CallToolShapeMiddleware` then `CallLogMiddleware`). Write one call-log row per executed call under its canonical tool name. Never monkeypatch FastMCP private hooks.
+- **UI layers (ADRs 0002, 0005):** preserve plain JSON tools alongside App tools. Build curated apps on one `FastMCPApp` via `app.add_tool`, `DigestTool.convert_result`, `Rx` client state, and read-only `visibility=["app"]` callbacks using `on_success=SetState` on `RESULT` — never `result_key`. Run generative Python only in single-use per-render server Pyodide workers and validate its wire tree against closed component props and local-state actions before returning. Keep `charts.py` free of `prefab_ui`. Pin `fastmcp==4.2.9` and `prefab-ui==0.21.1` (ADR 0008).
+- **Code and comments (ADR 0011):** use public upstream APIs, plain functions, and small cohesive classes; every abstraction must earn its keep. Keep only comments that state a non-obvious current constraint or a referenced security/upstream workaround; delete restatements, ticket chronology, and gate meta-commentary. Container channels follow ADRs 0006 and 0007 strictly.
 
-## Taste, gates, and testing
+## Testing and quality gates
 
-- Prefer plain functions and small cohesive classes over wrappers, shims, speculative knobs, and regex parsers for structured formats. Use public upstream APIs; borrowed private hooks need an ADR entry and contract test. Every abstraction must earn its keep.
-- Comments: keep only a non-obvious current constraint, a referenced upstream/security workaround, or an invisible failure mode. Delete code restatements, git-history or ticket narration, and gate meta-commentary.
-- Run the gates configured in `pyproject.toml` and `.github/workflows/unit-tests.yml` (target gates in ADR 0014). Never skip failing tests or narrow a gate's scope:
+- **Three test tiers:** put fast offline behavioral and contract tests in `tests/unit/`, local subprocess/sandbox integration tests in `tests/integration/`, built-container MCP wire and `/health` checks in `scripts/run_container_e2e.py`, and live model checks on designated test profiles in `scripts/ai_e2e_harness.py`.
+- **Test real behavior:** exercise public tools, transports, and wire outputs. Never write AST-inspection or source-grepping tests for code structure — enforce structure with `import-linter` and Ruff. Never add coverage-suppression comments or mock-only filler; simplify unreachable branches and reach every branch with a real behavioral test.
+- **Infrastructure invariants:** validate GitHub Actions, Dockerfiles, and release rules with pinned `actionlint` and `scripts/check_workflows.py` in CI steps, never in pytest.
+- Run the full validation commands before handing off a change and make every gate pass:
 
 ```bash
-uv run ruff check --fix src/ tests/ scripts/
-uv run ruff format src/ tests/ scripts/
+uv run ruff check src/ tests/ scripts/
+uv run ruff format --check src/ tests/ scripts/
 uv run mypy src scripts tests
-uv run xenon --max-absolute A --max-modules A --max-average A src/ scripts/
-uv run pytest tests/unit --cov=src/nextdns_mcp --cov=scripts --cov-report=term-missing
+uv run lint-imports
+uv run python scripts/check_invariants.py
+uv run pytest tests/unit
 ```
-
-(`xenon` stays until ADR 0014's Ruff `C901` cutover lands.)
-- Add unit tests in `tests/unit/` for new behavior (`tests/integration/` holds no unit tests). Keep CI's statement and branch coverage thresholds; write specific reasons on `# pragma: no cover`. Put workflow, Dockerfile, and action-security assertions in CI validators (`actionlint`, workflow security steps, container E2E), not new pytest files; only existing test exceptions remain.

@@ -1,178 +1,42 @@
-# ADR 0002 — Generative UI: an opt-in provider that runs model-written code
+# ADR 0002 — Opt-in generative UI: hermetic sandbox and wire contract
 
-Status: accepted (4.1.0, still opt-in beta). Applies to `src/nextdns_mcp/generative.py`,
-`src/nextdns_mcp/generative_validation.py`, `src/nextdns_mcp/generative_sandbox.py`, the
-`NEXTDNS_GENERATIVE_UI` flag in
-`src/nextdns_mcp/config.py`, and the mount point in
-`src/nextdns_mcp/server.py`. What a host client owes the tree it renders is a separate
-record — [docs/generative-ui.md](../generative-ui.md) — and this one is why the
-server-side feature is shaped the way it is.
-
-Amended in part by [ADR 0012](0012-fastmcp-ui-tiers-and-generative-composition.md) (generative wire/action/`Theme` policy and exact `prefab-ui` pins) and [ADR 0013](0013-generative-sandbox-cache-pool-and-performance-budgets.md) (persistent pre-baked cache and pool defaults). Live code follows this ADR until those implementation PRs land.
+Status: accepted
 
 ## Context
 
-4.1.0 replaced static PNG plotting with interactive Prefab UI, and that left the catalog
-holding two different kinds of UI:
+Executing model-authored Python (`generate_prefab_ui(code, data)`) inside a server that holds `NEXTDNS_API_KEY` introduces two distinct threat boundaries: server-side code execution (environment secret exposure, cross-call interpreter poisoning, unbounded heap or disk growth, and orphaned subprocesses) and client-side rendering of untrusted wire trees (`PrefabApp.from_json` uses `model_construct`, bypassing Pydantic field validation, while Prefab's bundled renderer spreads unknown component props onto DOM nodes and mounts `{type: "<string>"}` component dicts inside `DataTable` cells and `ExpandableRow` `_detail`).
 
-- `overviewDashboard` and `plotAnalytics` render component trees this project wrote. The
-  server knows every component in the tree before a call happens
-  (the registry built by `_composite_tools()` at `src/nextdns_mcp/server.py`).
-- FastMCP's `GenerativeUI` provider is the other shape: the **model** writes Python and
-  the server executes it (`generate_prefab_ui(code, data)` answers with a `PrefabApp`).
-  Nothing else in the catalog runs caller-authored code.
-
-Executing model-written Python in a process that holds the NextDNS API key is a different
-risk class from every other tool, and the exposures were concrete — most of them inherited
-from the upstream defaults the provider starts from:
-
-- `prefab_ui.sandbox.PyodideSandbox` copies `os.environ` verbatim into the Deno worker,
-  and generated code runs with Pyodide's full `os` module, so `NEXTDNS_API_KEY` was
-  readable from model-authored code (`src/nextdns_mcp/generative_sandbox.py`).
-- The upstream worker is granted a 4 GiB V8 heap and keeps one warm interpreter reused
-  across calls: a runaway render costs the host memory, and imports from one call can
-  poison later ones (`src/nextdns_mcp/generative_sandbox.py`).
-- The worker is a lazily-started subprocess that, once started, outlived the server that
-  started it (issue #408).
-- The answer is a tree the **client** renders, across boundaries this server cannot
-  verify: iframe sandboxing, CSP, navigation policy. Those guarantees belong to the host
-  ([docs/generative-ui.md](../generative-ui.md)).
-
-The options were: enable the provider by default as upstream would have it; ship it
-hardened behind an explicit opt-in; or not ship it. Default-on makes every deployment of a
-DNS-management server a code-execution host without asking. Not shipping it leaves a real
-capability — model-authored views over real data — unavailable to the hosts that want it
-and can sandbox it.
+Default-on generative UI turns every DNS deployment into a code-execution host, while reusing a warm Pyodide interpreter across renders leaks shared class mutations (`Card.EVIL` monkeypatching) across prompt-injected DNS payloads because Pyodide `0.27.8` provides no hermetic JS+WASM snapshot rollback API. Host-side sandboxing obligations are specified in [docs/generative-ui.md](../generative-ui.md).
 
 ## Decision
 
-**Ship the provider opt-in, harden it on the server side, and write the host's
-obligations down instead of assuming them.**
+**Ship generative UI strictly opt-in, execute every render in a disposable single-use Deno/Pyodide subprocess over a content-addressed persistent/pre-baked cache, and validate serialized wire trees against a closed component-property and local-state contract.**
 
-- The flag is read at mount time and nowhere else. `is_generative_ui_enabled()` is true
-  only for `true`/`1`/`on`/`yes` (`src/nextdns_mcp/config.py`), and an
-  unrecognized value fails startup with `ConfigurationError` rather than quietly
-  disabling the feature (`validate_configuration()`'s env parse, `src/nextdns_mcp/config.py`). `build_mcp_server()` mounts
-  the provider only when the flag is true (`register_generative_ui_provider()` at `src/nextdns_mcp/catalog.py`, called at `src/nextdns_mcp/server.py`, with the gate in
-  `src/nextdns_mcp/catalog.py`).
-- The catalog stays self-describing under the flag and under read-only mode.
-  `published_tool_names()` adds the provider's names through
-  `enabled_generative_ui_tool_names()` under the same decision that
-  `register_generative_ui_provider()` applies (`src/nextdns_mcp/catalog.py`), so the
-  `initialize` instructions and schema validation's completeness checks see the pair
-  exactly when the provider publishes it: both `generate_prefab_ui` and
-  `search_prefab_components` normally, or `search_prefab_components` alone under
-  `NEXTDNS_READ_ONLY=true` (where the provider omits `generate_prefab_ui` via
-  `include_generate_tool=False`, and the tool refuses direct calls in
-  `src/nextdns_mcp/generative.py`). No consumer hardcodes the conditional surface.
-  The container E2E generative-UI preflight is separate: it starts the container with
-  `NEXTDNS_GENERATIVE_UI=on` and without read-only mode, and requires the full pair
-  (`_missing_generative_ui_tools()` in `scripts/container_e2e_validation.py`, called by
-  `preflight_generative_ui()` in `scripts/container_e2e_phases.py`), so it would fail a
-  read-only container that withheld `generate_prefab_ui`.
-- The two tools are partitioned by what they answer with, declared once on the module
-  that registers them and exported so validation imports the split instead of restating
-  it: `generate_prefab_ui` answers with UI content (so no payload exists for a schema to
-  pin), `search_prefab_components` answers with plain JSON whose shape validation pins
-  (`src/nextdns_mcp/catalog.py`).
-- Code execution is annotated as code execution: `generate_prefab_ui` carries
-  `read_only_hint=False, destructive_hint=False, open_world_hint=False`, while
-  `search_prefab_components` is read-only (`src/nextdns_mcp/generative.py`). A
-  tool that runs generated code is never published as a read.
-- The upstream sandbox is owned, not trusted or subclassed. `DenoPyodideSandbox`
-  (`src/nextdns_mcp/generative_sandbox.py`) keeps the worker's whole lifecycle in this
-  repository — the subprocess environment carries only an explicit allowlist of variables,
-  the V8 heap is bounded to 1 GiB, and the worker is discarded after every execution so no
-  interpreter state survives a call (`src/nextdns_mcp/generative_sandbox.py`). Inheriting `prefab_ui.sandbox.PyodideSandbox` and overriding its private
-  startup was the earlier shape; it meant an upstream rename of that private surface could
-  silently drop one of these guards, so the class now speaks the runner's wire protocol
-  itself. The Deno invocation is pinned:
-  `--no-config`, `--frozen` against the vendored lock, and network to
-  `cdn.jsdelivr.net:443` only (`src/nextdns_mcp/generative_sandbox.py`). Size and time are
-  budgeted — 32 KiB of code, 128 KiB of data, 256 KiB of result, 10 s of execution, and a
-  separate 60 s cold-start budget so a Pyodide boot never eats the user-code timeout — and
-  the worker's stdout is read under a byte cap (`src/nextdns_mcp/generative_sandbox.py`).
-  The data budget is charged on the JSON the worker is handed, not on the argument as it
-  arrived: the request frame escapes non-ASCII text, so charging the text let one document
-  pass as JSON text and fail as a dict (`src/nextdns_mcp/generative_validation.py`).
-  The shared Deno/Pyodide dependency cache is populated once on first boot by a
-  throwaway worker and then sealed read-only, each execution gets its own writable scratch directory removed
-  in `finally`, and worker file writes are capped at 64 MiB (`RLIMIT_FSIZE`). Hosts without POSIX
-  file-size limits refuse sandbox startup rather than run uncapped
-  (`src/nextdns_mcp/generative_sandbox.py`).
-- A failure mode that was observed is refused before execution: an AST walk rejects a
-  chart nested inside a `Tab`, because tab panels initialize at 0 px width and the chart
-  renders blank with nothing for the caller to act on
-  (`src/nextdns_mcp/chart_placement.py`).
-- The renderer resource ships with an empty local `ResourceCSP` — `resourceDomains`,
-  `connectDomains`, `frameDomains` and `baseUriDomains` are all empty — rather than the
-  domains the upstream renderer declares, because generated Python executes in this
-  server's sandbox and a completed result needs no external origin to display
-  (`bundled_renderer_csp()` at `src/nextdns_mcp/renderer_resource.py`). The tree the resource renders is
-  held to a passive allowlist server-side: registered component types minus the active
-  primitives, display-only actions only, no reactive name resolution, no inline or
-  external CSS (`validate_generated_tree()` at `src/nextdns_mcp/generative_validation.py`). What the
-  host must add around it is documented, not implied
-  ([docs/generative-ui.md](../generative-ui.md)).
-- The subprocess belongs to the provider that started it. The provider's own FastMCP
-  lifespan pre-starts a small bounded pool of never-executed workers in the background,
-  assigns each to a single render (falling back to a request-path cold start when the
-  pool is empty), and cancels warm-up tasks and stops idle and in-flight workers off
-  the event loop so a slow teardown cannot stall the rest of shutdown. Teardown runs
-  to completion before a cancellation that reaches it is re-raised, and a cancelled
-  warm-up keeps ownership of its subprocess through the spawn's completion and its
-  reap. When the render's reap and the teardown sweep overlap on the same worker,
-  the second `stop()` waits for that reap (signalled via `_stopped_reap_done`) rather
-  than returning over a live subprocess, and a worker being reaped through
-  `stop()` stays tracked until it ends — teardown never returns over a child
-  whose reap it owns (`_discard_worker`, `_stop_workers`, `stop()`). A freshly
-  spawned process is tracked under `_state_lock` immediately after spawn and
-  before `_await_ready`, and async-owned startup and bootstrap reaps
-  (`_spawn_and_ready`'s ready-failure and closed-during-boot reaps,
-  `_reap_cancelled_startup`, and the bootstrap reap in
-  `_populate_and_seal_cache`) are counted under `_stopped_reap_done`, so
-  `stop()` terminates an in-flight cold start and waits until every child
-  process owned by that sandbox has exited. A pooled worker that
-  died while idle is detected before the render and re-started on the cold-start
-  budget, not the execution one; dispatch takes the published worker once and
-  never re-polls it, so a death in that window is answered by the exchange's
-  dead-worker error rather than a replacement boot inside the execution
-  timeout. Idle pooled workers wait outside the render
-  semaphore, so peak live workers per provider is
-  `WORKER_POOL_SIZE + MAX_CONCURRENT_SANDBOXES` (`src/nextdns_mcp/generative.py`).
+1. **Opt-in mount, catalog parity, and read-only gating.**
+   - Mount `PrefabGenerativeUI` only when `NEXTDNS_GENERATIVE_UI` parses as `true`/`1`/`on`/`yes`; reject unrecognized boolean tokens at startup with `ConfigurationError`.
+   - Derive conditional catalog names from one source (`published_tool_names()`): publish both `generate_prefab_ui` (`read_only_hint=False, destructive_hint=False, open_world_hint=False`) and `search_prefab_components` (`read_only_hint=True`) normally, and withhold and refuse `generate_prefab_ui` whenever the server's `ServerConfig` is `read_only` ([ADR 0004](0004-lazy-singletons-and-server-lifespan.md)).
+   - Point `generate_prefab_ui` at the single canonical bundled renderer URI and CSP defined in [ADR 0005](0005-curated-fastmcp-apps.md).
+
+2. **Disposable single-use worker lifecycle, persistent cache, janitor, and `1 + 2` pool.**
+   - Execute every `generate_prefab_ui` call in a fresh Deno+Pyodide subprocess terminated and reaped in `finally` across all transports (`stdio` and `http`). Never reuse an interpreter across renders and never add session-isolation configuration flags.
+   - Store the Deno/Pyodide dependency cache at a deterministic path keyed by `sha256(deno.lock)[:16]`: `$XDG_CACHE_HOME/nextdns-mcp/sandbox-<sha16>` on hosts (populated atomically once and sealed owner-only `0o500` directories / `0o400` files) and a build-time pre-populated directory in `Dockerfile` and `Dockerfile.alpine` owned by `root` with read-only `0o555` / `0o444` modes so non-root `appuser` performs zero runtime `cdn.jsdelivr.net` fetches. Grant `--allow-net=cdn.jsdelivr.net:443` only during one-time cache bootstrap, never on render workers.
+   - Use `lstat()` on all seal/unseal directory walks so symlinks are never traversed. Run an off-loop startup janitor (`asyncio.to_thread`) before pool warm-up that removes orphaned `nextdns-mcp-sandbox-scratch-*` and legacy temp directories owned by `os.geteuid()` after `lstat()` non-symlink verification.
+   - Fix pool constants at `WORKER_POOL_SIZE = 1` and `MAX_CONCURRENT_SANDBOXES = 2` (peak live workers `<= 3`; each worker boots at ~436 MB RSS with a 1 GiB V8 heap limit via `DENO_V8_FLAGS` and up to 4 GiB theoretical `wasm32` linear memory). Count in-flight `_warm_tasks` toward pool capacity, await an already-spawning warm task on checkout instead of spawning uncounted duplicates, replenish the pool after releasing the active render slot, and reap all provider-owned children in `PrefabGenerativeUI.lifespan()` via one cancellation-shielded reap helper.
+   - Launch workers through `_RLIMIT_LAUNCHER` (`setrlimit(RLIMIT_FSIZE, 64 MiB)` followed by in-place `os.execvp` into the pre-resolved absolute `deno` binary; fail closed on non-POSIX hosts lacking `RLIMIT_FSIZE`) with a secret-stripped env allowlist, `--no-config`, `--frozen`, `--cached-only` against vendored `runner.js` and `deno.lock` (`npm:pyodide@0.27.8`) resolved via public `importlib` paths ([ADR 0008](0008-upstream-integration-compatibility-surface.md)), `Deno.permissions.revoke` before user code runs, bounded stdout, 32 KiB code / 128 KiB UTF-8 JSON data / 256 KiB result budgets, and 10 s execution / 60 s startup timeouts (numeric latency gates in [ADR 0011](0011-deterministic-gates.md)).
+
+3. **Single component registry, closed wire validation, AST pre-checks, and model guidance.**
+   - Maintain one canonical component registry (`src/nextdns_mcp/apps/generative/components.py`) driving `SANDBOX_PRELUDE` imports, `ALLOWED_COMPONENT_TYPES`, per-component wire property allowlists (`model_fields` names/aliases plus `type`, `key`, `children`, `let`), and chart/tab sets. Never override `DataTable` with a positional subclass shim in `SANDBOX_PRELUDE`.
+   - Validate the worker's serialized `wire` `dict` in one iterative pass (`validate_generated_tree`) and return `ToolResult(content=summary, structured_content=wire)` directly without `PrefabApp.from_json` re-parsing or `RenderedApp` subclassing:
+     - Allow only top-level envelope keys `{"$prefab", "view", "state", "css", "mode"}` with `$prefab == {"version": "0.3"}` and `mode` in `{"light", "dark"}` (`tools` rejected).
+     - Enforce per-component closed prop allowlists (rejecting `dangerouslySetInnerHTML`, `is`, `srcDoc`, `formAction`, and `style` dicts) and utility-token charsets on `css_class`, `cell_class`, and `header_class`.
+     - Promote dicts in data positions (`DataTable` `rows`, `ExpandableRow` `_detail`, `state`, and `SetState` literals) to component validation whenever `node.get("type") in ALL_RENDERER_COMPONENT_TYPES` (`ALLOWED_COMPONENT_TYPES | DISALLOWED_RENDERER_COMPONENT_TYPES`), where `DISALLOWED_RENDERER_COMPONENT_TYPES` rejects `Embed`, `Slot`, `DropZone`, `Svg`, `Mermaid`, `Audio`, `Video`, and `Image`. Scope `$`-prefix state-key checks strictly to component props and top-level `wire["state"]` keys so DNS rows such as `{"type": "TXT", "name": "$ORIGIN"}` pass as data.
+     - Allow local state actions (`setState`, `toggleState`, `appendState`, `popState`) with static non-`$` keys plus `openLink` (literal `https://` `url`, no `{{ }}`), `showToast`, and `closeOverlay`; ban `toolCall`, `fetch`, `sendMessage`, `updateContext`, `invokeAppTool`, `callHandler`, `setInterval`, `openFilePicker`, and `requestDisplayMode`.
+     - Validate `wire["css"]` by O(1) membership in a precomputed `frozenset` of `PrefabApp(theme=Theme(accent=h)).to_json()["css"]` (`h` in `0..360`) plus `DASHBOARD_THEME`; require `#RRGGBB` or `var(--chart-1..5)` chart colors, delimiter-free `dataKey`/slice labels, literal `https://` `Link.href`, and literal `Markdown.content` without `{{ }}` (reactive text uses `Text`/`Metric` `.rx`).
+   - Run a single-pass pre-sandbox AST check (`code_checks.py`) rejecting charts nested inside `Tab` across all four syntactic forms, checking component kwargs against `model_fields` names/aliases with `difflib.get_close_matches` suggestions (`searchable` -> `search`), and rejecting banned component/action imports with actionable alternatives.
+   - Keep `GENERATE_DOC` to 200–250 words backed by sandbox-tested canonical recipes, and append a fixed compatibility footer to `search_prefab_components` noting the upstream `result_key` no-op and `toolCall` ban without mutating upstream guide text.
 
 ## Consequences
 
-**Gained**
-
-- Hosts that want model-authored views over real data can have them; everyone else keeps a
-  server that runs no caller-authored code.
-- The default catalog is unchanged (81 tools), and the conditional pair is derived from
-  the same flag everywhere the catalog is reasoned about.
-- Hardening sits where the risk is: no key material in the worker, a bounded heap, one
-  fresh interpreter per call, pinned dependencies inside the sandbox, and byte/time
-  ceilings on both directions of the exchange.
-
-**Accepted costs**
-
-- Two published tools are conditional, so any new consumer that pins the catalog must read
-  the flag or import the server's accessors
-  (`generative_ui_tool_names()` and friends, `src/nextdns_mcp/catalog.py`); a
-  hardcoded list goes stale silently.
-- The provider used to borrow nine private FastMCP members (`_gen`, `_build_csp`,
-  `_local._add_component`, `_setup_done`, `_get_sandbox`, `_sandbox`, `_tool_name`,
-  `_components_tool_name`, `_include_components_tool`), and a FastMCP bump could have
-  broken the borrow at request time. That borrow is gone: the provider composes its own
-  tools and resource through `Provider`'s documented hooks and prefab-ui's public
-  functions, so no private-member contract needs to ride along with the
-  `fastmcp>=4.1.8` floor.
-- Deno is a runtime dependency of the opt-in feature: with no `deno` on `PATH` the
-  provider raises when the sandbox first starts
-  (`src/nextdns_mcp/generative_sandbox.py`).
-- Sandbox teardown is deliberately *not* in the server lifespan: that keeps the core
-  lifespan independent of the optional generative module. A future optional subsystem
-  owned by the server needs its own shutdown owner — the process-global registry that
-  used to own the sandboxes killed sibling servers' subprocesses (issue #542).
-- The host contract is not enforced here. A client that cannot sandbox an iframe or apply
-  a CSP is told what to restrict instead ([docs/generative-ui.md](../generative-ui.md)),
-  and the server's own guards are defense in depth, not a substitute.
+- Default deployments expose zero code-execution surface, while opt-in hosts gain local-state interactive Prefab composition with air-gapped CSP, cross-call process hermeticity, and zero runtime CDN dependencies.
+- Closed `model_fields` property validation, `Theme` frozenset checks, and `ALL_RENDERER_COMPONENT_TYPES` table-cell promotion close DOM-prop, CSS, and cell-mounting injection paths without fragile regex sanitizers.
+- Disallowing `toolCall` and external media inside generated views keeps generative UI strictly display-and-local-state; interactive server callbacks belong exclusively to curated `FastMCPApp` views ([ADR 0005](0005-curated-fastmcp-apps.md)).
