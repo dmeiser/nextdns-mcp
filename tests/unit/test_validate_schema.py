@@ -457,7 +457,7 @@ def test_catalog_constants_are_imported_not_restated():
     drift between them and the module that actually decides what is registered is
     invisible until a container and the validator disagree about the catalog.
     """
-    from nextdns_mcp import spec_tools
+    from nextdns_mcp import spec as spec_tools
     from nextdns_mcp.catalog import composite_tool_names
     from nextdns_mcp.config import is_generative_ui_enabled
     from nextdns_mcp.server import published_tool_names

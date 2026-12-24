@@ -286,7 +286,7 @@ class TestCallLogMiddleware:
         a harness that sees no record would conclude the model never tried, when
         in fact the call blew up. The raise itself must reach the caller too.
         """
-        from nextdns_mcp import spec_tools
+        from nextdns_mcp.spec import tools as spec_tools
 
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")

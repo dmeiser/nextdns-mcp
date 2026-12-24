@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Enforce ADR 0011 repository invariants (Phases 0 and 1A-1).
+"""Enforce ADR 0011 repository invariants (Phases 0, 1A-1, and 2A).
 
 Rules still migrating out of legacy code are listed below by target phase:
-- Phase 2: ban runtime ``jsonschema`` imports in ``src/nextdns_mcp/`` and private
-  FastMCP search hooks (``_make_search_tool``, ``_make_call_tool``,
-  ``_search_result_serializer``).
+- Phase 2B: ban private FastMCP search hooks (``_make_search_tool``,
+  ``_make_call_tool``, ``_search_result_serializer``).
 - Phase 3: ban ``FunctionTool.fn`` reassignment and unredacted URL log arguments.
 - Phase 4: cap security/upstream ticket references in ``src/`` comments at <= 10.
 """
@@ -63,6 +62,27 @@ def _is_private_pyodide_import(node: ast.Import) -> bool:
     )
 
 
+def _is_jsonschema_from(node: ast.ImportFrom) -> bool:
+    return node.module == "jsonschema" or (node.module is not None and node.module.startswith("jsonschema."))
+
+
+def _is_jsonschema_import(node: ast.Import) -> bool:
+    return any(alias.name == "jsonschema" or alias.name.startswith("jsonschema.") for alias in node.names)
+
+
+def _check_import_node(rel: str, node: ast.AST, errors: list[str]) -> None:
+    if isinstance(node, ast.ImportFrom):
+        if _is_private_pyodide_from(node):
+            errors.append(f"{rel}:{node.lineno}: banned private import {node.module!r}")
+        if _is_jsonschema_from(node):
+            errors.append(f"{rel}:{node.lineno}: runtime jsonschema import forbidden in src/nextdns_mcp")
+    elif isinstance(node, ast.Import):
+        if _is_private_pyodide_import(node):
+            errors.append(f"{rel}:{node.lineno}: banned private import of prefab_ui.sandbox._pyodide")
+        if _is_jsonschema_import(node):
+            errors.append(f"{rel}:{node.lineno}: runtime jsonschema import forbidden in src/nextdns_mcp")
+
+
 def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
     is_transport = rel == "src/nextdns_mcp/transport.py"
     check_env = rel not in ENV_ACCESS_ALLOWED_FILES
@@ -77,10 +97,7 @@ def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
             errors.append(f"{rel}:{node.lineno}: direct _api_request call outside transport.py")
         if isinstance(node, ast.Attribute) and node.attr in BANNED_PRIVATE_ATTRS:
             errors.append(f"{rel}:{node.lineno}: banned private upstream attribute {node.attr!r}")
-        if isinstance(node, ast.ImportFrom) and _is_private_pyodide_from(node):
-            errors.append(f"{rel}:{node.lineno}: banned private import {node.module!r}")
-        if isinstance(node, ast.Import) and _is_private_pyodide_import(node):
-            errors.append(f"{rel}:{node.lineno}: banned private import of prefab_ui.sandbox._pyodide")
+        _check_import_node(rel, node, errors)
         if isinstance(node, ast.Assign):
             errors.extend(
                 f"{rel}:{node.lineno}: forbidden __class__ reassignment"

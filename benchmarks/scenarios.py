@@ -133,7 +133,7 @@ def _build_mcp_server(environ: dict[str, str] | None = None) -> Any:
 
 
 def _spec_routes() -> list[Any]:
-    routes_mod = _import_any(("nextdns_mcp.spec_routes", "nextdns_mcp.spec.routes"))
+    routes_mod = _import_any(("nextdns_mcp.spec.loader", "nextdns_mcp.spec_routes"))
     return list(_attr_any(routes_mod, ("spec_routes",))())
 
 
@@ -1527,7 +1527,7 @@ def profile_bm25_search() -> Callable[[], Awaitable[Any]]:
     global _PROFILE_TOOLS
     ts_mod = _import_any(("nextdns_mcp.tool_search",))
     build_transform = _attr_any(ts_mod, ("build_search_transform",))
-    spec_mod = _import_any(("nextdns_mcp.spec_tools",))
+    spec_mod = _import_any(("nextdns_mcp.spec.tools",))
     endpoints = _attr_any(spec_mod, ("endpoints_for_routes",))()
     transform = build_transform("bm25", endpoints=endpoints)
     if _PROFILE_TOOLS is None:

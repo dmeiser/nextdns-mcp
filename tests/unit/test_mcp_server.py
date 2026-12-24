@@ -1,6 +1,5 @@
 """Unit tests for MCP server creation (server_factory.py create_mcp_server)."""
 
-import importlib
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,7 +8,6 @@ import pytest
 from fastmcp import Client, FastMCP
 
 from nextdns_mcp import clients as client_module
-from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
 from nextdns_mcp.resources import server_lifespan
 from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
@@ -30,14 +28,20 @@ class TestCreateMcpServer:
         assert isinstance(result, FastMCP)
         assert result.name == "NextDNS MCP Server"
 
-    def test_registers_strip_extra_fields_middleware(self, mock_api_key, monkeypatch):
-        """create_mcp_server installs the StripExtraFieldsMiddleware."""
+    def test_registers_two_middleware_chain_without_strip_extra_fields(self, mock_api_key, monkeypatch):
+        """create_mcp_server installs CallToolShapeMiddleware then CallLogMiddleware."""
+        from nextdns_mcp.call_log import CallLogMiddleware
+        from nextdns_mcp.tool_search import CallToolShapeMiddleware
+
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        monkeypatch.setenv("NEXTDNS_CALL_LOG", "/tmp/test-call-log.jsonl")
 
         result = create_mcp_server()
 
         middlewares = getattr(result, "middleware", None) or []
-        assert any(isinstance(m, StripExtraFieldsMiddleware) for m in middlewares)
+        app_middlewares = [type(m) for m in middlewares if type(m).__module__.startswith("nextdns_mcp.")]
+        assert app_middlewares == [CallToolShapeMiddleware, CallLogMiddleware]
 
     @pytest.mark.asyncio
     async def test_no_tools_until_registered_by_server(self, mock_api_key, monkeypatch):
@@ -679,12 +683,3 @@ class TestDownloadOwnershipIsPerServer:
                 fastmcp_request_ctx.reset(token_a)
 
         assert not server_a_csv.exists()
-
-
-class TestLegacyOpenApiImportPath:
-    """`nextdns_mcp.openapi.create_mcp_server` keeps resolving (WORK-518)."""
-
-    def test_legacy_import_re_exports_the_current_builder(self):
-        legacy = importlib.import_module("nextdns_mcp.openapi")
-        assert legacy.create_mcp_server is create_mcp_server
-        assert create_mcp_server.__module__ == "nextdns_mcp.server_factory"

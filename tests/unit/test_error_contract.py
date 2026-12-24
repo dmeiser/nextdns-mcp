@@ -25,7 +25,7 @@ import httpx
 import pytest
 
 from nextdns_mcp import clients as client_module
-from nextdns_mcp import server, spec_tools
+from nextdns_mcp import server
 from nextdns_mcp.errors import (
     MAX_RESPONSE_BODY_CHARS,
     TRUNCATION_MARKER,
@@ -35,6 +35,7 @@ from nextdns_mcp.errors import (
     upstream_error_codes,
 )
 from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEYS
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.doh import dohLookup
 from nextdns_mcp.tools.plots import plotAnalytics

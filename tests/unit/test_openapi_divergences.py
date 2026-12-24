@@ -1,7 +1,7 @@
 """Parity checks for the shipped OpenAPI document's ``x-mcp-divergences`` metadata."""
 
 from nextdns_mcp.catalog import composite_tool_names
-from nextdns_mcp.spec_tools import load_spec
+from nextdns_mcp.spec.loader import load_spec
 
 
 def test_declared_composite_tools_match_the_catalog():

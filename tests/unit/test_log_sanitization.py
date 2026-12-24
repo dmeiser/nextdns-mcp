@@ -15,24 +15,22 @@ SPDX-License-Identifier: MIT
 import io
 import logging
 import sys
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import httpx
 import pytest
-from fastmcp.exceptions import ToolError
 from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import clients as client
-from nextdns_mcp import generative_validation, spec_tools
+from nextdns_mcp import generative_validation
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
-from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import doh, plots
 
 if TYPE_CHECKING:
-    from fastmcp import FastMCP
+    pass
 
 # What a caller can put into a profile id, a URL path, or a tool name: a record
 # break that forges a complete CRITICAL line, and an ANSI escape that repaints
@@ -293,27 +291,6 @@ class TestCitedCallSites:
         for msg in messages:
             assert not CONTROL_CHARS_PATTERN.search(msg)
 
-    @pytest.mark.asyncio
-    async def test_relaxation_failure_logs_an_escaped_tool_name(
-        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        middleware = StripExtraFieldsMiddleware()
-
-        async def failing_schema_fetch(*args: object) -> dict[str, object]:
-            raise RuntimeError("could not read the parameter schema")
-
-        monkeypatch.setattr(middleware, "_tool_parameters", failing_schema_fetch)
-
-        with caplog.at_level(logging.ERROR, logger="nextdns_mcp.relaxation"), pytest.raises(ToolError):
-            await middleware._prepare_arguments(
-                cast("FastMCP[Any]", SimpleNamespace()), f"getProfile{_FORGED_LINE}", {}
-            )
-
-        messages = [record.getMessage() for record in caplog.records]
-        assert any("Failed to prepare arguments for tool 'getProfile\\r\\n" in msg for msg in messages)
-        for msg in messages:
-            assert not CONTROL_CHARS_PATTERN.search(msg)
-
 
 class TestSecurityRefusalWarnings:
     """SEC-12: generative-tree and spec-tool path refusals log a WARNING carrying no credential."""
@@ -378,7 +355,7 @@ class TestSecurityRefusalWarnings:
         routes = {route.operation_id: route for route in spec_tools.spec_routes()}
         tool = spec_tools.SpecApiTool(routes["getDenylist"])
 
-        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec_tools"):
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec.tools"):
             result = await tool.run({"profile_id": f"../{self._USERINFO}?token=supersecret{_FORGED_LINE}"})
 
         assert result.is_error
@@ -388,7 +365,7 @@ class TestSecurityRefusalWarnings:
         warnings = [
             r.getMessage()
             for r in caplog.records
-            if r.name == "nextdns_mcp.spec_tools" and r.levelno == logging.WARNING
+            if r.name == "nextdns_mcp.spec.tools" and r.levelno == logging.WARNING
         ]
         assert warnings == ["Spec tool getDenylist refused unsafe path arguments: profile_id"]
         for msg in warnings:
@@ -409,7 +386,7 @@ class TestSecurityRefusalWarnings:
         routes = {route.operation_id: route for route in spec_tools.spec_routes()}
         tool = spec_tools.SpecApiTool(routes["getDenylist"])
 
-        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec_tools"):
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec.tools"):
             result = await tool.run({"profile_id": self._TOKEN_ID})
 
         assert result.is_error
@@ -419,7 +396,7 @@ class TestSecurityRefusalWarnings:
         warnings = [
             r.getMessage()
             for r in caplog.records
-            if r.name == "nextdns_mcp.spec_tools" and r.levelno == logging.WARNING
+            if r.name == "nextdns_mcp.spec.tools" and r.levelno == logging.WARNING
         ]
         assert warnings == ["Spec tool getDenylist refused a malformed profile_id"]
         for msg in warnings:

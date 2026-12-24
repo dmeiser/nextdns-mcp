@@ -467,7 +467,7 @@ def _dashboard_answer(section: str) -> tuple[str, ...]:
     they aggregate several endpoints) gets no alternative, because no single
     endpoint is that answer.
     """
-    from nextdns_mcp.spec_tools import spec_routes
+    from nextdns_mcp.spec.loader import spec_routes
     from nextdns_mcp.tools.dashboard import DASHBOARD_SECTION_ENDPOINTS
 
     endpoint = DASHBOARD_SECTION_ENDPOINTS.get(section)

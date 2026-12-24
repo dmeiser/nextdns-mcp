@@ -13,7 +13,7 @@ SPDX-License-Identifier: MIT
 """
 
 from nextdns_mcp.catalog import composite_tool_names
-from nextdns_mcp.spec_routes import spec_tool_names
+from nextdns_mcp.spec.loader import spec_tool_names
 from nextdns_mcp.usage import ADVERTISE_CATALOG_MAX_TOOLS, server_instructions
 
 

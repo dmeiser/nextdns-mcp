@@ -25,8 +25,9 @@ import pytest_asyncio
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import config as config_module
-from nextdns_mcp import spec_tools, transport
+from nextdns_mcp import transport
 from nextdns_mcp.resources import ServerResources
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects

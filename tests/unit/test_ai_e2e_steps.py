@@ -725,7 +725,7 @@ class TestDashboardAnswer:
 
         import yaml
 
-        from nextdns_mcp import spec_tools
+        from nextdns_mcp import spec as spec_tools
         from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
         from scripts import ai_e2e_steps as steps
 

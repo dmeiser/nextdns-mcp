@@ -43,8 +43,8 @@ from nextdns_mcp.server import (
     generative_ui_data_tool_names,
     published_tool_names,
 )
-from nextdns_mcp.spec_tools import SPEC_PATH, load_spec, spec_tool_names
-from nextdns_mcp.spec_tools import WITHHELD_OPERATIONS as WITHHELD_OPERATIONS
+from nextdns_mcp.spec.loader import SPEC_PATH, load_spec, spec_tool_names
+from nextdns_mcp.spec.loader import WITHHELD_OPERATIONS as WITHHELD_OPERATIONS
 
 
 def local_tool_names() -> frozenset[str]:

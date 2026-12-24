@@ -18,7 +18,8 @@ import yaml
 from fastmcp import Client, FastMCP
 
 from nextdns_mcp import server as server_module
-from nextdns_mcp import spec_tools, transport
+from nextdns_mcp import transport
+from nextdns_mcp.spec import tools as spec_tools
 
 SPEC_OPERATIONS = 79
 WITHHELD = ("streamLogs",)
@@ -32,8 +33,9 @@ COMPOSITES = (
 def _fake_api(payload: dict[str, Any], calls: list[Any]):
     """Stand in for the HTTP layer, recording how the endpoint was addressed."""
 
-    async def _request(method, url, params=None, json_body=None, **extra):
-        calls.append({"method": method, "url": url, "params": params, "body": json_body, **extra})
+    async def _request(method, url, params=None, json_body=None, content=None, **extra):
+        body = json.loads(content) if content is not None else json_body
+        calls.append({"method": method, "url": url, "params": params, "body": body, **extra})
         return payload
 
     return _request
@@ -298,7 +300,11 @@ class TestToolCall:
             path="/weird/{thing_id}",
             summary="Weird",
             description="",
-            flat_param_schema={"properties": {}, "required": ["thing_id"]},
+            flat_param_schema={
+                "type": "object",
+                "properties": {"thing_id": {"type": "string"}},
+                "required": ["thing_id"],
+            },
             parameter_map={},
         )
 
@@ -469,7 +475,7 @@ class TestRegistration:
         # needs here is the accepted interval range and the worked example.
         assert "interval`` must be between 60 and 86400 seconds" in tools["plotAnalytics"].description
         # WORK-649: composites carry the same human-readable titles as spec tools.
-        from nextdns_mcp.spec_tools import title_of
+        from nextdns_mcp.spec.titles import title_of
 
         for name in COMPOSITES:
             assert tools[name].title == title_of(name)
@@ -550,17 +556,17 @@ class TestPublishedTitles:
 
     @pytest.mark.parametrize(("operation_id", "expected"), CASES)
     def test_the_title_splits_the_camel_case(self, operation_id, expected):
-        from nextdns_mcp.spec_tools import title_of
+        from nextdns_mcp.spec.titles import title_of
 
         assert title_of(operation_id) == expected
 
     def test_an_id_with_no_word_characters_falls_back_to_the_id_itself(self):
-        from nextdns_mcp.spec_tools import title_of
+        from nextdns_mcp.spec.titles import title_of
 
         assert title_of("") == ""
 
     def test_every_published_tool_carries_a_segmented_title(self):
-        from nextdns_mcp import spec_tools as spec
+        from nextdns_mcp import spec
 
         for route in spec.spec_routes(spec.load_spec()):
             if not route.operation_id:
@@ -574,8 +580,8 @@ class TestDescriptionsSteerTheReader:
     """The two descriptions gemma-4-12b read before choosing a worse tool."""
 
     def _describe(self, operation_id):
-        from nextdns_mcp import spec_tools as spec
-        from nextdns_mcp.spec_descriptions import describe
+        from nextdns_mcp import spec
+        from nextdns_mcp.spec.descriptions import describe
 
         for route in spec.spec_routes(spec.load_spec()):
             if route.operation_id == operation_id:
@@ -588,8 +594,16 @@ class TestDescriptionsSteerTheReader:
         assert "embeds every section" in text
 
     def test_a_whole_collection_write_points_at_the_entry_tools(self):
-        """Its old wording ("instead of adding or removing entries one at a time")
-        read as encouragement to use it FOR a remove - which gemma did."""
+        """Replace descriptions name the real sibling entry tools with no placeholders."""
         text = self._describe("replaceSecurityTLDs")
-        assert "SET THE WHOLE COLLECTION" in text
-        assert "removeFromX" in text
+        assert "addSecurityTLD" in text
+        assert "removeSecurityTLD" in text
+        assert "removeFromX" not in text
+
+    def test_no_openapi_placeholder_tokens_remain(self):
+        from nextdns_mcp import spec
+
+        for route in spec.spec_routes(spec.load_spec()):
+            desc = route.description or ""
+            for token in ("addToX", "removeFromX", "updateXEntry"):
+                assert token not in desc, f"{route.operation_id} still contains {token}"

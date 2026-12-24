@@ -89,6 +89,7 @@ async def _api_request(
     params: dict[str, Any] | None = None,
     json_body: Any = None,
     max_response_bytes: int | None = None,
+    content: bytes | None = None,
 ) -> dict[str, Any]:
     """Make an HTTP request through the access-controlled client and return JSON.
 
@@ -112,7 +113,12 @@ async def _api_request(
     """
     try:
         return await _api_request_json(
-            method, url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
+            method,
+            url,
+            params=params,
+            json_body=json_body,
+            max_response_bytes=max_response_bytes,
+            content=content,
         )
     except AccessDeniedError as e:
         logger.warning("Access denied in %s %s: %s", method, redacted(url), log_safe_error(e))
@@ -134,6 +140,7 @@ async def _api_request_json(
     params: dict[str, Any] | None = None,
     json_body: Any = None,
     max_response_bytes: int | None = None,
+    content: bytes | None = None,
 ) -> dict[str, Any]:
     """Send the request and return its JSON document, raising typed errors on failure.
 
@@ -145,7 +152,9 @@ async def _api_request_json(
     :class:`httpx.Response` so the status, empty-body and error-document
     handling below is the same on both paths.
     """
-    response = await _request_capped(method, url, params, json_body, _rest_response_ceiling(max_response_bytes))
+    response = await _request_capped(
+        method, url, params, json_body, _rest_response_ceiling(max_response_bytes), content=content
+    )
     response.raise_for_status()
     if _is_empty_success(response):
         return {"success": True}
@@ -492,6 +501,7 @@ async def stream_response_capped(
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     json_body: Any = None,
+    content: bytes | None = None,
     max_response_bytes: int,
 ) -> httpx.Response:
     """Stream a request through ``http_client.stream`` under an incremental decoded-byte ceiling.
@@ -504,7 +514,14 @@ async def stream_response_capped(
     stripped, so status and JSON handling read plain decoded bytes.
     """
     request_headers = _capped_request_headers(headers)
-    async with http_client.stream(method, url, params=params, headers=request_headers, json=json_body) as streamed:
+    body_kwargs: dict[str, Any]
+    if content is not None:
+        if not any(k.lower() == "content-type" for k in request_headers):
+            request_headers["Content-Type"] = "application/json"
+        body_kwargs = {"content": content}
+    else:
+        body_kwargs = {"json": json_body}
+    async with http_client.stream(method, url, params=params, headers=request_headers, **body_kwargs) as streamed:
         body = bytearray()
         async for chunk in iter_decoded_body_capped(streamed, max_response_bytes):
             if len(body) + len(chunk) > max_response_bytes:
@@ -561,11 +578,17 @@ async def _singleflight_get(
 
 
 async def _request_capped(
-    method: str, url: str, params: dict[str, Any] | None, json_body: Any, max_response_bytes: int
+    method: str,
+    url: str,
+    params: dict[str, Any] | None,
+    json_body: Any,
+    max_response_bytes: int,
+    *,
+    content: bytes | None = None,
 ) -> httpx.Response:
     """Stream a NextDNS API request under the caller's decoded-byte ceiling."""
     client = await clients.get_api_client_async()
-    if method.upper() == "GET" and json_body is None:
+    if method.upper() == "GET" and json_body is None and content is None:
         return await _singleflight_get(client, method, url, params, max_response_bytes)
     return await stream_response_capped(
         client,
@@ -573,6 +596,7 @@ async def _request_capped(
         url,
         params=params,
         json_body=json_body,
+        content=content,
         max_response_bytes=max_response_bytes,
     )
 
@@ -641,6 +665,7 @@ async def api_request_payload(
     params: dict[str, Any] | None = None,
     json_body: Any = None,
     max_response_bytes: int | None = None,
+    content: bytes | None = None,
 ) -> dict[str, Any]:
     """Perform an API request, reporting every raised failure as an error payload.
 
@@ -653,7 +678,12 @@ async def api_request_payload(
     """
     try:
         return await _api_request(
-            method, url, params=params, json_body=json_body, max_response_bytes=max_response_bytes
+            method,
+            url,
+            params=params,
+            json_body=json_body,
+            max_response_bytes=max_response_bytes,
+            content=content,
         )
     except AccessDeniedError as e:
         return access_denied_payload_for(e)

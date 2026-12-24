@@ -1094,7 +1094,6 @@ source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
     { name = "httpx" },
-    { name = "jsonschema" },
     { name = "opentelemetry-api" },
     { name = "prefab-ui" },
     { name = "pydantic" },
@@ -1106,6 +1105,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "import-linter" },
+    { name = "jsonschema" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1120,7 +1120,6 @@ dev = [
 requires-dist = [
     { name = "fastmcp", specifier = "==4.2.9" },
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "jsonschema", specifier = ">=4.23" },
     { name = "opentelemetry-api", specifier = ">=1.45.2" },
     { name = "prefab-ui", specifier = "==0.21.1" },
     { name = "pydantic", specifier = ">=2.12,<3" },
@@ -1132,6 +1131,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "import-linter", specifier = ">=2.3" },
+    { name = "jsonschema", specifier = ">=4.23" },
     { name = "mypy", specifier = ">=2.4,<3" },
     { name = "pytest", specifier = ">=9.0.0" },
     { name = "pytest-asyncio", specifier = ">=1.2.0" },

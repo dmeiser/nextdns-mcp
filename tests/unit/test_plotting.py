@@ -12,7 +12,7 @@ from prefab_ui.components.charts import ChartSeries
 from nextdns_mcp import chart_ui as chart_ui_module
 from nextdns_mcp import charts as charts_module
 from nextdns_mcp import clients as client_module
-from nextdns_mcp import spec_tools
+from nextdns_mcp import spec as spec_tools
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.tools import plots as plots_module
 from nextdns_mcp.tools.plots import plotAnalytics
@@ -45,7 +45,7 @@ class TestNoPrefabInGeneratedToolPath:
     """
 
     def test_importing_spec_tools_does_not_import_prefab_ui(self):
-        assert_import_excludes(["import nextdns_mcp.spec_tools"], "prefab_ui")
+        assert_import_excludes(["import nextdns_mcp.spec"], "prefab_ui")
 
 
 class TestExtractSeriesLabel:
@@ -694,6 +694,22 @@ class TestPlotAnalyticsSeriesImpl:
         result = await plots_module.plotAnalytics("status", interval=30)
         assert "error" in result
         assert "interval must be at least 60" in result["error"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_interval", [3600.5, True, float("nan")])
+    async def test_non_integer_interval_returns_typed_error(self, clean_env, bad_interval):
+        from typing import Any, cast
+
+        result = await plots_module.plotAnalytics("status", interval=cast(Any, bad_interval))
+        assert isinstance(result, dict)
+        assert result["code"] == "invalid_argument"
+        assert "integer number of seconds" in result["error"]
+
+    def test_docstring_documents_from_to_window_aliases(self):
+        doc = plotAnalytics.__doc__ or ""
+        assert "``from``/``to`` as window aliases" in doc
+        assert "drops them" not in doc
+        assert "does not set the window" not in doc
 
     @pytest.mark.asyncio
     async def test_request_within_budget_forwarded_unchanged(self, clean_env, mock_api_client, monkeypatch):

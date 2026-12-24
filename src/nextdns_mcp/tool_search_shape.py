@@ -26,11 +26,11 @@ from typing import Any
 
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from fastmcp.tools.base import Tool
+from fastmcp.tools.base import Tool, ToolResult
 
 from .constants import is_write_tool
 from .payload import is_prefab_payload
-from .relaxation import append_content_note, sync_result_content
+from .spec.normalize import append_content_note, ignored_arguments_hint, with_ignored_arguments
 from .tool_search_rank import (
     CatalogWordMemos,
     CatalogWords,
@@ -299,7 +299,7 @@ def _annotate_resolved_from(result: Any, supplied: Any, resolved: str | None) ->
         return result
     structured["resolved_from"] = _supplied_name_label(supplied)
     structured["resolved_name"] = resolved
-    sync_result_content(result)
+    result.content = ToolResult(structured_content=structured).content
     return result
 
 
@@ -406,6 +406,9 @@ class CallToolShapeMiddleware(Middleware):
         tools = await self._catalog(context)
         resolved, target = await self._resolve_tool_name(supplied, tools)
         shaped = self._shape_arguments(arguments, resolved, target)
+        ignored = sorted(key for key in shaped if key not in {"name", "arguments"})
+        if ignored:
+            shaped = {key: value for key, value in shaped.items() if key in {"name", "arguments"}}
         downstream = context
         if shaped != arguments:
             # The reshaped call goes downstream on a COPY of the middleware
@@ -413,7 +416,11 @@ class CallToolShapeMiddleware(Middleware):
             # handed: an earlier link in the chain, the call log, or a retry
             # must still see the call exactly as the client sent it.
             downstream = context.copy(message=context.message.model_copy(update={"arguments": shaped}))
-        return _annotate_resolved_from(await call_next(downstream), supplied, resolved)
+        result = _annotate_resolved_from(await call_next(downstream), supplied, resolved)
+        if ignored:
+            own_params = tool_properties(target) if target is not None else ()
+            result = with_ignored_arguments(result, ignored, ignored_arguments_hint(ignored, own_params))
+        return result
 
     def _shape_arguments(self, arguments: dict[str, Any], resolved: str | None, target: Tool | None) -> dict[str, Any]:
         """Rewrite the wrapper: the resolved name, and any parameters lifted into it."""

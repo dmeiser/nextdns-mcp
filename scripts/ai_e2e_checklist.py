@@ -141,7 +141,7 @@ def _spec_endpoints() -> dict[str, str]:
     call. An operation the document renames or drops fails at build time with a
     KeyError naming it, rather than quietly matching no call in a live run.
     """
-    from nextdns_mcp.spec_tools import spec_routes
+    from nextdns_mcp.spec.loader import spec_routes
 
     return {r.operation_id: f"{r.method} {r.path}" for r in spec_routes() if r.operation_id}
 

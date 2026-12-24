@@ -18,7 +18,7 @@ from nextdns_mcp import tool_search_answer as search_answer
 from nextdns_mcp import tool_search_shape as search_shape
 from nextdns_mcp.config import ConfigurationError, get_tool_search_mode
 from nextdns_mcp.server import build_mcp_server, published_tool_names
-from nextdns_mcp.spec_tools import spec_tool_names
+from nextdns_mcp.spec.loader import spec_tool_names
 from tests.unit.conftest import compact_search_results
 
 
@@ -1292,7 +1292,7 @@ class TestQueryIntentOrdering:
 
     @pytest.mark.parametrize(("query", "expected_first", "is_write"), QUERIES)
     def test_the_named_direction_leads(self, query, expected_first, is_write):
-        from nextdns_mcp import spec_tools as spec
+        from nextdns_mcp import spec
         from nextdns_mcp.tool_search import prefer_intent
         from nextdns_mcp.tool_search_rank import rank_by_name_overlap
 

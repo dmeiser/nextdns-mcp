@@ -1,1220 +1,470 @@
-"""Tests for StripExtraFieldsMiddleware."""
+"""Unit tests for ``nextdns_mcp.spec.normalize`` and ``TypedArgumentTool`` contracts.
 
-import gc
+SPDX-License-Identifier: MIT
+"""
+
+from __future__ import annotations
+
 import json
-import logging
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Annotated, Any
+from unittest.mock import patch
 
 import mcp.types
 import pytest
 from fastmcp import Client
-from fastmcp.exceptions import NotFoundError, ToolError
-from fastmcp.server.middleware import MiddlewareContext
-from fastmcp.tools import ToolResult
+from fastmcp.tools.base import ToolResult
+from pydantic import AliasChoices, Field
 
-from nextdns_mcp import relaxation, spec_tools
-from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
+from nextdns_mcp.config import ServerConfig
+from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.server import build_mcp_server
-from tests.conftest import _FakeServer
+from nextdns_mcp.spec import (
+    SpecApiTool,
+    append_content_note,
+    normalize_arguments,
+    spec_routes,
+    with_ignored_arguments,
+)
+from nextdns_mcp.typed_error_tool import TypedArgumentTool
 
 
-def _call_context(
-    name: str, arguments: dict[str, Any] | None, *, fastmcp_context: Any = None
-) -> MiddlewareContext[mcp.types.CallToolRequestParams]:
-    """A real middleware context, so the argument copy behaves as it does in a server."""
-    return MiddlewareContext(
-        message=mcp.types.CallToolRequestParams(name=name, arguments=arguments),
-        fastmcp_context=fastmcp_context,
-    )
+def _config(default_profile: str | None = None) -> ServerConfig:
+    env = {"NEXTDNS_API_KEY": "test-key"}
+    if default_profile is not None:
+        env["NEXTDNS_DEFAULT_PROFILE"] = default_profile
+    return ServerConfig(env, False)
 
 
-def _downstream_arguments(call_next: AsyncMock) -> dict[str, Any] | None:
-    """The arguments the next link in the chain actually received."""
-    return call_next.call_args.args[0].message.arguments
+class TestNormalizeArguments:
+    """Pure argument normalization contract (ADR 0001 §5)."""
 
-
-class TestStripExtraFieldsMiddleware:
-    """Tests for the StripExtraFieldsMiddleware class."""
-
-    @pytest.fixture
-    def middleware(self):
-        """Create middleware instance."""
-        return StripExtraFieldsMiddleware()
-
-    @pytest.fixture
-    def mock_tool(self):
-        """Create a mock tool with defined parameters."""
-        tool = MagicMock()
-        tool.parameters = {
-            "properties": {
-                "domain": {"type": "string"},
-                "record_type": {"type": "string"},
-            }
-        }
-        return tool
-
-    @pytest.fixture
-    def mock_context(self, mock_tool):
-        """Create a mock middleware context."""
-        fastmcp_context = MagicMock()
-        fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=mock_tool)
-        fastmcp_context.fastmcp.list_tools = AsyncMock(return_value=[])
-        return _call_context(
-            "testTool",
-            {
-                "domain": "example.com",
-                "record_type": "A",
-                "extra_field": "should_be_stripped",
-                "unknown": "also_stripped",
-            },
-            fastmcp_context=fastmcp_context,
+    def test_drops_unknown_top_level_keys_and_reports_hint(self) -> None:
+        schema = {"type": "object", "properties": {"profile_id": {"type": "string"}, "from_time": {"type": "string"}}}
+        norm = normalize_arguments(
+            schema,
+            {"profile_id": "abc123", "from": "-7d", "extra": 1, "from_time": "-1d"},
+            tool_name="overviewDashboard",
         )
+        assert norm.arguments == {"profile_id": "abc123", "from_time": "-1d"}
+        assert norm.ignored == ("extra", "from")
+        assert "from_time" in norm.ignored_hint
+        assert "check the tool's parameter list" in norm.ignored_hint
+
+    def test_reports_own_parameter_note_when_ignored_matches_own_param(self) -> None:
+        schema = {"type": "object", "properties": {"domain": {"type": "string"}}}
+        norm = normalize_arguments(schema, {"domain": "x.com"})
+        assert norm.ignored == ()
+        assert norm.ignored_hint == ""
+        from nextdns_mcp.spec.normalize import ignored_arguments_hint
+
+        hint = ignored_arguments_hint(["domain"], {"domain"})
+        assert "inside the `arguments` object" in hint
+        assert "are not parameters of this tool" not in hint
 
-    @pytest.mark.asyncio
-    async def test_strips_unknown_fields(self, middleware, mock_context):
-        """The next link sees the filtered arguments; the original call is untouched."""
-        call_next = AsyncMock(return_value=MagicMock())
-        original = dict(mock_context.message.arguments or {})
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        assert _downstream_arguments(call_next) == {
-            "domain": "example.com",
-            "record_type": "A",
-        }
-        assert mock_context.message.arguments == original
-        call_next.assert_called_once()
-        assert call_next.call_args.args[0] is not mock_context
-
-    @pytest.mark.asyncio
-    async def test_preserves_known_fields(self, middleware, mock_context):
-        """Test that known fields are preserved."""
-        mock_context.message.arguments = {
-            "domain": "test.com",
-            "record_type": "AAAA",
-        }
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        assert _downstream_arguments(call_next) == {
-            "domain": "test.com",
-            "record_type": "AAAA",
-        }
-
-    @pytest.mark.asyncio
-    async def test_handles_no_arguments(self, middleware, mock_context):
-        """Test handling when arguments is None or empty."""
-        mock_context.message.arguments = None
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        call_next.assert_called_once_with(mock_context)
-
-    @pytest.mark.asyncio
-    async def test_handles_empty_arguments(self, middleware, mock_context):
-        """Test handling when arguments is empty dict."""
-        mock_context.message.arguments = {}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        call_next.assert_called_once_with(mock_context)
-        assert mock_context.message.arguments == {}
-
-    @pytest.mark.asyncio
-    async def test_handles_no_fastmcp_context(self, middleware):
-        """Test handling when fastmcp_context is None."""
-        context = _call_context("testTool", {"domain": "test.com", "extra": "field"})
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(context, call_next)
-
-        assert context.message.arguments == {"domain": "test.com", "extra": "field"}
-        call_next.assert_called_once_with(context)
-
-    @pytest.mark.asyncio
-    async def test_handles_tool_not_found(self, middleware, mock_context):
-        """Test pass-through when get_tool returns None (tool not found)."""
-        mock_context.fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=None)
-        mock_context.message.arguments = {"domain": "test.com", "extra": "field"}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        assert _downstream_arguments(call_next) == {"domain": "test.com", "extra": "field"}
-        assert mock_context.message.arguments == {"domain": "test.com", "extra": "field"}
-        call_next.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_reports_ignored_arguments_on_the_result(self, middleware, mock_context):
-        """A stripped argument must be named in the result, not vanish silently.
-
-        The relaxation is deliberate — AI clients send extra fields — but silence
-        is what let a model send a field the tool never declared, get a plain
-        success back, and believe its change had been attempted. The call still
-        succeeds; the result has to say which arguments were not applied.
-        """
-        from fastmcp.tools import ToolResult
-
-        result = ToolResult(structured_content={"success": True})
-        call_next = AsyncMock(return_value=result)
-
-        out = await middleware.on_call_tool(mock_context, call_next)
-
-        assert out.structured_content["ignored_arguments"] == ["extra_field", "unknown"]
-        assert "not applied" in out.structured_content["hint"]
-
-    @pytest.mark.asyncio
-    async def test_no_annotation_when_nothing_was_stripped(self, middleware, mock_tool):
-        from fastmcp.tools import ToolResult
-
-        context = _call_context(
-            "testTool",
-            {"domain": "example.com", "record_type": "A"},
-            fastmcp_context=MagicMock(),
-        )
-        context.fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=mock_tool)
-        call_next = AsyncMock(return_value=ToolResult(structured_content={"success": True}))
-
-        out = await middleware.on_call_tool(context, call_next)
-
-        assert out.structured_content == {"success": True}
-
-    @pytest.mark.asyncio
-    async def test_fails_closed_when_schema_fetch_fails(self, middleware, mock_context, caplog):
-        """Test that a schema-fetch failure aborts the call instead of passing args through."""
-        mock_context.fastmcp_context.fastmcp.get_tool = AsyncMock(side_effect=Exception("schema fetch failed"))
-        mock_context.message.arguments = {"domain": "test.com", "extra": "field"}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        with pytest.raises(ToolError, match="failed closed"):
-            await middleware.on_call_tool(mock_context, call_next)
-
-        call_next.assert_not_called()
-        assert mock_context.message.arguments == {"domain": "test.com", "extra": "field"}
-
-        assert any(record.levelno >= 40 for record in caplog.records)
-        assert "schema fetch failed" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_a_result_with_no_note_carrier_still_succeeds(self, middleware, mock_context):
-        """A dropped argument is reported best-effort: an unannotatable result cannot fail the call.
-
-        A tool answer with no structured dict and no ``content`` list has nowhere to put the
-        note. Losing the note is recoverable; replacing the tool's answer with an error is not.
-        """
-        call_next = AsyncMock(return_value={"ok": True})
-
-        original = dict(mock_context.message.arguments)
-
-        result = await middleware.on_call_tool(mock_context, call_next)
-
-        assert result == {"ok": True}
-        assert mock_context.message.arguments == original
-        call_next.assert_called_once()
-        assert call_next.call_args.args[0] is not mock_context
-        assert _downstream_arguments(call_next) == {"domain": "example.com", "record_type": "A"}
-
-    @pytest.mark.asyncio
-    async def test_not_found_error_passes_through_unwrapped(self, middleware, mock_context):
-        """Test that NotFoundError (unknown tool) is re-raised, not wrapped as ToolError."""
-        mock_context.fastmcp_context.fastmcp.get_tool = AsyncMock(side_effect=NotFoundError("Unknown tool: nope"))
-        mock_context.message.arguments = {"domain": "test.com"}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        with pytest.raises(NotFoundError, match="Unknown tool"):
-            await middleware.on_call_tool(mock_context, call_next)
-
-        call_next.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_logs_error_on_schema_fetch_failure(self, middleware, mock_context):
-        """Test that schema-fetch failures are logged at error level, not warning."""
-        mock_context.fastmcp_context.fastmcp.get_tool = AsyncMock(side_effect=RuntimeError("boom"))
-        mock_context.message.arguments = {"domain": "test.com", "extra": "field"}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        with patch("nextdns_mcp.relaxation.logger") as mock_logger, pytest.raises(ToolError):
-            await middleware.on_call_tool(mock_context, call_next)
-
-        mock_logger.exception.assert_called_once()
-        call = mock_logger.exception.call_args
-        # The tool name is an escaped format argument now, not part of the
-        # format string: assert what the handler would render (issue #767).
-        rendered = call.args[0] % call.args[1:]
-        assert "testTool" in rendered
-        mock_logger.warning.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_logs_stripped_fields(self, middleware, mock_context):
-        """Test that stripped fields are logged at debug level."""
-        call_next = AsyncMock(return_value=MagicMock())
-
-        with patch("nextdns_mcp.relaxation.logger"):
-            await middleware.on_call_tool(mock_context, call_next)
-
-            call_next.assert_called_once()
-            assert _downstream_arguments(call_next) == {
-                "domain": "example.com",
-                "record_type": "A",
-            }
-            assert len(mock_context.message.arguments or {}) == 4
-
-    def test_get_schema_property_types_handles_various_schemas(self, middleware):
-        """Test extraction of schema types from property schemas."""
-        assert middleware._get_schema_property_types({"type": "boolean"}) == {"boolean"}
-        assert middleware._get_schema_property_types({"type": ["boolean", "null"]}) == {
-            "boolean",
-            "null",
-        }
-        assert middleware._get_schema_property_types({"anyOf": [{"type": "integer"}, {"type": "null"}]}) == {
-            "integer",
-            "null",
-        }
-        assert middleware._get_schema_property_types({"oneOf": [{"type": ["number", "null"]}]}) == {"number", "null"}
-        assert middleware._get_schema_property_types("not-a-dict") == set()
-        assert middleware._get_schema_property_types({}) == set()
-
-    def test_get_schema_property_types_tolerates_malformed_subschemas(self, middleware):
-        """Malformed ``anyOf``/``oneOf`` entries contribute no types instead of raising.
-
-        A subschema that is not an object, or whose ``type`` is neither a string
-        nor a list, carries no coercible type, so it is skipped rather than
-        crashing the middleware on a schema it does not recognize.
-        """
-        assert middleware._get_schema_property_types({"anyOf": ["string", {"type": "boolean"}]}) == {"boolean"}
-        assert middleware._get_schema_property_types({"oneOf": [{"const": "x"}, {"type": ["number", "null"]}]}) == {
-            "number",
-            "null",
-        }
-        assert middleware._get_schema_property_types({"anyOf": [{"type": None}, {"type": {"name": "string"}}]}) == set()
-
-    def test_coerce_string_value_respects_schema(self, middleware):
-        """Test that string coercion only happens for expected schema types."""
-        assert middleware._coerce_string_value("true", {"boolean"}) is True
-        assert middleware._coerce_string_value("42", {"integer"}) == 42
-        assert middleware._coerce_string_value("3.14", {"number"}) == 3.14
-        assert middleware._coerce_string_value("315244", {"string"}) == "315244"
-        assert middleware._coerce_string_value("true", {"string"}) == "true"
-        assert middleware._coerce_string_value("42", {"string"}) == "42"
-        # Superscript digits and fractions raise in int()/float(); coercion must leave them unchanged.
-        assert middleware._coerce_string_value("²", {"integer"}) == "²"
-        assert middleware._coerce_string_value("³", {"integer"}) == "³"
-        assert middleware._coerce_string_value("¹", {"integer"}) == "¹"
-        assert middleware._coerce_string_value("⁴", {"integer"}) == "⁴"
-        assert middleware._coerce_string_value("-²", {"integer"}) == "-²"
-        assert middleware._coerce_string_value("1²", {"integer"}) == "1²"
-        assert middleware._coerce_string_value("½", {"integer"}) == "½"
-        assert middleware._coerce_string_value("¼", {"integer"}) == "¼"
-        assert middleware._coerce_string_value("²", {"number"}) == "²"
-        assert middleware._coerce_string_value("1.²", {"number"}) == "1.²"
-        assert middleware._coerce_string_value("-1.²", {"number"}) == "-1.²"
-
-    def test_coerce_value_schema_aware_for_lists(self, middleware):
-        """Test array items are coerced when items schema is provided."""
-        result = middleware._coerce_value(["true", "false"], {"type": "array", "items": {"type": "boolean"}})
-        assert result == [True, False]
-
-    def test_coerce_value_schema_aware_for_nullable_lists(self, middleware):
-        """Items declared inside anyOf/oneOf array subschemas are coerced."""
-        nullable_bool = {"anyOf": [{"type": "array", "items": {"type": "boolean"}}, {"type": "null"}]}
-        assert middleware._coerce_value(["true", "false"], nullable_bool) == [True, False]
-        nullable_int = {"oneOf": [{"type": "null"}, {"type": "array", "items": {"type": "integer"}}]}
-        assert middleware._coerce_value(["1", "2"], nullable_int) == [1, 2]
-
-    def test_coerce_value_recurses_opaque_containers_without_a_schema(self, middleware):
-        """Nested dict/list values get no schema context, so their strings stay strings.
-
-        Only the declared top-level property has a schema to coerce against; anything
-        inside an opaque object is identifier-like until a schema says otherwise.
-        """
-        assert middleware._coerce_value({"a": "true", "b": "2"}) == {"a": "true", "b": "2"}
-        assert middleware._coerce_value(["1", "2.2"]) == ["1", "2.2"]
-        assert middleware._coerce_value(["1", "2.2"], {"type": "array", "items": {"type": "number"}}) == [1, 2.2]
-
-    def test_coerce_value_without_a_schema_reuses_the_input_object(self, middleware):
-        """No schema means nothing to coerce: the caller's container comes back as it went in.
-
-        The schema-less path used to rebuild every nested dict and list, allocating deep copies
-        of containers the caller already held while no value ever changed. Identity is the
-        assertion here: an equal-but-rebuilt answer passes the equality checks above and fails
-        this one, and line coverage cannot see the difference because the path is still taken.
-        """
-        value = {"entries": [{"id": "007", "enabled": "true"}]}
-
-        coerced = middleware._coerce_value(value, None)
-
-        assert coerced is value
-        assert coerced["entries"][0]["id"] == "007"
-        assert coerced["entries"][0]["enabled"] == "true"
-
-        assert middleware._coerce_value(["7"], {"type": "array", "items": {"type": "integer"}}) == [7]
-
-    def test_coerce_list_with_no_changed_element_reuses_the_input_list(self, middleware):
-        """An already-typed array comes back as the caller's own list.
-
-        Tracking change during coercion is what lets the call path skip its
-        copy for an unchanged array body: identity, not equality, is the
-        assertion - an equal-but-rebuilt list would still force the copy.
-        """
-        body = ["a.example", "b.example"]
-
-        coerced = middleware._coerce_value(body, {"type": "array", "items": {"type": "string"}})
-
-        assert coerced is body
-
-    def test_coerce_list_value_legacy_wrapper_coerces_items(self, middleware):
-        """The pre-tracking ``_coerce_list_value`` entry point keeps its contract."""
-        assert middleware._coerce_list_value(["1", "2"], {"type": "array", "items": {"type": "integer"}}) == [1, 2]
-        assert middleware._coerce_list_value(["a"], {"type": "array", "items": {"type": "string"}}) == ["a"]
-        assert middleware._coerce_list_value(["1"], None) == ["1"]
-
-    @pytest.mark.asyncio
-    async def test_prepare_arguments_unknown_tool_returns_arguments_untouched(self, middleware):
-        """``_prepare_arguments`` keeps its two-tuple shape on the unknown-tool path.
-
-        With no resolvable tool there is nothing to strip or coerce against, so
-        the arguments come back as they arrived and the dropped list is empty;
-        FastMCP downstream owns the unknown-tool error.
-        """
-        server = _FakeServer(get_tool=AsyncMock(return_value=None))
-
-        prepared, ignored = await middleware._prepare_arguments(server, "noSuchTool", {"domain": "example.com"})
-
-        assert prepared == {"domain": "example.com"}
-        assert ignored == []
-
-    def test_coerce_list_with_a_changed_element_returns_a_new_list(self, middleware):
-        """One coerced element rebuilds the list; the caller's list keeps its values."""
-        body = ["1", "2"]
-
-        coerced = middleware._coerce_value(body, {"type": "array", "items": {"type": "integer"}})
-
-        assert coerced == [1, 2]
-        assert coerced is not body
-        assert body == ["1", "2"]
-
-    @pytest.mark.asyncio
-    async def test_unchanged_call_reaches_downstream_on_the_original_context(self, middleware, mock_tool, mock_context):
-        """Nothing stripped or coerced: no model_copy/context.copy is allocated.
-
-        The downstream link must receive the very context the middleware was
-        handed - identity, since an equal copy would prove nothing was saved.
-        """
-        mock_tool.parameters = {
-            "properties": {
-                "domain": {"type": "string"},
-                "body": {"type": "array", "items": {"type": "string"}},
-            }
-        }
-        body = ["a.example", "b.example"]
-        mock_context.message.arguments = {"domain": "example.com", "body": body}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        assert call_next.call_args.args[0] is mock_context
-        assert _downstream_arguments(call_next)["body"] is body
-
-    @pytest.mark.asyncio
-    async def test_call_with_a_coerced_list_element_still_goes_downstream_on_a_copy(
-        self, middleware, mock_tool, mock_context
-    ):
-        """A changed element keeps copy-on-write: downstream sees coerced args on a copy.
-
-        The incoming message keeps the caller's original values, exactly as
-        the stripped-fields path already behaved.
-        """
-        mock_tool.parameters = {
-            "properties": {"body": {"type": "array", "items": {"type": "integer"}}},
-        }
-        mock_context.message.arguments = {"body": ["1", "2"]}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(mock_context, call_next)
-
-        assert call_next.call_args.args[0] is not mock_context
-        assert _downstream_arguments(call_next) == {"body": [1, 2]}
-        assert mock_context.message.arguments == {"body": ["1", "2"]}
-
-    @pytest.mark.asyncio
-    async def test_coercion_debug_line_follows_whether_anything_changed(
-        self, middleware, mock_tool, mock_context, caplog: pytest.LogCaptureFixture
-    ):
-        """DEBUG names the coercion only when a value actually changed."""
-        mock_tool.parameters = {"properties": {"enabled": {"type": "boolean"}}}
-        call_next = AsyncMock(return_value=MagicMock())
-
-        mock_context.message.arguments = {"enabled": True}
-        with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.relaxation"):
-            await middleware.on_call_tool(mock_context, call_next)
-        assert not any("Coerced types in arguments" in record.getMessage() for record in caplog.records)
-
-        caplog.clear()
-        mock_context.message.arguments = {"enabled": "true"}
-        with caplog.at_level(logging.DEBUG, logger="nextdns_mcp.relaxation"):
-            await middleware.on_call_tool(mock_context, call_next)
-        assert any("Coerced types in arguments" in record.getMessage() for record in caplog.records)
-
-    def test_coerce_value_passes_a_non_string_scalar_through_untouched(self, middleware):
-        """A value already at its wire type is not re-parsed on the way to the tool."""
-        assert middleware._coerce_value(10) == 10
-
-    def test_coerce_value_boolean_false_follows_its_schema(self, middleware):
-        """``"false"`` must land as ``False``, not the truthy non-empty string."""
-        assert middleware._coerce_value("false", {"type": "boolean"}) is False
-
-    @pytest.mark.asyncio
-    async def test_string_typed_leading_zero_identifier_reaches_the_tool_as_a_string(
-        self, middleware, mock_tool, mock_context
-    ):
-        """``{"password": "0012"}`` was the live corruption (string -> int 12) (issue #273).
-
-        ``0012`` is integer-shaped, so only the declared ``string`` schema keeps it a
-        string; the assertion is on the arguments the tool actually receives.
-        """
-        mock_tool.parameters = {"properties": {"password": {"type": "string"}}}
-        mock_context.message.arguments = {"password": "0012"}
-        call_next = AsyncMock(side_effect=lambda context: context.message.arguments)
-
-        result = await middleware.on_call_tool(mock_context, call_next)
-
-        assert result == {"password": "0012"}
-        assert isinstance(result["password"], str)
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("raw_value", "schema_type", "expected"),
-        [
-            ("²", "integer", "²"),
-            ("³", "integer", "³"),
-            ("¹", "integer", "¹"),
-            ("⁴", "integer", "⁴"),
-            ("-²", "integer", "-²"),
-            ("1²", "integer", "1²"),
-            ("½", "integer", "½"),
-            ("¼", "integer", "¼"),
-            ("²", "number", "²"),
-            ("1.²", "number", "1.²"),
-            ("-1.²", "number", "-1.²"),
-            ("42", "integer", 42),
-            ("-42", "integer", -42),
-            ("3.14", "number", 3.14),
-        ],
+        "raw",
+        [{"from": "-7d", "from_time": None}, {"from_time": None, "from": "-7d"}],
     )
-    async def test_unicode_digits_through_middleware_path(self, middleware, raw_value, schema_type, expected):
-        """Test Unicode digit strings do not crash int/float parsing through on_call_tool."""
-        tool = MagicMock()
-        tool.parameters = {
+    def test_alias_resolution_is_key_order_independent(self, raw: dict[str, Any]) -> None:
+        schema = {"type": "object", "properties": {"from_time": {"type": "string"}}}
+        norm = normalize_arguments(schema, raw, aliases={"from": "from_time"})
+        assert norm.arguments == {"from_time": "-7d"}
+        assert norm.ignored == ()
+
+    @pytest.mark.parametrize(
+        "raw",
+        [{"from": "-7d", "from_time": "-1d"}, {"from_time": "-1d", "from": "-7d"}],
+    )
+    def test_alias_resolution_keeps_non_null_canonical_in_either_order(self, raw: dict[str, Any]) -> None:
+        schema = {"type": "object", "properties": {"from_time": {"type": "string"}}}
+        dup = normalize_arguments(schema, raw, aliases={"from": "from_time"})
+        assert dup.arguments == {"from_time": "-1d"}
+        assert dup.ignored == ("from",)
+
+    def test_alias_mapping_to_undeclared_target_is_reported_ignored(self) -> None:
+        unmapped_target = normalize_arguments(
+            {"type": "object", "properties": {"other": {"type": "string"}}},
+            {"from": "-7d"},
+            aliases={"from": "not_in_schema"},
+        )
+        assert unmapped_target.arguments == {}
+        assert unmapped_target.ignored == ("from",)
+
+    def test_resolves_aliases_without_ignoring_when_canonical_absent(self) -> None:
+        schema = {"type": "object", "properties": {"from_time": {"type": "string"}, "to_time": {"type": "string"}}}
+        norm = normalize_arguments(
+            schema,
+            {"from": "-7d", "to": "now"},
+            aliases={"from": "from_time", "to": "to_time"},
+        )
+        assert norm.arguments == {"from_time": "-7d", "to_time": "now"}
+        assert norm.ignored == ()
+
+        dup = normalize_arguments(
+            schema,
+            {"from": "-7d", "from_time": "-1d", "bogus": 2},
+            aliases={"from": "from_time", "to": "to_time"},
+        )
+        assert dup.arguments == {"from_time": "-1d"}
+        assert dup.ignored == ("bogus", "from")
+
+    def test_coerces_stringified_scalars_only_when_input_is_str(self) -> None:
+        schema = {
+            "type": "object",
             "properties": {
-                "val": {"type": schema_type},
-            }
+                "enabled": {"type": "boolean"},
+                "limit": {"type": "integer"},
+                "score": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                "ratio": {"type": "number"},
+                "when": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+                "flags": {"type": "array", "items": {"type": "boolean"}},
+                "mixed": {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+                "names": {"type": "array", "items": {"type": "string"}},
+                "objs": {"type": "array", "items": {"type": "object"}},
+                "nested": {"type": "object", "properties": {"flag": {"type": "boolean"}}},
+                "raw": {"type": "string"},
+                "untyped": {},
+                "list_type": {"type": ["integer", "null"]},
+                "nullable_arr": {"anyOf": [{"type": "array", "items": {"type": "integer"}}]},
+                "bad_items": {"anyOf": ["not-a-dict", {"items": "not-a-dict"}]},
+                "non_dict_sub": {"anyOf": ["not-a-dict", {"type": "boolean"}]},
+            },
         }
-        fastmcp_context = MagicMock()
-        fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=tool)
-        context = _call_context("testTool", {"val": raw_value}, fastmcp_context=fastmcp_context)
-        call_next = AsyncMock(return_value=MagicMock())
+        nested_dict = {"flag": "true"}
+        raw_objs = [{"x": "1"}]
+        norm = normalize_arguments(
+            schema,
+            {
+                "enabled": "true",
+                "limit": "42",
+                "score": "3.14",
+                "ratio": "3.14.15",
+                "when": "-86400",
+                "flags": ["true", "false", True],
+                "mixed": ["7", "nope", None],
+                "names": ["a", "b"],
+                "objs": raw_objs,
+                "nested": nested_dict,
+                "raw": "123",
+                "untyped": "true",
+                "list_type": "5",
+                "nullable_arr": ["9"],
+                "bad_items": ["1"],
+                "non_dict_sub": "false",
+            },
+        )
+        assert norm.arguments["enabled"] is True
+        assert norm.arguments["limit"] == 42
+        assert norm.arguments["score"] == 3.14
+        assert norm.arguments["ratio"] == "3.14.15"
+        assert norm.arguments["when"] == "-86400"
+        assert norm.arguments["flags"] == [True, False, True]
+        assert norm.arguments["mixed"] == [7, "nope", None]
+        assert norm.arguments["names"] == ["a", "b"]
+        assert norm.arguments["objs"] is raw_objs
+        assert norm.arguments["nested"] is nested_dict
+        assert norm.arguments["raw"] == "123"
+        assert norm.arguments["untyped"] == "true"
+        assert norm.arguments["list_type"] == 5
+        assert norm.arguments["nullable_arr"] == [9]
+        assert norm.arguments["bad_items"] == ["1"]
+        assert norm.arguments["non_dict_sub"] is False
 
-        await middleware.on_call_tool(context, call_next)
+    def test_coerces_float_value_error_returns_original(self) -> None:
+        schema = {"type": "object", "properties": {"n": {"type": "number"}}}
+        with patch("nextdns_mcp.spec.normalize.is_float_shaped", return_value=True):
+            norm = normalize_arguments(schema, {"n": "not-a-float"})
+        assert norm.arguments["n"] == "not-a-float"
 
-        call_next.assert_called_once()
-        assert _downstream_arguments(call_next)["val"] == expected
-        assert context.message.arguments["val"] == raw_value
+    def test_does_not_coerce_bool_to_int(self) -> None:
+        schema = {"type": "object", "properties": {"limit": {"type": "integer"}, "profile_id": {"type": "string"}}}
+        norm = normalize_arguments(schema, {"limit": True, "profile_id": True})
+        assert norm.arguments["limit"] is True
+        assert norm.arguments["profile_id"] is True
 
-    @pytest.mark.asyncio
-    async def test_unicode_digits_multi_field_through_middleware_path(self, middleware):
-        """Test multi-field arguments with Unicode digits through on_call_tool."""
-        tool = MagicMock()
-        tool.parameters = {
+    def test_coerces_int_profile_id_and_applies_default_uniformly(self) -> None:
+        schema = {"type": "object", "properties": {"profile_id": {"type": "string"}}}
+        cfg = _config(default_profile="def123")
+
+        assert normalize_arguments(schema, {}, config=cfg).arguments["profile_id"] == "def123"
+        assert normalize_arguments(schema, {"profile_id": "   "}, config=cfg).arguments["profile_id"] == "def123"
+        assert normalize_arguments(schema, {"profile_id": None}, config=cfg).arguments["profile_id"] == "def123"
+        assert normalize_arguments(schema, {"profile_id": "exp456"}, config=cfg).arguments["profile_id"] == "exp456"
+        assert normalize_arguments(schema, {"profile_id": 123456}, config=cfg).arguments["profile_id"] == "123456"
+        assert normalize_arguments(schema, {"profile_id": 0}, config=cfg).arguments["profile_id"] == "0"
+        assert "profile_id" not in normalize_arguments(schema, {}, config=_config()).arguments
+
+    def test_applies_query_normalizers_only_for_query_params(self) -> None:
+        schema = {
+            "type": "object",
             "properties": {
-                "integer_field": {"type": "integer"},
-                "number_field": {"type": "number"},
-                "valid_int": {"type": "integer"},
-                "valid_num": {"type": "number"},
-                "string_field": {"type": "string"},
-                "list_field": {"type": "array", "items": {"type": "integer"}},
-                "nested_obj": {"type": "object"},
-            }
+                "from": {"anyOf": [{"type": "string"}, {"type": "number"}]},
+                "partials": {"type": "string"},
+                "non_query": {"type": "string"},
+            },
         }
-        fastmcp_context = MagicMock()
-        fastmcp_context.fastmcp.get_tool = AsyncMock(return_value=tool)
-        original = {
-            "integer_field": "²",
-            "number_field": "1.²",
-            "valid_int": "42",
-            "valid_num": "3.14",
-            "string_field": "³",
-            "list_field": ["²", "42", "³"],
-            "nested_obj": {"power": "²"},
+        pmap = {
+            "from": {"openapi_name": "from", "location": "query"},
+            "partials": {"openapi_name": "partials", "location": "query"},
+            "non_query": {"openapi_name": "from", "location": "body"},
         }
-        context = _call_context("testNumericTool", original, fastmcp_context=fastmcp_context)
-        call_next = AsyncMock(return_value=MagicMock())
-
-        await middleware.on_call_tool(context, call_next)
-
-        call_next.assert_called_once()
-        assert _downstream_arguments(call_next) == {
-            "integer_field": "²",
-            "number_field": "1.²",
-            "valid_int": 42,
-            "valid_num": 3.14,
-            "string_field": "³",
-            "list_field": ["²", 42, "³"],
-            "nested_obj": {"power": "²"},
-        }
-        assert context.message.arguments == original
-
-    def test_coerce_string_value_float_value_error_fallback(self, middleware, monkeypatch):
-        """The guarded cast is where a parse failure can still land.
-
-        ``is_integer_shaped`` runs ``int()`` itself, so the int path cannot
-        disagree with its own cast; the float shape check is a shape test, and
-        a value that passes the shape but fails ``float()`` must come back
-        unchanged rather than raise out of the coercion layer.
-        """
-        monkeypatch.setattr("nextdns_mcp.relaxation.is_float_shaped", lambda _s: True)
-        assert middleware._coerce_string_value("not a float", {"number"}) == "not a float"
-
-
-class TestIgnoredArgumentOwnerHint:
-    """The ignored-arguments hint names the tool that declares the dropped keys.
-
-    A generic 'check the parameter list' let a model that sent updateSettings
-    the keys of updateSecuritySettings report a wrong-endpoint success (live,
-    target-model run). The hint has to name the owning tool when exactly one
-    tool declares each dropped argument.
-    """
-
-    def test_single_owner_is_named(self):
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {
-            "googleSafeBrowsing": ("updateSecuritySettings",),
-            "threatIntelligenceFeeds": ("updateSecuritySettings",),
-        }
-        hint = _owner_hint(["googleSafeBrowsing", "threatIntelligenceFeeds"], "updateSettings", index)
-        assert "not parameters" in hint
-        assert "updateSecuritySettings" in hint
-        assert "call it with them" in hint
-
-    def test_multiple_owners_are_split(self):
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {"googleSafeBrowsing": ("updateSecuritySettings",), "allowAffiliate": ("updatePrivacySettings",)}
-        hint = _owner_hint(["googleSafeBrowsing", "allowAffiliate"], "updateSettings", index)
-        assert "updateSecuritySettings" in hint
-        assert "updatePrivacySettings" in hint
-        assert "each named tool" in hint
-
-    def test_unowned_arguments_note_alongside_an_owner(self):
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {"googleSafeBrowsing": ("updateSecuritySettings",)}
-        hint = _owner_hint(["googleSafeBrowsing", "extra_field"], "updateSettings", index)
-        assert "updateSecuritySettings" in hint
-        assert "extra_field" in hint
-        assert "dropped too" in hint
-
-    def test_generic_hint_when_nothing_has_an_owner(self):
-        from nextdns_mcp.relaxation import _owner_hint
-
-        hint = _owner_hint(["extra_field", "unknown"], "updateSettings", {})
-        assert "check the tool's parameter list" in hint
-
-    def test_a_dropped_window_argument_names_the_time_alias(self):
-        """``from``/``to`` belong to many series tools; the UI tool spells them ``_time``."""
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {
-            "from": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries"),
-            "to": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries"),
-        }
-        own = ("metric", "profile_id", "from_time", "to_time", "interval")
-        hint = _owner_hint(["from", "to"], "plotAnalytics", index, own)
-        assert "from_time" in hint
-        assert "to_time" in hint
-        assert "check the tool's parameter list" not in hint
-
-    def test_an_alias_alongside_an_owned_argument(self):
-        """The alias note and the owner note coexist in one hint."""
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {
-            "from": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries"),
-            "privacy": ("updatePrivacySettings",),
-        }
-        own = ("metric", "from_time", "to_time")
-        hint = _owner_hint(["from", "privacy"], "plotAnalytics", index, own)
-        assert "from_time" in hint
-        assert "updatePrivacySettings" in hint
-
-    def test_an_alias_with_no_own_time_parameter_stays_generic(self):
-        """A tool with no ``from_time`` of its own gets the owner-index answer, not an alias."""
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {"from": ("getAnalyticsDevicesSeries", "getAnalyticsStatusSeries")}
-        hint = _owner_hint(["from"], "dohLookup", index, ("domain", "profile_id"))
-        assert "from_time" not in hint
-        assert "check the tool's parameter list" in hint
-
-    def test_a_dropped_name_the_tool_declares_outright_is_its_own(self):
-        """A duplicate sent beside ``name`` while ``arguments`` carries it is never another tool's."""
-        from nextdns_mcp.relaxation import _owner_hint
-
-        index = {"to_time": ("plotAnalytics", "overviewDashboard")}
-        hint = _owner_hint(["to_time"], "plotAnalytics", index, ("metric", "profile_id", "to_time"))
-        assert "overviewDashboard" not in hint
-        assert "to_time is this tool's own parameter" in hint
-        assert "not parameters of this tool" not in hint
-        assert "send it inside the `arguments` object (the nested copy wins)" in hint
-        assert "the value inside the `arguments` object was used" not in hint
-        assert "check the tool's parameter list" not in hint
-
-    def test_a_duplicate_alongside_an_unknown_argument_keeps_a_truthful_base(self):
-        """A mixed drop never claims a declared parameter is not this tool's."""
-        from nextdns_mcp.relaxation import _owner_hint
-
-        hint = _owner_hint(["to_time", "extra_outer"], "plotAnalytics", {}, ("metric", "to_time"))
-        assert "not parameters of this tool" not in hint
-        assert "to_time is this tool's own parameter" in hint
-        assert "check the tool's parameter list" in hint
-
-
-class TestOwnPropertyNames:
-    """The alias lookup reads the called tool's cached schema; an unknown tool has none."""
-
-    async def test_an_unknown_tool_has_no_own_parameters(self):
-        from fastmcp import FastMCP
-
-        mw = StripExtraFieldsMiddleware()
-        assert await mw._own_property_names(FastMCP("bare"), "no-such-tool") == ()
-
-    async def test_a_known_tool_returns_its_declared_names(self):
-        from fastmcp import FastMCP
-        from fastmcp.tools import Tool
-
-        async def echo(domain: str, enabled: bool = True) -> str:
-            return domain
-
-        server = FastMCP("bare")
-        server.add_tool(Tool.from_function(echo))
-        mw = StripExtraFieldsMiddleware()
-        assert await mw._own_property_names(server, "echo") == ("domain", "enabled")
-
-
-class TestOwnerIndexIsTheRegisteredCatalog:
-    """The owner index comes from the server's registered tools, not the spec.
-
-    The composite operations (plotAnalytics, dohLookup) declare arguments too
-    and live outside the spec surface; a spec-derived index would blame the
-    wrong owner - or none - for an argument they own. The disclosure
-    transform's synthetic entries are excluded: nobody should be told a name
-    is "a parameter of call_tool".
-    """
-
-    @staticmethod
-    def _server_with(tools: list) -> SimpleNamespace:
-        by_name = {t.name: t for t in tools}
-        server = _FakeServer()
-        server.get_tool = AsyncMock(side_effect=lambda name: by_name.get(name))
-        return server
-
-    @staticmethod
-    def _tool(name: str, props: list[str]) -> SimpleNamespace:
-        return SimpleNamespace(name=name, parameters={"properties": {p: {} for p in props}})
-
-    @pytest.mark.asyncio
-    async def test_composite_tools_own_their_arguments(self):
-        from nextdns_mcp.relaxation import _catalog_argument_index
-
-        tools = [self._tool("plotAnalytics", ["metric", "profile_id"]), self._tool("getProfile", ["profile_id"])]
-        server = self._server_with(tools)
-        index = await _catalog_argument_index(server, [t.name for t in tools])
-        assert index["metric"] == ("plotAnalytics",)
-        assert set(index["profile_id"]) == {"plotAnalytics", "getProfile"}
-
-    @pytest.mark.asyncio
-    async def test_synthetic_entries_are_excluded(self):
-        from nextdns_mcp.constants import SYNTHETIC_TOOL_NAMES
-        from nextdns_mcp.relaxation import _catalog_argument_index
-
-        tools = [self._tool(name, ["name", "arguments"]) for name in sorted(SYNTHETIC_TOOL_NAMES)]
-        tools.append(self._tool("getProfile", ["profile_id"]))
-        index = await _catalog_argument_index(self._server_with(tools), [t.name for t in tools])
-        assert all(name not in index for name in SYNTHETIC_TOOL_NAMES)
-        assert index == {"profile_id": ("getProfile",)}
-
-    @pytest.mark.asyncio
-    async def test_the_index_is_built_once_per_server_not_per_call(self):
-        tools = [self._tool("getProfile", ["profile_id"])]
-        mw = StripExtraFieldsMiddleware(tool_names=[t.name for t in tools])
-        server = self._server_with(tools)
-        first = await mw._owner_index(server)
-        second = await mw._owner_index(server)
-        assert first is second
-        assert server.get_tool.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_a_second_server_does_not_read_the_firsts_cache(self):
-        tools_a = [self._tool("plotAnalytics", ["metric"])]
-        tools_b = [self._tool("getProfile", ["profile_id"])]
-        mw = StripExtraFieldsMiddleware(tool_names=[t.name for t in tools_a + tools_b])
-        server_a = self._server_with(tools_a)
-        server_b = self._server_with(tools_b)
-        index_a = await mw._owner_index(server_a)
-        index_b = await mw._owner_index(server_b)
-        assert "metric" in index_a and "metric" not in index_b
-        assert server_b.get_tool.await_count == 2, "every name re-probed on the new server"
-
-    @pytest.mark.asyncio
-    async def test_tool_schemas_are_memoized_after_the_first_fetch(self):
-        mw = StripExtraFieldsMiddleware()
-        tool = self._tool("getProfile", ["profile_id"])
-        server = _FakeServer()
-        server.get_tool = AsyncMock(return_value=tool)
-        first = await mw._tool_parameters(server, "getProfile")
-        second = await mw._tool_parameters(server, "getProfile")
-        assert first is second
-        server.get_tool.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_unknown_tools_are_not_cached_as_misses(self):
-        """A tool registered after a miss must not be shadowed by it."""
-        mw = StripExtraFieldsMiddleware()
-        tool = self._tool("lateTool", ["x"])
-        responses = iter([None, tool])
-        server = _FakeServer()
-        server.get_tool = AsyncMock(side_effect=lambda name: next(responses))
-        assert await mw._tool_parameters(server, "lateTool") is None
-        assert await mw._tool_parameters(server, "lateTool") == tool.parameters
-
-    @pytest.mark.asyncio
-    async def test_a_recycled_object_address_does_not_leak_a_dead_servers_cache(self):
-        """id() is reused after GC; a new server must not read the dead server's caches.
-
-        Warm both caches through one middleware with a server whose ``probe``
-        tool declares ``first_field``, release that server, then re-run the same
-        middleware against a second server (whose ``probe`` declares
-        ``second_field``) whose ``id()`` reports the freed address — the
-        reuse-after-GC condition from the issue, pinned deterministically.
-        Both lookups must answer from the second server's catalog; at the old
-        ``id(server)`` keying both lookups returned ``first_field``.
-        """
-        mw = StripExtraFieldsMiddleware(tool_names=["probe"])
-
-        server_a = self._server_with([self._tool("probe", ["first_field"])])
-        assert (await mw._tool_parameters(server_a, "probe"))["properties"] == {"first_field": {}}
-        assert "first_field" in await mw._owner_index(server_a)
-        address = id(server_a)
-        del server_a
-
-        gc.collect()
-        server_b = self._server_with([self._tool("probe", ["second_field"])])
-        with patch("builtins.id", return_value=address):
-            schema_b = await mw._tool_parameters(server_b, "probe")
-            index_b = await mw._owner_index(server_b)
-
-        assert schema_b["properties"] == {"second_field": {}}
-        assert "second_field" in index_b
-        assert "first_field" not in index_b
-
-    @pytest.mark.asyncio
-    async def test_dead_server_entries_are_collected_from_the_caches(self):
-        """A cached catalog must not outlive the server it belongs to."""
-        mw = StripExtraFieldsMiddleware(tool_names=["probe"])
-        server = self._server_with([self._tool("probe", ["profile_id"])])
-        await mw._tool_parameters(server, "probe")
-        await mw._owner_index(server)
-        assert len(mw._schema_cache) == 1
-        assert len(mw._owner_cache) == 1
-
-        del server
-
-        gc.collect()
-        assert len(mw._schema_cache) == 0
-        assert len(mw._owner_cache) == 0
-
-
-class TestIgnoredArgumentsNeverClobberTheToolHint:
-    """The tool's own hint answers what was applied; the annotation is appended.
-
-    A payload carrying the profile-id shape hint or a 404 diagnosis is the
-    tool's answer to the call the server did make; overwriting it with the
-    dropped-arguments note would delete the more important information. Both
-    survive: the hint merges, and the full owner text stays under
-    ``ignored_arguments_hint``.
-    """
-
-    def test_an_existing_hint_survives_the_merge(self):
-        from nextdns_mcp.relaxation import _report_ignored_arguments
-
-        result = ToolResult(structured_content={"data": [], "hint": "the profile id is 6 to 10 characters"})
-        _report_ignored_arguments(result, ["privacy"], "privacy are parameters of updatePrivacySettings")
-        structured = result.structured_content
-        assert structured["ignored_arguments"] == ["privacy"]
-        assert structured["ignored_arguments_hint"].startswith("privacy are parameters")
-        assert (
-            structured["hint"]
-            == "the profile id is 6 to 10 characters | privacy are parameters of updatePrivacySettings"
+        norm = normalize_arguments(
+            schema,
+            {"from": -86400, "partials": False, "non_query": -3600},
+            parameter_map=pmap,
         )
-
-    def test_no_prior_hint_uses_the_annotation_alone(self):
-        from nextdns_mcp.relaxation import _report_ignored_arguments
-
-        result = ToolResult(structured_content={"data": []})
-        _report_ignored_arguments(result, ["x"], "the note")
-        assert result.structured_content["hint"] == "the note"
+        assert norm.arguments["from"] == "-86400s"
+        assert norm.arguments["partials"] == "none"
+        assert norm.arguments["non_query"] == -3600
 
 
-class TestIgnoredArgumentsMerge:
-    """Under disclosure both passes report; neither pass erases the other."""
+class TestWithIgnoredArguments:
+    """Immutable ToolResult annotation without mutating input or clobbering content."""
 
-    def test_an_inner_report_survives_the_outer_pass(self):
-        result = ToolResult(
-            structured_content={"data": [], "ignored_arguments": ["from"], "ignored_arguments_hint": "inner hint"}
-        )
-        relaxation._report_ignored_arguments(result, ["query"], "outer hint")
-        assert result.structured_content["ignored_arguments"] == ["from", "query"]
-        assert "inner hint" in result.structured_content["ignored_arguments_hint"]
-        assert "outer hint" in result.structured_content["ignored_arguments_hint"]
+    def test_noop_when_ignored_empty(self) -> None:
+        orig = ToolResult(structured_content={"ok": True})
+        assert with_ignored_arguments(orig, (), "") is orig
 
-    def test_a_duplicate_report_adds_nothing(self):
-        result = ToolResult(structured_content={"data": [], "ignored_arguments": ["x"], "ignored_arguments_hint": "h"})
-        relaxation._report_ignored_arguments(result, ["x"], "h")
-        assert result.structured_content["ignored_arguments"] == ["x"]
+    def test_returns_fresh_result_and_preserves_summary_content(self) -> None:
+        payload = {"data": [1, 2], "hint": "existing hint"}
+        summary = [mcp.types.TextContent(type="text", text="Human summary")]
+        orig = ToolResult(content=summary, structured_content=payload, is_error=False)
 
-    def test_a_content_only_result_gets_a_visible_note(self):
-        """An image result has no structured dict: the drop is said in the content."""
-        result = ToolResult(content=[mcp.types.ImageContent(type="image", data="AA", mimeType="image/png")])
-        relaxation._report_ignored_arguments(result, ["from"], "from_time is this tool's name for it")
-        note = result.content[-1]
-        assert note.type == "text" and "from" in note.text
+        updated = with_ignored_arguments(orig, ("foo", "bar"), "not a parameter")
 
-    def test_a_prefab_result_gets_a_content_note_and_an_untouched_payload(self):
-        """A Prefab UI result carries its note in the content: the wire document keeps its keys.
+        assert updated is not orig
+        assert updated.structured_content is not payload
+        assert "ignored_arguments" not in payload
+        assert payload["hint"] == "existing hint"
+        assert updated.structured_content is not None
+        assert updated.structured_content["ignored_arguments"] == ["foo", "bar"]
+        assert updated.structured_content["hint"] == "existing hint | not a parameter"
+        assert updated.content == summary
 
-        The ``$prefab`` document is the renderer's contract, not this server's
-        response shape: adding ``ignored_arguments``/``hint`` to it would be
-        read by the renderer as document content. The drop is still reported -
-        in the content, beside the tool's own summary.
-        """
-        result = ToolResult(
-            content=[mcp.types.TextContent(type="text", text="Summary")],
-            structured_content={"$prefab": {"version": "0.3"}, "view": {}},
-        )
-        relaxation._report_ignored_arguments(result, ["from"], "from_time is this tool's name for it")
-        assert len(result.content) == 2
-        assert "from" in result.content[-1].text
-        assert result.structured_content == {"$prefab": {"version": "0.3"}, "view": {}}
-
-
-class TestIgnoredArgumentsWireContentParity:
-    """Mutating structured_content must also update the JSON text block on the wire.
-
-    FastMCP serializes ``structured_content`` into ``content`` once in
-    ``ToolResult.__init__``; clients that read text content instead of
-    ``structuredContent`` would otherwise miss every relaxation annotation.
-    """
-
-    def test_wire_content_carries_the_annotation_and_preserves_meta_and_errors(self):
-        result = ToolResult(
-            structured_content={"data": [], "hint": "the profile id is 6 to 10 characters"},
-            meta={"request_id": "req-1"},
-            is_error=True,
-        )
-        relaxation._report_ignored_arguments(result, ["privacy"], "privacy are parameters of updatePrivacySettings")
-
-        wire = result.to_mcp_result()
-        assert wire.is_error is True
-        assert wire.meta == {"request_id": "req-1"}
-        assert wire.structured_content == result.structured_content
-        assert json.loads(wire.content[0].text) == result.structured_content
-        assert json.loads(wire.content[0].text)["hint"] == (
-            "the profile id is 6 to 10 characters | privacy are parameters of updatePrivacySettings"
-        )
-
-    def test_wire_content_reflects_the_merged_owner_annotation(self):
-        result = ToolResult(
+    def test_merges_prior_ignored_arguments_and_hint(self) -> None:
+        orig = ToolResult(
             structured_content={
                 "data": [],
-                "ignored_arguments": ["privacy"],
-                "ignored_arguments_hint": "privacy: updatePrivacy",
+                "ignored_arguments": ["a"],
+                "ignored_arguments_hint": "first hint",
+                "hint": "first hint",
             }
         )
-        relaxation._report_ignored_arguments(
-            result,
-            ["privacy", "name"],
-            "privacy, name: updatePrivacy",
-            hint_for=lambda names: "owners(" + ",".join(names) + ")",
+        updated = with_ignored_arguments(orig, ["a", "b"], "second hint")
+        assert updated.structured_content is not None
+        assert updated.structured_content["ignored_arguments"] == ["a", "b"]
+        assert updated.structured_content["ignored_arguments_hint"] == "first hint | second hint"
+
+    def test_prefab_and_non_dict_payloads_append_note_without_mutation(self) -> None:
+        prefab = {"$prefab": {"version": "0.3"}, "view": {"type": "Text", "content": "hi"}}
+        orig = ToolResult(
+            content=[mcp.types.TextContent(type="text", text="Summary")],
+            structured_content=prefab,
         )
+        updated = with_ignored_arguments(orig, ["extra"], "dropped")
+        assert updated is not orig
+        assert "ignored_arguments" not in prefab
+        assert len(orig.content) == 1
+        assert len(updated.content) == 2
+        note_block = updated.content[1]
+        assert isinstance(note_block, mcp.types.TextContent)
+        assert "extra" in note_block.text
 
-        content, structured = result.to_mcp_result()
-        assert structured == result.structured_content
-        assert json.loads(content[0].text) == result.structured_content
-        assert json.loads(content[0].text)["ignored_arguments"] == ["privacy", "name"]
-        assert json.loads(content[0].text)["hint"] == "owners(privacy,name)"
+    def test_append_content_note_swallows_non_list_content(self) -> None:
+        class WeirdResult:
+            content = None
+
+        append_content_note(WeirdResult(), "note")
+
+    def test_builds_content_when_original_had_no_content(self) -> None:
+        orig = ToolResult(structured_content={"ok": True})
+        orig.content = []
+        updated = with_ignored_arguments(orig, ["x"], "dropped")
+        assert updated.structured_content is not None
+        assert updated.structured_content["ignored_arguments"] == ["x"]
+        assert updated.structured_content["hint"] == "dropped"
+
+    def test_auto_json_content_is_regenerated_with_ignored_arguments(self) -> None:
+        orig = ToolResult(structured_content={"ok": True, "count": 2})
+        assert orig.content, "ToolResult auto-generates JSON text content from structured_content"
+        orig_block = orig.content[0]
+        assert isinstance(orig_block, mcp.types.TextContent)
+
+        updated = with_ignored_arguments(orig, ["extra"], "dropped hint")
+        assert updated.content is not None and updated.content
+        updated_block = updated.content[0]
+        assert isinstance(updated_block, mcp.types.TextContent)
+        assert updated_block.text != orig_block.text
+        regenerated = json.loads(updated_block.text)
+        assert regenerated == updated.structured_content
+        assert regenerated["ignored_arguments"] == ["extra"]
+        assert regenerated["hint"] == "dropped hint"
+        assert orig.structured_content is not None and "ignored_arguments" not in orig.structured_content
 
 
-class TestOwnerIndexUnderDisclosure:
-    """The owner hint works in the default BM25 mode, where list_tools is the pair."""
+class TestTypedArgumentToolAndCompositeContracts:
+    """Published inputSchema bounds, window aliases, and uniform default profile."""
 
-    async def test_a_dropped_argument_names_its_owner_under_bm25(self, monkeypatch):
-        calls: list[dict] = []
+    @pytest.mark.asyncio
+    async def test_typed_argument_tool_handles_aliases_defaults_and_ignored(self) -> None:
+        async def sample(
+            profile_id: str | None = None,
+            from_time: Annotated[str | int, Field(validation_alias=AliasChoices("from_time", "from"))] = "-1d",
+            to_time: Annotated[str | int, Field(validation_alias=AliasChoices("to_time", "to"))] = "now",
+            limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        ) -> dict[str, Any]:
+            return {"profile_id": profile_id, "from_time": from_time, "to_time": to_time, "limit": limit}
 
-        async def fake_request(method, url, params=None, json_body=None):
-            calls.append({"method": method, "url": url})
-            return {"data": []}
+        tool = TypedArgumentTool.from_function(sample, name="sample")
+        res = await tool.run({"profile_id": 123456, "from": "-7d", "to": "now", "limit": "5", "extra": 99})
+        assert not res.is_error
+        expected_hint = (
+            "these arguments are not parameters of this tool and were not applied; "
+            "check the tool's parameter list before assuming the change happened"
+        )
+        assert res.structured_content == {
+            "profile_id": "123456",
+            "from_time": "-7d",
+            "to_time": "now",
+            "limit": 5,
+            "ignored_arguments": ["extra"],
+            "ignored_arguments_hint": expected_hint,
+            "hint": expected_hint,
+        }
 
-        monkeypatch.setattr(spec_tools, "api_request_payload", fake_request)
+        bad = await tool.run({"limit": 999, "extra": 1})
+        assert bad.is_error
+        assert bad.structured_content is not None
+        assert bad.structured_content["code"] == ErrorCode.INVALID_ARGUMENT
+        assert bad.structured_content["ignored_arguments"] == ["extra"]
+
+    @pytest.mark.asyncio
+    async def test_published_input_schema_bounds_and_aliases(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
+        monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "on")
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+        monkeypatch.setenv("NEXTDNS_READ_ONLY", "false")
         server = build_mcp_server()
         async with Client(server) as client:
-            found = await client.call_tool(
-                "call_tool",
-                {"name": "getLogs", "arguments": {"profile_id": "abc123", "metric": "status"}},
-            )
-        structured = found.structured_content or {}
-        assert structured.get("ignored_arguments") == ["metric"]
-        assert "plotAnalytics" in structured.get("ignored_arguments_hint", ""), structured
+            tools = {t.name: t for t in await client.list_tools()}
 
+        dash_props = tools["overviewDashboard"].input_schema["properties"]
+        assert dash_props["limit"]["minimum"] == 1
+        assert dash_props["limit"]["maximum"] == 500
+        assert "from_time" in dash_props and "from" not in dash_props
+        assert "to_time" in dash_props and "to" not in dash_props
 
-class TestCallToolAnnotationTarget:
-    """Outer ``call_tool`` drops are annotated against the resolved target tool, not the wrapper."""
+        plot_props = tools["plotAnalytics"].input_schema["properties"]
+        assert plot_props["interval"]["minimum"] == 60
+        assert plot_props["interval"]["maximum"] == 86400
+        assert "from_time" in plot_props and "from" not in plot_props
+        assert "to_time" in plot_props and "to" not in plot_props
 
-    @pytest.fixture(autouse=True)
-    def _server_env(self, monkeypatch):
-        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
-        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
-        monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
+        search_props = tools["search_prefab_components"].input_schema["properties"]
+        limit_branches = search_props["limit"]["anyOf"]
+        int_branch = next(b for b in limit_branches if b.get("type") == "integer")
+        assert int_branch["minimum"] == 1
+        assert int_branch["maximum"] == 50
 
-    @pytest.fixture
-    def plot_server(self, monkeypatch):
-        """A real disclosed server whose plotAnalytics series fetch returns no rows."""
+    @pytest.mark.asyncio
+    async def test_composite_calls_accept_from_to_without_ignored_arguments(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        server = build_mcp_server()
 
-        async def fake_request(*args, **kwargs):
+        with patch("nextdns_mcp.tools.plots.fetch_analytics_payload") as mock_fetch:
+            mock_fetch.return_value = ({"data": []}, None)
+            async with Client(server) as client:
+                res = await client.call_tool(
+                    "plotAnalytics",
+                    {"metric": "status", "from": "-2d", "to": "now", "interval": 3600},
+                    raise_on_error=False,
+                )
+        assert res.structured_content is not None
+        assert "ignored_arguments" not in res.structured_content
+        assert mock_fetch.call_args is not None
+        params = mock_fetch.call_args.kwargs.get("params") or mock_fetch.call_args.args[1]
+        assert params["from"] == "-2d"
+        assert params["to"] == "now"
+
+    @pytest.mark.asyncio
+    async def test_spec_tool_uses_default_profile_uniformly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        seen: list[str] = []
+
+        async def fake_transport(
+            method: str,
+            path: str,
+            params: dict[str, Any] | None = None,
+            json_body: Any = None,
+            content: bytes | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            seen.append(path)
             return {"data": []}
 
-        monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", fake_request)
-        return build_mcp_server()
+        route = next(r for r in spec_routes() if r.operation_id == "getAllowlist")
+        tool = SpecApiTool(route, transport=fake_transport)
+        res = await tool.run({})
+        assert not res.is_error
+        assert seen == ["/profiles/abc123/allowlist"]
 
-    async def test_inner_aliases_survive_the_outer_rerender(self, plot_server):
-        """An extra top-level key on call_tool must not erase plotAnalytics's inner alias hints."""
-        async with Client(plot_server) as client:
-            found = await client.call_tool(
-                "call_tool",
-                {
-                    "name": "plotAnalytics",
-                    "arguments": {
-                        "profile_id": "abc123",
-                        "metric": "status",
-                        "from": "2026-01-01",
-                        "to": "2026-01-02",
-                    },
-                    "extra_outer": 1,
-                },
-                raise_on_error=False,
+        res_explicit = await tool.run({"profile_id": "xyz789", "unknown_extra": 1})
+        assert not res_explicit.is_error
+        assert seen[-1] == "/profiles/xyz789/allowlist"
+        assert res_explicit.structured_content is not None
+        assert res_explicit.structured_content["ignored_arguments"] == ["unknown_extra"]
+
+    def test_with_ignored_arguments_deduplicates_existing_hint(self) -> None:
+        orig = ToolResult(structured_content={"ok": True, "hint": "same hint"})
+        updated = with_ignored_arguments(orig, ["x"], "same hint")
+        assert updated.structured_content is not None
+        assert updated.structured_content["hint"] == "same hint"
+
+    def test_malformed_profile_id_skips_non_profile_path_param(self) -> None:
+        from types import SimpleNamespace
+
+        from nextdns_mcp.spec.normalize import malformed_profile_id_payload
+
+        route = SimpleNamespace(
+            operation_id="getEntry",
+            parameter_map={"entry_id": {"openapi_name": "entry_id", "location": "path"}},
+        )
+        assert malformed_profile_id_payload(route, {"entry_id": "abc"}) is None
+
+    @pytest.mark.asyncio
+    async def test_stream_response_capped_uses_pre_encoded_content_bytes(self) -> None:
+        import httpx
+
+        from nextdns_mcp.transport import stream_response_capped
+
+        seen: list[tuple[bytes, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.content, request.headers.get("content-type")))
+            return httpx.Response(200, json={"success": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await stream_response_capped(
+                client,
+                "PUT",
+                "https://api.nextdns.io/profiles/abc123/denylist",
+                content=b'[{"id":"a.com"}]',
+                max_response_bytes=1024,
             )
-        structured = found.structured_content or {}
-        assert structured.get("ignored_arguments") == ["from", "to", "extra_outer"]
-        hint = structured.get("ignored_arguments_hint", "")
-        assert "from is this tool's `from_time` parameter" in hint
-        assert "to is this tool's `to_time` parameter" in hint
-        assert "check the tool's parameter list" in hint
-        assert json.loads(found.content[0].text)["ignored_arguments_hint"] == hint
-
-    async def test_outer_aliases_beside_name_are_resolved_against_the_target(self, plot_server):
-        """from/to beside name/arguments stay flat (plotAnalytics declares *_time) and name its alias."""
-        async with Client(plot_server) as client:
-            found = await client.call_tool(
-                "call_tool",
-                {
-                    "name": "plotAnalytics",
-                    "arguments": {"profile_id": "abc123", "metric": "status"},
-                    "from": "2026-01-01",
-                    "to": "2026-01-02",
-                },
-                raise_on_error=False,
+            await stream_response_capped(
+                client,
+                "PUT",
+                "https://api.nextdns.io/profiles/abc123/denylist",
+                headers={"content-type": "application/vnd.test+json"},
+                content=b'[{"id":"b.com"}]',
+                max_response_bytes=1024,
             )
-        structured = found.structured_content or {}
-        assert structured.get("ignored_arguments") == ["from", "to"]
-        hint = structured.get("ignored_arguments_hint", "")
-        assert "from is this tool's `from_time` parameter" in hint
-        assert "to is this tool's `to_time` parameter" in hint
-
-    async def test_outer_owned_argument_names_its_owner(self, plot_server):
-        """A top-level argument owned by another tool is attributed relative to the target tool."""
-        async with Client(plot_server) as client:
-            found = await client.call_tool(
-                "call_tool",
-                {
-                    "name": "plotAnalytics",
-                    "arguments": {"profile_id": "abc123", "metric": "status"},
-                    "disguisedTrackers": True,
-                },
-                raise_on_error=False,
-            )
-        structured = found.structured_content or {}
-        assert structured.get("ignored_arguments") == ["disguisedTrackers"]
-        hint = structured.get("ignored_arguments_hint", "")
-        assert "disguisedTrackers are parameters of updatePrivacySettings" in hint
-        assert "from_time" not in hint
-
-    async def test_outer_copy_of_a_target_parameter_keeps_the_nested_one(self, monkeypatch):
-        """The same parameter at both wrapper levels: the nested value runs, no tool switch is named.
-
-        ``_lift_flat_arguments`` leaves a flat key in place when ``arguments``
-        already carries it, so the outer duplicate is dropped. Rendered against
-        the target tool it must not be blamed on another tool declaring the
-        same name.
-        """
-        sent: dict[str, object] = {}
-
-        async def recording_request(method, url, params=None, **kwargs):
-            sent["url"] = url
-            sent["params"] = params
-            return {"data": []}
-
-        monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", recording_request)
-        async with Client(build_mcp_server()) as client:
-            found = await client.call_tool(
-                "call_tool",
-                {
-                    "name": "plotAnalytics",
-                    "arguments": {
-                        "profile_id": "abc123",
-                        "metric": "status",
-                        "from_time": "2026-01-01T00:00:00Z",
-                        "to_time": "2026-01-02T00:00:00Z",
-                    },
-                    "to_time": "2026-01-03T00:00:00Z",
-                },
-                raise_on_error=False,
-            )
-        structured = found.structured_content or {}
-        assert structured.get("ignored_arguments") == ["to_time"]
-        assert sent["url"] == "/profiles/abc123/analytics/status;series"
-        assert sent["params"]["to"] == "2026-01-02T00:00:00Z", "the nested value must win"
-        hint = structured.get("ignored_arguments_hint", "")
-        assert "overviewDashboard" not in hint, hint
-        assert "to_time is this tool's own parameter" in hint
-        assert "not parameters of this tool" not in hint
-        assert "send it inside the `arguments` object (the nested copy wins)" in hint
-
-    @pytest.mark.parametrize(
-        "arguments",
-        [
-            None,
-            {},
-            {"name": [{"name": "plotAnalytics"}], "arguments": {}},
-            {"name": "no-such-tool", "arguments": {}},
-        ],
-    )
-    async def test_unresolvable_target_falls_back_to_call_tool(self, arguments):
-        """Missing, non-string, or unknown target names keep the wrapper's own attribution."""
-        plot = SimpleNamespace(name="plotAnalytics", parameters={"properties": {"from_time": {}}})
-        server = _FakeServer()
-        server.get_tool = AsyncMock(side_effect=lambda name: plot if name == "plotAnalytics" else None)
-        context = _call_context("call_tool", arguments, fastmcp_context=SimpleNamespace(fastmcp=server))
-        result = ToolResult(structured_content={"data": []})
-
-        await StripExtraFieldsMiddleware(tool_names=["plotAnalytics"])._annotate_ignored(result, context, ["from"])
-
-        hint = result.structured_content["ignored_arguments_hint"]
-        assert "from_time" not in hint
-        assert "check the tool's parameter list" in hint
-
-
-class TestIgnoredArgumentsEdgePaths:
-    """The annotation paths stay total: no-op reports, and no hint duplication."""
-
-    def test_a_content_only_result_with_nothing_dropped_is_untouched(self):
-        result = ToolResult(content=[mcp.types.ImageContent(type="image", data="AA", mimeType="image/png")])
-        relaxation._report_ignored_arguments(result, [], "nothing")
-        assert len(result.content) == 1
-
-    def test_a_hint_already_present_is_not_appended_twice(self):
-        result = ToolResult(
-            structured_content={"data": [], "hint": "keep it | owner hint"},
-        )
-        relaxation._report_ignored_arguments(result, ["x"], "owner hint")
-        assert result.structured_content["hint"] == "keep it | owner hint"
-
-
-class TestIgnoredArgumentsHintDedup:
-    """Both passes dropping the same name must attribute it once, not twice."""
-
-    def test_the_merged_hint_is_re_rendered_for_the_union_not_concatenated(self):
-        result = ToolResult(
-            structured_content={
-                "data": [],
-                "ignored_arguments": ["privacy"],
-                "ignored_arguments_hint": "privacy: updatePrivacy",
-            }
-        )
-        relaxation._report_ignored_arguments(
-            result,
-            ["privacy", "name"],
-            "privacy, name: updatePrivacy",
-            hint_for=lambda names: "owners(" + ",".join(names) + ")",
-        )
-        structured = result.structured_content
-        assert structured["ignored_arguments"] == ["privacy", "name"]
-        assert structured["ignored_arguments_hint"] == "owners(privacy,name)"
-        assert structured["hint"] == "owners(privacy,name)"
-
-    def test_the_same_set_reannotated_still_renders_once(self):
-        result = ToolResult(
-            structured_content={"data": [], "ignored_arguments": ["x"], "ignored_arguments_hint": "x: T"}
-        )
-        relaxation._report_ignored_arguments(
-            result, ["x"], "x: T", hint_for=lambda names: "owners(" + ",".join(names) + ")"
-        )
-        assert result.structured_content["ignored_arguments_hint"] == "owners(x)"
-
-
-class TestIgnoredArgumentsHintBaseSurvival:
-    """Re-rendering replaces only the annotation; the tool's own hint stays."""
-
-    def test_the_tools_own_hint_survives_the_re_render(self):
-        result = ToolResult(
-            structured_content={
-                "data": [],
-                "hint": "the profile id is 6 to 10 characters | from: getAnalyticsStatusSeries",
-                "ignored_arguments": ["from"],
-                "ignored_arguments_hint": "from: getAnalyticsStatusSeries",
-            }
-        )
-        relaxation._report_ignored_arguments(
-            result,
-            ["from", "to"],
-            "from, to: getAnalyticsStatusSeries",
-            hint_for=lambda names: "owners(" + ",".join(names) + ")",
-        )
-        assert result.structured_content["hint"] == "the profile id is 6 to 10 characters | owners(from,to)"
-
-    def test_a_foreign_annotation_in_the_hint_is_not_stripped_by_re_render(self):
-        result = ToolResult(
-            structured_content={
-                "data": [],
-                "hint": "fix the range | someone else's note",
-                "ignored_arguments": ["from"],
-                "ignored_arguments_hint": "from: T",
-            }
-        )
-        relaxation._report_ignored_arguments(
-            result, ["to"], "to: T", hint_for=lambda names: "owners(" + ",".join(names) + ")"
-        )
-        assert result.structured_content["hint"] == "fix the range | someone else's note | owners(from,to)"
-
-    def test_a_non_string_hint_and_a_missing_annotation_are_tolerated(self):
-        """Odd payload shapes get re-set, not crashed on."""
-        result = ToolResult(
-            structured_content={"data": [], "hint": 7, "ignored_arguments": ["x"], "ignored_arguments_hint": None}
-        )
-        relaxation._report_ignored_arguments(
-            result, ["x"], "x: T", hint_for=lambda names: "owners(" + ",".join(names) + ")"
-        )
-        assert result.structured_content["hint"] == "owners(x)"
+        assert seen == [
+            (b'[{"id":"a.com"}]', "application/json"),
+            (b'[{"id":"b.com"}]', "application/vnd.test+json"),
+        ]

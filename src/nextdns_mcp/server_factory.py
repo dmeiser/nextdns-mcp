@@ -23,9 +23,8 @@ from .compat import register_compat_routes
 from .compression import GzipNegotiationMiddleware
 from .config import ServerConfig
 from .health import register_health_route
-from .relaxation import StripExtraFieldsMiddleware
 from .resources import ServerResources, register_server_resources, server_lifespan
-from .spec_tools import endpoints_for_routes
+from .spec.loader import endpoints_for_routes
 from .tool_search import CallToolShapeMiddleware, build_search_transform
 from .usage import server_instructions
 
@@ -67,8 +66,6 @@ def create_mcp_server(
     logger.info("Creating NextDNS MCP server...")
     snapshot = config if config is not None else ServerConfig.from_env()
     mcp, endpoints = _build_fastmcp_instance(tool_names, endpoints, snapshot)
-
-    mcp.add_middleware(StripExtraFieldsMiddleware(tool_names=tool_names))
 
     call_log_mw = _add_call_log_middleware(mcp, endpoints, snapshot)
 

@@ -18,7 +18,6 @@ from urllib.parse import urlencode
 import httpx
 
 from ..clients import LazyAsyncClientOwner, log_safe_error, resolve_http_timeout
-from ..coercion import OptionalProfileId
 from ..config import (
     ProfileAccessControl,
     ServerConfig,
@@ -215,7 +214,7 @@ async def doh_lookup(
         )
 
 
-async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> dict[str, Any]:
+async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> dict[str, Any]:
     """Perform a DNS-over-HTTPS lookup using a NextDNS profile.
 
     Args:

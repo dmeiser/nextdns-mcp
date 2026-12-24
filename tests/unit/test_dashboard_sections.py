@@ -465,11 +465,10 @@ async def call_extra() -> None:
         bad_param_code = """
 from typing import Any, Literal
 from fastmcp.tools.base import ToolResult
-from nextdns_mcp.coercion import OptionalProfileId
 from nextdns_mcp.tools.dashboard.tool import _WidgetHandler
 
 async def bad_param_handler(
-    profile_id: OptionalProfileId = None,
+    profile_id: str | None = None,
     fromtime: str | int = "-30d",
     to_time: str | int = "now",
     limit: int = 10,
@@ -489,11 +488,10 @@ table: dict[str, _WidgetHandler] = {
 
         bad_ret_code = """
 from typing import Literal
-from nextdns_mcp.coercion import OptionalProfileId
 from nextdns_mcp.tools.dashboard.tool import _WidgetHandler
 
 async def bad_return_handler(
-    profile_id: OptionalProfileId = None,
+    profile_id: str | None = None,
     from_time: str | int = "-30d",
     to_time: str | int = "now",
     limit: int = 10,

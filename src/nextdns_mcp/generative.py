@@ -12,7 +12,7 @@ import logging
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import prefab_ui.generative as prefab_generative
 from fastmcp.apps.config import AppConfig, ResourceCSP, app_config_to_meta_dict
@@ -23,7 +23,7 @@ from fastmcp.tools.base import ToolResult
 from fastmcp.utilities.mime import UI_MIME_TYPE
 from mcp.types import ToolAnnotations
 from prefab_ui.app import PrefabApp
-from pydantic import AnyUrl
+from pydantic import AnyUrl, Field
 
 from .catalog import generative_ui_content_tool_names, generative_ui_data_tool_names
 from .chart_ui import rendered_app
@@ -505,7 +505,11 @@ def _build_components_tool(name: str) -> Tool:
     # catalog pins. A ``str | ToolResult`` union drops that wrapper. The
     # error branch returns a ToolResult, which FastMCP passes through
     # unchanged regardless of the declared output type.
-    def search_prefab_components(query: str = "", detail: bool | None = None, limit: int | None = None) -> str:
+    def search_prefab_components(
+        query: str = "",
+        detail: bool | None = None,
+        limit: Annotated[int | None, Field(ge=1, le=50)] = None,
+    ) -> str:
         """Search the Prefab component library (see the tool description)."""
         # Upstream slices ``matches[:limit]`` unchecked: a negative limit
         # bypasses its default 8-item cap and dumps nearly the whole catalog,

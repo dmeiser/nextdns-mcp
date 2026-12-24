@@ -4,16 +4,16 @@ SPDX-License-Identifier: MIT
 """
 
 import logging
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple
 
 from fastmcp.tools.base import ToolResult
+from pydantic import AliasChoices, Field
 
 from ..charts import (
     extract_series_fields,
     prepare_chart_series,
     series_budget_error,
 )
-from ..coercion import OptionalProfileId
 from ..constants import escape_control_chars
 from ..errors import ErrorCode, error_payload
 from ..transport import MAX_SERIES_RESPONSE_BYTES, fetch_analytics_payload
@@ -127,7 +127,7 @@ class _PlotParamsError(NamedTuple):
 def _validate_plot_params(
     metric: str,
     interval: int,
-    profile_id: OptionalProfileId,
+    profile_id: str | None,
     from_time: str | int = "-1d",
     to_time: str | int = "now",
 ) -> _PlotParams | _PlotParamsError:
@@ -234,10 +234,10 @@ def _plot_rendered_series(metric: str, target_profile: str, payload: dict[str, A
 
 async def plotAnalytics(
     metric: PlotMetric,
-    profile_id: OptionalProfileId = None,
-    from_time: str | int = "-1d",
-    to_time: str | int = "now",
-    interval: int = 3600,
+    profile_id: str | None = None,
+    from_time: Annotated[str | int, Field(validation_alias=AliasChoices("from_time", "from"))] = "-1d",
+    to_time: Annotated[str | int, Field(validation_alias=AliasChoices("to_time", "to"))] = "now",
+    interval: Annotated[int, Field(ge=60, le=86400)] = 3600,
     alignment: str = "end",
     timezone: str = "GMT",
     partials: str | bool = "none",
@@ -251,11 +251,10 @@ async def plotAnalytics(
     This tool renders a chart; for the raw time-series data behind it, use the
     getAnalytics*Series tools instead.
 
-    This tool names its window arguments ``from_time``/``to_time``; the generated
-    ``getAnalytics*Series`` tools name the same window ``from``/``to``. Sending
-    ``from``/``to`` here does not set the window: they are not in this tool's
-    published schema, the server drops them, and the drop is reported on the
-    result (``ignored_arguments``, or a text note beside the chart).
+    This tool names its window parameters ``from_time``/``to_time`` in its
+    published schema and also accepts ``from``/``to`` as window aliases for
+    them. Either spelling sets the window, matching the ``from``/``to`` names
+    on the generated ``getAnalytics*Series`` tools.
 
     Supported metrics: ``status``, ``devices``, ``protocols``, ``queryTypes``,
     ``ipVersions``, ``dnssec``, ``encryption``, ``reasons``, ``ips``.

@@ -420,77 +420,91 @@ class TestDohClientReuse:
 
 
 class TestOptionalProfileIdCoercion:
-    """Test OptionalProfileId coerces int profile_id to str via FastMCP TypeAdapter."""
+    """Test TypedArgumentTool normalizes int profile_id to str and rejects non-int/non-str."""
 
     @pytest.mark.asyncio
-    async def test_integer_profile_id_coerced_to_str(self):
+    async def test_integer_profile_id_coerced_to_str(self) -> None:
         """Numeric-only profile ID (e.g. 315244) arriving as int must be coerced to str."""
+        import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.typed_error_tool import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
         result = await tool.run({"domain": "example.com", "profile_id": 315244, "record_type": "A"})
-        assert result.content[0].text == "'315244'"
+        block = result.content[0]
+        assert isinstance(block, mcp.types.TextContent)
+        assert block.text == "'315244'"
 
     @pytest.mark.asyncio
-    async def test_none_profile_id_stays_none(self):
+    async def test_none_profile_id_stays_none(self) -> None:
         """None profile_id must not be coerced to the string 'None'."""
+        import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.typed_error_tool import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
         result = await tool.run({"domain": "example.com", "record_type": "A"})
-        assert result.content[0].text == "None"
+        block = result.content[0]
+        assert isinstance(block, mcp.types.TextContent)
+        assert block.text == "None"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_value", [True, [], {}])
-    async def test_non_int_non_str_profile_id_is_rejected(self, bad_value):
-        """Only int is coerced: bool/list/dict must fail validation, never become 'True'/'[]'/'{}'."""
+    async def test_non_int_non_str_profile_id_is_rejected(self, bad_value: object) -> None:
+        """Only int is coerced: bool/list/dict must fail validation with typed invalid_argument."""
         from fastmcp import FastMCP
-        from fastmcp.exceptions import ValidationError
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.typed_error_tool import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
-        with pytest.raises(ValidationError):
-            await tool.run({"domain": "example.com", "profile_id": bad_value, "record_type": "A"})
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
+        result = await tool.run({"domain": "example.com", "profile_id": bad_value, "record_type": "A"})
+        assert result.is_error is True
+        assert result.structured_content is not None
+        assert result.structured_content["code"] == "invalid_argument"
 
     @pytest.mark.asyncio
-    async def test_string_profile_id_unchanged(self):
+    async def test_string_profile_id_unchanged(self) -> None:
         """String profile IDs (the normal case) pass through unchanged."""
+        import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.typed_error_tool import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
         result = await tool.run({"domain": "example.com", "profile_id": "4faf86", "record_type": "A"})
-        assert result.content[0].text == "'4faf86'"
+        block = result.content[0]
+        assert isinstance(block, mcp.types.TextContent)
+        assert block.text == "'4faf86'"
 
 
 class TestProfileResolutionGuard:

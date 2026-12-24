@@ -15,14 +15,14 @@ SPDX-License-Identifier: MIT
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, NamedTuple, Protocol, get_args
+from typing import Annotated, Any, NamedTuple, Protocol, get_args
 
 from fastmcp.tools.base import ToolResult
+from pydantic import AliasChoices, Field
 
 from ...charts import BLOCKED_BAR_COLOR, analytics_range_error
-from ...coercion import OptionalProfileId
 from ...errors import ErrorCode, error_payload
-from ...relaxation import append_content_note
+from ...spec.normalize import append_content_note
 from ...utils import limit_range_error, normalize_time_value, resolve_default_profile
 from .constants import (
     BLOCKED_DOMAINS_DESCRIPTION,
@@ -411,7 +411,7 @@ class _OverviewWindowError(NamedTuple):
 
 
 def _overview_preflight(
-    profile_id: OptionalProfileId,
+    profile_id: str | None,
     from_time: str | int,
     to_time: str | int,
 ) -> _OverviewWindow | _OverviewWindowError:
@@ -481,10 +481,10 @@ def _append_fixed_layout_note(result: dict[str, Any] | ToolResult, section: str,
 
 
 async def overviewDashboard(
-    profile_id: OptionalProfileId = None,
-    from_time: str | int = "-30d",
-    to_time: str | int = "now",
-    limit: int = 10,
+    profile_id: str | None = None,
+    from_time: Annotated[str | int, Field(validation_alias=AliasChoices("from_time", "from"))] = "-30d",
+    to_time: Annotated[str | int, Field(validation_alias=AliasChoices("to_time", "to"))] = "now",
+    limit: Annotated[int, Field(ge=1, le=500)] = 10,
     section: DashboardSection = "overview",
     view_type: DashboardViewType = "auto",
     domain_view: DomainViewType = "table",

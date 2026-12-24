@@ -18,8 +18,8 @@ from nextdns_mcp.generative_validation import MAX_CODE_BYTES
 from nextdns_mcp.profile_access import parse_profile_access_control
 from nextdns_mcp.resources import RESOURCES_LIFESPAN_KEY, ServerResources, server_resources
 from nextdns_mcp.server import build_mcp_server
-from nextdns_mcp.spec_routes import spec_routes
-from nextdns_mcp.spec_tools import SpecApiTool
+from nextdns_mcp.spec.loader import spec_routes
+from nextdns_mcp.spec.tools import SpecApiTool
 from nextdns_mcp.tools import doh as doh_module
 
 BASE_ACL = {

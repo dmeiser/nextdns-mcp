@@ -353,6 +353,104 @@ class TestReshapedCallsGoDownstreamOnACopy:
         assert context.message.arguments == sent
 
 
+class TestOuterStrippedArgumentHints:
+    """Outer keys stripped beside name/arguments get an accurate hint from target's schema."""
+
+    @staticmethod
+    def _context(arguments: dict):
+        from typing import Any, cast
+
+        from fastmcp.server.middleware import MiddlewareContext
+        from mcp.types import CallToolRequestParams
+
+        return MiddlewareContext(
+            message=CallToolRequestParams(name="call_tool", arguments=dict(arguments)),
+            fastmcp_context=cast(Any, object()),
+        )
+
+    @staticmethod
+    def _middleware(tool) -> search_shape.CallToolShapeMiddleware:
+        class Transform:
+            async def get_tool_catalog(self, context):
+                return [tool]
+
+        return search_shape.CallToolShapeMiddleware(
+            transform=Transform(), endpoints={tool.name: ("GET", "/p")}, tool_names=[tool.name]
+        )
+
+    @staticmethod
+    async def _call_next(ctx):
+        from fastmcp.tools.base import ToolResult
+
+        return ToolResult(structured_content={"data": [{"id": "abc123"}]})
+
+    async def test_redundant_outer_parameter_copy_names_the_parameter_not_unknown(self):
+        from fastmcp.tools.base import Tool
+
+        def get_denylist(profile_id: str) -> None:
+            return None
+
+        target = Tool.from_function(get_denylist, name="getDenylist")
+        middleware = self._middleware(target)
+        sent = {"name": "getDenylist", "arguments": {"profile_id": "abc123"}, "profile_id": "zzz999"}
+        result = await middleware.on_call_tool(self._context(sent), self._call_next)
+
+        assert result.structured_content["ignored_arguments"] == ["profile_id"]
+        hint = result.structured_content["ignored_arguments_hint"]
+        assert "profile_id" in hint and "`arguments` object" in hint
+        assert "are not parameters of this tool" not in hint
+        assert result.structured_content["data"] == [{"id": "abc123"}]
+
+    async def test_outer_window_aliases_on_target_with_window_time_params(self):
+        from fastmcp.tools.base import Tool
+
+        def window_tool(from_time: str = "-1d", to_time: str = "now") -> None:
+            return None
+
+        target = Tool.from_function(window_tool, name="windowTool")
+        middleware = self._middleware(target)
+        sent = {"name": "windowTool", "arguments": {"from_time": "-7d"}, "from": "-3d", "to": "now"}
+        result = await middleware.on_call_tool(self._context(sent), self._call_next)
+
+        assert result.structured_content["ignored_arguments"] == ["from", "to"]
+        hint = result.structured_content["ignored_arguments_hint"]
+        assert "`from_time`" in hint and "`to_time`" in hint
+        assert "are not parameters of this tool" not in hint
+
+    async def test_mixed_outer_parameter_alias_and_unknown_key_keeps_both_explanations(self):
+        from fastmcp.tools.base import Tool
+
+        def window_tool(profile_id: str, from_time: str = "-1d") -> None:
+            return None
+
+        target = Tool.from_function(window_tool, name="windowTool")
+        middleware = self._middleware(target)
+        sent = {
+            "name": "windowTool",
+            "arguments": {"profile_id": "abc123"},
+            "profile_id": "zzz999",
+            "from": "-2d",
+            "bogus_key": 1,
+        }
+        result = await middleware.on_call_tool(self._context(sent), self._call_next)
+
+        hint = result.structured_content["ignored_arguments_hint"]
+        assert result.structured_content["ignored_arguments"] == ["bogus_key", "from", "profile_id"]
+        assert "are not parameters of this tool" in hint
+        assert "check the tool's parameter list" in hint
+        assert "`arguments` object" in hint
+        assert "`from_time`" in hint
+
+    async def test_unknown_target_still_reports_unknown_outer_keys(self):
+        middleware = search_shape.CallToolShapeMiddleware(transform=None)
+        sent = {"name": "unresolvedTool", "arguments": {}, "outer_extra": 5}
+        result = await middleware.on_call_tool(self._context(sent), self._call_next)
+
+        assert result.structured_content["ignored_arguments"] == ["outer_extra"]
+        hint = result.structured_content["ignored_arguments_hint"]
+        assert "are not parameters of this tool" in hint
+
+
 class TestUnknownNameReusesTheCatalogsWordData:
     """PERF-3: the unknown-name path must not rebuild the catalog's word data per call.
 

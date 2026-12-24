@@ -17,9 +17,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nextdns_mcp import clients as client_module
-from nextdns_mcp import spec_tools
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools.dashboard import overviewDashboard
 from nextdns_mcp.tools.doh import dohLookup
 from nextdns_mcp.tools.plots import plotAnalytics
@@ -328,15 +328,12 @@ class TestDelegatedProfileIdCallSite:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("site", _DELEGATED_PROFILE_ID_SITES)
-    async def test_resolver_answering_neither_is_internal_error(
-        self, site, monkeypatch, download_tool, download_handler
-    ):
-        monkeypatch.setattr(spec_tools, "resolve_profile_id", lambda *a, **kw: (None, None))
-        result = await download_tool.run({"profile_id": "abc123"})
-        assert result.is_error is True
-        assert result.structured_content["code"] == ErrorCode.INTERNAL_ERROR
-        assert "profile resolution failed" in result.structured_content["error"].lower()
-        download_handler.assert_not_awaited()
+    async def test_integer_profile_id_is_coerced_to_str(
+        self, site: str, download_tool: Any, download_handler: Any
+    ) -> None:
+        result = await download_tool.run({"profile_id": 123456})
+        assert result.is_error is False
+        download_handler.assert_awaited_once_with("123456")
 
 
 class TestGeneratedToolProfileGuard:

@@ -418,3 +418,16 @@ def test_check_invariants_phase1_environ_restriction(tmp_path: Path) -> None:
     assert any("bad_getenv.py:3:" in err for err in env_errors)
     assert not any("allowed_lookalikes.py" in err for err in env_errors)
     assert not any("config.py" in err for err in env_errors)
+
+
+def test_check_invariants_phase2_bans_runtime_jsonschema_imports(tmp_path: Path) -> None:
+    src = tmp_path / "src" / "nextdns_mcp"
+    src.mkdir(parents=True)
+    (src / "bad_import.py").write_text("import jsonschema\n", encoding="utf-8")
+    (src / "bad_from.py").write_text("from jsonschema.validators import Draft202012Validator\n", encoding="utf-8")
+    (src / "ok.py").write_text("import json\n", encoding="utf-8")
+    errors = check_invariants.check_invariants(tmp_path)
+    js_errors = [err for err in errors if "jsonschema" in err]
+    assert len(js_errors) == 2
+    assert any("bad_import.py:1:" in err for err in js_errors)
+    assert any("bad_from.py:1:" in err for err in js_errors)

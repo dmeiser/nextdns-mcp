@@ -56,14 +56,9 @@ from .run_options import (
     get_mcp_run_options as get_mcp_run_options,
 )
 from .server_factory import create_mcp_server
-from .spec_tools import (
-    DelegatedHandler,
-    endpoints_for_routes,
-    register_spec_tools,
-    spec_routes,
-    spec_tool_names,
-    title_of,
-)
+from .spec.loader import endpoints_for_routes, spec_routes, spec_tool_names
+from .spec.titles import title_of
+from .spec.tools import DelegatedHandler, register_spec_tools
 from .tools import logs as _logs
 from .transport import is_error_payload
 from .typed_error_tool import TypedArgumentTool

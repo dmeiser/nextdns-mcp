@@ -12,7 +12,7 @@ from pathlib import Path
 
 import yaml
 
-from nextdns_mcp.spec_tools import spec_routes
+from nextdns_mcp.spec.loader import spec_routes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPEC_PATH = REPO_ROOT / "src" / "nextdns_mcp" / "nextdns-openapi.yaml"
