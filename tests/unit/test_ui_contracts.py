@@ -476,8 +476,8 @@ class TestPhase3AReviewFixes:
         )
 
     def test_renderer_resource_matches_custom_uri(self) -> None:
+        from nextdns_mcp.apps.generative.provider import PrefabGenerativeUI
         from nextdns_mcp.apps.renderer import build_renderer_resource, canonical_renderer_uri
-        from nextdns_mcp.generative import PrefabGenerativeUI
 
         assert str(build_renderer_resource().uri) == canonical_renderer_uri()
         custom_uri = "ui://nextdns/custom-renderer-test.html"

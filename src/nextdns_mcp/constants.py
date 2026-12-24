@@ -93,10 +93,23 @@ def sanitize_template_text(value: str) -> str:
     return _BRACE_RUN_RE.sub(lambda match: " ".join(match.group()), text)
 
 
+# Shared chart palette (pure leaf constants used by charts, apps.themes, and generative Theme allowlist).
+DEFAULT_BAR_COLOR = "#3b82f6"
+BLOCKED_BAR_COLOR = "#ef4444"
+DASHBOARD_THEME_CSS = (
+    "\n:root, .dark {\n"
+    f"  --chart-1: {DEFAULT_BAR_COLOR};\n"
+    "  --chart-2: #10b981;\n"
+    "  --chart-3: #f59e0b;\n"
+    f"  --chart-4: {BLOCKED_BAR_COLOR};\n"
+    "  --chart-5: #8b5cf6;\n"
+    "}\n"
+)
+
 # The ceiling on one tool result, in bytes. The render path
-# (``generative.generate_prefab_ui``), the curated chart and dashboard
+# (``apps.generative.provider``), the curated chart and dashboard
 # surfaces (``apps.themes.bounded_app_view``) and the sandbox's bounded stdout
-# read (``generative_sandbox``, which derives its wire-line cap from it) all
+# read (``apps.generative.sandbox``, which derives its wire-line cap from it) all
 # measure against this one number.
 MAX_RESULT_BYTES = 256 * 1024
 

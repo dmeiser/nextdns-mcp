@@ -15,10 +15,11 @@ import httpx
 import pytest
 from fastmcp import FastMCP
 
-from nextdns_mcp import catalog, config, generative
+from nextdns_mcp import catalog, config
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import resources as resources_module
 from nextdns_mcp import server as server_module
+from nextdns_mcp.apps.generative import provider as generative
 from nextdns_mcp.call_log import CallLogMiddleware, call_log_path
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.resources import ServerResources, server_lifespan, server_resources

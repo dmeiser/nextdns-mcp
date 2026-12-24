@@ -21,10 +21,10 @@ from prefab_ui.app import PrefabApp
 from pydantic import TypeAdapter
 
 from nextdns_mcp import constants
-from nextdns_mcp import generative as generative_module
-from nextdns_mcp import generative_sandbox as sandbox_module
 from nextdns_mcp.apps import themes as chart_ui_module
-from nextdns_mcp.generative_validation import result_size_bytes
+from nextdns_mcp.apps.generative import provider as generative_module
+from nextdns_mcp.apps.generative import sandbox as sandbox_module
+from nextdns_mcp.apps.generative.validator import wire_size_bytes
 
 CEILING_CONSUMERS = (chart_ui_module, generative_module, sandbox_module)
 
@@ -80,7 +80,7 @@ def test_a_float_whose_encoding_differs_is_measured_in_wire_bytes():
 def test_both_render_ceilings_measure_the_same_bytes():
     """A render and a chart count the same document identically, non-ASCII included."""
     app = PrefabApp.from_json({"view": {"type": "Text", "props": {"n": 1e-5, "text": "café — 例え" * 40}}})
-    assert result_size_bytes(app) == chart_ui_module.rendered_app_bytes(app)
+    assert wire_size_bytes(app.to_json()) == chart_ui_module.rendered_app_bytes(app)
 
 
 def test_reap_waits_the_named_timeout(monkeypatch: pytest.MonkeyPatch):

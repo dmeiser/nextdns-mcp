@@ -91,6 +91,7 @@ __all__ = [
     "get_readable_profiles_set",
     "get_request_max_bytes",
     "get_rest_max_response_bytes",
+    "get_sandbox_cache_root",
     "get_tool_search_mode",
     "get_writable_profiles",
     "get_writable_profiles_set",
@@ -351,6 +352,20 @@ def get_default_profile(environ: Mapping[str, str] | None = None) -> str | None:
     """Get default profile from ``environ`` (the process environment by default)."""
     env = _effective_environ(environ)
     return env.get("NEXTDNS_DEFAULT_PROFILE")
+
+
+def get_sandbox_cache_root(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the standard ``XDG_CACHE_HOME``-based sandbox cache root, or ``None``.
+
+    ADR 0002 §2 adds no new environment knobs: the container images point the
+    standard ``XDG_CACHE_HOME`` at their pre-baked cache, and an unset value
+    leaves the caller on the ``~/.cache/nextdns-mcp`` default.
+    """
+    env = _effective_environ(environ)
+    xdg_cache = env.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        return os.path.join(xdg_cache, "nextdns-mcp")
+    return None
 
 
 def is_generative_ui_enabled(environ: Mapping[str, str] | None = None) -> bool:

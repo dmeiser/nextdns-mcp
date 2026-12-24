@@ -24,6 +24,8 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
+from .constants import BLOCKED_BAR_COLOR as BLOCKED_BAR_COLOR
+from .constants import DEFAULT_BAR_COLOR as DEFAULT_BAR_COLOR
 from .errors import ErrorCode, error_payload
 from .utils import RELATIVE_AMOUNT_PATTERN, RELATIVE_UNIT_CLASS, RELATIVE_UNIT_SECONDS
 
@@ -48,8 +50,6 @@ CHART_ROLLUP_LABEL = "Other"
 # They live here, in the UI-free module, so ``chart_ui`` and the dashboard
 # builders reference one definition instead of repeating hex literals;
 # putting them in ``chart_ui`` would drag ``prefab_ui`` into this module.
-DEFAULT_BAR_COLOR = "#3b82f6"
-BLOCKED_BAR_COLOR = "#ef4444"
 
 _RELATIVE_TIME_RE = re.compile(rf"^(-?)({RELATIVE_AMOUNT_PATTERN})({RELATIVE_UNIT_CLASS})$")
 

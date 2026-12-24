@@ -20,11 +20,10 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from prefab_ui.app import PrefabApp
 
 from nextdns_mcp import clients as client
-from nextdns_mcp import generative_validation
 from nextdns_mcp.apps import plots
+from nextdns_mcp.apps.generative import validator as generative_validation
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
 from nextdns_mcp.spec import tools as spec_tools
@@ -304,41 +303,42 @@ class TestSecurityRefusalWarnings:
     def test_rejected_link_target_logs_the_rule_without_the_rejected_url(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """URL userinfo and control characters stay in the exception, never in the record."""
+        """URL userinfo and control characters never reach the log record."""
         href = f"http://{self._USERINFO}/p{_FORGED_ESCAPE}{_FORGED_LINE}"
-        app = PrefabApp.from_json({"view": {"type": "Link", "content": "docs", "href": href}})
+        wire = {"$prefab": {"version": "0.3"}, "view": {"type": "Link", "content": "docs", "href": href}}
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative_validation.validate_generated_tree(app)
+            generative_validation.validate_generated_tree(wire)
 
-        # The caller-facing refusal still names the rejected URL.
         assert "Generated UI rejected:" in str(excinfo.value)
-        assert self._USERINFO in str(excinfo.value)
+        assert self._USERINFO not in str(excinfo.value)
         warnings = [
             r.getMessage()
             for r in caplog.records
             if r.name == "nextdns_mcp.generative" and r.levelno == logging.WARNING
         ]
-        assert warnings == ["Generated UI tree refused: Link href must be an https:// URL"]
+        assert warnings == ["Generated UI tree refused: Link.href must be a literal https:// URL"]
         for msg in warnings:
             assert "supersecret" not in msg
             assert not CONTROL_CHARS_PATTERN.search(msg)
 
     def test_reserved_state_key_logs_the_rule_without_the_key_name(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A token carried in a reserved state key is reported to the caller, not logged."""
-        wire = {"view": {"type": "Slider", "name": f"$api-token={self._TOKEN_ID}", "value": 5}}
-        app = PrefabApp.from_json(wire)
+        """A token carried in a reserved state key never reaches the log record or message."""
+        wire = {
+            "$prefab": {"version": "0.3"},
+            "view": {"type": "Slider", "name": f"$api-token={self._TOKEN_ID}", "value": 5},
+        }
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative_validation.validate_generated_tree(app)
+            generative_validation.validate_generated_tree(wire)
 
-        assert self._TOKEN_ID in str(excinfo.value)
+        assert self._TOKEN_ID not in str(excinfo.value)
         warnings = [
             r.getMessage()
             for r in caplog.records
             if r.name == "nextdns_mcp.generative" and r.levelno == logging.WARNING
         ]
-        assert warnings == ["Generated UI tree refused: state key uses the reserved '$' state-key prefix"]
+        assert warnings == ["Generated UI tree refused: Slider.name uses an invalid or reserved '$'-prefixed state key"]
         assert all(self._TOKEN_ID not in msg for msg in warnings)
 
     @pytest.mark.asyncio

@@ -111,7 +111,7 @@ def register_generative_ui_provider(
 ) -> None:
     """Register the generative-UI provider on ``server``, sharing the canonical renderer URI."""
     if _generative_ui_enabled(enabled):
-        from .generative import PrefabGenerativeUI
+        from .apps.generative.provider import PrefabGenerativeUI
 
         server.add_provider(
             PrefabGenerativeUI(

@@ -14,25 +14,14 @@ from prefab_ui.components.charts import AreaChart, ChartSeries
 from prefab_ui.themes import Theme
 
 from ..charts import BLOCKED_BAR_COLOR, DEFAULT_BAR_COLOR
-from ..constants import MAX_RESULT_BYTES, json_wire_bytes
+from ..constants import DASHBOARD_THEME_CSS, MAX_RESULT_BYTES, json_wire_bytes
 from ..errors import ErrorCode, error_payload
 from .dashboard.constants import sanitize_curated_label as sanitize_curated_label
 from .tool_base import RenderedView
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
-DASHBOARD_THEME = Theme(
-    accent=220,
-    css=f"""
-:root, .dark {{
-  --chart-1: {DEFAULT_BAR_COLOR};
-  --chart-2: #10b981;
-  --chart-3: #f59e0b;
-  --chart-4: {BLOCKED_BAR_COLOR};
-  --chart-5: #8b5cf6;
-}}
-""",
-)
+DASHBOARD_THEME = Theme(accent=220, css=DASHBOARD_THEME_CSS)
 
 
 def hex_color_or_default(color: str | None, default: str = DEFAULT_BAR_COLOR) -> str:

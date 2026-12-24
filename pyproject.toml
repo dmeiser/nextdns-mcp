@@ -36,6 +36,8 @@ packages = ["src/nextdns_mcp"]
 [tool.hatch.build]
 include = [
     "src/nextdns_mcp/*.yaml",
+    "src/nextdns_mcp/**/*.js",
+    "src/nextdns_mcp/**/*.lock",
 ]
 
 [tool.pytest.ini_options]
@@ -150,7 +152,6 @@ forbidden_modules = [
     "nextdns_mcp.apps",
     "nextdns_mcp.call_log",
     "nextdns_mcp.catalog",
-    "nextdns_mcp.chart_placement",
     "nextdns_mcp.charts",
     "nextdns_mcp.clients",
     "nextdns_mcp.compat",
@@ -158,9 +159,6 @@ forbidden_modules = [
     "nextdns_mcp.config",
     "nextdns_mcp.constants",
     "nextdns_mcp.disclosure",
-    "nextdns_mcp.generative",
-    "nextdns_mcp.generative_sandbox",
-    "nextdns_mcp.generative_validation",
     "nextdns_mcp.health",
     "nextdns_mcp.logging_config",
     "nextdns_mcp.private_fs",
@@ -186,15 +184,12 @@ source_modules = ["nextdns_mcp.charts"]
 forbidden_modules = ["prefab_ui", "nextdns_mcp.apps"]
 
 [[tool.importlinter.contracts]]
-name = "spec package is free of prefab_ui, apps, and generative modules"
+name = "spec package is free of prefab_ui and apps"
 type = "forbidden"
 source_modules = ["nextdns_mcp.spec"]
 forbidden_modules = [
     "prefab_ui",
     "nextdns_mcp.apps",
-    "nextdns_mcp.generative",
-    "nextdns_mcp.generative_sandbox",
-    "nextdns_mcp.generative_validation",
 ]
 
 [[tool.importlinter.contracts]]
@@ -214,8 +209,6 @@ source_modules = [
 forbidden_modules = [
     "prefab_ui",
     "nextdns_mcp.apps",
-    "nextdns_mcp.generative",
-    "nextdns_mcp.generative_sandbox",
 ]
 
 [[tool.importlinter.contracts]]
@@ -229,21 +222,18 @@ forbidden_modules = [
     "nextdns_mcp.clients",
     "prefab_ui",
     "nextdns_mcp.apps",
-    "nextdns_mcp.generative",
-    "nextdns_mcp.generative_sandbox",
-    "nextdns_mcp.generative_validation",
 ]
 
 [[tool.importlinter.contracts]]
-name = "call_log stays free of generative_validation"
+name = "call_log stays free of generative validator"
 type = "forbidden"
 source_modules = ["nextdns_mcp.call_log"]
-forbidden_modules = ["nextdns_mcp.generative_validation"]
+forbidden_modules = ["nextdns_mcp.apps.generative.validator"]
 
 [[tool.importlinter.contracts]]
-name = "generative_validation stays free of spec, transport, clients, config, and profile_access"
+name = "generative validator stays free of spec, transport, clients, config, and profile_access"
 type = "forbidden"
-source_modules = ["nextdns_mcp.generative_validation"]
+source_modules = ["nextdns_mcp.apps.generative.validator"]
 forbidden_modules = [
     "nextdns_mcp.spec",
     "nextdns_mcp.transport",

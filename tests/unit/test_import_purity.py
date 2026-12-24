@@ -37,8 +37,7 @@ assert after_build_env == before_env, f"build mutated env: {set(before_env.items
 
 forbidden = (
     "prefab_ui",
-    "nextdns_mcp.generative_validation",
-    "nextdns_mcp.generative_sandbox",
+    "nextdns_mcp.apps.generative",
 )
 loaded = [name for name in forbidden if name in sys.modules or any(m.startswith(name + ".") for m in sys.modules)]
 assert not loaded, f"forbidden modules loaded: {loaded}"

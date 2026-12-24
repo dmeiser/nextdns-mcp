@@ -10,11 +10,11 @@ import pytest
 from fastmcp import Client
 from fastmcp.server.dependencies import fastmcp_request_ctx
 
+from nextdns_mcp.apps.generative.provider import PrefabGenerativeUI
+from nextdns_mcp.apps.generative.validator import MAX_CODE_BYTES
 from nextdns_mcp.clients import AccessControlledClient
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.errors import ConfigurationError, ErrorCode
-from nextdns_mcp.generative import PrefabGenerativeUI
-from nextdns_mcp.generative_validation import MAX_CODE_BYTES
 from nextdns_mcp.profile_access import parse_profile_access_control
 from nextdns_mcp.resources import RESOURCES_LIFESPAN_KEY, ServerResources, server_resources
 from nextdns_mcp.server import build_mcp_server

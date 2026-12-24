@@ -69,6 +69,13 @@ COPY --from=builder /deno/deno /usr/local/bin/deno
 
 COPY src/ /app/src/
 
+# Pre-bake under the standard XDG cache root so the runtime resolves the same
+# content-addressed cache through XDG_CACHE_HOME alone (ADR 0002 §2: no new
+# NEXTDNS_* env knobs). The pre-baked root is created 0700 for the build user;
+# open it up so the unprivileged runtime user can traverse into the cache.
+RUN PYTHONPATH=/install:/app/src python -m nextdns_mcp.apps.generative.sandbox --prebake /opt/nextdns-cache/nextdns-mcp \
+    && chmod 755 /opt/nextdns-cache /opt/nextdns-cache/nextdns-mcp
+
 RUN useradd --create-home --shell /usr/sbin/nologin appuser
 USER appuser
 
@@ -76,6 +83,7 @@ ENV PYTHONPATH=/install:/app/src \
     PATH=/usr/local/bin:$PATH \
     FASTMCP_CHECK_FOR_UPDATES=off \
     FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \
-    PREFAB_BUNDLED_RENDERER=1
+    PREFAB_BUNDLED_RENDERER=1 \
+    XDG_CACHE_HOME=/opt/nextdns-cache
 
 CMD ["python", "-m", "nextdns_mcp.server"]

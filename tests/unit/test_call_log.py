@@ -1602,3 +1602,28 @@ async def test_cancelled_record_holds_lock_until_write_finishes_and_aclose_close
     assert middleware._writer._fh is None
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert [row["tool"] for row in rows] == ["getProfile"]
+
+
+def test_evidence_action_walk_handles_non_str_keys_depth_cap_and_scalars() -> None:
+    from nextdns_mcp.call_log.evidence import COMPONENT_MAX_DEPTH, _action_names, _is_action_key
+
+    assert _is_action_key(123) is False
+    assert _action_names("scalar") == set()
+    deep: dict[str, object] = {"action": "showToast"}
+    for _ in range(COMPONENT_MAX_DEPTH + 2):
+        deep = {"onSuccess": deep}
+    assert _action_names(deep) == set()
+    assert _action_names({"onSuccess": "scalar"}) == set()
+    assert _action_names({"onSuccess": [{"action": "showToast"}]}) == {"showToast"}
+
+
+@pytest.mark.asyncio
+async def test_middleware_canonical_lookup_swallows_catalog_error(tmp_path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    mw = CallLogMiddleware(path=tmp_path / "calls.jsonl", endpoints={})
+    fastmcp = MagicMock()
+    fastmcp.get_tool = AsyncMock(side_effect=RuntimeError("catalog boom"))
+    ctx = MagicMock()
+    ctx.fastmcp_context = MagicMock(fastmcp=fastmcp)
+    assert await mw._resolve_canonical_tool(ctx, "listProfiles") == "listProfiles"
