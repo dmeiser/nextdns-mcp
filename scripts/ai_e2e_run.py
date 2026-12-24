@@ -725,7 +725,7 @@ def _prepare_scratch_dir() -> Path:
     have destroyed files the harness never created, to reclaim space a
     per-run scratch dir already reclaims at exit.
     """
-    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%client%d-%H%M%S')}-{os.getpid()}"
+    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(scratch)
     # tempfile resolves and caches its directory at the first use. Priming

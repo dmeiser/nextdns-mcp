@@ -13,6 +13,7 @@ SPDX-License-Identifier: MIT
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -1223,6 +1224,7 @@ class TestScratchIsolation:
             assert home in scratch.parents
             assert os.environ["TMPDIR"] == str(scratch)
             assert tempfile.tempdir == str(scratch)
+            assert re.fullmatch(rf"run-\d{{8}}-\d{{6}}-{os.getpid()}", scratch.name)
         finally:
             tempfile.tempdir = old_cached
             run_mod.shutil.rmtree(scratch, ignore_errors=True)
