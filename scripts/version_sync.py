@@ -14,6 +14,10 @@ Subcommands:
     get    print the project version from pyproject.toml
     bump   compute the next version from a baseline and rewrite the four files
     check  verify the four files agree and are ahead of a baseline checkout
+
+The standalone ``--check`` flag verifies the other release-facing artifact:
+that ``CHANGELOG.md`` carries a ``## [<version>]`` heading for the current
+``pyproject.toml`` version.
 """
 
 from __future__ import annotations
@@ -153,6 +157,15 @@ def normalize_version(version: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
+def changelog_has_version_heading(root: Path, version: str) -> bool:
+    """True when ``root/CHANGELOG.md`` carries a ``## [<version>]`` release heading."""
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        return False
+    heading = re.compile(r"^##\s*\[\s*" + re.escape(version) + r"\s*\]", re.MULTILINE)
+    return heading.search(path.read_text(encoding="utf-8")) is not None
+
+
 def is_greater(v1: str, v2: str) -> bool:
     """True when ``v1`` is a newer version than ``v2`` (string fallback when unparsable)."""
     t1, t2 = normalize_version(v1), normalize_version(v2)
@@ -179,7 +192,9 @@ def cmd_bump(args: argparse.Namespace) -> int:
     return 0
 
 
-def _collect_version_errors(project_version: str, baseline_version: str, versions: dict[str, str | None]) -> list[str]:
+def _collect_version_errors(
+    root: Path, project_version: str, baseline_version: str, versions: dict[str, str | None]
+) -> list[str]:
     """The list of guard failures for the given versions (empty when clean)."""
     errors: list[str] = []
     if not is_greater(project_version, baseline_version):
@@ -187,6 +202,8 @@ def _collect_version_errors(project_version: str, baseline_version: str, version
     for path, version in versions.items():
         if version != project_version:
             errors.append(f"Mismatch: pyproject.toml ({project_version}) != {path} ({version})")
+    if not changelog_has_version_heading(root, project_version):
+        errors.append(f"CHANGELOG.md has no ## [{project_version}] heading for the pyproject.toml version.")
     return errors
 
 
@@ -217,7 +234,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     for path, version in versions.items():
         print(f"PR {path}: {version}")
 
-    errors = _collect_version_errors(project_version, baseline_version, versions)
+    errors = _collect_version_errors(root, project_version, baseline_version, versions)
 
     if errors:
         print("\n🚨 Version Guard Failed:")
@@ -230,12 +247,27 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_changelog(root: Path) -> int:
+    """Verify ``root/CHANGELOG.md`` carries a heading for the pyproject.toml version."""
+    version = read_pyproject_version(root)
+    if not changelog_has_version_heading(root, version):
+        print(f"❌ CHANGELOG.md has no ## [{version}] heading for version {version}.")
+        return 1
+    print(f"✅ CHANGELOG.md carries a ## [{version}] heading.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="version_sync.py",
         description="Shared version get/bump/check CLI for the release workflows.",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify CHANGELOG.md carries a heading for the pyproject.toml version in the current directory",
+    )
+    sub = parser.add_subparsers(dest="command")
 
     get = sub.add_parser("get", help="print the project version from pyproject.toml")
     get.add_argument("--root", default=".", help="checkout root to read (default: current directory)")
@@ -256,6 +288,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.check:
+            if args.command is not None:
+                parser.error("--check runs standalone; do not combine it with a subcommand")
+            return cmd_check_changelog(Path("."))
+        if args.command is None:
+            parser.error("the following arguments are required: command")
         return int(args.func(args))
     except (OSError, VersionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

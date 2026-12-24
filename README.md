@@ -8,7 +8,8 @@ This project provides an MCP server that exposes NextDNS API operations as tools
 
 By default the server discloses tools progressively: `tools/list` lists
 `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`, and `search_tools`
-finds the remaining operations by query. All tools stay callable by exact name; the
+finds the remaining operations by query; a zero-hit query returns compact guidance
+under 2 KiB instead of a catalog dump. All tools stay callable by exact name; the
 listing changes, not access. Set `NEXTDNS_TOOL_SEARCH=off` to advertise the full catalog
 in `tools/list` instead (see [configuration](docs/configuration.md)).
 
@@ -18,7 +19,7 @@ in `tools/list` instead (see [configuration](docs/configuration.md)).
 - **Progressive tool disclosure** — by default `tools/list` exposes `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`, and `search_tools` finds the other operations; `NEXTDNS_TOOL_SEARCH=off` advertises the full catalog
 - **Profile Management**: Full CRUD operations - create, read, update, and delete profiles
 - **Profile Access Control**: Fine-grained read/write restrictions per profile, read-only mode, and a protected-profile denylist that refuses writes to named profiles even under `ALL`
-- **Interactive Dashboards & Analytics**: Native Prefab UI dashboards (`overviewDashboard`), interactive area charts (`plotAnalytics`), and comprehensive DNS query analytics and statistics
+- **Interactive Dashboards & Analytics**: Native Prefab UI dashboards (`overviewDashboard`) and interactive area charts (`plotAnalytics`) whose view toggles switch client-side through `Rx` state with zero server calls, plus read-only app callbacks (`refreshDashboardSection`, `domainLookup`) and comprehensive DNS query analytics and statistics
 - **Generative UI (Beta)**: Optional runtime rendering provider (`NEXTDNS_GENERATIVE_UI=on`) allowing host clients to dynamically author ad-hoc Prefab UI layouts
 - **DNS-over-HTTPS Testing**: Perform DoH lookups to test DNS resolution through profiles
 - **Settings Configuration**: Comprehensive settings management including logs, block page, and performance

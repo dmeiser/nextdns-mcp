@@ -7,6 +7,7 @@ This directory contains helper scripts and validation prompts for the NextDNS MC
 - **`run_container_e2e.py`** - Orchestrates the container E2E run modes against a running MCP server container over MCP (HTTP streamable transport), backed by focused sibling modules: `container_e2e_config.py` (grouped config, `RunMode`, pacing), `container_e2e_validation.py` (`/health`, catalog/spec, response, Prefab, and schema checks), `container_e2e_transport.py` (MCP sessions, retries/pacing, call reporting), and `container_e2e_phases.py` (preflight, profile lifecycle, and suite/generative-UI sweeps).
 - **`validate_schema.py`** - Validates tool responses against OpenAPI response schemas (see [Schema Validation](#schema-validation) below) and fails the E2E run when the served catalog drifts from the spec. The schema check is advisory: it reports drift, it does not enforce a strict response contract.
 - **`docker_base.py`** - Standard-library-only CLI backing `.github/workflows/docker-publish.yml`: `matrix` prints the build variant matrix, `resolve` records a nightly build leg's floating base and multi-arch index digest, `drift` compares floating digests against `main`'s Dockerfile pins for the pin-notifier PR, and `record` verifies BuildKit provenance across platforms.
+- **`version_sync.py`** - Shared version CLI for the release workflows: `get` prints the project version, `bump` rewrites the version-carrying files for a `bump-*` label, `check` verifies they agree with each other and exceed a baseline (including a `CHANGELOG.md` heading for the current version), and standalone `--check` verifies that heading alone.
 
 ## Usage
 
@@ -90,6 +91,20 @@ values (`VALID` / `INVALID` / `SKIPPED`) and `INVALID` results fail the E2E job.
 startup. It fails on catalog/spec drift, a local tool without a pinned schema or content classification,
 or a published read without a response schema. The catalog policy and its exceptions are recorded in
 [ADR 0001](../docs/architecture/0001-openapi-spec-generated-tools.md).
+
+### Release Version CLI
+
+```bash
+uv run python scripts/version_sync.py get                                # print the project version
+uv run python scripts/version_sync.py bump --label bump-minor            # rewrite the version-carrying files
+uv run python scripts/version_sync.py check --root pr --baseline main    # full release guard
+uv run python scripts/version_sync.py --check                            # CHANGELOG.md heading only
+```
+
+`check` verifies the four version-carrying files (`pyproject.toml`, `src/nextdns_mcp/__init__.py`,
+`Dockerfile`, `Dockerfile.alpine`) agree with each other, that the version exceeds the baseline, and
+that `CHANGELOG.md` carries a `## [<version>]` heading for the current version. Standalone `--check`
+runs only that CHANGELOG heading guard against the current directory.
 
 ### MCP-Native, API-Verified E2E Harness
 

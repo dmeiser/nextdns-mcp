@@ -4,6 +4,68 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.4.1]
+
+### Changed
+
+- Weekly maintenance release: dependency updates and refreshed pinned Python
+  base images, with no feature or behavioural changes.
+
+## [4.4.0]
+
+### Security
+
+- Added the opt-in spreadsheet-safe `downloadLogs` CSV export
+  (`NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS`): formula-leading cells are escaped inline
+  during the single streaming pass into the one `0600` file.
+- Required HTTPS for non-loopback client destinations, bounded REST/DoH response
+  reads and gzip decompression, closed the profile ACL bypass through
+  dot-segment paths, and failed closed on unrecognized runtime boolean tokens.
+- Bounded the error-payload, sandbox-response, and generated-request-body
+  surfaces (pre-parse fields, JSON nesting depth, request bytes) and the
+  concurrent-download disk budget, enforced a passive allowlist on generated
+  Prefab UI trees, sanitized security refusal warnings, and hardened the
+  container runtime images.
+
+### Fixed
+
+- Classified a missing mandatory `profile_id` consistently, kept per-server
+  state isolated under nested lifespans, snapshotted `NEXTDNS_READ_ONLY` and
+  `NEXTDNS_CALL_LOG` into `ServerConfig`, and passed that snapshot to the
+  readiness probe client.
+- Preserved exact-named tools past the search result limits, honored the
+  search result serializer, repaired the streaming CSV preview buffer at record
+  boundaries, renamed the upstream data key in structured HTTP error payloads,
+  and synced `ToolResult` wire content after annotations.
+- Hardened the E2E harness and release automation: unique container E2E profile
+  names, mid-suite profile cleanup, child-environment isolation, post-merge
+  gated auto-release, and a version bumper that computes bumps without write
+  credentials.
+
+### Performance
+
+- Pre-started a bounded pool of single-use generative sandbox workers, ran
+  sandbox startup off the event loop, memoized the bundled renderer, and
+  recalled in-flight dashboard fan-out waves at the first error.
+- Parsed each request URL once, offloaded key-file reads, probed `/profiles`
+  with `HEAD`, serialized protected profiles once per listing, and parsed the
+  OpenAPI document with `CSafeLoader`.
+
+### Changed
+
+- Nightly images now float OS packages and Deno while releases stay
+  reproducible (ADR 0007); manual Docker publication is restricted to `main`,
+  and CI enforces workflow security invariants with `actionlint`.
+- Split generative validation into a FastMCP-free module, renamed `openapi.py`
+  to `server_factory.py`, and pruned the dead export surface left by the
+  module splits.
+
+### Docs
+
+- Added the missing 4.3.0 and 4.3.1 changelog sections, corrected stale
+  tool-count and log-download docstrings, and aligned `AGENT.md` with the
+  infrastructure-test policy.
+
 ## [4.3.1]
 
 ### Changed

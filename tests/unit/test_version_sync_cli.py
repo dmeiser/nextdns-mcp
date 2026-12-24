@@ -1,8 +1,9 @@
 """Unit tests for the shared release version CLI (scripts/version_sync.py).
 
 Covers semantic version arithmetic, tracked-file rewrites, the ``get`` /
-``bump`` / ``check`` subcommands, and their failure paths against synthetic
-release trees in a temporary directory.
+``bump`` / ``check`` subcommands, the standalone ``--check`` CHANGELOG
+heading guard, and their failure paths against synthetic release trees in a
+temporary directory.
 """
 
 from __future__ import annotations
@@ -16,14 +17,22 @@ from scripts import version_sync
 UNMATCHED_LABEL = 'LABEL org.opencontainers.image.version "4.2.1"\n'
 
 
-def _scratch_tree(tmp_path: Path, version: str = "4.2.1", alpine_label: str | None = None) -> Path:
-    """A dependency-free copy of the four version-carrying files."""
+def _scratch_tree(
+    tmp_path: Path,
+    version: str = "4.2.1",
+    alpine_label: str | None = None,
+    changelog_version: str | None = None,
+) -> Path:
+    """A dependency-free copy of the version-carrying files plus CHANGELOG.md."""
     root = tmp_path / "release"
     (root / "src" / "nextdns_mcp").mkdir(parents=True)
     (root / "pyproject.toml").write_text(f'[project]\nname = "nextdns-mcp"\nversion = "{version}"\n')
     (root / "src" / "nextdns_mcp" / "__init__.py").write_text(f'__version__ = "{version}"\n')
     (root / "Dockerfile").write_text(f'LABEL org.opencontainers.image.version="{version}"\n')
     (root / "Dockerfile.alpine").write_text(alpine_label or f'LABEL org.opencontainers.image.version="{version}"\n')
+    (root / "CHANGELOG.md").write_text(
+        f"# Changelog\n\n## [{changelog_version or version}]\n\n### Changed\n\n- entry\n"
+    )
     return root
 
 
@@ -198,3 +207,54 @@ def test_cmd_check_reports_every_mismatch_and_non_increment(tmp_path: Path, caps
     assert "must be greater than main (4.2.1)" in out
     assert "Mismatch: pyproject.toml (4.2.1) != src/nextdns_mcp/__init__.py (4.2.0)" in out
     assert "Mismatch: pyproject.toml (4.2.1) != Dockerfile.alpine (4.2.0)" in out
+
+
+def test_changelog_has_version_heading(tmp_path: Path) -> None:
+    """The heading check accepts the bracket heading (bare or dated) and rejects misses."""
+    root = _scratch_tree(tmp_path, version="4.2.1")
+    assert version_sync.changelog_has_version_heading(root, "4.2.1") is True
+    (root / "CHANGELOG.md").write_text("# Changelog\n\n## [4.2.1] - 2026-12-17\n\n### Changed\n\n- entry\n")
+    assert version_sync.changelog_has_version_heading(root, "4.2.1") is True
+    assert version_sync.changelog_has_version_heading(root, "4.2.0") is False
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert version_sync.changelog_has_version_heading(bare, "4.2.1") is False
+
+
+def test_cmd_check_fails_without_changelog_heading(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The check subcommand also guards the CHANGELOG heading for the PR version."""
+    baseline = _scratch_tree(tmp_path / "base", version="4.2.0")
+    root = _scratch_tree(tmp_path / "pr", version="4.2.1", changelog_version="4.0.0")
+
+    assert version_sync.main(["check", "--root", str(root), "--baseline", str(baseline)]) == 1
+    out = capsys.readouterr().out
+    assert "CHANGELOG.md has no ## [4.2.1] heading" in out
+
+
+def test_main_check_flag_verifies_changelog_heading(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--check`` passes with the heading, fails without it, and reports a missing pyproject.toml."""
+    root = _scratch_tree(tmp_path, version="4.2.1")
+    monkeypatch.chdir(root)
+    assert version_sync.main(["--check"]) == 0
+    assert "✅ CHANGELOG.md carries a ## [4.2.1] heading." in capsys.readouterr().out
+
+    stale = _scratch_tree(tmp_path / "stale", version="4.2.1", changelog_version="4.0.0")
+    monkeypatch.chdir(stale)
+    assert version_sync.main(["--check"]) == 1
+    assert "❌ CHANGELOG.md has no ## [4.2.1] heading" in capsys.readouterr().out
+
+    bare = tmp_path / "bare-check"
+    bare.mkdir()
+    monkeypatch.chdir(bare)
+    assert version_sync.main(["--check"]) == 1
+    assert "Error: pyproject.toml not found" in capsys.readouterr().err
+
+
+def test_main_rejects_check_with_subcommand_and_requires_a_command() -> None:
+    """``--check`` is standalone, and a bare invocation still demands a subcommand."""
+    with pytest.raises(SystemExit):
+        version_sync.main(["--check", "get"])
+    with pytest.raises(SystemExit):
+        version_sync.main([])
