@@ -3,7 +3,8 @@
 SPDX-License-Identifier: MIT
 
 This module validates and normalizes values - profile ids, time ranges,
-``partials`` spellings, query-param shapes. It imports no network layer: the
+``partials`` spellings, query-param shapes - and renders structured validator
+violations as bounded, wrapper-free text. It imports no network layer: the
 request path lives in ``transport``, the access control in ``client``, and the
 names those layers share (the profile-id shape, the hint its failures repeat)
 live in ``constants`` so no module here has to import a transport to describe
@@ -14,7 +15,7 @@ call log does not inherit this module's server state.
 import asyncio
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, current_server_config, get_default_profile
@@ -77,9 +78,14 @@ def is_float_shaped(value: str) -> bool:
 
 
 def _missing_profile_payload() -> dict[str, Any]:
-    """The payload for a call that named no profile id at all."""
+    """The payload for a call that named no profile id at all.
+
+    An absent ``profile_id`` is an absent required argument like any other, so
+    it reports the one uniform ``missing_required_argument`` code (ADR 0010
+    §3) instead of a profile-id-specific code no other surface emits.
+    """
     return error_payload(
-        ErrorCode.MISSING_PROFILE_ID,
+        ErrorCode.MISSING_REQUIRED_ARGUMENT,
         "No profile_id provided and NEXTDNS_DEFAULT_PROFILE not set",
         hint="Provide profile_id parameter or set NEXTDNS_DEFAULT_PROFILE environment variable",
     )
@@ -157,7 +163,7 @@ def _resolve_required_profile_id(profile_id: str | int | None) -> tuple[str | No
     # only narrows profile_id to str | int through `is None` (as at line 122).
     if profile_id is None or _profile_id_missing(profile_id):
         return None, error_payload(
-            ErrorCode.MISSING_PROFILE_ID,
+            ErrorCode.MISSING_REQUIRED_ARGUMENT,
             "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation",
         )
     if not is_safe_profile_id(profile_id):
@@ -180,6 +186,38 @@ def resolve_default_profile(profile_id: str | int | None = None) -> tuple[str, N
     if target is None:
         return None, error_payload(ErrorCode.INTERNAL_ERROR, "Profile resolution failed")
     return target, None
+
+
+VALIDATION_DETAIL_LIMIT = 5
+VALIDATION_DETAIL_MSG_CHARS = 300
+
+
+def _format_error_location(loc: Sequence[Any], prefix: str = "") -> str:
+    """Render one violation location as a dotted path (``<arguments>`` when root-level)."""
+    parts = [str(part) for part in loc]
+    if prefix:
+        parts = [prefix, *parts]
+    return ".".join(parts) if parts else "<arguments>"
+
+
+def format_validation_entries(entries: Sequence[Mapping[str, Any]], *, prefix: str = "") -> str:
+    """Render structured validator violations as bounded text the caller can branch on.
+
+    One reading of the bounded-violation contract shared by the generated-tool
+    schema layer and the hand-written tool bases (ADR 0001 §7, ADR 0010 §3):
+    at most ``VALIDATION_DETAIL_LIMIT`` violations are named, each message capped
+    at ``VALIDATION_DETAIL_MSG_CHARS`` characters, and the rest are counted -
+    never the raw exception text, which carries internal call-shape wrappers
+    (``call[toolName]``) and validator documentation URLs.
+    """
+    rendered = [
+        f"{_format_error_location(err.get('loc', ()), prefix)}: {str(err.get('msg', ''))[:VALIDATION_DETAIL_MSG_CHARS]}"
+        for err in entries[:VALIDATION_DETAIL_LIMIT]
+    ]
+    extra = len(entries) - VALIDATION_DETAIL_LIMIT
+    if extra > 0:
+        rendered.append(f"and {extra} more")
+    return "; ".join(rendered)
 
 
 def truncate_at_boundary(text: str, limit: int, *, sentence: bool = False) -> str:

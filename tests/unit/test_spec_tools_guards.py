@@ -20,6 +20,7 @@ import pytest
 from nextdns_mcp import normalize as spec_arguments
 from nextdns_mcp import server as server_module
 from nextdns_mcp import transport
+from nextdns_mcp import utils as utils_module
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.spec import schema as spec_validation
 from nextdns_mcp.spec import series as spec_series
@@ -204,7 +205,7 @@ class TestRefusalsBeforeTransport:
         assert "and 2 more" in described
 
     def test_a_root_schema_violation_is_located_at_the_arguments(self):
-        assert spec_validation._format_location(()) == "<arguments>"
+        assert utils_module._format_error_location(()) == "<arguments>"
 
 
 class TestDelegationGuardsRunFirst:
@@ -398,7 +399,7 @@ class TestSchemaErrorTextIsBounded:
         tool = spec_tools.SpecApiTool({r.operation_id: r for r in spec_tools.spec_routes()}["getAnalyticsStatusSeries"])
         payload = (await tool.run({"profile_id": "abc123", "from": "-1d", "partials": "x" * 5000})).structured_content
         assert payload["code"] == "invalid_argument"
-        assert "x" * (spec_validation._SCHEMA_ERROR_MSG_CHARS + 1) not in payload["error"]
+        assert "x" * (utils_module.VALIDATION_DETAIL_MSG_CHARS + 1) not in payload["error"]
         assert len(payload["error"]) < 1200
         assert calls == []
 

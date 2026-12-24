@@ -12,12 +12,15 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import time
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pydantic_core
 from pydantic_core import SchemaValidator, ValidationError, core_schema
 
 from ..errors import ConfigurationError, ErrorCode, error_payload
+from ..utils import VALIDATION_DETAIL_MSG_CHARS, format_validation_entries
 
 SUPPORTED_VALIDATION_KEYWORDS = frozenset(
     {"type", "properties", "required", "pattern", "anyOf", "enum", "minimum", "maximum", "items"}
@@ -26,9 +29,8 @@ IGNORED_METADATA_KEYWORDS = frozenset({"title", "description", "default", "examp
 SUPPORTED_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object"})
 _TYPE_BOUND_KEYWORDS = ("properties", "required", "items", "minimum", "maximum", "pattern")
 
-_SCHEMA_ERROR_LIMIT = 5
-_SCHEMA_ERROR_MSG_CHARS = 300
 OFFLOAD_CONTAINER_LEN_THRESHOLD = 512
+_BODY_CHUNK_ITEMS = 2048
 
 
 def _check_keywords(schema: dict[str, Any]) -> None:
@@ -125,30 +127,18 @@ def compile_schema(schema: dict[str, Any] | None) -> SchemaValidator:
     return SchemaValidator(_compile_core_schema(schema or {}), config=core_schema.CoreConfig(cache_strings="keys"))
 
 
-def _format_location(loc: tuple[int | str, ...], prefix: str = "") -> str:
-    parts = [str(part) for part in loc]
-    if prefix:
-        parts = [prefix, *parts]
-    return ".".join(parts) if parts else "<arguments>"
-
-
 def format_validation_errors(exc: ValidationError, *, prefix: str = "") -> str:
     """Render at most 5 violations capped at 300 chars each, plus remaining count."""
-    errors = exc.errors(include_input=False, include_url=False)
-    rendered = [
-        f"{_format_location(err['loc'], prefix)}: {str(err['msg'])[:_SCHEMA_ERROR_MSG_CHARS]}"
-        for err in errors[:_SCHEMA_ERROR_LIMIT]
-    ]
-    extra = len(errors) - _SCHEMA_ERROR_LIMIT
-    if extra > 0:
-        rendered.append(f"and {extra} more")
-    return "; ".join(rendered)
+    return format_validation_entries(exc.errors(include_input=False, include_url=False), prefix=prefix)
 
 
-def _invalid_schema_payload(tool_name: str, exc: ValidationError, *, prefix: str = "") -> dict[str, Any]:
+def _invalid_schema_payload(
+    tool_name: str, entries: Sequence[Mapping[str, Any]], *, prefix: str = ""
+) -> dict[str, Any]:
+    """The typed refusal for schema violations, rendered through the shared bounded renderer."""
     return error_payload(
         ErrorCode.INVALID_ARGUMENT,
-        f"{tool_name} arguments do not match the published schema: {format_validation_errors(exc, prefix=prefix)}",
+        f"{tool_name} arguments do not match the published schema: {format_validation_entries(entries, prefix=prefix)}",
         hint="the tool's inputSchema is the accepted shape: fix the named values, or omit optional arguments entirely",
     )
 
@@ -163,13 +153,91 @@ def schema_validation_payload(
     try:
         validator.validate_python(cleaned)
     except ValidationError as exc:
-        return _invalid_schema_payload(tool_name, exc)
+        return _invalid_schema_payload(tool_name, exc.errors(include_input=False, include_url=False))
     return None
 
 
 def should_offload_body(body: Any) -> bool:
     """O(1) container-size check deciding whether body encoding/validation runs off the event loop."""
     return isinstance(body, (list, dict)) and len(body) > OFFLOAD_CONTAINER_LEN_THRESHOLD
+
+
+def _unserializable_body_payload(tool_name: str, exc: BaseException) -> dict[str, Any]:
+    return error_payload(
+        ErrorCode.INVALID_ARGUMENT,
+        f"{tool_name} request body is not valid JSON: {str(exc)[:VALIDATION_DETAIL_MSG_CHARS]}",
+    )
+
+
+def _oversized_body_payload(tool_name: str, request_bytes: int, max_request_bytes: int) -> dict[str, Any]:
+    return error_payload(
+        ErrorCode.INVALID_ARGUMENT,
+        f"{tool_name} request body is {request_bytes:,} bytes, over the "
+        f"{max_request_bytes:,}-byte request ceiling (NEXTDNS_REQUEST_MAX_BYTES); "
+        "send fewer items or raise the ceiling",
+        request_bytes=request_bytes,
+        max_request_bytes=max_request_bytes,
+    )
+
+
+def _shifted_entries(entries: Sequence[Mapping[str, Any]], offset: int) -> list[dict[str, Any]]:
+    """Re-base one chunk's list-item violation locations onto full-body indices.
+
+    A chunk validated on its own numbers its items from zero; adding the chunk's
+    start index makes every reported violation path identical to what validating
+    the whole list in one pass would report, so the bounded refusal text cannot
+    drift between the two paths.
+    """
+    shifted: list[dict[str, Any]] = []
+    for err in entries:
+        loc = err.get("loc", ())
+        if loc and isinstance(loc[0], int):
+            shifted.append({**err, "loc": (loc[0] + offset, *loc[1:])})
+        else:
+            shifted.append(dict(err))
+    return shifted
+
+
+def _encode_and_validate_chunked(
+    tool_name: str,
+    body: list[Any],
+    body_validator: SchemaValidator | None,
+    max_request_bytes: int,
+    error_prefix: str,
+) -> tuple[bytes | None, dict[str, Any] | None]:
+    """Validate and encode a large list body in slices, inside the off-loop worker thread.
+
+    Each slice is validated with ``validate_python`` and encoded with one
+    ``pydantic_core.to_json`` pass (validating the Python values instead of
+    re-parsing the encoded bytes removes the second parse and its throwaway
+    allocations), the running byte total is charged against the ceiling so an
+    oversized body is refused before the remaining slices are encoded, and
+    ``time.sleep(0)`` between slices releases the GIL so the asyncio event loop
+    keeps ticking within ADR 0011 §4's loop-delay budget.
+    """
+    parts: list[bytes] = []
+    entries: list[dict[str, Any]] = []
+    total = 2  # the two brackets around every joined slice
+    for start in range(0, len(body), _BODY_CHUNK_ITEMS):
+        chunk = body[start : start + _BODY_CHUNK_ITEMS]
+        if body_validator is not None:
+            try:
+                body_validator.validate_python(chunk)
+            except ValidationError as exc:
+                entries.extend(_shifted_entries(exc.errors(include_input=False, include_url=False), start))
+        try:
+            piece = pydantic_core.to_json(chunk)[1:-1]
+        except (TypeError, ValueError, pydantic_core.PydanticSerializationError) as exc:
+            return None, _unserializable_body_payload(tool_name, exc)
+        total += len(piece) + (1 if parts else 0)
+        if total > max_request_bytes:
+            return None, _oversized_body_payload(tool_name, total, max_request_bytes)
+        parts.append(piece)
+        if start + _BODY_CHUNK_ITEMS < len(body):
+            time.sleep(0)
+    if entries:
+        return None, _invalid_schema_payload(tool_name, entries, prefix=error_prefix)
+    return b"[" + b",".join(parts) + b"]", None
 
 
 def encode_and_validate_body(
@@ -180,29 +248,30 @@ def encode_and_validate_body(
     *,
     error_prefix: str = "",
 ) -> tuple[bytes | None, dict[str, Any] | None]:
-    """Encode a request body once to compact UTF-8 JSON bytes, cap size, and validate via ``validate_json``."""
+    """Encode a request body once to compact UTF-8 JSON bytes, cap size, and validate.
+
+    Small and non-list bodies take one ``validate_python`` plus one ``to_json``
+    pass: strict int/float/bool and non-finite-float semantics are identical to
+    validating the encoded bytes, without the second parse and allocation. A list
+    longer than ``OFFLOAD_CONTAINER_LEN_THRESHOLD`` is validated and encoded in
+    slices (see :func:`_encode_and_validate_chunked`) so no single GIL-held
+    stretch starves the event loop.
+    """
+    if isinstance(body, list) and len(body) > OFFLOAD_CONTAINER_LEN_THRESHOLD:
+        return _encode_and_validate_chunked(tool_name, body, body_validator, max_request_bytes, error_prefix)
     try:
         body_bytes = pydantic_core.to_json(body)
     except (TypeError, ValueError, pydantic_core.PydanticSerializationError) as exc:
-        return None, error_payload(
-            ErrorCode.INVALID_ARGUMENT,
-            f"{tool_name} request body is not valid JSON: {str(exc)[:_SCHEMA_ERROR_MSG_CHARS]}",
-        )
-    request_bytes = len(body_bytes)
-    if request_bytes > max_request_bytes:
-        return None, error_payload(
-            ErrorCode.INVALID_ARGUMENT,
-            f"{tool_name} request body is {request_bytes:,} bytes, over the "
-            f"{max_request_bytes:,}-byte request ceiling (NEXTDNS_REQUEST_MAX_BYTES); "
-            "send fewer items or raise the ceiling",
-            request_bytes=request_bytes,
-            max_request_bytes=max_request_bytes,
-        )
+        return None, _unserializable_body_payload(tool_name, exc)
+    if len(body_bytes) > max_request_bytes:
+        return None, _oversized_body_payload(tool_name, len(body_bytes), max_request_bytes)
     if body_validator is not None:
         try:
-            body_validator.validate_json(body_bytes)
+            body_validator.validate_python(body)
         except ValidationError as exc:
-            return None, _invalid_schema_payload(tool_name, exc, prefix=error_prefix)
+            return None, _invalid_schema_payload(
+                tool_name, exc.errors(include_input=False, include_url=False), prefix=error_prefix
+            )
     return body_bytes, None
 
 

@@ -451,8 +451,16 @@ def _time_validate(validate_fn: Callable[[Any], Any] | None, app: Any) -> float:
 
 
 async def _b1_burst_subscenario(
-    measurer: MeasurerProtocol, sandbox_cls: Any, full_code: str, env_patch: dict[str, str]
+    measurer: MeasurerProtocol, provider_cls: Any, full_code: str, env_patch: dict[str, str]
 ) -> dict[str, Any]:
+    """Four concurrent ``generate_prefab_ui`` calls through one real provider pool.
+
+    The provider's pool (``WORKER_POOL_SIZE`` warm workers) plus its concurrency
+    semaphore (``MAX_CONCURRENT_SANDBOXES``) bound live Deno processes at
+    pool + semaphore; the process sampler verifies that bound on ``/proc`` rather
+    than trusting the constants, and every call travels the real tool path
+    (validation, checkout, execute, discard, pool refill).
+    """
     box: dict[str, _ProcessSampler] = {}
 
     def before(_idx: int, _warm: bool) -> None:
@@ -460,22 +468,32 @@ async def _b1_burst_subscenario(
         sampler.start()
         box["sampler"] = sampler
 
-    async def one_worker() -> dict[str, Any]:
-        return await sandbox_cls().run(full_code)
-
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
-        wires = await asyncio.gather(*(one_worker() for _ in range(B1_BURST_SIZE)))
+        provider = provider_cls()
+        async with provider.lifespan():
+            tools = {str(tool.name): tool for tool in await provider.list_tools()}
+            gen_tool = tools["generate_prefab_ui"]
+            results = await asyncio.gather(*(gen_tool.run({"code": _B1_CODE}) for _ in range(B1_BURST_SIZE)))
 
-        def after() -> dict[str, Any]:
-            sampler = box["sampler"]
-            sampler.stop()
-            size = sum(len(json.dumps(w, separators=(",", ":")).encode("utf-8")) for w in wires)
-            return {
-                "counters": {"payload_bytes": size},
-                "extra": {"peak_deno_processes": sampler.peak},
-            }
+            def after() -> dict[str, Any]:
+                sampler = box["sampler"]
+                sampler.stop()
+                size = sum(
+                    len(json.dumps(r.structured_content, separators=(",", ":")).encode("utf-8"))
+                    for r in results
+                    if getattr(r, "structured_content", None) is not None
+                )
+                return {
+                    "counters": {"payload_bytes": size},
+                    "extra": {"peak_deno_processes": sampler.peak},
+                }
 
-        return {"after": after}
+            def verify() -> None:
+                bad = [r for r in results if getattr(r, "is_error", False)]
+                if bad:
+                    raise AssertionError(f"burst generate_prefab_ui call failed: {bad[0].structured_content}")
+
+            return {"after": after, "verify": verify}
 
     with mock.patch.dict(os.environ, env_patch, clear=False):
         sub = await measurer.measure(
@@ -563,7 +581,7 @@ async def run_b1(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
             async with provider.lifespan():
                 subscenarios["pool_ready_render"] = await _b1_pool_ready_subscenario(measurer, provider, full_code)
             subscenarios["burst_4_concurrent_cold"] = await _b1_burst_subscenario(
-                measurer, sandbox_cls, full_code, env_patch
+                measurer, provider_cls, full_code, env_patch
             )
 
     subscenarios["mocked_pool_diagnostics"] = await _b1_mocked_pool(measurer, provider_cls, full_code)
@@ -915,14 +933,50 @@ async def _per_call_samples_ms_async(awaitable_fn: Callable[[], Awaitable[Any]],
 
 
 async def _b4_get_async_sub(measurer: MeasurerProtocol, count: int) -> dict[str, Any]:
+    """Tight-batch timing for a warm ``get_async`` plus a structural task probe.
+
+    Per-call awaits each pay the event-loop's scheduling cost, so the per-call
+    floor is measured as one tight batch of ``count`` awaits divided by
+    ``count`` - the honest raw number the warm client can reach, with no
+    transport in the way. A second batch of bare ``await noop()`` calls reports
+    the interpreter's coroutine-await floor for comparison, and
+    ``asyncio.create_task`` is counted across the batch to prove the warm path
+    creates no task per call.
+    """
     mod = _import_any(("nextdns_mcp.clients",))
     owner_cls = _attr_any(mod, ("LazyAsyncClientOwner",))
     owner = _owner_with_client(owner_cls, _DummyAsyncClient(), lambda _cfg: None)
     for _ in range(2_000):
         await owner.get_async()
 
+    async def noop() -> None:  # ruff: ignore[unused-async] - awaiting this bare coroutine IS the floor measurement
+        return None
+
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
-        return {"timing_samples_ms": await _per_call_samples_ms_async(owner.get_async, count)}
+        created = 0
+        real_create_task = asyncio.create_task
+
+        def counting_create_task(*args: Any, **kwargs: Any) -> Any:
+            nonlocal created
+            created += 1
+            return real_create_task(*args, **kwargs)
+
+        with mock.patch.object(asyncio, "create_task", new=counting_create_task):
+            t0 = time.perf_counter_ns()
+            for _ in range(count):
+                await owner.get_async()
+            batch_us = (time.perf_counter_ns() - t0) / 1000.0 / count
+
+        t1 = time.perf_counter_ns()
+        for _ in range(count):
+            await noop()
+        floor_us = (time.perf_counter_ns() - t1) / 1000.0 / count
+
+        return {
+            "timing_samples_ms": [batch_us / 1000.0],
+            "counters": {"create_task_count": created},
+            "extra": {"coroutine_floor_us": floor_us, "batch_per_call_us": batch_us},
+        }
 
     return await measurer.measure(
         "get_async_warm",

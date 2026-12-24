@@ -138,6 +138,30 @@ async def test_provider_tools_generate_and_search_contract(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
+async def test_generate_prefab_ui_empty_call_reports_the_uniform_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty call refuses as ``missing_required_argument``, wrapper-free (ADR 0010 §3).
+
+    The tool travels the real ``run`` path, so the refusal is the typed one the
+    shared tool base renders from structured violations: the code every other
+    surface emits for an absent required argument, with no pydantic call-shape
+    wrapper (``call[generate_prefab_ui]``) and no documentation URL in the text.
+    """
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "false")
+    gen_ui = prov.PrefabGenerativeUI()
+    tools: dict[str, Any] = {t.name: t for t in await gen_ui.list_tools()}
+    gen_tool = tools["generate_prefab_ui"]
+
+    res = await gen_tool.run({})
+    assert isinstance(res, ToolResult)
+    assert res.is_error is True
+    sc = _sc(res)
+    assert sc["code"] == "missing_required_argument"
+    assert "code" in sc["error"]
+    assert "call[" not in sc["error"]
+    assert "pydantic.dev" not in sc["error"]
+
+
+@pytest.mark.asyncio
 async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     async def timeout_run(_c: str, _d: Any) -> dict[str, Any]:
         raise TimeoutError("timed out")

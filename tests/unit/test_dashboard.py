@@ -916,7 +916,7 @@ class TestDashboardToolsExecution:
     async def test_security_analytics_error_paths(self, clean_env, monkeypatch):
         res = _wire(await dash_module.overviewDashboard(section="security"))
         assert isinstance(res, dict)
-        assert res["code"] == "missing_profile_id"
+        assert res["code"] == "missing_required_argument"
 
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(
@@ -963,7 +963,7 @@ class TestDashboardToolsExecution:
     async def test_analytics_dashboard_profile_error(self, clean_env):
         res = _wire(await dash_module.overviewDashboard())
         assert isinstance(res, dict)
-        assert res["code"] == "missing_profile_id"
+        assert res["code"] == "missing_required_argument"
 
     @pytest.mark.asyncio
     async def test_analytics_dashboard_empty_series(self, monkeypatch):

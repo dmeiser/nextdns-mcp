@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import random
 from typing import Any
+from unittest import mock
 
 import jsonschema
 import pydantic_core
@@ -19,6 +20,7 @@ import pytest
 from nextdns_mcp.errors import ConfigurationError, ErrorCode
 from nextdns_mcp.spec.loader import spec_routes
 from nextdns_mcp.spec.schema import (
+    _shifted_entries,
     compile_route_validators,
     compile_schema,
     encode_and_validate_body,
@@ -318,6 +320,95 @@ def test_encode_and_validate_body_and_offload_threshold() -> None:
     with pytest.raises(pydantic_core.ValidationError) as exc_info:
         root_v.validate_python("not-int")
     assert format_validation_errors(exc_info.value).startswith("<arguments>:")
+
+
+def _denylist_item_schema() -> dict[str, Any]:
+    return {
+        "type": "array",
+        "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
+    }
+
+
+def test_chunked_body_encoding_is_byte_identical_to_one_pass() -> None:
+    """A 3,000-item list encodes identically sliced or in a single pass.
+
+    The chunked path joins per-slice ``to_json`` output with commas inside one
+    pair of brackets, so the compact JSON bytes cannot drift from what one
+    ``to_json`` over the whole list produces - with or without a validator.
+    """
+    body_v = compile_schema(_denylist_item_schema())
+    items = [{"id": f"item{i}.example.com", "active": i % 2 == 0} for i in range(3_000)]
+    ceiling = 32 * 1024 * 1024
+
+    encoded, err = encode_and_validate_body("replaceDenylist", items, body_v, ceiling, error_prefix="body")
+    assert err is None
+    assert encoded == pydantic_core.to_json(items)
+
+    encoded_noval, err_noval = encode_and_validate_body("replaceDenylist", items, None, ceiling)
+    assert err_noval is None
+    assert encoded_noval == pydantic_core.to_json(items)
+
+
+def test_chunked_validation_reports_whole_list_locations() -> None:
+    """A bad item 2,500 in reports exactly what one pass over the whole list reports.
+
+    Each slice numbers its items from zero; re-basing the slice's locations by
+    its start index makes the bounded refusal text identical to the single-pass
+    rendering, so a caller cannot tell which path produced it.
+    """
+    body_v = compile_schema(_denylist_item_schema())
+    items: list[Any] = [{"id": f"item{i}.example.com"} for i in range(3_000)]
+    items[2_500] = {"nope": 1}
+
+    with pytest.raises(pydantic_core.ValidationError) as exc_info:
+        body_v.validate_python(items)
+    expected = format_validation_errors(exc_info.value, prefix="body")
+
+    encoded, err = encode_and_validate_body("replaceDenylist", items, body_v, 32 * 1024 * 1024, error_prefix="body")
+    assert encoded is None
+    assert err is not None
+    assert err["code"] == ErrorCode.INVALID_ARGUMENT
+    assert "body.2500.id" in err["error"]
+    assert expected in err["error"]
+
+
+def test_chunked_oversize_fails_fast_after_the_first_slice() -> None:
+    """The byte ceiling stops the slice loop instead of encoding all 4,000 items."""
+    body_v = compile_schema(_denylist_item_schema())
+    items = [{"id": "a.com"} for _ in range(4_000)]
+    calls = 0
+    real_to_json = pydantic_core.to_json
+
+    def counting_to_json(obj: Any) -> bytes:
+        nonlocal calls
+        calls += 1
+        return real_to_json(obj)
+
+    with mock.patch.object(pydantic_core, "to_json", new=counting_to_json):
+        encoded, err = encode_and_validate_body("replaceDenylist", items, body_v, 50, error_prefix="body")
+    assert encoded is None
+    assert err is not None
+    assert err["code"] == ErrorCode.INVALID_ARGUMENT
+    assert "request ceiling" in err["error"]
+    assert calls == 1, "the ceiling must stop the slice loop after the first slice"
+
+
+def test_shifted_entries_leave_a_root_level_violation_alone() -> None:
+    """A violation with no item index passes through the re-basing unchanged."""
+    entries = [{"type": "list_type", "loc": (), "msg": "Input should be a valid list"}]
+    shifted = _shifted_entries(entries, 2048)
+    assert shifted == entries
+
+
+def test_chunked_body_with_an_unserializable_item_is_refused() -> None:
+    """A slice that cannot be encoded reports the same not-valid-JSON refusal as one pass."""
+    items: list[Any] = [{"id": f"item{i}.example.com"} for i in range(3_000)]
+    items[2_500] = object()
+    encoded, err = encode_and_validate_body("replaceDenylist", items, None, 32 * 1024 * 1024)
+    assert encoded is None
+    assert err is not None
+    assert err["code"] == ErrorCode.INVALID_ARGUMENT
+    assert "not valid JSON" in err["error"]
 
 
 def test_compile_route_validators_covers_all_routes() -> None:

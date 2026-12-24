@@ -28,7 +28,10 @@ from fastmcp.tools.base import ToolResult
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import errors as errors_package
 from nextdns_mcp import server
+from nextdns_mcp.apps import tool_base as tool_base_module
+from nextdns_mcp.apps.dashboard import callbacks as callbacks_mod
 from nextdns_mcp.apps.plots import plotAnalytics
+from nextdns_mcp.apps.tool_base import TypedArgumentTool
 from nextdns_mcp.errors import (
     MAX_RESPONSE_BODY_CHARS,
     TRUNCATION_MARKER,
@@ -500,6 +503,112 @@ class TestValidationErrorContract:
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
         mock_api_client.stream.assert_not_called()
+
+
+class TestUniformMissingArgumentCode:
+    """An omitted required argument gets one code on every tool surface (ADR 0010 §3).
+
+    The hand-written tool bases validate a call against the function signature
+    before any request is built, so an empty call refuses as
+    ``missing_required_argument`` - the same code the generated surface emits
+    for an absent profile id - with a bounded message naming the missing
+    argument. The message is rendered from the structured violations, never
+    from the exception text, so pydantic's internal call-shape wrapper
+    (``call[toolName]``) and its documentation URL never reach a caller.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fn", "name"),
+        [(dohLookup, "dohLookup"), (plotAnalytics, "plotAnalytics"), (callbacks_mod.domainLookup, "domainLookup")],
+        ids=["dohLookup", "plotAnalytics", "domainLookup"],
+    )
+    async def test_an_empty_call_refuses_with_the_uniform_code(self, fn, name):
+        tool = TypedArgumentTool.from_function(fn, name=name)
+        result = await tool.run({})
+        assert result.is_error is True
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        assert name in payload["error"]
+        assert "call[" not in payload["error"]
+        assert "pydantic.dev" not in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_seven_missing_violations_name_five_and_count_the_rest(self):
+        """The bounded-violation contract holds on the tool-base surface too."""
+
+        def needs_seven(a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> dict[str, Any]:
+            return {}
+
+        tool = TypedArgumentTool.from_function(needs_seven, name="needsSeven")
+        result = await tool.run({})
+        assert result.is_error is True
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        assert "and 2 more" in payload["error"]
+        assert "call[" not in payload["error"]
+        assert "pydantic.dev" not in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_a_wrong_typed_argument_refuses_as_invalid_argument(self):
+        """A present-but-unusable argument is invalid, not missing."""
+
+        def needs_int(count: int) -> dict[str, Any]:
+            return {}
+
+        tool = TypedArgumentTool.from_function(needs_int, name="needsInt")
+        result = await tool.run({"count": "not-an-int"})
+        assert result.is_error is True
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.INVALID_ARGUMENT
+        assert "call[" not in payload["error"]
+        assert "pydantic.dev" not in payload["error"]
+
+
+class TestValidationRefusalInternals:
+    """The refusal helpers degrade safely when the exception chain is unreadable.
+
+    The real FastMCP failure chains a pydantic error behind its wrapper, but the
+    helpers must not assume that shape: an exception with no structured
+    violations anywhere reports no entries (so no wrapper text can leak), an
+    ``errors`` method that predates the keyword arguments still renders, and an
+    empty entry list falls back to the bare refusal sentence.
+    """
+
+    def test_an_exception_with_no_readable_violations_reports_no_entries(self):
+        assert tool_base_module._pydantic_validation_entries(ValueError("boom")) == []
+
+    def test_a_violation_reader_is_used_directly_when_the_exception_has_one(self):
+        class _Readable(Exception):
+            def errors(self, *, include_input: bool = False, include_url: bool = False):
+                return [{"type": "missing_argument", "loc": ("domain",), "msg": "Missing required argument"}]
+
+        entries = tool_base_module._pydantic_validation_entries(_Readable("x"))
+        assert entries == [{"type": "missing_argument", "loc": ("domain",), "msg": "Missing required argument"}]
+
+    def test_an_errors_method_without_keyword_arguments_still_renders(self):
+        class _Legacy(Exception):
+            def errors(self):
+                return [{"type": "missing_argument", "loc": ("count",), "msg": "Missing required argument"}]
+
+        entries = tool_base_module._pydantic_validation_entries(_Legacy("x"))
+        refusal = tool_base_module._validation_refusal("needsInt", entries)
+        assert refusal.is_error is True
+        payload = refusal.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        assert "count: Missing required argument" in payload["error"]
+
+    def test_an_empty_entry_list_falls_back_to_the_bare_refusal(self):
+        refusal = tool_base_module._validation_refusal("demo", [])
+        assert refusal.is_error is True
+        payload = refusal.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.INVALID_ARGUMENT
+        assert payload["error"] == "demo arguments failed validation"
 
 
 class TestAccessControlErrorContract:

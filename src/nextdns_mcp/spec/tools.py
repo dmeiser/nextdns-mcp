@@ -259,9 +259,20 @@ class SpecApiTool(Tool):
         return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
 
     async def _run_delegated(self, arguments: dict[str, Any], handler: DelegatedHandler) -> ToolResult:
+        """Validate a delegated call through the compiled schema before handing it over.
+
+        The missing-id guard answers first (an absent argument is the uniform
+        ``missing_required_argument``, ADR 0010 §3); the surviving arguments then
+        go through this route's ``SchemaValidator`` exactly like every generated
+        route (ADR 0001 §7), so a delegated handler never receives a stringified
+        value the published schema would have refused.
+        """
         profile_id = arguments.get("profile_id")
         if profile_id is None or (isinstance(profile_id, str) and not profile_id.strip()):
             return ToolResult(structured_content=self._missing_payload(["profile_id"]), is_error=True)
+        invalid = schema_validation_payload(self._param_validator, self.name, arguments)
+        if invalid is not None:
+            return ToolResult(structured_content=invalid, is_error=True)
         payload = await handler(str(profile_id))
         return ToolResult(structured_content=payload, is_error=is_error_payload(payload))
 

@@ -17,7 +17,6 @@ class ErrorCode:
     INVALID_PROFILE_ID = "invalid_profile_id"
     INVALID_ENTRY_ID = "invalid_entry_id"
     INVALID_RECORD_TYPE = "invalid_record_type"
-    MISSING_PROFILE_ID = "missing_profile_id"
     READ_ACCESS_DENIED = "read_access_denied"
     WRITE_ACCESS_DENIED = "write_access_denied"
     ACCESS_DENIED = "access_denied"
