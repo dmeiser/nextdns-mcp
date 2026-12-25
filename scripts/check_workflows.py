@@ -8,11 +8,14 @@ Two scans run together:
   depends on — checkout credentials (WORK-476), the weekly gate's required
   checks and merge binding, the version bumper's read/write leg split (#964),
   the version guard's baseline-only label policy (#1059), Auto Release's
-  single SHA-targeted release (#986), and the E2E workflow's repo-wide
-  live-API queue (WORK-381);
+  single SHA-targeted release (#986) and its checkout-directory, label-policy,
+  and step-structure contracts (#1059), the E2E workflow's repo-wide
+  live-API queue (WORK-381), its secret handling (SEC-5/SEC-7), and its
+  shared container-start delegation (WORK-508);
 * the repository root (``--root``'s parent): the shipped images' ENV block,
-  the ignore-file hygiene rules (#416/#594/#1023), and the ruff exclude that
-  keeps stale worktrees out of the linter's view.
+  the Deno-layer-before-``COPY src/`` ordering (WORK-645), the ignore-file
+  hygiene rules (#416/#594/#1023), and the ruff exclude that keeps stale
+  worktrees out of the linter's view.
 
 Every rule fails closed. The rules are exercised in
 ``tests/unit/test_check_scripts.py`` against synthetic fixtures; no test
@@ -92,6 +95,20 @@ IMAGE_ENV_REQUIRED = {
     "FASTMCP_HTTP_HOST_ORIGIN_PROTECTION": "auto",
     "PREFAB_BUNDLED_RENDERER": "1",
 }
+
+# WORK-645: the Deno layer must be installed before COPY src/ so src edits
+# keep the Deno layer's cache, and both must precede the unprivileged USER
+# switch: the root build steps come first, the runtime user last. The markers
+# are the literal lines each image uses to install Deno and create that user.
+DENO_LAYER_MARKER = {
+    "Dockerfile": "COPY --from=builder /deno/deno",
+    "Dockerfile.alpine": "RUN --mount=type=bind",
+}
+USER_SWITCH_MARKER = {
+    "Dockerfile": "RUN useradd",
+    "Dockerfile.alpine": "RUN adduser",
+}
+SRC_COPY_MARKER = "COPY src/ /app/src/"
 
 # Workflows with a contract pinned below; every one must exist.
 CONTRACT_WORKFLOWS = (
@@ -1012,8 +1029,104 @@ def _check_release_creation(steps: list[dict[Any, Any]], path: Path, errors: lis
         errors.append(f"{path}: the release must target the tested head, never floating main (got {got!r})")
 
 
+# #1059: the release job's own contracts. Every checkout owns a distinct
+# subdirectory — actions/checkout deletes the contents of its target when that
+# target is not a git repository, so a checkout into the workspace root (or
+# two checkouts sharing a directory) would delete the helper checkouts a later
+# step still needs. The label step consults the one shared policy CLI, with
+# the fork/deleted-head short-circuit ahead of it (the fork flag reads back as
+# "null" on a deleted head repository, so the full-name comparison is the
+# eligible test), and it validates the decision's shape before deriving
+# proceed; the version step extracts the tag through the workflow revision's
+# helper against the release tree.
+LABEL_POLICY_STEP = "Find merged PR and validate release labels"
+VERSION_STEP = "Extract Project Version"
+WORKFLOW_REF_HELPER = "workflow-ref/scripts/release_policy.py"
+POLICY_EVALUATION = "release_policy.py evaluate"
+HEAD_REPO_GUARD = 'if [ "$head_repo" != "$REPO" ]'
+FORK_FLAG_PROBE = ".head.repo.fork"
+FULL_NAME_PROBE = '.head.repo.full_name // ""'
+INLINE_BUMP_EVALUATION = 'map(select(. == "bump-patch"'
+DECISION_SHAPE_CHECK = (
+    'jq -e \'type == "object" and (.valid | type == "boolean")'
+    ' and (.errors | type == "array")'
+    ' and ((.bump | type) == "string" or .bump == null)\''
+)
+PROCEED_DERIVATION = "proceed=$(printf"
+VERSION_EXTRACTION = "workflow-ref/scripts/version_sync.py get"
+RELEASE_TREE_ROOT = "--root release-tree"
+
+
+def _appears_before(body: str, first: str, second: str) -> bool:
+    """Whether ``first`` appears before ``second`` in ``body``; a missing
+    fragment fails closed because the order cannot then be proven."""
+    first_index = body.find(first)
+    second_index = body.find(second)
+    return first_index >= 0 and second_index >= 0 and first_index < second_index
+
+
+def _check_auto_release_checkouts(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """Every checkout in the release job owns a distinct subdirectory and none
+    targets the workspace root: a root checkout deletes the other checkouts'
+    contents, since the root is not a git repository before the first
+    checkout runs."""
+    targets = [str((step.get("with") or {}).get("path") or ".") for step in _checkout_steps(job)]
+    if not targets:
+        errors.append(f"{path}: the release job lost its checkouts")
+        return
+    if "." in targets:
+        errors.append(f"{path}: a checkout targets the workspace root and would delete the other checkouts: {targets}")
+    shared = sorted(target for target in targets if targets.count(target) > 1)
+    if shared:
+        errors.append(f"{path}: checkouts share a directory: {shared}")
+
+
+def _check_auto_release_label_policy(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The label step consults the one shared policy CLI — never restating the
+    bump table inline — compares the head repository's full name (the fork
+    flag reads back as "null" on a deleted head repository), short-circuits
+    ineligible heads before the helper runs, and validates the decision's
+    shape before deriving proceed: an unreadable decision must fail the job,
+    not read as "no release"."""
+    step = next((candidate for candidate in _steps(job) if candidate.get("name") == LABEL_POLICY_STEP), None)
+    if step is None:
+        errors.append(f"{path}: the release job lost its label-policy step")
+        return
+    body = str(step.get("run", ""))
+    if WORKFLOW_REF_HELPER not in body:
+        errors.append(f"{path}: the label step must evaluate labels through the shared policy CLI")
+    if INLINE_BUMP_EVALUATION in "\n".join(_step_scripts(job)):
+        errors.append(f"{path}: inline bump evaluation is banned; the shared policy CLI owns the decision")
+    if FULL_NAME_PROBE not in body:
+        errors.append(f"{path}: the label step must compare the head repository's full name")
+    if FORK_FLAG_PROBE in body:
+        errors.append(f'{path}: the fork flag reads back as "null" on a deleted head repository; compare the full name')
+    if not _appears_before(body, HEAD_REPO_GUARD, POLICY_EVALUATION):
+        errors.append(
+            f"{path}: the label step must short-circuit ineligible head repositories before the policy helper"
+        )
+    if not _appears_before(body, DECISION_SHAPE_CHECK, PROCEED_DERIVATION):
+        errors.append(f"{path}: the label step must validate the decision's shape before deriving proceed")
+
+
+def _check_auto_release_version_step(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The version step extracts the tag through the workflow revision's
+    helper against the release tree, so a proceed=true release reaches its
+    tag after both checkouts have run."""
+    step = next((candidate for candidate in _steps(job) if candidate.get("name") == VERSION_STEP), None)
+    if step is None:
+        errors.append(f"{path}: the release job lost its version-extraction step")
+        return
+    body = str(step.get("run", ""))
+    if VERSION_EXTRACTION not in body:
+        errors.append(f"{path}: the version step must extract the tag through the workflow revision's helper")
+    if RELEASE_TREE_ROOT not in body:
+        errors.append(f"{path}: the version step must read the release tree's version")
+
+
 def _check_auto_release(path: Path, errors: list[str]) -> None:
-    """Guards for single, post-merge-gated release ownership (#986)."""
+    """Guards for single, post-merge-gated release ownership (#986) and the
+    release job's checkout, label-policy, and step-structure contracts (#1059)."""
     doc = _load_workflow(path)
     _check_auto_release_triggers(doc, path, errors)
     job = _job(doc, "release", path, errors)
@@ -1028,6 +1141,9 @@ def _check_auto_release(path: Path, errors: list[str]) -> None:
         for fragment in RELEASE_GATE_REQUIRED
         if fragment not in gate_script
     )
+    _check_auto_release_checkouts(job, path, errors)
+    _check_auto_release_label_policy(job, path, errors)
+    _check_auto_release_version_step(job, path, errors)
     _check_ref_cleanup(steps, path, errors)
     _check_release_creation(steps, path, errors)
 
@@ -1147,6 +1263,159 @@ def _check_e2e_concurrency(workflows_dir: Path, errors: list[str]) -> None:
                 errors.append(f"{other}: job {name!r} must not share the E2E concurrency group")
 
 
+# --- e2e-container.yml step contracts ---------------------------------------
+
+# SEC-5/SEC-7: the live suite's credential reaches the runner only through the
+# step environment — a command-line secret is readable by anything that can
+# see /proc/<pid>/cmdline — while the /health probe's deliberately fake key
+# stays on its command line and holds no secret. The live container runs the
+# data-bearing plot profile on the write denylist, the way the actor harness
+# protects it.
+E2E_LIVE_RUN_STEP = "Run E2E validation"
+E2E_HEALTH_RUN_STEP = "Validate /health"
+E2E_LIVE_START_STEP = "Start MCP Server Container"
+CLI_SECRET_PATTERN = '--api-key "${NEXTDNS_API_KEY}"'
+FAKE_KEY_FLAG = "--api-key"
+PLOT_PROTECT_FRAGMENT = 'NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}"'
+PLOT_GUARD_FRAGMENT = 'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]'
+
+# WORK-508: all three container starts delegate detach, port mapping, and the
+# readiness wait to scripts/start_container.sh, so the three starts cannot
+# drift between copies. Each contract pins the step's name prefix, its
+# container name and port, and the env assignments the helper must receive.
+E2E_START_HELPER = "bash scripts/start_container.sh"
+E2E_MATRIX_IMAGE = '"nextdns-mcp:${{ matrix.variant }}"'
+E2E_START_CONTRACTS = (
+    (
+        E2E_LIVE_START_STEP,
+        "nextdns-container-e2e 8000",
+        (
+            "NEXTDNS_API_KEY=${NEXTDNS_API_KEY}",
+            'NEXTDNS_READABLE_PROFILES="ALL"',
+            'NEXTDNS_WRITABLE_PROFILES="ALL"',
+            'NEXTDNS_TOOL_SEARCH="off"',
+            'MCP_TRANSPORT="http"',
+            'MCP_HOST="0.0.0.0"',
+            'MCP_PORT="8000"',
+        ),
+    ),
+    (
+        "Start container with an invalid credential",
+        "nextdns-container-e2e-health 8001",
+        (
+            "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
+            'NEXTDNS_READABLE_PROFILES="ALL"',
+            'MCP_TRANSPORT="http"',
+            'MCP_HOST="0.0.0.0"',
+            'MCP_PORT="8000"',
+        ),
+    ),
+    (
+        "Start container with generative UI enabled",
+        "nextdns-container-e2e-prefab 8002",
+        (
+            "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
+            'NEXTDNS_GENERATIVE_UI="on"',
+            'NEXTDNS_TOOL_SEARCH="off"',
+            'MCP_TRANSPORT="http"',
+            'MCP_HOST="0.0.0.0"',
+            'MCP_PORT="8000"',
+        ),
+    ),
+)
+E2E_START_FORBIDDEN = ("docker run", "wait_for_container_ready")
+
+
+def _step_named_with_prefix(steps: list[dict[Any, Any]], prefix: str) -> dict[Any, Any] | None:
+    """The first step whose name starts with ``prefix`` — step names carry the
+    matrix variant suffix — or None when no step does."""
+    return next((step for step in steps if str(step.get("name", "")).startswith(prefix)), None)
+
+
+def _step_env(step: dict[Any, Any]) -> dict[Any, Any]:
+    """The step's env mapping; anything that is not a mapping reads as empty,
+    the same shape the workflow-level checks above use."""
+    env = step.get("env")
+    return env if isinstance(env, dict) else {}
+
+
+def _check_e2e_secrets(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """SEC-5/SEC-7: the live credential reaches the runner through the step
+    environment only, the /health probe's fake literal credential stays off
+    the secret and on its command line, and the live container runs the
+    data-bearing plot profile on the write denylist."""
+    steps = _steps(job)
+    live = _step_named_with_prefix(steps, E2E_LIVE_RUN_STEP)
+    health = _step_named_with_prefix(steps, E2E_HEALTH_RUN_STEP)
+    live_start = _step_named_with_prefix(steps, E2E_LIVE_START_STEP)
+    if live is None or health is None or live_start is None:
+        errors.append(f"{path}: the E2E job lost its live-suite, /health-probe, or live-container step")
+        return
+    if CLI_SECRET_PATTERN in str(live.get("run", "")):
+        errors.append(f"{path}: the live suite must not put the real credential on the command line")
+    if "NEXTDNS_API_KEY" not in _step_env(live):
+        errors.append(f"{path}: the live suite must receive NEXTDNS_API_KEY through its step env")
+    if FAKE_KEY_FLAG not in str(health.get("run", "")):
+        errors.append(f"{path}: the /health probe must run with its fake literal credential")
+    if "NEXTDNS_API_KEY" in _step_env(health):
+        errors.append(f"{path}: the /health probe must not hold the real secret")
+    if "NEXTDNS_PLOT_PROFILE" not in _step_env(live_start):
+        errors.append(f"{path}: the live container must receive NEXTDNS_PLOT_PROFILE through its step env")
+    body = str(live_start.get("run", ""))
+    errors.extend(
+        f"{path}: the live container must deny writes to the plot profile (missing {fragment!r})"
+        for fragment in (PLOT_PROTECT_FRAGMENT, PLOT_GUARD_FRAGMENT)
+        if fragment not in body
+    )
+
+
+def _check_e2e_start_step(
+    step: dict[Any, Any], prefix: str, name_and_port: str, assignments: tuple[str, ...], path: Path, errors: list[str]
+) -> None:
+    """One container start delegates everything to the shared helper: the
+    matrix image, its own name and port, and the helper's env assignments —
+    never a private docker run block or readiness wait that could drift."""
+    body = str(step.get("run", ""))
+    if E2E_START_HELPER not in body:
+        errors.append(f"{path}: {prefix} must use the shared start helper")
+    if E2E_MATRIX_IMAGE not in body:
+        errors.append(f"{path}: {prefix} lost the matrix image")
+    if name_and_port not in body:
+        errors.append(f"{path}: {prefix} lost its container name/port {name_and_port!r}")
+    errors.extend(
+        f"{path}: {prefix} lost env assignment {assignment!r}" for assignment in assignments if assignment not in body
+    )
+    errors.extend(
+        f"{path}: {prefix} must delegate {banned} to the shared start helper"
+        for banned in E2E_START_FORBIDDEN
+        if banned in body
+    )
+
+
+def _check_e2e_start_helpers(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """WORK-508: all three container starts delegate startup and readiness to
+    one helper; a start that drifted back to its own docker run block or
+    readiness wait fails here."""
+    steps = _steps(job)
+    for prefix, name_and_port, assignments in E2E_START_CONTRACTS:
+        step = _step_named_with_prefix(steps, prefix)
+        if step is None:
+            errors.append(f"{path}: the E2E job lost its {prefix!r} start step")
+            continue
+        _check_e2e_start_step(step, prefix, name_and_port, assignments, path, errors)
+
+
+def _check_e2e_container(workflows_dir: Path, errors: list[str]) -> None:
+    """The E2E job's step contracts: SEC-5/SEC-7 credential handling and
+    WORK-508's shared start delegation. Loaded independently of the queue scan
+    so a workflow edit cannot hide behind the concurrency rules."""
+    path = workflows_dir / "e2e-container.yml"
+    doc = _load_workflow(path)
+    job = _job(doc, "e2e", path, errors)
+    _check_e2e_secrets(job, path, errors)
+    _check_e2e_start_helpers(job, path, errors)
+
+
 def _check_pr_concurrency_shape(concurrency: Any, path: Path, errors: list[str]) -> None:
     """One PR-check workflow's concurrency shape: no key at all is fine, the
     bare string shorthand carries no cancel policy and fails closed, a mapping
@@ -1227,6 +1496,23 @@ def _check_image_environment(repo_root: Path, errors: list[str]) -> None:
                 errors.append(f"{path}: {key} must be {expected!r} in the image environment")
 
 
+def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
+    """WORK-645: in both shipped images the Deno layer is installed before
+    ``COPY src/`` — so src edits keep the Deno layer's cache — and both precede
+    the unprivileged ``USER`` switch. A missing marker fails closed; a missing
+    file is already reported by the environment check above."""
+    for name in ("Dockerfile", "Dockerfile.alpine"):
+        path = repo_root / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        deno = text.find(DENO_LAYER_MARKER[name])
+        src = text.find(SRC_COPY_MARKER)
+        user = text.find(USER_SWITCH_MARKER[name])
+        if not (0 <= deno < src < user):
+            errors.append(f"{path}: the Deno layer must be installed before COPY src/ and both before the USER switch")
+
+
 def _check_ignore_hygiene(repo_root: Path, errors: list[str]) -> None:
     """#416/.worktrees, #594/artifacts, and #1023/base-record stay out of git
     and the image build context; a ``!artifacts/`` negation below an excluded
@@ -1272,6 +1558,7 @@ def check_repo(repo_root: Path) -> list[str]:
     """Return invariant violations in the repository root's shipped files."""
     errors: list[str] = []
     _check_image_environment(repo_root, errors)
+    _check_dockerfile_layer_order(repo_root, errors)
     _check_ignore_hygiene(repo_root, errors)
     _check_ruff_excludes(repo_root, errors)
     _check_env_example(repo_root, errors)
@@ -1314,6 +1601,7 @@ def check_workflows(root: Path) -> list[str]:
     _check_auto_release(workflows_dir / "auto-release.yml", errors)
     _check_version_guard(workflows_dir / "version-guard.yml", errors)
     _check_e2e_concurrency(workflows_dir, errors)
+    _check_e2e_container(workflows_dir, errors)
     _check_pr_check_concurrency(workflows_dir, errors)
     return errors
 

@@ -627,6 +627,62 @@ jobs:
           set -euo pipefail
           echo "refusing to release unless the gate passes"
           git diff --quiet "compare/${HEAD_SHA}...main" || echo "gate ok"
+      - name: Checkout workflow revision (release helpers)
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-ref
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Find merged PR and validate release labels
+        if: github.event.workflow_run.conclusion == 'success'
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          merged=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \\
+            --jq '[.[] | select(.merged_at != null)] | .[0] | .number')
+          if [ -z "$merged" ] || [ "$merged" = "null" ]; then
+            echo "No merged PR found for $HEAD_SHA; skipping release."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pr_json=$(gh api "repos/$REPO/pulls/$merged")
+          head_repo=$(printf '%s' "$pr_json" | jq -r '.head.repo.full_name // ""')
+          echo "pr_number=$merged" >> "$GITHUB_OUTPUT"
+          if [ "$head_repo" != "$REPO" ]; then
+            echo "Head repository '${head_repo:-unavailable}' is not $REPO; skipping release."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')
+          if ! policy=$(python3 workflow-ref/scripts/release_policy.py evaluate --labels-json "$labels"); then
+            echo "::error::could not evaluate the release-label policy; refusing to release." >&2
+            exit 1
+          fi
+          if ! printf '%s' "$policy" | jq -e 'type == "object" and (.valid | type == "boolean") and \
+(.errors | type == "array") and ((.bump | type) == "string" or .bump == null)' > /dev/null; then
+            echo "::error::release_policy.py returned an unreadable decision; refusing to release." >&2
+            exit 1
+          fi
+          proceed=$(printf '%s' "$policy" | jq -r 'if .valid and .bump != null then "true" else "false" end')
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
+      - name: Checkout release tree
+        if: steps.pr.outputs.proceed == 'true'
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          path: release-tree
+          persist-credentials: false
+      - name: Extract Project Version
+        if: steps.pr.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root release-tree)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Generate Release Notes and Create Release
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
@@ -762,8 +818,54 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: docker build -t nextdns-mcp:e2e .
-      - name: Run the live suite
-        if: inputs.allow_live_writes == 'true'
+      - name: Start MCP Server Container (${{ matrix.variant }})
+        env:
+          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}
+          NEXTDNS_PLOT_PROFILE: ${{ secrets.NEXTDNS_PLOT_PROFILE }}
+        run: |
+          PROTECTED_ENV=()
+          if [ -n "${NEXTDNS_PLOT_PROFILE}" ]; then
+            PROTECTED_ENV=(NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}")
+          fi
+          bash scripts/start_container.sh \\
+            "nextdns-mcp:${{ matrix.variant }}" \\
+            nextdns-container-e2e 8000 \\
+            "NEXTDNS_API_KEY=${NEXTDNS_API_KEY}" \\
+            NEXTDNS_READABLE_PROFILES="ALL" \\
+            NEXTDNS_WRITABLE_PROFILES="ALL" \\
+            NEXTDNS_TOOL_SEARCH="off" \\
+            MCP_TRANSPORT="http" \\
+            MCP_HOST="0.0.0.0" \\
+            MCP_PORT="8000" \\
+            ${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"}
+      - name: Start container with an invalid credential for the /health check (${{ matrix.variant }})
+        run: |
+          bash scripts/start_container.sh \\
+            "nextdns-mcp:${{ matrix.variant }}" \\
+            nextdns-container-e2e-health 8001 \\
+            "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential" \\
+            NEXTDNS_READABLE_PROFILES="ALL" \\
+            MCP_TRANSPORT="http" \\
+            MCP_HOST="0.0.0.0" \\
+            MCP_PORT="8000"
+      - name: Validate /health readiness probe with an invalid credential (${{ matrix.variant }})
+        run: |
+          uv run python scripts/run_container_e2e.py \\
+            --health-url http://127.0.0.1:8001/health \\
+            --health-only \\
+            --api-key "e2e-invalid-key-not-a-real-credential"
+      - name: Start container with generative UI enabled (${{ matrix.variant }})
+        run: |
+          bash scripts/start_container.sh \\
+            "nextdns-mcp:${{ matrix.variant }}" \\
+            nextdns-container-e2e-prefab 8002 \\
+            "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential" \\
+            NEXTDNS_GENERATIVE_UI="on" \\
+            NEXTDNS_TOOL_SEARCH="off" \\
+            MCP_TRANSPORT="http" \\
+            MCP_HOST="0.0.0.0" \\
+            MCP_PORT="8000"
+      - name: Run E2E validation against container (${{ matrix.variant }})
         env:
           NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}
         run: |
@@ -978,11 +1080,15 @@ jobs:
 DOCKERFILE_SLIM = """\
 FROM python:3.15-slim AS builder
 ENV BUILDER_ONLY=1
+COPY --from=builder /deno/deno /usr/local/bin/deno
 FROM python:3.15-slim
 ENV PYTHONPATH=/install:/app/src \\
     PATH=/usr/local/bin:$PATH \\
     FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\
     PREFAB_BUNDLED_RENDERER=1
+COPY src/ /app/src/
+RUN useradd --create-home --shell /usr/sbin/nologin appuser
+USER appuser
 LABEL org.opencontainers.image.version="0.0.0"
 """
 
@@ -992,6 +1098,11 @@ ENV PYTHONPATH=/install:/app/src \\
     PATH=/usr/local/bin:$PATH \\
     FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\
     PREFAB_BUNDLED_RENDERER=1
+RUN --mount=type=bind,source=.dvmrc,target=/tmp/deno-build/.dvmrc \\
+    apk add --no-cache deno
+COPY src/ /app/src/
+RUN adduser -D -s /sbin/nologin appuser
+USER appuser
 LABEL org.opencontainers.image.version="0.0.0"
 """
 
@@ -1486,6 +1597,130 @@ def test_check_workflows_auto_release_mutations(tmp_path: Path) -> None:
     )
 
 
+def test_check_workflows_auto_release_contract_mutations(tmp_path: Path) -> None:
+    """The #1059 release-job contracts: every checkout owns a distinct
+    subdirectory (a root checkout deletes the helper checkouts a later step
+    still needs), the label step consults the one shared policy CLI with the
+    ineligible-head short-circuit ahead of it and the decision shape validated
+    before proceed is derived, and the version step extracts the tag through
+    the workflow revision's helper against the release tree."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (WF + "auto-release.yml", "path: workflow-ref", "path: .", "a checkout targets the workspace root"),
+            (WF + "auto-release.yml", "path: release-tree", "path: workflow-ref", "checkouts share a directory"),
+            (
+                WF + "auto-release.yml",
+                "- name: Find merged PR and validate release labels",
+                "- name: Find merged PR",
+                "the release job lost its label-policy step",
+            ),
+            (
+                WF + "auto-release.yml",
+                "workflow-ref/scripts/release_policy.py",
+                "workflow-ref/scripts/other_policy.py",
+                "must evaluate labels through the shared policy CLI",
+            ),
+            (
+                WF + "auto-release.yml",
+                """labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')""",
+                """labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name] | map(select(. == "bump-patch"))')""",
+                "inline bump evaluation is banned",
+            ),
+            (
+                WF + "auto-release.yml",
+                '.head.repo.full_name // ""',
+                ".head.repo.full_name",
+                "must compare the head repository's full name",
+            ),
+            (
+                WF + "auto-release.yml",
+                '.head.repo.full_name // ""',
+                ".head.repo.fork // .head.repo.full_name",
+                "the fork flag reads back as",
+            ),
+            (
+                WF + "auto-release.yml",
+                'if [ "$head_repo" != "$REPO" ]; then',
+                'if [ "$head_repo" = "$REPO" ]; then',
+                "must short-circuit ineligible head repositories before the policy helper",
+            ),
+            (
+                WF + "auto-release.yml",
+                'if [ "$head_repo" != "$REPO" ]; then\n'
+                "            echo \"Head repository '${head_repo:-unavailable}' is not $REPO; skipping release.\"\n"
+                '            echo "proceed=false" >> "$GITHUB_OUTPUT"\n'
+                "            exit 0\n"
+                "          fi\n"
+                """          labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')\n"""
+                "          if ! policy=$(python3 workflow-ref/scripts/release_policy.py "
+                'evaluate --labels-json "$labels"); then\n'
+                '            echo "::error::could not evaluate the release-label policy; refusing to release." >&2\n'
+                "            exit 1\n"
+                "          fi\n",
+                """          labels=$(printf '%s' "$pr_json" | jq -c '[.labels[].name]')\n"""
+                "          if ! policy=$(python3 workflow-ref/scripts/release_policy.py "
+                'evaluate --labels-json "$labels"); then\n'
+                '            echo "::error::could not evaluate the release-label policy; refusing to release." >&2\n'
+                "            exit 1\n"
+                "          fi\n"
+                '          if [ "$head_repo" != "$REPO" ]; then\n'
+                "            echo \"Head repository '${head_repo:-unavailable}' is not $REPO; skipping release.\"\n"
+                '            echo "proceed=false" >> "$GITHUB_OUTPUT"\n'
+                "            exit 0\n"
+                "          fi\n",
+                "must short-circuit ineligible head repositories before the policy helper",
+            ),
+            (
+                WF + "auto-release.yml",
+                "proceed=$(printf",
+                "verdict=$(printf",
+                "must validate the decision's shape before deriving proceed",
+            ),
+            (
+                WF + "auto-release.yml",
+                """jq -e 'type == "object" and (.valid | type == "boolean") and (.errors | type == "array") and \
+((.bump | type) == "string" or .bump == null)'""",
+                "jq -r '.valid'",
+                "must validate the decision's shape before deriving proceed",
+            ),
+            (
+                WF + "auto-release.yml",
+                "- name: Extract Project Version",
+                "- name: Extract Version",
+                "the release job lost its version-extraction step",
+            ),
+            (
+                WF + "auto-release.yml",
+                "workflow-ref/scripts/version_sync.py get",
+                "workflow-ref/scripts/version_helper.py get",
+                "must extract the tag through the workflow revision's helper",
+            ),
+            (WF + "auto-release.yml", "--root release-tree", "--root .", "must read the release tree's version"),
+        ),
+    )
+
+
+def test_auto_release_checkout_contract_probe() -> None:
+    """A release job without checkouts cannot place its helpers at all, and a
+    checkout without a path defaults to the workspace root it would then
+    wipe; both fail closed before any label policy is judged."""
+    path = Path("auto-release.yml")
+
+    errors: list[str] = []
+    check_workflows._check_auto_release_checkouts({}, path, errors)
+    assert any("the release job lost its checkouts" in err for err in errors)
+
+    errors = []
+    check_workflows._check_auto_release_checkouts(
+        {"steps": [{"name": "co", "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"}]},
+        path,
+        errors,
+    )
+    assert any("a checkout targets the workspace root" in err for err in errors)
+
+
 def test_check_workflows_e2e_queue_mutations(tmp_path: Path) -> None:
     """The E2E queue, job shape, and the no-borrowed-group rule."""
     root = _write_workflow_repo(tmp_path)
@@ -1578,6 +1813,122 @@ def test_check_workflows_e2e_queue_mutations(tmp_path: Path) -> None:
                 "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
                 "cancel-in-progress: false",
                 "must cancel superseded PR runs",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_e2e_step_contract_mutations(tmp_path: Path) -> None:
+    """The E2E job's secret handling (SEC-5/SEC-7) and shared start delegation
+    (WORK-508): the real credential reaches the runner only through the step
+    env, the /health probe's fake key stays off the secret and on its command
+    line, the live container denies writes to the plot profile, and every
+    start delegates to the shared helper with its own image, name/port, and
+    env assignments — never a private docker run block or readiness wait."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "e2e-container.yml",
+                'echo "running the live suite under the repo-wide queue"',
+                'echo "running the live suite under the repo-wide queue"\n'
+                '          uv run python scripts/run_container_e2e.py --api-key "${NEXTDNS_API_KEY}"',
+                "the live suite must not put the real credential on the command line",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "      - name: Run E2E validation against container (${{ matrix.variant }})\n"
+                "        env:\n"
+                "          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n"
+                "        run: |\n",
+                "      - name: Run E2E validation against container (${{ matrix.variant }})\n        run: |\n",
+                "the live suite must receive NEXTDNS_API_KEY through its step env",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '--api-key "e2e-invalid-key-not-a-real-credential"',
+                "--fake-flag",
+                "the /health probe must run with its fake literal credential",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "      - name: Validate /health readiness probe with an invalid credential (${{ matrix.variant }})\n"
+                "        run: |\n",
+                "      - name: Validate /health readiness probe with an invalid credential (${{ matrix.variant }})\n"
+                "        env:\n"
+                "          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n"
+                "        run: |\n",
+                "the /health probe must not hold the real secret",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "      - name: Start MCP Server Container (${{ matrix.variant }})\n"
+                "        env:\n"
+                "          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n"
+                "          NEXTDNS_PLOT_PROFILE: ${{ secrets.NEXTDNS_PLOT_PROFILE }}\n",
+                "      - name: Start MCP Server Container (${{ matrix.variant }})\n"
+                "        env:\n"
+                "          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n",
+                "the live container must receive NEXTDNS_PLOT_PROFILE through its step env",
+            ),
+            (
+                WF + "e2e-container.yml",
+                'PROTECTED_ENV=(NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}")',
+                'PROTECTED_ENV=(NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE:-}")',
+                "must deny writes to the plot profile",
+            ),
+            (
+                WF + "e2e-container.yml",
+                'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]; then',
+                'if [ "${NEXTDNS_PLOT_PROFILE}" ]; then',
+                "must deny writes to the plot profile",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "      - name: Run E2E validation against container (${{ matrix.variant }})\n"
+                "        env:\n"
+                "          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n"
+                "        run: |\n"
+                '          echo "running the live suite under the repo-wide queue"\n',
+                "",
+                "the E2E job lost its live-suite, /health-probe, or live-container step",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "      - name: Start container with generative UI enabled (${{ matrix.variant }})\n",
+                "      - name: Start generative UI container (${{ matrix.variant }})\n",
+                "the E2E job lost its 'Start container with generative UI enabled' start step",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "          bash scripts/start_container.sh \\\n",
+                "          docker run -d \\\n",
+                "must use the shared start helper",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '"nextdns-mcp:${{ matrix.variant }}"',
+                "nextdns-mcp:slim",
+                "lost the matrix image",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "nextdns-container-e2e 8000",
+                "nextdns-container-e2e 8003",
+                "lost its container name/port",
+            ),
+            (
+                WF + "e2e-container.yml",
+                'NEXTDNS_WRITABLE_PROFILES="ALL" \\',
+                'WRITABLE_PROFILES="ALL" \\',
+                "lost env assignment",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '            MCP_PORT="8000" \\\n            ${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"}\n',
+                '            MCP_PORT="8000"\n          wait_for_container_ready 8000\n',
+                "must delegate wait_for_container_ready to the shared start helper",
             ),
         ),
     )
@@ -1739,7 +2090,8 @@ def test_check_workflows_version_guard_and_pr_concurrency_mutations(tmp_path: Pa
 
 
 def test_check_repo_root_mutations(tmp_path: Path) -> None:
-    """The image ENV contract, ignore hygiene, ruff excludes, and the env example."""
+    """The image ENV contract, Deno-layer ordering, ignore hygiene, ruff
+    excludes, and the env example."""
     root = _write_workflow_repo(tmp_path)
     _run_mutations(
         root,
@@ -1755,6 +2107,24 @@ def test_check_repo_root_mutations(tmp_path: Path) -> None:
                 "PREFAB_BUNDLED_RENDERER=1",
                 "PREFAB_BUNDLED_RENDERER=0",
                 "PREFAB_BUNDLED_RENDERER must be '1'",
+            ),
+            (
+                "Dockerfile",
+                "COPY --from=builder /deno/deno /usr/local/bin/deno\n",
+                "",
+                "the Deno layer must be installed before COPY src/",
+            ),
+            (
+                "Dockerfile.alpine",
+                "COPY src/ /app/src/\n",
+                "",
+                "the Deno layer must be installed before COPY src/",
+            ),
+            (
+                "Dockerfile",
+                "COPY src/ /app/src/\nRUN useradd",
+                "RUN useradd\nCOPY src/ /app/src/",
+                "the Deno layer must be installed before COPY src/",
             ),
             (".gitignore", "artifacts/\n", "", "must ignore artifacts/"),
             (".gitignore", "!.npmrc\n", "!artifacts/\n", "must not re-include artifacts/"),

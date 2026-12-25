@@ -759,106 +759,16 @@ def test_write_cases_are_the_documented_sequence():
     assert [name for name, _ in WRITE_CASES] == [name for name, _, _ in WRITE_ORACLE]
 
 
-class TestE2EWorkflowSecretHandling:
-    """Guards on .github/workflows/e2e-container.yml (SEC-5 and SEC-7).
+class TestWaitForContainerReadyScript:
+    """The readiness wait behind every container start (WORK-508).
 
-    The live run must not put the real credential on a command line (it is
-    readable through /proc/<pid>/cmdline; the script reads the environment
-    already), and the live container must run with the data-bearing plot
-    profile on the write denylist, the way the actor harness protects it.
+    The workflow-level contracts that used to live here — SEC-5/SEC-7 secret
+    handling and the shared ``scripts/start_container.sh`` delegation — are
+    enforced in ``scripts/check_workflows.py`` against synthetic fixtures, so
+    no test reads the live workflow. What stays here is the script's own
+    behavior: a curl that fails before emitting ``%{http_code}`` must not
+    report ready (WORK-481), and a real HTTP status keeps the ready path.
     """
-
-    WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "e2e-container.yml"
-
-    def _steps(self) -> dict:
-        import yaml
-
-        doc = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
-        return {step.get("name", ""): step for step in doc["jobs"]["e2e"]["steps"]}
-
-    def test_the_live_run_never_puts_the_real_key_on_the_command_line(self):
-        step = next(s for name, s in self._steps().items() if name.startswith("Run E2E validation"))
-        assert '--api-key "${NEXTDNS_API_KEY}"' not in step["run"]
-        assert "NEXTDNS_API_KEY" in step["env"]
-
-    def test_the_health_run_may_still_pass_its_fake_key(self):
-        """The health-only probe uses a fake literal credential, not the secret."""
-        step = next(s for name, s in self._steps().items() if name.startswith("Validate /health"))
-        assert "--api-key" in step["run"]
-        assert "NEXTDNS_API_KEY" not in step.get("env", {})
-
-    def test_the_live_container_denies_writes_to_the_plot_profile(self):
-        step = next(s for name, s in self._steps().items() if name.startswith("Start MCP Server Container"))
-        assert "NEXTDNS_PLOT_PROFILE" in step["env"]
-        assert 'NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}"' in step["run"]
-        assert 'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]' in step["run"]
-
-
-class TestE2EWorkflowReadinessWait:
-    """All three container starts delegate startup and readiness to one helper.
-
-    The ``docker run`` block and its readiness wait were copy-pasted into
-    each start step (WORK-508), varying only by image, name, port, and env;
-    both now live in ``scripts/start_container.sh`` so the detach, port
-    mapping, and readiness handling cannot drift between copies. The wait
-    itself is ``scripts/wait_for_container_ready.sh`` (its 000-status curl
-    guard and 30s budget are covered below).
-    """
-
-    WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "e2e-container.yml"
-
-    def _steps(self) -> dict:
-        import yaml
-
-        doc = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
-        return {step.get("name", ""): step for step in doc["jobs"]["e2e"]["steps"]}
-
-    def test_each_container_start_calls_the_shared_start_helper(self):
-        expected = {
-            "Start MCP Server Container": (
-                "nextdns-container-e2e 8000",
-                [
-                    "NEXTDNS_API_KEY=${NEXTDNS_API_KEY}",
-                    'NEXTDNS_READABLE_PROFILES="ALL"',
-                    'NEXTDNS_WRITABLE_PROFILES="ALL"',
-                    'NEXTDNS_TOOL_SEARCH="off"',
-                    'MCP_TRANSPORT="http"',
-                    'MCP_HOST="0.0.0.0"',
-                    'MCP_PORT="8000"',
-                ],
-            ),
-            "Start container with an invalid credential": (
-                "nextdns-container-e2e-health 8001",
-                [
-                    "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
-                    'NEXTDNS_READABLE_PROFILES="ALL"',
-                    'MCP_TRANSPORT="http"',
-                    'MCP_HOST="0.0.0.0"',
-                    'MCP_PORT="8000"',
-                ],
-            ),
-            "Start container with generative UI enabled": (
-                "nextdns-container-e2e-prefab 8002",
-                [
-                    "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
-                    'NEXTDNS_GENERATIVE_UI="on"',
-                    'NEXTDNS_TOOL_SEARCH="off"',
-                    'MCP_TRANSPORT="http"',
-                    'MCP_HOST="0.0.0.0"',
-                    'MCP_PORT="8000"',
-                ],
-            ),
-        }
-        steps = self._steps()
-        for prefix, (name_and_port, env_assignments) in expected.items():
-            step = next(s for name, s in steps.items() if name.startswith(prefix))
-            assert "bash scripts/start_container.sh" in step["run"], f"{prefix} does not use the shared start helper"
-            assert '"nextdns-mcp:${{ matrix.variant }}"' in step["run"], f"{prefix} lost the matrix image"
-            assert name_and_port in step["run"], f"{prefix} lost its container name/port {name_and_port!r}"
-            for assignment in env_assignments:
-                assert assignment in step["run"], f"{prefix} lost env assignment {assignment!r}"
-            assert "docker run" not in step["run"], f"{prefix} still carries its own docker run block"
-            assert "wait_for_container_ready" not in step["run"], f"{prefix} still waits outside the helper"
 
     @staticmethod
     def _run_wait_script(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str]:

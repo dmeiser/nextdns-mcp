@@ -1267,21 +1267,3 @@ class TestTableOnlyLimitCapping:
         assert self._limits(recorded) == dict.fromkeys(
             ("resolved", "blocked", "root", "countries", "ips", "reasons", "devices", "gafam"), 50
         )
-
-
-class TestDockerfileLayerOrder:
-    """COPY src/ must follow the Deno layer so src edits keep its cache (WORK-645)."""
-
-    @pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.alpine"])
-    def test_src_copy_after_deno_before_user_creation(self, name):
-        from pathlib import Path
-
-        text = Path(__file__).resolve().parents[2].joinpath(name).read_text(encoding="utf-8")
-        src_idx = text.index("COPY src/ /app/src/")
-        if name == "Dockerfile":
-            deno_idx = text.index("COPY --from=builder /deno/deno")
-            user_idx = text.index("RUN useradd")
-        else:
-            deno_idx = text.index("RUN --mount=type=bind")
-            user_idx = text.index("RUN adduser")
-        assert deno_idx < src_idx < user_idx
