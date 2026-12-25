@@ -46,6 +46,34 @@ async def await_uninterruptibly(task: asyncio.Future[Any]) -> bool:
     return cancelled
 
 
+def _record_absorbed_cancellation(absorbed_sink: list[bool] | None) -> None:
+    """Keep the flag even when the awaited worker's own failure is re-raised."""
+    if absorbed_sink is not None:
+        absorbed_sink.append(True)
+
+
+async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | None = None) -> tuple[Any, bool]:
+    """Wait out cancellation and return ``(result, absorbed_cancellation)``.
+
+    A thread started by ``asyncio.to_thread`` cannot be cancelled: when the
+    awaiting task is cancelled, the worker keeps running and its result still
+    exists. Each absorbed cancellation is cleared before waiting again; the
+    boolean lets the caller re-raise only after its own cleanup is complete.
+    """
+    absorbed = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            absorbed = True
+            _record_absorbed_cancellation(absorbed_sink)
+            current = asyncio.current_task()
+            if current is None:
+                raise RuntimeError("settle_task lost the calling task while waiting out a worker") from exc
+            current.uncancel()
+    return (None if task.cancelled() else task.result(), absorbed)
+
+
 def is_safe_profile_id(value: str | int) -> bool:
     """Return True if value is a valid NextDNS profile ID."""
     return bool(SAFE_PROFILE_ID_PATTERN.match(str(value)))

@@ -14,7 +14,9 @@ import httpx
 import pytest
 
 from nextdns_mcp import config
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import doh as doh_module
+from tests.unit._serving import serving
 
 
 def _allow_all_access() -> config.ProfileAccessControl:
@@ -62,7 +64,7 @@ async def test_doh_response_fixture_drives_lookup(
     transport = httpx.MockTransport(handler)
     doh_url = f"{mock_nextdns_base_url}/{mock_profile_id}/dns-query"
     async with httpx.AsyncClient(transport=transport) as client:
-        with doh_module.doh_client_owned(doh_module.DohClientOwner(client=client)):
+        with serving(ServerResources(doh_client_owner=doh_module.DohClientOwner(client=client))):
             result = await doh_module.doh_lookup(doh_url, "google.com", "A", mock_profile_id, _allow_all_access())
 
     assert result["data"] == mock_doh_response

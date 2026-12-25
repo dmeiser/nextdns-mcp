@@ -5,6 +5,8 @@ import pytest
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp.config import ConfigurationError
+from nextdns_mcp.resources import ServerResources
+from tests.unit._serving import serving
 
 
 class TestCreateNextdnsClient:
@@ -57,7 +59,7 @@ class TestCreateNextdnsClient:
         import nextdns_mcp.clients as client_module
 
         try:
-            with client_module.api_client_owned(client_module.ApiClientOwner()):
+            with serving(ServerResources(api_client=client_module.ApiClientOwner())):
                 assert str(client_module.get_api_client().base_url) == "https://first.example.invalid"
 
                 monkeypatch.setenv("NEXTDNS_API_BASE", "https://second.example.invalid")
@@ -66,7 +68,7 @@ class TestCreateNextdnsClient:
                 await client_module.close_api_client()
                 assert str(client_module.get_api_client().base_url) == "https://second.example.invalid"
         finally:
-            with client_module.api_client_owned(client_module.ApiClientOwner()):
+            with serving(ServerResources(api_client=client_module.ApiClientOwner())):
                 await client_module.close_api_client()
 
     def test_create_client_rejects_non_https_api_base(self, monkeypatch, mock_api_key):
@@ -231,7 +233,7 @@ class TestCreateNextdnsClient:
         import nextdns_mcp.clients as client_module
 
         with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
+            serving(ServerResources(api_client=client_module.ApiClientOwner())),
             pytest.raises(ConfigurationError) as exc_info,
         ):
             client_module.get_api_client()
@@ -295,7 +297,7 @@ class TestCreateNextdnsClient:
         import nextdns_mcp.clients as client_module
 
         with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
+            serving(ServerResources(api_client=client_module.ApiClientOwner())),
             pytest.raises(ConfigurationError) as exc_info,
         ):
             client_module.get_api_client()
@@ -310,7 +312,7 @@ class TestCreateNextdnsClient:
         import nextdns_mcp.clients as client_module
 
         with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
+            serving(ServerResources(api_client=client_module.ApiClientOwner())),
             pytest.raises(ConfigurationError) as exc_info,
         ):
             client_module.get_api_client()
@@ -330,7 +332,7 @@ class TestCreateNextdnsClient:
         import nextdns_mcp.clients as client_module
 
         owner = client_module.ApiClientOwner()
-        with client_module.api_client_owned(owner):
+        with serving(ServerResources(api_client=owner)):
             client = client_module.get_api_client()
             assert not client.is_closed
             assert owner._client is client
@@ -345,7 +347,7 @@ class TestCreateNextdnsClient:
         import nextdns_mcp.clients as client_module
 
         owner = client_module.ApiClientOwner()
-        with client_module.api_client_owned(owner):
+        with serving(ServerResources(api_client=owner)):
             await client_module.close_api_client()
         assert owner._client is None
 

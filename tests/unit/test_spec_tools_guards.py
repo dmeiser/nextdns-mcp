@@ -17,11 +17,11 @@ from typing import Any, cast
 
 import pytest
 
-from nextdns_mcp import normalize as spec_arguments
 from nextdns_mcp import server as server_module
 from nextdns_mcp import transport
 from nextdns_mcp import utils as utils_module
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.spec import normalize as spec_arguments
 from nextdns_mcp.spec import schema as spec_validation
 from nextdns_mcp.spec import series as spec_series
 from nextdns_mcp.spec import tools as spec_tools

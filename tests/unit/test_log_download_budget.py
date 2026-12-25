@@ -18,6 +18,7 @@ from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects, retention
+from tests.unit._serving import serving
 
 API_URL = "https://api.nextdns.io/profiles/abc123/logs/download"
 SIGNED_URL = "https://storage.example/file.csv?Signature=deadbeef"
@@ -160,10 +161,12 @@ def install_owners(monkeypatch: pytest.MonkeyPatch) -> Any:
     ) -> Generator[_FakeClient, None, None]:
         redirect_client = _FakeClient(redirect_responses or [])
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: redirect_client)
-        with (
-            logs_module.downloads_owned(registry),
-            client_module.api_client_owned(client_module.ApiClientOwner()),
-            redirects.redirect_client_owned(redirects.RedirectClientOwner()),
+        with serving(
+            ServerResources(
+                api_client=client_module.ApiClientOwner(),
+                downloads=registry,
+                redirect_client_owner=redirects.RedirectClientOwner(),
+            )
         ):
             api_client = _FakeClient(api_responses)
             api_owner = client_module.current_api_client_owner()
@@ -369,20 +372,22 @@ async def test_cancelling_a_queued_download_leaves_no_directory_and_frees_no_cap
 
 
 async def test_separate_servers_do_not_share_slots_or_byte_budget() -> None:
-    first = ServerResources()
-    second = ServerResources()
+    first_registry = retention.DownloadRegistry()
+    second_registry = retention.DownloadRegistry()
+    first = ServerResources(downloads=first_registry)
+    second = ServerResources(downloads=second_registry)
     try:
-        assert first.downloads._slot_semaphore() is not second.downloads._slot_semaphore()
-        default_budget = first.downloads.effective_budget()
+        assert first_registry._slot_semaphore() is not second_registry._slot_semaphore()
+        default_budget = first_registry.effective_budget()
         assert default_budget == retention.MAX_IN_FLIGHT_DOWNLOAD_BYTES
-        first.downloads.reserve_bytes("/a.csv", default_budget)
+        first_registry.reserve_bytes("/a.csv", default_budget)
         with pytest.raises(retention.DownloadBudgetExceededError):
-            first.downloads.reserve_bytes("/b.csv", 1)
-        second.downloads.reserve_bytes("/b.csv", default_budget)
-        second.downloads.release_bytes("/b.csv")
-        second.downloads.release_bytes("/never-reserved.csv")
+            first_registry.reserve_bytes("/b.csv", 1)
+        second_registry.reserve_bytes("/b.csv", default_budget)
+        second_registry.release_bytes("/b.csv")
+        second_registry.release_bytes("/never-reserved.csv")
     finally:
-        first.downloads.release_bytes("/a.csv")
+        first_registry.release_bytes("/a.csv")
         await first.aclose()
         await second.aclose()
 
@@ -460,22 +465,40 @@ def test_the_byte_budget_is_the_registrys_not_the_callers(monkeypatch: pytest.Mo
     assert registry._reserved_total == 0
 
 
-async def test_an_invalid_per_download_cap_is_a_typed_error(
+async def test_an_invalid_lazy_read_maps_to_the_typed_error(
     install_owners: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A bad ``NEXTDNS_DOWNLOAD_MAX_BYTES`` still maps to the typed payload.
+    """A bad ``NEXTDNS_HTTP_TIMEOUT`` still maps to the typed payload.
 
-    The cap is parsed to size the byte budget before any stream exists, so the
-    parse raises outside ``_stream_download``'s error mapping; the slot path
-    keeps the ``internal_error`` payload the mid-stream parse returned.
+    The bound server's config snapshot validates every eager var at
+    construction, so a bad byte cap can never reach a request - the server
+    refuses to start instead. The HTTP timeout stays lazy: a redirect owner
+    built without a snapshot reads the process environment mid-request, and
+    the ConfigurationError still owes the internal_error payload. The read
+    fails before any stream is accounted, so the budget stays untouched and
+    the temp directory the slot allocated is reclaimed.
     """
     registry = logs_module.DownloadRegistry()
-    monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "not-a-number")
-    with install_owners(registry, []):
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made = real_mkdtemp(*args, **kwargs)
+        created.append(made)
+        return made
+
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "not-a-number")
+    monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
+    with install_owners(
+        registry,
+        [_Response(API_URL, location=SIGNED_URL)],
+        [_Response(SIGNED_URL, chunks=[b"host,reason\nb.com,blocked\n"])],
+    ):
         payload = await logs_module.download_logs_to_tempfile("abc123")
     assert payload["code"] == ErrorCode.INTERNAL_ERROR
     assert "Unexpected error while downloading logs" in payload["error"]
     assert registry._reserved_total == 0
+    assert created and not os.path.exists(created[0]), "the failed download left its temp directory behind"
 
 
 def test_partial_budget_reservation_fails_closed_without_mutating_total() -> None:
@@ -532,7 +555,7 @@ def test_registry_slots_rebind_to_a_new_event_loop() -> None:
     """A contended acquire must queue, not raise, when the loop changed since binding.
 
     ``asyncio.Semaphore`` binds on its first blocking acquire; a registry can
-    outlive a loop (embedded server restart, one ``downloads_owned`` spanning
+    outlive a loop (embedded server restart, one bound registry spanning
     several ``asyncio.run`` sessions).
     """
     registry = logs_module.DownloadRegistry(max_concurrent=1)

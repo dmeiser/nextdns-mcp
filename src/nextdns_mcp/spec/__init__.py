@@ -3,7 +3,9 @@
 SPDX-License-Identifier: MIT
 """
 
-from ..normalize import (
+from .descriptions import DESCRIPTION_MAX_CHARS, describe, required
+from .loader import SPEC_PATH, WITHHELD_OPERATIONS, endpoints_for_routes, load_spec, spec_routes, spec_tool_names
+from .normalize import (
     PATH_PLACEHOLDER,
     WHOLE_BODY_ARG,
     NormalizedArgs,
@@ -15,8 +17,6 @@ from ..normalize import (
     unsafe_path_arguments,
     with_ignored_arguments,
 )
-from .descriptions import DESCRIPTION_MAX_CHARS, describe, required
-from .loader import SPEC_PATH, WITHHELD_OPERATIONS, endpoints_for_routes, load_spec, spec_routes, spec_tool_names
 from .schema import (
     OFFLOAD_CONTAINER_LEN_THRESHOLD,
     compile_route_validators,

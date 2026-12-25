@@ -7,9 +7,8 @@ import asyncio
 import functools
 import logging
 import re
-from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager, suppress
-from contextvars import ContextVar
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager, suppress
 from types import TracebackType
 from typing import Any, Protocol, Self
 
@@ -23,8 +22,7 @@ from .config import (
     get_api_key,
     get_http_timeout,
     load_profile_access_control,
-    publish_owner,
-    resolve_owner,
+    request_resources,
 )
 from .constants import LOOPBACK_HOSTS, SAFE_PROFILE_ID_PATTERN, escape_control_chars, is_write_operation
 from .errors import ErrorCode, MissingApiKeyError, StateOwnershipError, error_payload
@@ -941,12 +939,13 @@ class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
     """Owns one authenticated NextDNS API client for one explicit lifetime.
 
     Explicit owner for the API client state: there is no module-global client
-    singleton. A server lifespan builds one owner per server and publishes it
-    with :func:`api_client_owned`; standalone callers (tests, scripts) build
-    their own. The client is created lazily on first use and reused until
-    :meth:`aclose`, so lazy creation, configuration pickup, and keep-alive
-    connection reuse are preserved per owner - and two owners in one process
-    never share a client, so one owner's shutdown cannot close another
+    singleton. A server lifespan builds one owner per server on its
+    ``ServerResources``, and served requests resolve it from the request's
+    resources through ``request_resources()``; standalone callers (tests,
+    scripts) build their own. The client is created lazily on first use and
+    reused until :meth:`aclose`, so lazy creation, configuration pickup, and
+    keep-alive connection reuse are preserved per owner - and two owners in one
+    process never share a client, so one owner's shutdown cannot close another
     owner's connections.
     """
 
@@ -954,36 +953,26 @@ class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
         super().__init__(_create_owned_api_client, config)
 
 
-api_client_owner: ContextVar[ApiClientOwner | None] = ContextVar("nextdns_api_client_owner", default=None)
-
-
 def current_api_client_owner() -> ApiClientOwner:
     """Return the owner of the API client state for the current context.
 
-    Resolution order: an owner published with :func:`api_client_owned`, then
-    the resources of the FastMCP server serving this request, then the
-    resources of the server lifespan this task runs in.
+    Resolution: the resources of the FastMCP server serving this request (or
+    the server lifespan this task runs in), through ``request_resources()``.
 
     Raises:
-        StateOwnershipError: When no owner is active. Code reached outside a
-            server lifespan must publish one with :func:`api_client_owned`.
+        StateOwnershipError: When no server is serving. Code reached outside a
+            server context must bind a ``ServerResources`` holding an owner -
+            what a server lifespan does - or use an ``ApiClientOwner`` directly.
     """
-    return resolve_owner(
-        api_client_owner,
-        lambda resources: resources.api_client,
-        lambda: StateOwnershipError(
+    resources = request_resources()
+    owner = getattr(resources, "api_client", None) if resources is not None else None
+    if not isinstance(owner, ApiClientOwner):
+        raise StateOwnershipError(
             "No API client owner is active in this context. Server code runs inside a server "
-            "lifespan, which publishes one; standalone callers must wrap the work in "
-            "`with client_module.api_client_owned(client_module.ApiClientOwner()):`."
-        ),
-    )
-
-
-@contextmanager
-def api_client_owned(owner: ApiClientOwner) -> Generator[ApiClientOwner]:
-    """Publish ``owner`` as the current context's API client owner for the block."""
-    with publish_owner(api_client_owner, owner) as published:
-        yield published
+            "lifespan, whose ServerResources owns one; standalone callers build an "
+            "ApiClientOwner and bind it through a ServerResources, or use the owner directly."
+        )
+    return owner
 
 
 class ProbeClientOwner(LazyAsyncClientOwner[RawProbeTransport]):

@@ -236,7 +236,10 @@ async def test_doh_lookup_uses_serving_server_acl(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(doh_module.DohClientOwner, "get", lambda self: _FakeDohHttpClient())
 
     embedded = ServerConfig({**BASE_ACL, "NEXTDNS_READABLE_PROFILES": "onlya1", "NEXTDNS_WRITABLE_PROFILES": "onlya1"})
-    resources = ServerResources(config=embedded)
+    # The DoH client is owned on the serving resources now (the test's patch
+    # of ``DohClientOwner.get`` supplies the fake); the ACL snapshot rides
+    # along on the same binding.
+    resources = ServerResources(config=embedded, doh_client_owner=doh_module.DohClientOwner())
     try:
         with _request_channel(resources):
             allowed = await doh_module.dohLookup("example.com", "onlya1", "A")
@@ -248,7 +251,7 @@ async def test_doh_lookup_uses_serving_server_acl(monkeypatch: pytest.MonkeyPatc
 
     # Outside any served request the DoH gate falls back to process ACL env.
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "envpro")
-    with doh_module.doh_client_owned(doh_module.DohClientOwner()):
+    with _request_channel(ServerResources(doh_client_owner=doh_module.DohClientOwner())):
         env_allowed = await doh_module.dohLookup("example.com", "envpro", "A")
         assert "data" in env_allowed
         env_denied = await doh_module.dohLookup("example.com", "onlya1", "A")

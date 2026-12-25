@@ -39,14 +39,13 @@ print(f"rebinding={status}")
 def build_app(monkeypatch):
     """Return a builder for the ASGI app ``configure()`` produces.
 
-    Each build publishes its own ``McpServerOwner``, so every caller gets an
-    independent server even though ``configure()`` caches per owner.
+    Every ``configure()`` call builds a fresh, independent server, so every
+    caller gets its own server.
     """
     from nextdns_mcp import server
 
     def build(**kwargs):
-        with server.mcp_server_owned(server.McpServerOwner()):
-            return server.configure().http_app(transport="http", path=MCP_ENDPOINT, **kwargs)
+        return server.configure().http_app(transport="http", path=MCP_ENDPOINT, **kwargs)
 
     return build
 

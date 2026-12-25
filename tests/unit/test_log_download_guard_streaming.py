@@ -26,6 +26,7 @@ import pytest
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp.errors import ConfigurationError
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import preview, retention, stream
 from tests.unit._log_download_guard_support import (
@@ -37,6 +38,7 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
+from tests.unit._serving import serving
 
 # SEC-18: cells whose first character is a spreadsheet formula trigger
 # (= + - @ TAB CR) are evaluated on import (CWE-1236). The safe export must
@@ -620,11 +622,15 @@ class TestCancellationDuringAWrite:
                 [_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", chunks=sink.chunks)]
             ),
         )
-        owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-        owner_cm.__enter__()
-        # A download without an owner is refused before it streams, so publish one.
-        registry_cm = logs_module.downloads_owned()
-        registry_cm.__enter__()
+        # A download without an owning registry is refused before it streams,
+        # so bind one on the serving server's resources.
+        resources_cm = serving(
+            ServerResources(
+                api_client=client_module.ApiClientOwner(),
+                downloads=logs_module.DownloadRegistry(),
+            )
+        )
+        resources_cm.__enter__()
 
         loop = asyncio.get_running_loop()
         cancel_requested = threading.Event()
@@ -642,8 +648,7 @@ class TestCancellationDuringAWrite:
         finally:
             thread.join(_WRITE_START_SECONDS + _RELEASE_SECONDS)
             await other
-            registry_cm.__exit__(None, None, None)
-            owner_cm.__exit__(None, None, None)
+            resources_cm.__exit__(None, None, None)
 
         assert watcher.loop_stayed_free, watcher.note
         assert created, "no temp directory was created, so the cleanup claim is unproven"
@@ -655,6 +660,8 @@ async def test_settle_task_raises_when_the_calling_task_is_missing(monkeypatch):
     """The uncancel guard must survive python -O: losing the calling task raises RuntimeError."""
     from types import SimpleNamespace
 
+    from nextdns_mcp import utils as utils_module
+
     task = asyncio.create_task(asyncio.sleep(10))
     try:
         await asyncio.sleep(0)
@@ -664,10 +671,12 @@ async def test_settle_task_raises_when_the_calling_task_is_missing(monkeypatch):
             CancelledError=asyncio.CancelledError,
             current_task=lambda: None,
         )
-        monkeypatch.setattr(stream, "asyncio", module_asyncio)
+        # settle_task lives in utils now (stream re-exports it), so the guard's
+        # asyncio channel is patched where the function reads it.
+        monkeypatch.setattr(utils_module, "asyncio", module_asyncio)
 
         with pytest.raises(RuntimeError, match="settle_task lost the calling task"):
-            await stream.settle_task(task)
+            await utils_module.settle_task(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

@@ -8,12 +8,11 @@ removes everything in its registry at shutdown, so successful downloads no
 longer accumulate on disk for the life of the container.
 
 Ownership is PER SERVER, not per process. The registry a download registers
-with is the one the current server lifespan owns (the ``download_registry``
-context var, set by ``nextdns_mcp.resources.server_lifespan``, or the
-resources of the FastMCP server serving this request); there is no
-process-global fallback, so a download outside any owner fails fast (see
-``MissingDownloadRegistryError``). One process-global registry would let one
-embedded server's lifespan delete another live server's tracked CSVs
+with is the ``DownloadRegistry`` the serving server's ``ServerResources``
+holds (resolved through ``request_resources()``); there is no process-global
+fallback and no publisher context var, so a download outside any server fails
+fast (see ``MissingDownloadRegistryError``). One process-global registry would
+let one embedded server's lifespan delete another live server's tracked CSVs
 mid-read.
 Insertion-ordered, so the oldest entry is always first: that order is the
 eviction order (see ``DownloadRegistry.note``).
@@ -25,13 +24,12 @@ SPDX-License-Identifier: MIT
 
 import asyncio
 import contextlib
-import contextvars
 import logging
 import os
 import threading
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable
 
-from ...config import publish_owner, resolve_owner
+from ...config import request_resources
 from ...errors import StateOwnershipError
 
 logger = logging.getLogger(__name__)
@@ -101,9 +99,10 @@ class DownloadBudgetExceededError(RuntimeError):
 class DownloadRegistry:
     """Owns the successful downloadLogs CSVs for one explicit lifetime.
 
-    One server lifespan owns one registry; a standalone session owns one via
-    :func:`downloads_owned`. Insertion-ordered, so the oldest entry is always
-    first: that order is the eviction order.
+    One server lifespan owns one registry, on its ``ServerResources``; a
+    standalone session binds its own through the request channel.
+    Insertion-ordered, so the oldest entry is always first: that order is the
+    eviction order.
     """
 
     def __init__(
@@ -170,8 +169,8 @@ class DownloadRegistry:
         """The slot semaphore of the running loop, built on first use.
 
         A registry can outlive an event loop: an embedded server restarted in
-        one process, or one ``downloads_owned`` block spanning several
-        ``asyncio.run`` sessions. A semaphore's first contended acquire binds
+        one process, or one bound registry spanning several ``asyncio.run``
+        sessions. A semaphore's first contended acquire binds
         it to that loop and any other loop's acquire then raises, so rebuild
         when the loop changed. Downloads already inside a slot keep releasing
         the semaphore they entered on their own loop.
@@ -332,7 +331,7 @@ class DownloadRegistry:
         """Remove every committed temp file and its directory.
 
         Called once at the owning lifetime's end (server shutdown, or the end
-        of a ``downloads_owned`` block). A downloadLogs CSV can be hundreds of
+        of a standalone session's bound registry). A downloadLogs CSV can be hundreds of
         MB; without this the file outlived the process that created it. Best
         effort and idempotent: a second call has nothing registered and does
         nothing. Paths still in flight are left alone: their download owns the
@@ -368,52 +367,33 @@ class DownloadRegistry:
             return len(self._paths) + len(self._in_flight)
 
 
-download_registry: contextvars.ContextVar[DownloadRegistry | None] = contextvars.ContextVar(
-    "nextdns_download_registry", default=None
-)
-
-# Compatibility alias for package callers; lifespan uses the public name.
-_download_registry = download_registry
-
 MAX_RETAINED_DOWNLOADS = 8
 
 
 def current_download_registry() -> DownloadRegistry:
     """The registry downloads register with now.
 
-    Resolution order: a registry published with :func:`downloads_owned`, then
-    the resources of the FastMCP server serving this request, then the
-    resources of the server lifespan this task runs in.
+    Resolution: the ``DownloadRegistry`` the resources of the FastMCP server
+    serving this request (or the server lifespan this task runs in) holds,
+    through ``request_resources()``.
 
     Raises:
-        MissingDownloadRegistryError: When no registry owner is active.
-            Server code runs inside a server lifespan, which publishes one;
-            standalone callers must wrap the work in ``downloads_owned()``.
-            Nothing would ever reclaim a CSV registered without an owner, so
-            the caller is told instead of the path joining an unowned
-            registry.
+        MissingDownloadRegistryError: When no serving server owns a registry.
+            Server code runs inside a server lifespan, whose ``ServerResources``
+            owns one; a standalone caller binds a ``ServerResources`` holding a
+            registry through the request channel. Nothing would ever reclaim a
+            CSV registered without an owner, so the caller is told instead of
+            the path joining an unowned registry.
     """
-    return resolve_owner(
-        download_registry,
-        lambda resources: resources.downloads,
-        lambda: MissingDownloadRegistryError(
+    resources = request_resources()
+    registry = getattr(resources, "downloads", None) if resources is not None else None
+    if not isinstance(registry, DownloadRegistry):
+        raise MissingDownloadRegistryError(
             "No server lifespan owns this call: the downloaded CSV has no registry to be "
-            "reclaimed from. Server code runs inside a server lifespan, which publishes one; "
-            "standalone callers must wrap the work in `downloads_owned()`."
-        ),
-    )
-
-
-@contextlib.contextmanager
-def downloads_owned(registry: DownloadRegistry | None = None) -> Generator[DownloadRegistry, None, None]:
-    """Publish a download registry owner for the block (a standalone session).
-
-    Yields the registry so the caller can inspect it; cleanup stays the
-    caller's explicit decision via ``registry.cleanup()``.
-    """
-    owner = registry if registry is not None else DownloadRegistry()
-    with publish_owner(download_registry, owner) as published:
-        yield published
+            "reclaimed from. Server code runs inside a server lifespan, whose ServerResources "
+            "owns one; standalone callers bind a ServerResources holding a DownloadRegistry."
+        )
+    return registry
 
 
 def cleanup_successful_downloads() -> None:

@@ -19,6 +19,7 @@ from typing import Any, Self
 import pytest
 
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import retention, stream, tool
 from tests.unit._log_download_guard_support import (
@@ -27,9 +28,8 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
-from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
-)
+from tests.unit._log_download_guard_support import bound_registry
+from tests.unit._log_download_guard_support import public_dns as _public_dns  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 from tests.unit.test_log_download_guard_retention import (
     _REAL_OPEN_PRIVATE,
     _RELEASE_SECONDS,
@@ -51,7 +51,7 @@ class TestRegistryFailureEdges:
             raise RuntimeError("registry down")
 
         monkeypatch.setattr(retention, "note_successful_download", explode)
-        with logs_module.downloads_owned():
+        with bound_registry():
             rejection = await tool._register_successful_download("/tmp/download.csv", True)
         assert rejection is not None
         assert rejection["code"] == ErrorCode.INTERNAL_ERROR
@@ -83,11 +83,10 @@ class TestCancellationAtRetentionCap:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
@@ -142,11 +141,10 @@ class TestCancellationDuringCommit:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
@@ -178,7 +176,11 @@ class TestFinalCleanupAwaits:
     async def test_an_interrupt_during_shutdown_is_logged_before_cancellation_wins(self, monkeypatch, caplog):
         from nextdns_mcp import resources as lifespan_module
 
-        resources = lifespan_module.ServerResources()
+        resources = lifespan_module.ServerResources(
+            doh_client_owner=doh_module.DohClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+            redirect_client_owner=logs_module.RedirectClientOwner(),
+        )
         entered = threading.Event()
         release = threading.Event()
         real_cleanup = resources.downloads.cleanup
@@ -296,7 +298,7 @@ class TestInFlightRegistrationsAreNotRetained:
     """Only committed handoffs count against the retention cap."""
 
     def test_an_in_flight_path_does_not_inflate_another_commits_eviction(self, tmp_path):
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
                 csv = tmp_path / f"returned{index}.csv"
@@ -338,7 +340,7 @@ class TestCleanupLeavesInFlightAlone:
     """Lifetime cleanup must not delete a CSV whose download still owns it."""
 
     def test_cleanup_only_reclaims_committed_paths(self, tmp_path):
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             committed = tmp_path / "committed.csv"
             committed.write_text("csv")
             registry.note(str(committed), True)
@@ -389,11 +391,10 @@ class TestCancellationBeforeCommitStarts:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):

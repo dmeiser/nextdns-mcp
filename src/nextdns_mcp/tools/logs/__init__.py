@@ -27,15 +27,13 @@ nothing else is part of the package's contract. The internal rebinds below it
 are not exports - they stay out of ``__all__`` - but they are still rebinds of
 the owning module's names, the same objects and not copies. Only the
 downloader is resolved on this package at call time, by ``server``'s
-``_delegate_download_logs``; ``lifespan`` never imports ``download_registry``
-from here - it owns each server's ``DownloadRegistry`` on ``ServerResources``,
-and ``current_download_registry`` resolves it from the published server
-resources or an explicit ``downloads_owned`` block. Monkeypatching a rebinding
-here would not reach the owning module's global; patch the owning submodule
-instead. The redirect client's
-owner global lives on ``redirects`` for the same reason: only the functions
-and the owner names are re-exported here, never a mutable client singleton -
-the client itself is per-server state on ``ServerResources``.
+``_delegate_download_logs``. No registry context variable lives here: each
+server's ``DownloadRegistry`` and redirect client are owned on its
+``ServerResources`` by the composition layer, and
+``current_download_registry``/``current_redirect_client_owner`` resolve the
+owned objects from the serving server's request resources. Monkeypatching a
+rebinding here would not reach the owning module's global; patch the owning
+submodule instead.
 """
 
 from ...errors import BODY_SLICE_BYTES
@@ -50,7 +48,6 @@ from .redirects import (
     RedirectClientOwner,
     close_redirect_client,
     current_redirect_client_owner,
-    redirect_client_owned,
 )
 from .retention import (
     MAX_CONCURRENT_DOWNLOADS,
@@ -62,8 +59,6 @@ from .retention import (
     MissingDownloadRegistryError,
     cleanup_successful_downloads,
     current_download_registry,
-    download_registry,
-    downloads_owned,
     note_successful_download,
     remove_temp_file,
 )
@@ -97,11 +92,8 @@ __all__ = [
     "current_download_registry",
     "current_redirect_client_owner",
     "download_logs_to_tempfile",
-    "download_registry",
-    "downloads_owned",
     "note_successful_download",
     "read_body_capped",
-    "redirect_client_owned",
     "remove_temp_file",
     "settle_task",
     "write_stream_to_tempfile",

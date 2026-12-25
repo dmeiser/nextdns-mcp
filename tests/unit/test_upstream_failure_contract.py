@@ -34,9 +34,11 @@ from nextdns_mcp.errors import (
     NextDNSRateLimitError,
     NextDNSServerError,
 )
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.server import build_mcp_server
 from nextdns_mcp.spec import series as spec_series
 from nextdns_mcp.spec import tools as spec_tools
+from tests.unit._serving import serving
 
 _UPSTREAM: dict[str, tuple[int, str | bytes]] = {}
 
@@ -118,13 +120,13 @@ async def stub_nextdns_api(monkeypatch, request):
         timeout=5.0,
         follow_redirects=False,
     )
-    client_module.__dict__.pop("api_client", None)
-    monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
+    # The server's own owner builds from its config snapshot (one positional
+    # arg); standalone callers build with none. Accept both.
+    monkeypatch.setattr(client_module, "create_nextdns_client", lambda config=None: client)
     try:
-        with client_module.api_client_owned(client_module.ApiClientOwner()):
+        with serving(ServerResources(api_client=client_module.ApiClientOwner())):
             yield base_url
     finally:
-        client_module.__dict__.pop("api_client", None)
         try:
             if not client.is_closed:
                 await client.aclose()

@@ -17,7 +17,7 @@ This module holds the deterministic building blocks used by the E2E harness
 Nothing in this module opens a network connection, builds the MCP server, or
 starts a subprocess. The package modules it imports from the server are
 ``nextdns_mcp.config``, for the shared API-base resolver,
-``nextdns_mcp.tools.metrics``, the typed literal the plot tool validates its
+``nextdns_mcp.apps.metrics``, the typed literal the plot tool validates its
 metric against, and - since issue #804 - ``nextdns_mcp.payload``, the shared
 error-field predicates, and ``nextdns_mcp.private_fs``, the fail-closed
 private-file open - dependency-free helpers that would otherwise be copies of
@@ -35,10 +35,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, get_args
 
+from nextdns_mcp.apps.metrics import PlotMetric
 from nextdns_mcp.config import get_api_base as get_api_base
 from nextdns_mcp.payload import error_field_text
 from nextdns_mcp.private_fs import open_private_file
-from nextdns_mcp.tools.metrics import PlotMetric
 
 
 def api_base() -> str:

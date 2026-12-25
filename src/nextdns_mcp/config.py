@@ -19,9 +19,8 @@ SPDX-License-Identifier: MIT
 import logging
 import math
 import os
-from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from collections.abc import Collection, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -103,9 +102,7 @@ __all__ = [
     "parse_profile_access_control",
     "parse_profile_list",
     "process_environ",
-    "publish_owner",
     "request_resources",
-    "resolve_owner",
     "validate_configuration",
 ]
 
@@ -460,8 +457,10 @@ class ServerConfig:
     """The immutable configuration a single server was created with.
 
     ``_environ`` is defensively copied into a ``MappingProxyType`` on every
-    construction path. Numeric and timeout values are parsed by the existing
-    getters on read so a server with an invalid timeout can still build and
+    construction path. The boolean, mode, and byte-cap inputs are validated
+    eagerly here, so an invalid value raises ``ConfigurationError`` at
+    construction; ``NEXTDNS_HTTP_TIMEOUT`` and ``NEXTDNS_API_BASE`` stay lazy
+    on read so a server with an invalid timeout or base URL can still build and
     report unready on ``/health``.
 
     ``dynamic_acl`` selects the ACL mode (ADR 0004 §4): ``from_env()`` sets it
@@ -485,6 +484,18 @@ class ServerConfig:
     def __post_init__(self) -> None:
         copied = MappingProxyType(dict(self._environ))
         object.__setattr__(self, "_environ", copied)
+        # Validate the snapshot's boolean, mode, and byte-cap inputs eagerly: an
+        # invalid value fails at construction, not mid-request. NEXTDNS_HTTP_TIMEOUT
+        # and NEXTDNS_API_BASE stay lazy on read - ``/health`` must still build and
+        # report unready for those - and NEXTDNS_READ_ONLY and
+        # NEXTDNS_PROTECTED_PROFILES are shape-validated by the ACL parse below.
+        strict_bool_env("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "", copied)
+        is_generative_ui_enabled(copied)
+        get_tool_search_mode(copied)
+        _positive_int_env(copied, "NEXTDNS_REQUEST_MAX_BYTES", DEFAULT_REQUEST_MAX_BYTES)
+        _positive_int_env(copied, "NEXTDNS_DOWNLOAD_MAX_BYTES", DEFAULT_DOWNLOAD_MAX_BYTES)
+        _positive_int_env(copied, "NEXTDNS_REST_MAX_RESPONSE_BYTES", DEFAULT_REST_MAX_RESPONSE_BYTES)
+        _positive_int_env(copied, "NEXTDNS_DOH_MAX_RESPONSE_BYTES", DEFAULT_DOH_MAX_RESPONSE_BYTES)
         object.__setattr__(self, "_frozen_acl", parse_profile_access_from_mapping(copied))
 
     @classmethod
@@ -605,36 +616,6 @@ def current_access_control() -> ProfileAccessControl:
     """The ACL snapshot for this call from the serving server, or process ACL outside one."""
     config = current_server_config()
     return config.resolve_access_control() if config is not None else load_profile_access_control()
-
-
-def _attribute_or_none[OwnerT](resources: Any, attribute: Callable[[Any], OwnerT]) -> OwnerT | None:
-    """``attribute(resources)`` when resources resolved, otherwise ``None``."""
-    return attribute(resources) if resources is not None else None
-
-
-def resolve_owner[OwnerT](
-    var: ContextVar[OwnerT | None], attribute: Callable[[Any], OwnerT], error: Callable[[], Exception]
-) -> OwnerT:
-    """Resolve a holder from an explicit override context var, else the serving server.
-
-    Raises ``error()`` when neither channel publishes one.
-    """
-    owned = var.get(None)
-    if owned is None:
-        owned = _attribute_or_none(request_resources(), attribute)
-    if owned is None:
-        raise error()
-    return owned
-
-
-@contextmanager
-def publish_owner[OwnerT](var: ContextVar[OwnerT | None], owner: OwnerT) -> Generator[OwnerT]:
-    """Publish ``owner`` into ``var`` for the block, restoring the previous owner on exit."""
-    token = var.set(owner)
-    try:
-        yield owner
-    finally:
-        var.reset(token)
 
 
 def _log_api_key_error() -> None:

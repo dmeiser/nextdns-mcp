@@ -11,6 +11,7 @@ import pytest
 
 import nextdns_mcp.tools.doh as doh_module
 from nextdns_mcp import utils as utils_module
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools.doh import dohLookup
 
 
@@ -57,7 +58,7 @@ async def mock_doh_client(monkeypatch):
 
     doh.py holds its persistent AsyncClient behind an explicit owner for
     connection reuse (issues #149, #642), so the fixture adopts the mock into
-    one owner and publishes it for the test's context. The client streams
+    one owner and binds that owner for the test's resolution. The client streams
     through ``client.stream``, matching the bounded DoH read path.
     """
     mock_client = AsyncMock(spec=httpx.AsyncClient)
@@ -73,8 +74,13 @@ async def mock_doh_client(monkeypatch):
     mock_client.stream_status = 200
     mock_client.stream_side_effect = None
     mock_client.stream = MagicMock(side_effect=_stream)
-    with doh_module.doh_client_owned(doh_module.DohClientOwner(client=mock_client)):
-        yield mock_client
+    owner = doh_module.DohClientOwner(client=mock_client)
+    # Bind only the owner channel: tests that read config (default profile,
+    # ceilings) do so from the process environment after this fixture runs,
+    # so the serving server's config snapshot must stay unbound for those
+    # reads - the same split the response-ceiling tests use.
+    monkeypatch.setattr(doh_module, "request_resources", lambda: ServerResources(doh_client_owner=owner))
+    yield mock_client
 
 
 class TestDohLookup:
@@ -400,23 +406,22 @@ class TestDohClientReuse:
     async def test_close_doh_client_closes_the_published_owner(self, monkeypatch):
         """The module delegate closes the currently published owner's client."""
         owner = doh_module.DohClientOwner()
-        with doh_module.doh_client_owned(owner):
-            client = owner.get()
-            assert not client.is_closed
-            await doh_module.close_doh_client()
-            assert client.is_closed
+        monkeypatch.setattr(doh_module, "request_resources", lambda: ServerResources(doh_client_owner=owner))
+        client = owner.get()
+        assert not client.is_closed
+        await doh_module.close_doh_client()
+        assert client.is_closed
 
     @pytest.mark.asyncio
     async def test_close_doh_client_without_an_owner_raises(self, monkeypatch):
-        """The module delegate fails loudly when no owner is published."""
+        """The module delegate fails loudly when no owner is bound."""
         from nextdns_mcp.errors import StateOwnershipError
 
-        token = doh_module.doh_client_owner.set(None)
-        try:
-            with pytest.raises(StateOwnershipError):
-                await doh_module.close_doh_client()
-        finally:
-            doh_module.doh_client_owner.reset(token)
+        # The autouse fixture binds an owner; hide it the way a standalone
+        # caller outside any lifespan sees: no resources at all.
+        monkeypatch.setattr(doh_module, "request_resources", lambda: None)
+        with pytest.raises(StateOwnershipError):
+            await doh_module.close_doh_client()
 
 
 class TestOptionalProfileIdCoercion:
@@ -428,14 +433,20 @@ class TestOptionalProfileIdCoercion:
         import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.apps.tool_base import TypedArgumentTool
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool, bind_normalization
+        from nextdns_mcp.spec import normalize_arguments, with_ignored_arguments
 
         mcp_srv = FastMCP("test", strict_input_validation=False)
 
         async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        # The int-to-str coercion is the injected normalizer's job: the
+        # composition layer wires it into the base at build time.
+        SampleTool = bind_normalization(
+            TypedArgumentTool, normalizer=normalize_arguments, with_ignored_fn=with_ignored_arguments
+        )
+        mcp_srv.add_tool(SampleTool.from_function(dohLookup, name="dohLookup"))
         tool = await mcp_srv.get_tool("dohLookup")
         assert tool is not None
         result = await tool.run({"domain": "example.com", "profile_id": 315244, "record_type": "A"})

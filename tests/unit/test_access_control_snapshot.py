@@ -20,7 +20,9 @@ import pytest
 
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import config
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import doh as doh_module
+from tests.unit._serving import serving
 
 ACL_ENV_VARS = (
     "NEXTDNS_READ_ONLY",
@@ -337,9 +339,9 @@ def test_doh_query_is_authorized_by_the_request_snapshot(monkeypatch, request):
     """A DoH query is sent only under the ACL values of the request that gated it."""
     doh_client = _RecordingDohClient()
     monkeypatch.setattr(doh_module.DohClientOwner, "get", lambda self: doh_client)
-    owner_cm = doh_module.doh_client_owned(doh_module.DohClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    resources_cm = serving(ServerResources(doh_client_owner=doh_module.DohClientOwner()))
+    resources_cm.__enter__()
+    request.addfinalizer(lambda: resources_cm.__exit__(None, None, None))
     doh_url = "https://dns.nextdns.io/abc123/dns-query"
 
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "abc123")

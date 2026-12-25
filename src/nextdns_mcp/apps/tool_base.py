@@ -1,20 +1,25 @@
 """Shared UI tool bases: typed argument validation and digest-preserving Prefab conversion.
 
 SPDX-License-Identifier: MIT
+
+Argument normalization lives in the spec layer and this module never imports
+it: the composition layer (``server``) wires the spec normalizers into these
+bases as class attributes through :func:`bind_normalization` at build time.
+An unwired base still refuses invalid arguments with the typed payload - it
+just skips the normalize and dropped-argument pass.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from fastmcp.exceptions import ValidationError
 from fastmcp.tools.base import ToolResult
 from fastmcp.tools.function_tool import FunctionTool
 
-from ..config import current_server_config
 from ..errors import ErrorCode, error_payload
-from ..normalize import normalize_arguments, with_ignored_arguments
 from ..utils import format_validation_entries, parameters_properties
 
 
@@ -74,18 +79,41 @@ class RenderedView:
     app: Any
 
 
+def bind_normalization(
+    base: type[TypedArgumentTool],
+    *,
+    normalizer: Callable[..., Any],
+    with_ignored_fn: Callable[[ToolResult, Sequence[str], str], ToolResult],
+) -> type[TypedArgumentTool]:
+    """Return a ``base`` subclass carrying the injected normalization hooks.
+
+    FastMCP builds tool instances through ``from_function``'s fixed signature,
+    so the hooks travel as class attributes on a dedicated subclass instead of
+    constructor parameters. Both hooks are required: a wired normalizer always
+    pairs with the reporter that annotates dropped arguments onto results.
+    """
+    return cast(
+        "type[TypedArgumentTool]",
+        type(f"_{base.__name__}Normalized", (base,), {"normalizer": normalizer, "with_ignored_fn": with_ignored_fn}),
+    )
+
+
 class TypedArgumentTool(FunctionTool):
-    """A function tool using shared argument normalization and typed ``invalid_argument`` refusals."""
+    """A function tool using injected argument normalization and typed ``invalid_argument`` refusals."""
 
     reject_extra: ClassVar[bool] = False
+    normalizer: ClassVar[Callable[..., Any] | None] = None
+    with_ignored_fn: ClassVar[Callable[[ToolResult, Sequence[str], str], ToolResult] | None] = None
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        """Normalize arguments, run validation/body, and attach immutable ignored annotations."""
+        """Normalize arguments when hooks are wired, run validation/body, and report dropped arguments."""
+        normalizer = type(self).normalizer
+        if normalizer is None:
+            return await self._validated_run(arguments or {})
         properties = parameters_properties(self.parameters)
-        normalized = normalize_arguments(
+        normalized = normalizer(
             self.parameters,
             arguments or {},
-            config=current_server_config(),
             aliases=_window_aliases(properties),
             tool_name=self.name,
         )
@@ -99,13 +127,18 @@ class TypedArgumentTool(FunctionTool):
                 ),
                 is_error=True,
             )
-        try:
-            result = await super().run(normalized.arguments)
-        except ValidationError as exc:
-            result = _validation_refusal(self.name, _pydantic_validation_entries(exc))
-        if normalized.ignored:
-            return with_ignored_arguments(result, normalized.ignored, normalized.ignored_hint)
+        result = await self._validated_run(normalized.arguments)
+        attach = type(self).with_ignored_fn
+        if normalized.ignored and attach is not None:
+            return attach(result, normalized.ignored, normalized.ignored_hint)
         return result
+
+    async def _validated_run(self, arguments: dict[str, Any]) -> ToolResult:
+        """Run the function body, turning a validation failure into the typed refusal."""
+        try:
+            return await super().run(arguments)
+        except ValidationError as exc:
+            return _validation_refusal(self.name, _pydantic_validation_entries(exc))
 
 
 class CallbackTool(TypedArgumentTool):

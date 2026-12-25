@@ -9,9 +9,6 @@ directly by access-control tests.
 """
 
 import logging
-from collections.abc import Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlencode
 
@@ -24,8 +21,7 @@ from ..config import (
     current_access_control,
     current_server_config,
     get_doh_max_response_bytes,
-    publish_owner,
-    resolve_owner,
+    request_resources,
 )
 from ..constants import DNS_STATUS_CODES, VALID_DNS_RECORD_TYPES, escape_control_chars
 from ..errors import ErrorCode, NextDNSResponseTooLargeError, StateOwnershipError, error_payload, http_error_payload
@@ -59,36 +55,26 @@ class DohClientOwner(LazyAsyncClientOwner[httpx.AsyncClient]):
         super().__init__(_create_doh_client, config, client)
 
 
-doh_client_owner: ContextVar[DohClientOwner | None] = ContextVar("nextdns_doh_client_owner", default=None)
-
-
 def current_doh_client_owner() -> DohClientOwner:
     """Return the owner of the DoH client state for the current context.
 
-    Resolution order: an owner published with :func:`doh_client_owned`, then
-    the resources of the FastMCP server serving this request, then the
-    resources of the server lifespan this task runs in.
+    Resolution: the resources of the FastMCP server serving this request (or
+    the server lifespan this task runs in), through ``request_resources()``.
 
     Raises:
-        StateOwnershipError: When no owner is active. Code reached outside a
-            server lifespan must publish one with :func:`doh_client_owned`.
+        StateOwnershipError: When no server is serving. Code reached outside a
+            server context must bind a ``ServerResources`` holding an owner -
+            what a server lifespan does - or use a ``DohClientOwner`` directly.
     """
-    return resolve_owner(
-        doh_client_owner,
-        lambda resources: resources.doh_client,
-        lambda: StateOwnershipError(
+    resources = request_resources()
+    owner = getattr(resources, "doh_client", None) if resources is not None else None
+    if not isinstance(owner, DohClientOwner):
+        raise StateOwnershipError(
             "No DoH client owner is active in this context. Server code runs inside a server "
-            "lifespan, which publishes one; standalone callers must wrap the work in "
-            "`with doh_module.doh_client_owned(doh_module.DohClientOwner()):`."
-        ),
-    )
-
-
-@contextmanager
-def doh_client_owned(owner: DohClientOwner) -> Generator[DohClientOwner]:
-    """Publish ``owner`` as the current context's DoH client owner for the block."""
-    with publish_owner(doh_client_owner, owner) as published:
-        yield published
+            "lifespan, whose ServerResources owns one; standalone callers build a DohClientOwner "
+            "and bind it through a ServerResources, or use the owner directly."
+        )
+    return owner
 
 
 async def close_doh_client() -> None:

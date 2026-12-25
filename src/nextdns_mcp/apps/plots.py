@@ -17,7 +17,6 @@ from ..charts import (
 )
 from ..constants import escape_control_chars
 from ..errors import ErrorCode, error_payload
-from ..tools.metrics import PLOT_METRICS, PlotMetric
 from ..transport import MAX_SERIES_RESPONSE_BYTES, fetch_analytics_payload
 from ..utils import (
     PARTIALS_VALUES,
@@ -28,6 +27,7 @@ from ..utils import (
     resolve_default_profile,
 )
 from .dashboard.formatters import cap_summary_markdown
+from .metrics import PLOT_METRICS, PlotMetric
 from .tool_base import RenderedView
 
 logger = logging.getLogger(__name__)

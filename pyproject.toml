@@ -318,14 +318,21 @@ name = "server and transport layering"
 type = "layers"
 containers = ["nextdns_mcp"]
 layers = [
-    "server",
+    # The entrypoint pair: ``__main__.main()`` loads the server module at call
+    # time, so the two share one layer and may reference each other.
+    "server:__main__",
     "server_factory",
-    "transport",
-    "resources",
-    "clients",
-    "config",
-    "profile_access",
-    "errors",
+    # One independent sibling layer: the feature layer never reaches sideways -
+    # ``apps`` and ``spec`` stay independent, ``tools`` never imports the
+    # resource lifecycles, and ``resources`` never imports the feature layer
+    # (its tool-owned dependencies are injected by the composition layer).
+    "spec | apps | tools | resources",
+    # The transport stack composes the clients; the clients know nothing of
+    # the transport that serves them.
+    "transport:clients",
+    # The core: the configuration and the ACL resolver sit over the pure
+    # error leaves, which import nothing.
+    "config:profile_access:errors",
 ]
 
 [tool.uv]

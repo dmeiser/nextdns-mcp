@@ -15,7 +15,7 @@ from fastmcp.tools.base import Tool, ToolResult
 
 from .constants import SYNTHETIC_TOOL_NAMES
 from .errors import ErrorCode, error_payload
-from .normalize import ignored_arguments_hint, with_ignored_arguments
+from .spec.normalize import ignored_arguments_hint, with_ignored_arguments
 from .utils import parameters_properties
 
 MAX_DESCRIPTION_CHARS = 1400

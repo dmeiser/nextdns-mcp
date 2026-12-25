@@ -5,7 +5,7 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any, get_args
 
 from fastmcp.tools.base import ToolResult
@@ -13,7 +13,6 @@ from pydantic import AliasChoices, Field
 
 from ...charts import analytics_range_error
 from ...errors import ErrorCode, error_payload
-from ...tools.doh import dohLookup
 from ...transport import is_error_payload
 from ...utils import normalize_time_value, resolve_default_profile, sanitize_label
 from .constants import (
@@ -203,30 +202,42 @@ async def refreshDashboardSection(
     return _finalize_refresh(result)
 
 
-async def domainLookup(
-    domain: str,
-    profile_id: OptionalProfileId = None,
-) -> dict[str, Any] | ToolResult:
-    """Read-only DoH drill-down returning ``{"records": [...], "summary": "..."}``."""
-    payload = await dohLookup(domain=domain, profile_id=profile_id, record_type="A")
-    if is_error_payload(payload):
-        return _error_result(payload)
-    data = payload.get("data") if isinstance(payload, dict) else {}
-    answers = data.get("Answer") if isinstance(data, dict) else None
-    records: list[dict[str, Any]] = []
-    if isinstance(answers, list):
-        records.extend(
-            {
-                "name": sanitize_label(entry.get("name") or domain),
-                "type": entry.get("type"),
-                "TTL": entry.get("TTL"),
-                "data": sanitize_label(entry.get("data") or ""),
-            }
-            for entry in answers[:50]
-            if isinstance(entry, dict)
-        )
-    safe_domain = sanitize_label(domain)
-    return {
-        "records": records,
-        "summary": f"DoH {safe_domain}: {len(records)} record(s)",
-    }
+def make_domain_lookup(
+    doh_lookup: Callable[..., Awaitable[dict[str, Any]]],
+) -> Callable[..., Awaitable[dict[str, Any] | ToolResult]]:
+    """Build the ``domainLookup`` app callback around an injected DoH lookup.
+
+    The apps layer never imports the tools layer, so the composition layer
+    (``server``) passes ``tools.doh.dohLookup`` in at build time instead of
+    this module importing it.
+    """
+
+    async def domainLookup(
+        domain: str,
+        profile_id: OptionalProfileId = None,
+    ) -> dict[str, Any] | ToolResult:
+        """Read-only DoH drill-down returning ``{"records": [...], "summary": "..."}``."""
+        payload = await doh_lookup(domain=domain, profile_id=profile_id, record_type="A")
+        if is_error_payload(payload):
+            return _error_result(payload)
+        data = payload.get("data") if isinstance(payload, dict) else {}
+        answers = data.get("Answer") if isinstance(data, dict) else None
+        records: list[dict[str, Any]] = []
+        if isinstance(answers, list):
+            records.extend(
+                {
+                    "name": sanitize_label(entry.get("name") or domain),
+                    "type": entry.get("type"),
+                    "TTL": entry.get("TTL"),
+                    "data": sanitize_label(entry.get("data") or ""),
+                }
+                for entry in answers[:50]
+                if isinstance(entry, dict)
+            )
+        safe_domain = sanitize_label(domain)
+        return {
+            "records": records,
+            "summary": f"DoH {safe_domain}: {len(records)} record(s)",
+        }
+
+    return domainLookup

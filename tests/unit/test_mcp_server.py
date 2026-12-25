@@ -8,12 +8,11 @@ import pytest
 from fastmcp import Client, FastMCP
 
 from nextdns_mcp import clients as client_module
-from nextdns_mcp.resources import server_lifespan
+from nextdns_mcp.resources import ServerResources, server_lifespan
 from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.logs import redirects as logs_redirects
-from nextdns_mcp.tools.logs import retention as logs_retention
+from tests.unit._serving import serving
 
 
 class TestCreateMcpServer:
@@ -296,10 +295,7 @@ class TestServerLifespan:
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
 
-        with (
-            client_module.api_client_owned(resources.api_client),
-            doh_module.doh_client_owned(resources.doh_client),
-        ):
+        with serving(ServerResources(api_client=resources.api_client, doh_client_owner=resources.doh_client)):
             async with server._lifespan_manager():
                 api_client = client_module.get_api_client()
                 probe_client = resources.probe_client.get()
@@ -338,24 +334,15 @@ class TestServerLifespan:
 
         monkeypatch.setattr(resources.probe_client, "aclose", boom)
 
-        ambient_redirect_owner = logs_redirects._redirect_client_owner.get()
         with pytest.raises(RuntimeError, match="injected probe close failure"):
             async with server._lifespan_manager():
                 api_client = resources.api_client.get()
                 doh_client = resources.doh_client.get()
                 resources.redirect_client._get_transport()
-                assert client_module.api_client_owner.get() is None
-                assert doh_module.doh_client_owner.get() is None
-                assert logs_retention._download_registry.get() is None
-                assert logs_redirects._redirect_client_owner.get() is ambient_redirect_owner
 
         assert api_client.is_closed, "the close before the failure must still have run"
         assert doh_client.is_closed, "a failed probe close skipped the DoH client close"
         assert resources.redirect_client._transport is None, "a failed probe close skipped the redirect pool close"
-        assert client_module.api_client_owner.get() is None
-        assert doh_module.doh_client_owner.get() is None
-        assert logs_retention._download_registry.get() is None
-        assert logs_redirects._redirect_client_owner.get() is ambient_redirect_owner
 
     @pytest.mark.asyncio
     async def test_real_client_session_closes_http_clients_on_disconnect(self, mock_api_key, monkeypatch):

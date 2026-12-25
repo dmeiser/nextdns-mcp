@@ -2,10 +2,11 @@
 
 Issue #150: api_client and mcp_server were built at import time and
 logging.basicConfig ran at import. These tests pin the lazy behavior:
-importing the modules must not build the client or server, the owners must
-create and cache their instances lazily, and no owner may be served a
-process-global fallback (issue #642: the old module-global singletons were
-hidden side channels between independent servers).
+importing the modules must not build the client or server, owners create
+and cache their instances lazily, no accessor serves a process-global
+fallback (issue #642: the old module-global singletons were hidden side
+channels between independent servers), and ``configure()`` - the only
+build path - builds a fresh, independent server on every call.
 """
 
 import asyncio
@@ -22,6 +23,8 @@ import pytest
 from nextdns_mcp import clients as client_module
 from nextdns_mcp import config, server
 from nextdns_mcp.errors import ConfigurationError, StateOwnershipError
+from nextdns_mcp.resources import ServerResources
+from tests.unit._serving import serving
 
 
 class _FakeBuildClient:
@@ -51,7 +54,7 @@ class TestLazyApiClient:
         sentinel = object()
         monkeypatch.setattr(client_module, "create_nextdns_client", lambda: sentinel)
 
-        with client_module.api_client_owned(client_module.ApiClientOwner()):
+        with serving(ServerResources(api_client=client_module.ApiClientOwner())):
             assert client_module.get_api_client() is sentinel
             assert not hasattr(client_module, "api_client")
 
@@ -290,7 +293,7 @@ class TestLazyApiClient:
 
         monkeypatch.setattr(builtins, "open", spy_open)
 
-        with client_module.api_client_owned(client_module.ApiClientOwner()):
+        with serving(ServerResources(api_client=client_module.ApiClientOwner())):
             built = await client_module.get_api_client_async()
             try:
                 assert built.headers["X-Api-Key"] == "lazy-file-key"
@@ -337,53 +340,28 @@ class TestLazyApiClient:
 class TestLazyMcpServer:
     """The MCP server must be created lazily, not at import time."""
 
-    def test_get_mcp_server_caches_instance(self, monkeypatch, mock_api_key):
-        """First call builds the server; subsequent calls return the same object."""
+    def test_configure_builds_a_fresh_server_each_call(self, monkeypatch, mock_api_key):
+        """Every configure() call builds a fresh, independent server (issue #642).
+
+        There is no cached owner to hand back: repeated calls do not share
+        state, so two embedded servers in one process never see each other's.
+        """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        with server.mcp_server_owned(server.McpServerOwner()):
-            first = server.get_mcp_server()
-            second = server.get_mcp_server()
+        first = server.configure()
+        second = server.configure()
 
-        assert first is second
-        assert first is not None
+        assert first is not second
         assert hasattr(first, "run")
-
-    def test_explicit_server_owner_accessors(self, monkeypatch, mock_api_key):
-        """get_mcp_server() serves the explicitly published owner's server."""
-        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-
-        with server.mcp_server_owned(server.McpServerOwner()):
-            assert server.get_mcp_server() is server.get_mcp_server()
 
     def test_server_module_has_no_api_client_attribute(self):
         assert not hasattr(server, "api_client")
         assert not hasattr(server, "__getattr__")
 
-    def test_get_mcp_server_without_an_owner_raises(self, monkeypatch):
-        """No active owner is a loud error; configure() is what publishes one."""
-        token = server.mcp_server_owner.set(None)
-        try:
-            with pytest.raises(StateOwnershipError):
-                server.get_mcp_server()
-        finally:
-            server.mcp_server_owner.reset(token)
-
-    def test_configure_publishes_the_owner(self, monkeypatch, mock_api_key):
-        """configure() publishes an owner, so get_mcp_server() serves its server."""
-        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-        token = server.mcp_server_owner.set(None)
-        try:
-            built = server.configure()
-            assert built is server.get_mcp_server()
-            assert server.configure() is built, "repeated configure() calls serve the same server"
-        finally:
-            server.mcp_server_owner.reset(token)
-
-    def test_two_owners_build_independent_servers(self, monkeypatch, mock_api_key):
-        """Independent owners in one process hold independent servers (issue #642)."""
-        monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-        assert server.McpServerOwner().get() is not server.McpServerOwner().get()
+    def test_server_module_has_no_global_server_accessor(self):
+        """The cached global accessor is gone: configure() is the only build path."""
+        assert not hasattr(server, "get_mcp_server")
+        assert not hasattr(server, "mcp_server_owner")
 
     def test_module_getattr_unknown_name_raises(self):
         """Unknown attribute names still raise AttributeError."""
@@ -393,16 +371,6 @@ class TestLazyMcpServer:
 
 class TestCompatibilityAttributeIntrospection:
     """hasattr()/getattr(default) on the compat shims stay ordinary probes (issue #1049)."""
-
-    @pytest.fixture(autouse=True)
-    def _no_active_owner(self):
-        client_token = client_module.api_client_owner.set(None)
-        server_token = server.mcp_server_owner.set(None)
-        try:
-            yield
-        finally:
-            server.mcp_server_owner.reset(server_token)
-            client_module.api_client_owner.reset(client_token)
 
     @pytest.mark.parametrize(
         ("module", "attribute"),
@@ -456,14 +424,10 @@ class TestCompatibilityAttributeIntrospection:
                 _ = getattr(module, name)
 
     def test_explicit_accessor_keeps_its_plain_ownership_error(self):
-        """get_api_client() and get_mcp_server() are not attribute probes."""
+        """get_api_client() is not an attribute probe: it fails with the ownership error."""
         with pytest.raises(StateOwnershipError) as client_excinfo:
             client_module.get_api_client()
         assert not isinstance(client_excinfo.value, AttributeError)
-
-        with pytest.raises(StateOwnershipError) as server_excinfo:
-            server.get_mcp_server()
-        assert not isinstance(server_excinfo.value, AttributeError)
 
 
 class TestImportHasNoSideEffects:
@@ -496,8 +460,8 @@ class TestImportHasNoSideEffects:
         fresh_client = importlib.import_module("nextdns_mcp.clients")
 
         assert constructions == []
-        assert fresh_client.api_client_owner.get() is None
-        assert fresh_server.mcp_server_owner.get() is None
+        assert not hasattr(fresh_client, "api_client"), "the shim came back on a fresh import"
+        assert not hasattr(fresh_server, "get_mcp_server"), "the global accessor came back on a fresh import"
 
 
 class TestConfigureLogging:
@@ -535,9 +499,9 @@ class TestRunServer:
         with (
             patch.object(server, "configure_logging") as mock_configure,
             patch.object(server, "validate_configuration") as mock_validate,
-            patch.object(server, "get_mcp_server") as mock_get_server,
+            patch.object(server, "configure") as mock_configure_server,
         ):
-            mock_get_server.return_value = SimpleNamespace(run=fake_run)
+            mock_configure_server.return_value = SimpleNamespace(run=fake_run)
             server.run_server()
 
         mock_configure.assert_called_once()

@@ -11,6 +11,8 @@ import httpx
 import pytest
 
 from nextdns_mcp import clients, transport
+from nextdns_mcp.resources import ServerResources
+from tests.unit._serving import serving
 
 
 def _allow_all_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -31,7 +33,7 @@ def _make_client(handler: Any) -> clients.AccessControlledClient:
 def _owned_client(client: clients.AccessControlledClient) -> Any:
     owner = clients.ApiClientOwner()
     owner._client = client
-    with clients.api_client_owned(owner):
+    with serving(ServerResources(api_client=owner)):
         yield owner
 
 

@@ -41,20 +41,29 @@ from nextdns_mcp.errors import (
     upstream_error_codes,
 )
 from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEYS
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.doh import dohLookup
 from nextdns_mcp.transport import is_error_payload
+from tests.unit._serving import serving
+
+
+async def _unused_doh_lookup(**kwargs: Any) -> dict[str, Any]:
+    """Stand-in DoH lookup for building the domainLookup tool; never called here."""
+    return {}
 
 
 @pytest.fixture
-def mock_api_client(monkeypatch, request):
-    """Replace the module-level api_client with a mock."""
+def mock_api_client(monkeypatch):
+    """Install a mock client as the serving owner's lazy build.
+
+    The autouse ``owned_server_resources`` fixture binds an owner that builds
+    lazily, so patching the build factory here is enough: the first resolve
+    in the test body builds this mock, and the test asserts against it.
+    """
     client = AsyncMock()
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
     return client
 
 
@@ -86,27 +95,19 @@ def spec_call() -> Callable[..., Any]:
 
 
 @pytest.fixture(autouse=True)
-def owned_api_client() -> Iterator[None]:
-    """Publish an API-client owner: the client state is owner-scoped now (issue #642).
+def owned_server_resources() -> Iterator[None]:
+    """Bind serving resources: an API-client owner and a download registry.
 
-    Most tests here install the mock client owner via ``mock_api_client``;
-    the ACL-denial tests drive the transport directly and build a real (never
-    served) client from the test environment, since denials fire before any
-    network request.
+    The client state and the download registry are owned on the serving
+    server's ``ServerResources`` now (issue #642), so every test here needs
+    them bound. Most tests install the mock client owner via
+    ``mock_api_client``; the ACL-denial tests drive the transport directly
+    and build a real (never served) client from the test environment, since
+    denials fire before any network request. A download with no owning
+    registry is refused before it streams, so the tool-level download
+    contract test needs one bound to reach its failure mode.
     """
-    with client_module.api_client_owned(client_module.ApiClientOwner()):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def owned_download_registry():
-    """Publish a download registry, as a server lifespan would.
-
-    A download with no owner is refused before it streams, so a tool-level
-    download contract test needs one to reach its failure mode. Publishing a
-    fresh registry per test also keeps a download from leaking into another.
-    """
-    with logs_module.downloads_owned():
+    with serving(ServerResources(api_client=client_module.ApiClientOwner(), downloads=logs_module.DownloadRegistry())):
         yield
 
 
@@ -520,7 +521,11 @@ class TestUniformMissingArgumentCode:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("fn", "name"),
-        [(dohLookup, "dohLookup"), (plotAnalytics, "plotAnalytics"), (callbacks_mod.domainLookup, "domainLookup")],
+        [
+            (dohLookup, "dohLookup"),
+            (plotAnalytics, "plotAnalytics"),
+            (callbacks_mod.make_domain_lookup(_unused_doh_lookup), "domainLookup"),
+        ],
         ids=["dohLookup", "plotAnalytics", "domainLookup"],
     )
     async def test_an_empty_call_refuses_with_the_uniform_code(self, fn, name):
@@ -756,19 +761,19 @@ class TestPlotAndDohErrorContract:
 
     @pytest.mark.asyncio
     async def test_plot_no_data(self, mock_api_client, monkeypatch):
-        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        # The profile is named explicitly: the binding's config snapshot was
+        # taken before this test ran, so the env default would not be seen.
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plotAnalytics("status")
+        result = await plotAnalytics("status", profile_id="abc123")
         _assert_error_contract(result)
         assert result.structured_content["code"] == ErrorCode.NO_DATA
 
     @pytest.mark.asyncio
     async def test_plot_http_error(self, mock_api_client, monkeypatch):
-        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": ErrorCode.HTTP_ERROR, "status_code": 500})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await plotAnalytics("status")
+        result = await plotAnalytics("status", profile_id="abc123")
         _assert_error_contract(result)
         assert result.structured_content["code"] == ErrorCode.HTTP_ERROR
         assert result.structured_content["status_code"] == 500

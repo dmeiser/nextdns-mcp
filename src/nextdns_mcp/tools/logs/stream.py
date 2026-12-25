@@ -25,11 +25,11 @@ from typing import Any
 import httpx
 
 from ...clients import log_safe_error
-from ...config import get_download_max_bytes, is_download_escape_formulas_enabled
+from ...config import current_server_config, get_download_max_bytes, is_download_escape_formulas_enabled
 from ...errors import BODY_SLICE_BYTES
 from ...private_fs import open_private_binary
-from ...resources import current_server_config
 from ...transport import buffered_response, iter_decoded_body_capped, read_body_capped
+from ...utils import settle_task as settle_task
 from . import preview as _preview
 
 logger = logging.getLogger(__name__)
@@ -460,34 +460,6 @@ async def _stream_pieces(
         tail = decoder.decode(b"", final=True)
         if tail:
             yield b"", tail
-
-
-def _record_absorbed_cancellation(absorbed_sink: list[bool] | None) -> None:
-    """Keep the flag even when the awaited worker's own failure is re-raised."""
-    if absorbed_sink is not None:
-        absorbed_sink.append(True)
-
-
-async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | None = None) -> tuple[Any, bool]:
-    """Wait out cancellation and return ``(result, absorbed_cancellation)``.
-
-    A thread started by ``asyncio.to_thread`` cannot be cancelled: when the
-    awaiting task is cancelled, the worker keeps running and its result still
-    exists. Each absorbed cancellation is cleared before waiting again; the
-    boolean lets the caller re-raise only after its own cleanup is complete.
-    """
-    absorbed = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            absorbed = True
-            _record_absorbed_cancellation(absorbed_sink)
-            current = asyncio.current_task()
-            if current is None:
-                raise RuntimeError("settle_task lost the calling task while waiting out a worker") from exc
-            current.uncancel()
-    return (None if task.cancelled() else task.result(), absorbed)
 
 
 def _open_private(path: str) -> Any:

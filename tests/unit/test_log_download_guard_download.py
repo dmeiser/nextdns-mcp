@@ -30,6 +30,7 @@ from nextdns_mcp import clients as state_module
 from nextdns_mcp import config
 from nextdns_mcp.clients import AccessDeniedError
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard, preview, stream
 from nextdns_mcp.tools.logs import redirects as logs_redirects
@@ -46,6 +47,7 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
+from tests.unit._serving import serving
 
 
 class TestDownloadTool:
@@ -101,7 +103,7 @@ class TestDownloadTool:
         so the reclaim point is the owning lifetime's end - without it, every
         successful download accumulated for the life of the container. The
         registry is explicit (issue #642): a standalone session owns one via
-        ``downloads_owned``, a server lifespan owns one per server.
+        its bound ``ServerResources``, a server lifespan owns one per server.
         """
         signed = "https://storage.example/file.csv?Signature=deadbeef"
         with owned_fake_api_client(
@@ -582,7 +584,7 @@ class TestConcurrentDownloadsDoNotSerialize:
         sibling = logs_module.RedirectClientOwner()
         owner = logs_module.RedirectClientOwner()
         try:
-            with logs_module.redirect_client_owned(owner):
+            with serving(ServerResources(redirect_client_owner=owner)):
                 task_a = asyncio.create_task(
                     logs_redirects._follow_redirects_to_tempfile(httpx.URL(a_url), str(tmp_path / "a.csv"))
                 )

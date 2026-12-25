@@ -26,6 +26,8 @@ from .disclosure import CallToolShapeMiddleware, build_search_transform
 from .health import register_health_route
 from .resources import ServerResources, register_server_resources, server_lifespan
 from .spec.loader import endpoints_for_routes
+from .tools.doh import DohClientOwner
+from .tools.logs import DownloadRegistry, RedirectClientOwner
 from .usage import server_instructions
 
 logger = logging.getLogger(__name__)
@@ -70,7 +72,12 @@ def create_mcp_server(
     call_log_mw = _add_call_log_middleware(mcp, endpoints, snapshot)
 
     logger.info("MCP server created successfully")
-    resources = ServerResources(config=snapshot)
+    resources = ServerResources(
+        config=snapshot,
+        doh_client_owner=DohClientOwner(config=snapshot),
+        downloads=DownloadRegistry(),
+        redirect_client_owner=RedirectClientOwner(config=snapshot),
+    )
     resources.call_log_middleware = call_log_mw
     register_server_resources(mcp, resources)
     default_profile = snapshot.default_profile

@@ -31,6 +31,7 @@ from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects
+from tests.unit._serving import serving
 
 _ROUTES: dict[str, tuple[int, dict[str, str], bytes]] = {}
 
@@ -65,9 +66,14 @@ async def stub_api(monkeypatch: pytest.MonkeyPatch) -> Any:
     base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
     client = client_module.AccessControlledClient(base_url=base_url, timeout=5.0)
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
+    # Bind only the owner channel: the ceiling tests drive their cap from the
+    # process environment after this fixture runs, so the serving server's
+    # config snapshot must stay unbound for those reads - the same split the
+    # DoH ceiling fixture uses.
+    resources = ServerResources(api_client=client_module.ApiClientOwner())
+    monkeypatch.setattr(client_module, "request_resources", lambda: resources)
     try:
-        with client_module.api_client_owned(client_module.ApiClientOwner()):
-            yield base_url
+        yield base_url
     finally:
         if not client.is_closed:
             await client.aclose()
@@ -219,8 +225,12 @@ def doh_stream_client(monkeypatch: pytest.MonkeyPatch) -> Any:
         stream = staticmethod(_stream)
 
     owner._client = cast(Any, _Client())
-    with doh_module.doh_client_owned(owner):
-        yield holder
+    # Bind only the owner channel: these tests drive the ceiling from the
+    # process environment (or their own snapshot patch), so the serving
+    # server's config snapshot must stay unbound for the ceiling read.
+    resources = ServerResources(doh_client_owner=owner)
+    monkeypatch.setattr(doh_module, "request_resources", lambda: resources)
+    yield holder
 
 
 @pytest.mark.asyncio
@@ -682,10 +692,12 @@ def log_download_clients(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
             return None
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: cast(Any, _Unauth()))
-    with (
-        client_module.api_client_owned(client_module.ApiClientOwner()),
-        redirects.redirect_client_owned(redirects.RedirectClientOwner()),
-        logs_module.downloads_owned(),
+    with serving(
+        ServerResources(
+            api_client=client_module.ApiClientOwner(),
+            redirect_client_owner=redirects.RedirectClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+        )
     ):
         holder["tmp_path"] = tmp_path
         yield holder

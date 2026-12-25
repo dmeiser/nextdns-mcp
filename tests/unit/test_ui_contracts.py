@@ -159,21 +159,23 @@ class TestMountedNamespaceRebinding:
 
     @pytest.mark.asyncio
     async def test_mounted_overview_dashboard_rebinds_and_executes_callbacks(self) -> None:
-        sub = build_mcp_server(_make_config(NEXTDNS_TOOL_SEARCH="off"))
+        # The composition layer injects the DoH lookup into the analytics
+        # app at build time, so the stand-in is patched where the build
+        # reads it - the apps layer never imports the tools layer anymore.
+        async def mock_doh(domain: str, profile_id: str | None = None, record_type: str = "A") -> dict[str, Any]:
+            return {
+                "data": {"Answer": [{"name": "example.com", "type": 1, "TTL": 300, "data": "93.184.216.34"}]},
+                "_metadata": {"profile_id": "abc123"},
+            }
+
+        mock_doh.__name__ = "dohLookup"
+        with patch("nextdns_mcp.server.dohLookup", mock_doh):
+            sub = build_mcp_server(_make_config(NEXTDNS_TOOL_SEARCH="off"))
         parent = FastMCP("parent")
         parent.mount(sub, namespace="ns")
 
         mock_fetch = AsyncMock(side_effect=_mock_analytics_dispatch)
-        mock_doh = AsyncMock(
-            return_value={
-                "data": {"Answer": [{"name": "example.com", "type": 1, "TTL": 300, "data": "93.184.216.34"}]},
-                "_metadata": {"profile_id": "abc123"},
-            }
-        )
-        with (
-            patch("nextdns_mcp.transport._api_request", mock_fetch),
-            patch("nextdns_mcp.apps.dashboard.callbacks.dohLookup", mock_doh),
-        ):
+        with patch("nextdns_mcp.transport._api_request", mock_fetch):
             res = await parent.call_tool("ns_overviewDashboard", {"profile_id": "abc123", "section": "overview"})
             assert not res.is_error
             summary_text = getattr(res.content[0], "text", "")
@@ -245,7 +247,19 @@ class TestHashedBackendCallbacksAndCallLog:
             NEXTDNS_READABLE_PROFILES="abc123",
             NEXTDNS_WRITABLE_PROFILES="",
         )
-        server = build_mcp_server(cfg)
+        # The composition layer injects the DoH lookup into the analytics
+        # app at build time, so the stand-in is patched where the build
+        # reads it - the apps layer never imports the tools layer anymore.
+
+        async def mock_doh(domain: str, profile_id: str | None = None, record_type: str = "A") -> dict[str, Any]:
+            return {
+                "data": {"Answer": [{"name": "example.com", "type": 1, "TTL": 60, "data": "1.2.3.4"}]},
+                "_metadata": {"profile_id": "abc123"},
+            }
+
+        mock_doh.__name__ = "dohLookup"
+        with patch("nextdns_mcp.server.dohLookup", mock_doh):
+            server = build_mcp_server(cfg)
         log_file = tmp_path / "calls.jsonl"
 
         tool_refresh = await server.get_tool("refreshDashboardSection")
@@ -263,16 +277,7 @@ class TestHashedBackendCallbacksAndCallLog:
         assert await resolve_tool_for_dispatch(server, "not_a_hash_name") is None
 
         mock_fetch = AsyncMock(side_effect=_mock_analytics_dispatch)
-        mock_doh = AsyncMock(
-            return_value={
-                "data": {"Answer": [{"name": "example.com", "type": 1, "TTL": 60, "data": "1.2.3.4"}]},
-                "_metadata": {"profile_id": "abc123"},
-            }
-        )
-        with (
-            patch("nextdns_mcp.transport._api_request", mock_fetch),
-            patch("nextdns_mcp.apps.dashboard.callbacks.dohLookup", mock_doh),
-        ):
+        with patch("nextdns_mcp.transport._api_request", mock_fetch):
             ok_refresh = await server.call_tool(hashed_refresh, {"section": "overview", "profile_id": "abc123"})
             assert not ok_refresh.is_error
             assert isinstance(ok_refresh.structured_content, dict)
@@ -414,23 +419,23 @@ class TestSanitizationColorsAndDigestTool:
             sec_res = await callbacks_mod.refreshDashboardSection(section="security", profile_id="abc123")
             assert isinstance(sec_res, ToolResult) and sec_res.is_error
 
-        with patch("nextdns_mcp.apps.dashboard.callbacks.dohLookup", AsyncMock(return_value=err_payload)):
-            doh_err = await callbacks_mod.domainLookup(domain="example.com", profile_id="abc123")
-            assert isinstance(doh_err, ToolResult) and doh_err.is_error
+        # domainLookup is built around an injected DoH lookup now, so each
+        # branch feeds the factory its own stand-in.
+        doh_err_lookup = callbacks_mod.make_domain_lookup(AsyncMock(return_value=err_payload))
+        doh_err = await doh_err_lookup(domain="example.com", profile_id="abc123")
+        assert isinstance(doh_err, ToolResult) and doh_err.is_error
 
-        with patch(
-            "nextdns_mcp.apps.dashboard.callbacks.dohLookup",
-            AsyncMock(return_value={"data": {"Answer": None}, "_metadata": {}}),
-        ):
-            doh_empty = await callbacks_mod.domainLookup(domain="example.com", profile_id="abc123")
-            assert isinstance(doh_empty, dict) and doh_empty["records"] == []
+        doh_empty_lookup = callbacks_mod.make_domain_lookup(
+            AsyncMock(return_value={"data": {"Answer": None}, "_metadata": {}})
+        )
+        doh_empty = await doh_empty_lookup(domain="example.com", profile_id="abc123")
+        assert isinstance(doh_empty, dict) and doh_empty["records"] == []
 
-        with patch(
-            "nextdns_mcp.apps.dashboard.callbacks.dohLookup",
-            AsyncMock(return_value={"data": {"Answer": ["not-a-dict"]}, "_metadata": {}}),
-        ):
-            doh_skip = await callbacks_mod.domainLookup(domain="example.com", profile_id="abc123")
-            assert isinstance(doh_skip, dict) and doh_skip["records"] == []
+        doh_skip_lookup = callbacks_mod.make_domain_lookup(
+            AsyncMock(return_value={"data": {"Answer": ["not-a-dict"]}, "_metadata": {}})
+        )
+        doh_skip = await doh_skip_lookup(domain="example.com", profile_id="abc123")
+        assert isinstance(doh_skip, dict) and doh_skip["records"] == []
 
     def test_find_bundled_html_path_failures_and_write_endpoint_helper(self, tmp_path: Path) -> None:
         with (

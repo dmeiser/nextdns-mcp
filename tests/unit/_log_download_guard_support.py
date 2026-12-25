@@ -5,13 +5,17 @@
 and ``test_log_download_guard_registry.py`` exercise different halves of
 the download path but share the same scripted HTTP doubles and the same
 fixture wiring: the fake-DNS autouse fixture, the
-unauthenticated-redirect-client installer, and the owning-API-client
-publisher. Keeping one copy here means a behaviour change in a fake
-lands in all five suites at once instead of drifting between three
-hand-copied blocks.
+unauthenticated-redirect-client installer, and the serving-resources binder.
+Keeping one copy here means a behaviour change in a fake lands in all five
+suites at once instead of drifting between three hand-copied blocks.
 
-The shared fixtures are named so they cannot be confused with a lookalike. The
-owner-publishing fixture here is ``owned_fake_api_client`` because
+The download path resolves its API client, download registry, and redirect
+pool from the serving request's ``ServerResources`` - the same channel a
+server lifespan uses - so the fixtures here bind one per test: the registry
+the test inspects (if any) rides on the same resources object as the fake
+client, and a test that wants the missing-registry refusal simply does not
+bind one. The shared fixtures are named so they cannot be confused with a
+lookalike. The owner-publishing fixture here is ``owned_fake_api_client`` because
 ``owned_api_client`` already means something else in this suite — a module-local
 autouse fixture that publishes a real client owner, in
 ``test_access_controlled_client.py`` and ``test_error_contract.py``. One name,
@@ -25,15 +29,18 @@ SPDX-License-Identifier: MIT
 import codecs
 import ipaddress
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Generator
+from contextlib import contextmanager
 from typing import Any, Self, cast
 
 import httpx
 import pytest
 
 from nextdns_mcp import clients as client_module
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard
+from tests.unit._serving import serving
 
 # example.com: an address Python's ipaddress module reports as globally routable.
 PUBLIC_IP = "93.184.216.34"
@@ -200,9 +207,30 @@ class FakeUnauthenticatedClient:
         self.closed = True
 
 
+class _GuardSession:
+    """The per-test bag the guard fixtures share: the registry, if one was bound."""
+
+    def __init__(self) -> None:
+        self.downloads: logs_module.DownloadRegistry | None = None
+
+
 @pytest.fixture
-def unauthenticated(monkeypatch: pytest.MonkeyPatch):
-    """Route per-download redirect clients through fakes sharing one pool record."""
+def guard_session() -> _GuardSession:
+    """A fresh session bag for one guard test."""
+    return _GuardSession()
+
+
+@pytest.fixture
+def unauthenticated(monkeypatch: pytest.MonkeyPatch, guard_session: _GuardSession):
+    """Route per-download redirect clients through fakes sharing one pool record.
+
+    The redirect chain resolves its owner from the serving request's
+    resources, so a test that drives the chain directly outside any server
+    binds one here - together with the test's session registry, if
+    ``owned_registry`` bound one, so a post-block ``cleanup`` still resolves.
+    The installer below patches the client factory the owner's pool builds
+    from, so the chain runs on fakes.
+    """
 
     def _install(responses: list[FakeResponse]) -> FakeRedirectClients:
         shared = FakeRedirectClients(responses)
@@ -223,37 +251,65 @@ def unauthenticated(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(httpx, "AsyncClient", factory)
         return shared
 
-    return _install
+    with serving(
+        ServerResources(redirect_client_owner=logs_module.RedirectClientOwner(), downloads=guard_session.downloads)
+    ):
+        yield _install
 
 
-@pytest.fixture
-def owned_fake_api_client(monkeypatch: pytest.MonkeyPatch):
-    """Build a context manager publishing an API-client owner around a fake.
+@contextmanager
+def bound_registry() -> Generator[logs_module.DownloadRegistry, None, None]:
+    """Bind a fresh download registry as the serving server's, as a lifespan would.
 
-    The download path resolves the client through the current owner (issue
-    #642), so tests install the fake as the owner's lazy build instead of
-    patching the old module-level ``api_client`` attribute. Enter the context
-    around the download call: the owner is scoped to the calling context.
+    A download with no owning registry is refused before any disk is touched,
+    so a test that inspects the registry binds one the way a server lifespan
+    does: on the request's ``ServerResources``.
     """
-
-    def _owner_publishing(fake: Any):
-        monkeypatch.setattr(client_module, "create_nextdns_client", lambda: fake)
-        return client_module.api_client_owned(client_module.ApiClientOwner())
-
-    return _owner_publishing
-
-
-@pytest.fixture
-def owned_registry():
-    """Bind an owning download registry, as ``_server_lifespan`` would.
-
-    A download with no owner is refused before any disk is touched, so a test
-    that wants the download to actually run has to publish one. Both the download
-    half and the lifecycle half of these suites ask for it (WORK-442), so it lives
-    here rather than being copied into each.
-    """
-    with logs_module.downloads_owned() as registry:
+    registry = logs_module.DownloadRegistry()
+    with serving(ServerResources(downloads=registry)):
         yield registry
+
+
+@pytest.fixture
+def owned_fake_api_client(monkeypatch: pytest.MonkeyPatch, guard_session: _GuardSession):
+    """Bind a serving server's resources around a fake API client.
+
+    The download path resolves the client, the registry, and the redirect
+    pool from the serving request's ``ServerResources`` (the same channel a
+    server lifespan uses), so a test installs the fake as the owner's lazy
+    build and binds one resources object carrying it - together with the
+    registry the test's ``owned_registry`` fixture bound, if any, so the
+    download registers where the test can inspect it. Enter the context
+    around the download call: the binding is scoped to the calling context.
+    A ``downloads`` registry may be passed in for tests that build their
+    own; with neither, the download is refused exactly as outside any server.
+    """
+
+    def _serving(fake: Any, *, downloads: logs_module.DownloadRegistry | None = None) -> Any:
+        monkeypatch.setattr(client_module, "create_nextdns_client", lambda: fake)
+        registry = downloads if downloads is not None else guard_session.downloads
+        resources = ServerResources(
+            api_client=client_module.ApiClientOwner(),
+            downloads=registry,
+            redirect_client_owner=logs_module.RedirectClientOwner(),
+        )
+        return serving(resources)
+
+    return _serving
+
+
+@pytest.fixture
+def owned_registry(guard_session: _GuardSession):
+    """Bind a download registry as the serving server's for the whole test.
+
+    The registry also rides on the test's session bag, so the fake-client
+    binder puts the same registry on the resources it binds and a download
+    registers where this fixture can inspect it.
+    """
+    registry = logs_module.DownloadRegistry()
+    guard_session.downloads = registry
+    with serving(ServerResources(downloads=registry)) as bound:
+        yield bound.downloads
 
 
 @pytest.fixture(autouse=True)

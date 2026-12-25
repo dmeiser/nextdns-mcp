@@ -23,6 +23,7 @@ import httpx
 import pytest
 
 from nextdns_mcp import clients as state_module
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard, redirects
 from nextdns_mcp.tools.logs import guard as logs_guard
@@ -40,6 +41,7 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
+from tests.unit._serving import serving
 
 
 class TestAddressVetting:
@@ -620,34 +622,37 @@ class TestUnauthenticatedFollowUp:
 
     async def test_close_before_any_download_is_a_noop(self):
         """The shutdown close is safe when no download ever created the pool."""
-        await logs_module.close_redirect_client()
-        assert redirects.current_redirect_client_owner()._transport is None
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            await logs_module.close_redirect_client()
+            assert redirects.current_redirect_client_owner()._transport is None
 
     async def test_close_waits_for_an_active_fetch(self):
         """Shutdown waits for this owner's active stream (issue #774) and then closes
         its pool."""
-        owner = redirects.current_redirect_client_owner()
-        async with owner.open_chain():
-            transport = owner._transport
-            close_task = asyncio.create_task(owner.aclose())
-            await asyncio.sleep(0.05)
-            assert not close_task.done(), "close completed while a stream was active"
-        await asyncio.wait_for(close_task, timeout=5)
-        assert owner._transport is None
-        assert transport is not None
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            owner = redirects.current_redirect_client_owner()
+            async with owner.open_chain():
+                transport = owner._transport
+                close_task = asyncio.create_task(owner.aclose())
+                await asyncio.sleep(0.05)
+                assert not close_task.done(), "close completed while a stream was active"
+            await asyncio.wait_for(close_task, timeout=5)
+            assert owner._transport is None
+            assert transport is not None
 
     async def test_a_chain_started_during_close_uses_a_fresh_pool(self):
         """A close detaches the old pool immediately, so a later chain never reuses it."""
-        owner = redirects.current_redirect_client_owner()
-        async with owner.open_chain():
-            old_transport = owner._transport
-            close_task = asyncio.create_task(owner.aclose())
-            await asyncio.sleep(0)
-            assert owner._transport is None
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            owner = redirects.current_redirect_client_owner()
             async with owner.open_chain():
-                assert owner._transport is not old_transport
-        await asyncio.wait_for(close_task, timeout=5)
-        await owner.aclose()
+                old_transport = owner._transport
+                close_task = asyncio.create_task(owner.aclose())
+                await asyncio.sleep(0)
+                assert owner._transport is None
+                async with owner.open_chain():
+                    assert owner._transport is not old_transport
+            await asyncio.wait_for(close_task, timeout=5)
+            await owner.aclose()
 
     @staticmethod
     def _record_pool_close(transport: guard.PinnedTransport) -> asyncio.Event:
@@ -729,21 +734,22 @@ class TestUnauthenticatedFollowUp:
 
     async def test_a_cancelled_chain_releases_the_owner_for_shutdown(self):
         """Cancelling an active chain still decrements the owner's in-flight count."""
-        owner = redirects.current_redirect_client_owner()
-        started = asyncio.Event()
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            owner = redirects.current_redirect_client_owner()
+            started = asyncio.Event()
 
-        async def hold_chain() -> None:
-            async with owner.open_chain():
-                started.set()
-                await asyncio.Event().wait()
+            async def hold_chain() -> None:
+                async with owner.open_chain():
+                    started.set()
+                    await asyncio.Event().wait()
 
-        task = asyncio.create_task(hold_chain())
-        await asyncio.wait_for(started.wait(), timeout=5)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert owner._generation is not None and owner._generation.in_flight == 0
-        await asyncio.wait_for(owner.aclose(), timeout=5)
+            task = asyncio.create_task(hold_chain())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert owner._generation is not None and owner._generation.in_flight == 0
+            await asyncio.wait_for(owner.aclose(), timeout=5)
 
     async def test_open_chain_lazily_builds_the_pool(self):
         """Opening a chain on a fresh owner builds the shared pool on first use."""

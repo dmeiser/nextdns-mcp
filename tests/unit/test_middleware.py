@@ -15,7 +15,7 @@ from fastmcp import Client
 from fastmcp.tools.base import ToolResult
 from pydantic import AliasChoices, Field
 
-from nextdns_mcp.apps.tool_base import TypedArgumentTool
+from nextdns_mcp.apps.tool_base import TypedArgumentTool, bind_normalization
 from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.errors import ErrorCode
 from nextdns_mcp.server import build_mcp_server
@@ -54,7 +54,7 @@ class TestNormalizeArguments:
         norm = normalize_arguments(schema, {"domain": "x.com"})
         assert norm.ignored == ()
         assert norm.ignored_hint == ""
-        from nextdns_mcp.normalize import ignored_arguments_hint
+        from nextdns_mcp.spec.normalize import ignored_arguments_hint
 
         hint = ignored_arguments_hint(["domain"], {"domain"})
         assert "inside the `arguments` object" in hint
@@ -171,7 +171,7 @@ class TestNormalizeArguments:
 
     def test_coerces_float_value_error_returns_original(self) -> None:
         schema = {"type": "object", "properties": {"n": {"type": "number"}}}
-        with patch("nextdns_mcp.normalize.is_float_shaped", return_value=True):
+        with patch("nextdns_mcp.spec.normalize.is_float_shaped", return_value=True):
             norm = normalize_arguments(schema, {"n": "not-a-float"})
         assert norm.arguments["n"] == "not-a-float"
 
@@ -308,7 +308,10 @@ class TestTypedArgumentToolAndCompositeContracts:
         ) -> dict[str, Any]:
             return {"profile_id": profile_id, "from_time": from_time, "to_time": to_time, "limit": limit}
 
-        tool = TypedArgumentTool.from_function(sample, name="sample")
+        SampleTool = bind_normalization(
+            TypedArgumentTool, normalizer=normalize_arguments, with_ignored_fn=with_ignored_arguments
+        )
+        tool = SampleTool.from_function(sample, name="sample")
         res = await tool.run({"profile_id": 123456, "from": "-7d", "to": "now", "limit": "5", "extra": 99})
         assert not res.is_error
         expected_hint = (
@@ -421,7 +424,7 @@ class TestTypedArgumentToolAndCompositeContracts:
     def test_malformed_profile_id_skips_non_profile_path_param(self) -> None:
         from types import SimpleNamespace
 
-        from nextdns_mcp.normalize import malformed_profile_id_payload
+        from nextdns_mcp.spec.normalize import malformed_profile_id_payload
 
         route = SimpleNamespace(
             operation_id="getEntry",

@@ -1,16 +1,18 @@
 """Two servers entered in one task must not share credentials or state (issue #954).
 
-Before this fix ``server_lifespan()`` published all five per-server owners into
-the same context variables the explicit ``*_owned()`` overrides use, and
-``resolve_owner()`` consulted those vars before the served request. A host that
+Server state lives on the serving request's ``ServerResources`` - the one
+entry a server lifespan publishes into its request's lifespan context - so
+there is no ambient process or task state to leak (ADR 0004). A host that
 entered two server lifespans in one task - a nested ``async with`` or a
-Starlette ``combined_lifespan`` mounting two ``http_app()`` instances - left
-the second server's owners ambient, so requests served by the first server
-resolved the second server's ``X-Api-Key``, clients, and registry.
+Starlette ``combined_lifespan`` mounting two ``http_app()`` instances - keeps
+each server's ``X-Api-Key``, clients, and registry on its own request
+channel: a request served by the first server resolves the first server's
+resources, never the second's.
 
-These tests pin the precedence: (1) an explicit ``*_owned()`` override, then
-(2) the resources of the server serving the request. There is no ambient
-process or task fallback (ADR 0004).
+These tests pin that precedence: state resolves only from the resources of
+the server serving the request, a binding made outside any lifespan shadows
+nothing after it exits, and with no resources bound the accessors raise
+instead of falling back to process globals.
 """
 
 from collections.abc import AsyncIterator, Callable
@@ -32,8 +34,10 @@ from nextdns_mcp.config import ServerConfig
 from nextdns_mcp.errors import StateOwnershipError
 from nextdns_mcp.resources import ServerResources, server_lifespan
 from nextdns_mcp.tools import doh as doh_module
+from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects
-from nextdns_mcp.tools.logs.retention import current_download_registry, download_registry
+from nextdns_mcp.tools.logs.retention import current_download_registry
+from tests.unit._serving import serving
 
 MCP_PATH = "/mcp"
 
@@ -115,38 +119,35 @@ async def test_combined_asgi_lifespan_serves_each_servers_own_api_key(monkeypatc
     assert profiles == {"aaa111": {"key-aaaa-0001"}, "bbb222": {"key-bbbb-0002"}}
 
 
-async def test_explicit_owned_override_wins_over_the_serving_request() -> None:
-    """An explicit ``*_owned()`` owner override is never overridden by a served request."""
-    served = ServerResources()
-    standalone_config = ServerConfig.from_env()
-    standalone_api = client_module.ApiClientOwner(config=standalone_config)
-    standalone_redirect = redirects.RedirectClientOwner(config=standalone_config)
+async def test_an_inner_binding_shadows_an_outer_one() -> None:
+    """A nested resources binding shadows the outer one until it resets (contextvar semantics).
 
-    class BoundRequest:
-        lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: served}
-
-    bound = fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
-    try:
-        with (
-            client_module.api_client_owned(standalone_api),
-            redirects.redirect_client_owned(standalone_redirect),
-        ):
-            assert client_module.current_api_client_owner() is standalone_api
-            assert redirects.current_redirect_client_owner() is standalone_redirect
-        assert client_module.current_api_client_owner() is served.api_client
-    finally:
-        fastmcp_request_ctx.reset(bound)
+    This is what keeps a test's (or an embedder's) standalone binding from
+    leaking past its block: the binding is scoped to the calling context, so
+    nothing published inside a block is visible after it exits.
+    """
+    outer = ServerResources()
+    inner = ServerResources()
+    with serving(outer):
+        assert client_module.current_api_client_owner() is outer.api_client
+        with serving(inner):
+            assert client_module.current_api_client_owner() is inner.api_client
+        assert client_module.current_api_client_owner() is outer.api_client
+    with pytest.raises(StateOwnershipError):
+        client_module.current_api_client_owner()
 
 
 async def test_served_request_resolves_its_own_owners() -> None:
     """The serving server's lifespan context supplies all four state holders."""
-    served = ServerResources()
+    served = ServerResources(
+        doh_client_owner=doh_module.DohClientOwner(),
+        downloads=logs_module.DownloadRegistry(),
+        redirect_client_owner=redirects.RedirectClientOwner(),
+    )
 
     class BoundRequest:
         lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: served}
 
-    # Clear the per-test fixture's explicit redirect override so the request channel resolves.
-    redirect_token = redirects._redirect_client_owner.set(None)
     bound = fastmcp_request_ctx.set(BoundRequest())  # type: ignore[arg-type]
     try:
         assert client_module.current_api_client_owner() is served.api_client
@@ -155,48 +156,34 @@ async def test_served_request_resolves_its_own_owners() -> None:
         assert redirects.current_redirect_client_owner() is served.redirect_client
     finally:
         fastmcp_request_ctx.reset(bound)
-        redirects._redirect_client_owner.reset(redirect_token)
 
 
 async def test_lifespan_alone_does_not_publish_ambient_resources() -> None:
     """Outside a served request channel, entering a server lifespan publishes no ambient owner."""
     mcp = server_module.build_mcp_server(ServerConfig.from_env())
-    redirect_token = redirects._redirect_client_owner.set(None)
-    try:
-        async with server_lifespan(mcp):
-            assert resources_module.request_resources() is None
-            with pytest.raises(StateOwnershipError):
-                client_module.current_api_client_owner()
-            with pytest.raises(StateOwnershipError):
-                doh_module.current_doh_client_owner()
-            with pytest.raises(StateOwnershipError):
-                current_download_registry()
-            with pytest.raises(StateOwnershipError):
-                redirects.current_redirect_client_owner()
-    finally:
-        redirects._redirect_client_owner.reset(redirect_token)
+    async with server_lifespan(mcp):
+        assert resources_module.request_resources() is None
+        with pytest.raises(StateOwnershipError):
+            client_module.current_api_client_owner()
+        with pytest.raises(StateOwnershipError):
+            doh_module.current_doh_client_owner()
+        with pytest.raises(StateOwnershipError):
+            current_download_registry()
+        with pytest.raises(StateOwnershipError):
+            redirects.current_redirect_client_owner()
 
 
-async def test_server_lifespan_does_not_write_the_per_holder_override_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A lifespan publishes only the one lifespan-context entry, leaving explicit overrides untouched."""
+async def test_server_lifespan_publishes_only_the_request_channel_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lifespan binds its resources to the request channel and the server, nowhere else."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "dummy-key-0001")
-    api_token = client_module.api_client_owner.set(None)
-    doh_token = doh_module.doh_client_owner.set(None)
-    registry_token = download_registry.set(None)
-    redirect_token = redirects._redirect_client_owner.set(None)
-    try:
-        async with server_lifespan(server_module.build_mcp_server()) as yielded:
-            resources = yielded[resources_module.RESOURCES_LIFESPAN_KEY]
-            assert resources is not None
-            assert client_module.api_client_owner.get() is None
-            assert doh_module.doh_client_owner.get() is None
-            assert download_registry.get() is None
-            assert redirects._redirect_client_owner.get() is None
-    finally:
-        redirects._redirect_client_owner.reset(redirect_token)
-        download_registry.reset(registry_token)
-        doh_module.doh_client_owner.reset(doh_token)
-        client_module.api_client_owner.reset(api_token)
+    mcp = server_module.build_mcp_server()
+    async with server_lifespan(mcp) as yielded:
+        resources = yielded[resources_module.RESOURCES_LIFESPAN_KEY]
+        assert isinstance(resources, ServerResources)
+        assert resources_module.server_resources(mcp) is resources
+    assert resources_module.request_resources() is None
 
 
 class _FakeRedirectResponse:
@@ -258,7 +245,7 @@ async def test_redirect_chain_timeout_comes_from_the_resolved_owner_config(
 
     monkeypatch.setattr(httpx, "AsyncClient", fake_client_factory)
     try:
-        with redirects.redirect_client_owned(owner):
+        with serving(ServerResources(redirect_client_owner=owner)):
             payload = await redirects._follow_redirects_to_tempfile(
                 httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
             )
@@ -269,11 +256,7 @@ async def test_redirect_chain_timeout_comes_from_the_resolved_owner_config(
     assert fake_client.request_timeouts == [expected]
 
 
-def test_owner_accessors_without_any_publication_raise() -> None:
+def test_owner_accessors_without_any_binding_raise() -> None:
     """An unbound context still raises rather than falling back to process globals."""
-    token = client_module.api_client_owner.set(None)
-    try:
-        with pytest.raises(StateOwnershipError):
-            client_module.current_api_client_owner()
-    finally:
-        client_module.api_client_owner.reset(token)
+    with pytest.raises(StateOwnershipError):
+        client_module.current_api_client_owner()

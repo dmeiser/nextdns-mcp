@@ -20,7 +20,7 @@ a standalone owner.
 
 The connection pool is owned per server, not per process: a
 ``RedirectClientOwner`` lives on the server's ``ServerResources`` (see
-``nextdns_mcp.lifespan``), so one embedded server's shutdown closes only its
+``nextdns_mcp.resources``), so one embedded server's shutdown closes only its
 own pool. Shutdown waits for that owner's own in-flight chains to finish
 streaming before closing the pool, without holding any
 process-global lock across a body stream.
@@ -29,16 +29,15 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
-import contextvars
-from collections.abc import AsyncGenerator, Callable, Generator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 
 from ... import clients
 from ...clients import resolve_http_timeout
-from ...config import ServerConfig, publish_owner, resolve_owner
+from ...config import ServerConfig, request_resources
 from ...errors import StateOwnershipError
 from . import guard, stream
 
@@ -171,39 +170,28 @@ class RedirectClientOwner:
             await asyncio.shield(retirement)
 
 
-_redirect_client_owner: contextvars.ContextVar[RedirectClientOwner | None] = contextvars.ContextVar(
-    "nextdns_redirect_client_owner", default=None
-)
-
-
 def current_redirect_client_owner() -> RedirectClientOwner:
     """Return the owner of the redirect-chain client state for the current context.
 
-    Resolution order - the shared :func:`resolve_owner`, never a hand-rolled
-    one: an owner published with :func:`redirect_client_owned`,
-    then the resources of the FastMCP server serving this request, then the
-    resources of the server lifespan this task runs in.
+    Resolution: the ``RedirectClientOwner`` the resources of the FastMCP server
+    serving this request (or the server lifespan this task runs in) holds,
+    through ``request_resources()``.
 
     Raises:
-        StateOwnershipError: When no owner is active. Code reached outside a
-            server lifespan must publish one with :func:`redirect_client_owned`.
+        StateOwnershipError: When no server is serving. Code reached outside a
+            server context must bind a ``ServerResources`` holding an owner -
+            what a server lifespan does - or use a ``RedirectClientOwner``
+            directly.
     """
-    return resolve_owner(
-        _redirect_client_owner,
-        lambda resources: resources.redirect_client,
-        lambda: StateOwnershipError(
-            "No redirect client owner is active in this context. Server code runs inside a server "
-            "lifespan, which publishes one; standalone callers must wrap the work in "
-            "`with redirects.redirect_client_owned(redirects.RedirectClientOwner()):`."
-        ),
-    )
-
-
-@contextmanager
-def redirect_client_owned(owner: RedirectClientOwner) -> Generator[RedirectClientOwner, None, None]:
-    """Publish ``owner`` as the current context's redirect client owner for the block."""
-    with publish_owner(_redirect_client_owner, owner) as published:
-        yield published
+    resources = request_resources()
+    owner = getattr(resources, "redirect_client", None) if resources is not None else None
+    if not isinstance(owner, RedirectClientOwner):
+        raise StateOwnershipError(
+            "No redirect client owner is active in this context. Server code runs inside a "
+            "server lifespan, whose ServerResources owns one; standalone callers build a "
+            "RedirectClientOwner and bind it through a ServerResources, or use the owner directly."
+        )
+    return owner
 
 
 async def close_redirect_client() -> None:

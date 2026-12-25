@@ -16,7 +16,9 @@ from nextdns_mcp import clients as client_module
 from nextdns_mcp import transport
 from nextdns_mcp.clients import AccessControlledClient, AccessDeniedError, RawProbeTransport
 from nextdns_mcp.config import configure_logging
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools.logs import redirects as logs_redirects
+from tests.unit._serving import serving
 
 
 @pytest.fixture(autouse=True)
@@ -31,13 +33,13 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], None]:
 
 @pytest.fixture(autouse=True)
 def owned_api_client() -> Iterator[None]:
-    """Publish an API-client owner: the client state is owner-scoped now (issue #642).
+    """Bind serving resources around an API-client owner (issue #642).
 
     Tests here drive ``transport._api_request`` directly, outside any server
-    lifespan, so the owner is published explicitly; the lazy client builds
+    lifespan, so the resources are bound explicitly; the lazy client builds
     from this module's test environment.
     """
-    with client_module.api_client_owned(client_module.ApiClientOwner()):
+    with serving(ServerResources(api_client=client_module.ApiClientOwner())):
         yield
 
 
@@ -1045,7 +1047,12 @@ class TestLibraryLoggerRedaction:
         monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
         path = str(tmp_path / "download.csv")
-        with caplog.at_level(logging.INFO):
+        with (
+            caplog.at_level(logging.INFO),
+            # The redirect chain resolves its unauthenticated pool from the
+            # serving server's resources; this direct caller binds one.
+            serving(ServerResources(redirect_client_owner=logs_redirects.RedirectClientOwner())),
+        ):
             result = await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed_url), path)
 
         assert result["content_type"] == "text/csv"

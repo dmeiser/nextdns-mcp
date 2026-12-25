@@ -7,9 +7,7 @@ import inspect
 import logging
 import os
 import sys
-from collections.abc import Awaitable, Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Awaitable
 from functools import wraps
 from typing import Any
 
@@ -19,7 +17,7 @@ from mcp.types import ToolAnnotations
 
 from .apps.analytics import build_analytics_app
 from .apps.renderer import register_canonical_renderer
-from .apps.tool_base import TypedArgumentTool
+from .apps.tool_base import TypedArgumentTool, bind_normalization
 from .catalog import (
     composite_tool_names as composite_tool_names,
 )
@@ -47,18 +45,18 @@ from .config import (
     has_environ_var,
     is_generative_ui_enabled,
     process_environ,
-    publish_owner,
     validate_configuration,
 )
-from .errors import StateOwnershipError
 from .run_options import (
     get_mcp_run_options as get_mcp_run_options,
 )
 from .server_factory import create_mcp_server
 from .spec.loader import endpoints_for_routes, spec_routes, spec_tool_names
+from .spec.normalize import normalize_arguments, with_ignored_arguments
 from .spec.titles import title_of
 from .spec.tools import DelegatedHandler, register_spec_tools
 from .tools import logs as _logs
+from .tools.doh import dohLookup
 from .transport import is_error_payload
 
 logger = logging.getLogger(__name__)
@@ -72,6 +70,13 @@ def _delegate_download_logs(profile_id: str) -> Awaitable[dict[str, Any]]:
 _DELEGATED_HANDLERS: dict[str, DelegatedHandler] = {"downloadLogs": _delegate_download_logs}
 
 _COMPOSITE_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
+
+# The composition layer wires the spec layer's normalizers into the tool base
+# here, once: ``server`` sits above both layers, so this is the one place the
+# two meet. The apps/spec packages stay independent of each other.
+_DohToolBase = bind_normalization(
+    TypedArgumentTool, normalizer=normalize_arguments, with_ignored_fn=with_ignored_arguments
+)
 
 
 def _with_error_flag(tool_fn: Any) -> Any:
@@ -89,10 +94,8 @@ def _with_error_flag(tool_fn: Any) -> Any:
 
 def _register_doh_tool(server: FastMCP) -> None:
     """Register the plain JSON ``dohLookup`` tool alongside ``FastMCPApp("analytics")``."""
-    from .tools.doh import dohLookup
-
     server.add_tool(
-        TypedArgumentTool.from_function(
+        _DohToolBase.from_function(
             _with_error_flag(dohLookup),
             name=dohLookup.__name__,
             title=title_of(dohLookup.__name__),
@@ -100,53 +103,6 @@ def _register_doh_tool(server: FastMCP) -> None:
             annotations=_COMPOSITE_ANNOTATIONS,
         )
     )
-
-
-class McpServerOwner:
-    """Owns one lazily built FastMCP server for one explicit lifetime.
-
-    Explicit owner for the server instance. ``configure()`` publishes one
-    owner into the calling context, so repeated ``configure()`` calls and the
-    ``mcp_server``/``mcp`` compatibility attributes return that same
-    instance; embedded servers go through :func:`build_mcp_server` and never
-    touch it. Two owners in one process hold two independent servers.
-    """
-
-    def __init__(self) -> None:
-        self._server: FastMCP | None = None
-
-    def get(self) -> FastMCP:
-        """Return this owner's server, building it on first use."""
-        if self._server is None:
-            self._server = build_mcp_server()
-        return self._server
-
-
-mcp_server_owner: ContextVar[McpServerOwner | None] = ContextVar("nextdns_mcp_server_owner", default=None)
-
-
-def current_mcp_server_owner() -> McpServerOwner:
-    """Return the owner of the MCP server instance for the current context.
-
-    Raises:
-        StateOwnershipError: When no owner is active. The entrypoint path
-            publishes one via :func:`configure`; embedded servers build their
-            own with :func:`build_mcp_server`.
-    """
-    owner = mcp_server_owner.get()
-    if owner is None:
-        raise StateOwnershipError(
-            "No MCP server owner is active in this context. The entrypoint publishes one via "
-            "server.configure(); embedded servers build their own with build_mcp_server()."
-        )
-    return owner
-
-
-@contextmanager
-def mcp_server_owned(owner: McpServerOwner) -> Generator[McpServerOwner]:
-    """Publish ``owner`` as the current context's MCP server owner for the block."""
-    with publish_owner(mcp_server_owner, owner) as published:
-        yield published
 
 
 def published_tool_names(generative_ui_enabled: bool | None = None, read_only: bool | None = None) -> list[str]:
@@ -199,7 +155,15 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     register_spec_tools(server, routes, _DELEGATED_HANDLERS)
     renderer_uri = register_canonical_renderer(server)
     _register_doh_tool(server)
-    server.add_provider(build_analytics_app(renderer_uri, title_fn=title_of))
+    server.add_provider(
+        build_analytics_app(
+            renderer_uri,
+            title_fn=title_of,
+            doh_lookup=dohLookup,
+            normalizer=normalize_arguments,
+            with_ignored_fn=with_ignored_arguments,
+        )
+    )
     register_generative_ui_provider(
         server,
         snapshot.generative_ui_enabled,
@@ -208,11 +172,6 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
         include_renderer_resource=False,
     )
     return server
-
-
-def get_mcp_server() -> FastMCP:
-    """Return the current owner's shared MCP server instance, creating it on first use."""
-    return current_mcp_server_owner().get()
 
 
 def configure() -> FastMCP:
@@ -233,24 +192,18 @@ def configure() -> FastMCP:
        explicit value the operator set is always preserved, and nothing in
        this function writes to FastMCP's live settings object; the
        environment variable is the only channel, and
-    2. publish this context's owner of the shared server instance, building
-       the server on purpose instead of at import time.
+    2. build the server on purpose instead of at import time.
 
-    The first ``configure()`` call in a context publishes an owner and later
-    calls return that owner's server, so calling this repeatedly is cheap and
-    returns the same instance. Embedded servers that need their own instance
-    build one explicitly with :func:`build_mcp_server` instead.
+    Every ``configure()`` call builds a fresh, independent server - there is
+    no cached owner to hand back - so repeated calls do not share state.
+    Embedded servers that need their own instance build one explicitly with
+    :func:`build_mcp_server` instead.
 
     Returns:
-        FastMCP: The shared, configured MCP server instance.
+        FastMCP: The configured MCP server instance.
     """
     apply_fastmcp_update_default()
-    try:
-        owner = current_mcp_server_owner()
-    except StateOwnershipError:
-        owner = McpServerOwner()
-        mcp_server_owner.set(owner)
-    return get_mcp_server()
+    return build_mcp_server()
 
 
 def run_server() -> None:

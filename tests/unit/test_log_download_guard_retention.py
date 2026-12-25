@@ -21,18 +21,19 @@ import pytest
 
 from nextdns_mcp.clients import AccessDeniedError
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.resources import ServerResources
+from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import retention, stream, tool
-from nextdns_mcp.tools.logs import retention as logs_retention
 from tests.unit._log_download_guard_support import (
     FakeClient as _FakeClient,
 )
 from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
-from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
-)
+from tests.unit._log_download_guard_support import bound_registry
+from tests.unit._log_download_guard_support import public_dns as _public_dns  # ruff: ignore[unused-import]  # autouse fake DNS for this module
+from tests.unit._serving import serving
 
 _REAL_OPEN_PRIVATE = stream._open_private
 _WRITE_START_SECONDS = 5.0
@@ -51,7 +52,7 @@ class TestSuccessfulDownloadLifecycle:
 
     def test_retention_is_bounded_by_evicting_the_oldest_download(self, tmp_path):
         """A long-lived server must not keep every CSV it ever handed out."""
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             cap = logs_module.MAX_RETAINED_DOWNLOADS
             paths = [self._register(tmp_path, f"dl{i}") for i in range(cap + 2)]
             assert not (tmp_path / "dl0" / "download.csv").exists()
@@ -97,11 +98,10 @@ class TestSuccessfulDownloadLifecycle:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
@@ -151,11 +151,10 @@ class TestSuccessfulDownloadLifecycle:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
@@ -178,7 +177,7 @@ class TestSuccessfulDownloadLifecycle:
         """The old cleanup popped each path BEFORE unlinking: one OSError and the
         CSV leaked forever with no record it had ever existed. A failed removal
         must keep the path registered so a later cleanup can retry it."""
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             blocker = tmp_path / "blocker"
             blocker.mkdir()
             blocked = str(blocker)
@@ -201,18 +200,17 @@ class TestSuccessfulDownloadLifecycle:
         path.write_text("csv")
         with pytest.raises(logs_module.MissingDownloadRegistryError):
             logs_module.note_successful_download(str(path), True)
-        assert logs_retention._download_registry.get() is None
+        assert path.exists(), "the refused registration touched the path it refused to record"
 
     def test_a_failed_download_is_never_registered(self, tmp_path):
         """``downloaded=False`` records nothing and needs no owning lifespan."""
         path = tmp_path / "nope" / "download.csv"
-        logs_module.note_successful_download(str(path), False)
-        assert logs_retention._download_registry.get() is None
+        assert logs_module.note_successful_download(str(path), False) is None
 
     def test_registration_goes_to_the_owning_registry(self, tmp_path):
-        """The owning registry is explicit: a standalone session owns one via downloads_owned."""
+        """The owning registry is explicit: a standalone session binds one on its resources."""
         registry = logs_module.DownloadRegistry()
-        with logs_module.downloads_owned(registry):
+        with serving(ServerResources(downloads=registry)):
             path = self._register(tmp_path, "owned")
             assert path in registry
             assert logs_module.current_download_registry() is registry
@@ -237,7 +235,7 @@ class TestSuccessfulDownloadLifecycle:
     def test_an_unevictable_oldest_download_does_not_block_evicting_excess(self, tmp_path):
         """When the oldest registered path cannot be unlinked, keep it tracked
         and continue evicting removable excess entries up to MAX_RETAINED_DOWNLOADS."""
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             blocker = tmp_path / "blocker"
             blocker.mkdir()
             logs_module.note_successful_download(str(blocker), True)
@@ -252,7 +250,7 @@ class TestSuccessfulDownloadLifecycle:
     def test_the_sweep_never_evicts_the_path_that_triggered_it(self, tmp_path):
         """With every older entry stuck, the sweep must stop at the newest path
         instead of unlinking the CSV its own caller is about to hand out."""
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             cap = logs_module.MAX_RETAINED_DOWNLOADS
             for i in range(cap):
                 blocker = tmp_path / f"blocker{i}"
@@ -270,7 +268,7 @@ class TestSuccessfulDownloadLifecycle:
 
     def test_all_unevictable_entries_stop_after_one_pass(self, tmp_path):
         """When every retained path fails removal, the sweep visits each once and returns."""
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             cap = logs_module.MAX_RETAINED_DOWNLOADS
             blockers = []
             for i in range(cap + 2):
@@ -316,11 +314,9 @@ class TestFilesystemCallsLeaveTheLoop:
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         monkeypatch.setattr(retention.os, "open", watch_open)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned(),
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=logs_module.DownloadRegistry(),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             payload = await logs_module.download_logs_to_tempfile("abc123")
@@ -379,11 +375,9 @@ class TestFilesystemCallsLeaveTheLoop:
                 return super().commit(path, abort)
 
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned(RecordingRegistry()),
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=RecordingRegistry(),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             payload = await logs_module.download_logs_to_tempfile("abc123")
@@ -406,7 +400,11 @@ class TestFilesystemCallsLeaveTheLoop:
             pass
 
         server = _Server()
-        resources = lifespan_module.ServerResources()
+        resources = lifespan_module.ServerResources(
+            doh_client_owner=doh_module.DohClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+            redirect_client_owner=logs_module.RedirectClientOwner(),
+        )
         resources.downloads = RecordingRegistry()
         lifespan_module.register_server_resources(server, resources)
         async with lifespan_module.server_lifespan(server):
@@ -526,7 +524,7 @@ class TestOffloadedCallsSurviveCancellation:
     def test_registration_and_eviction_hold_the_registry_lock(self, tmp_path, monkeypatch):
         """Every registry mutation, including the eviction unlink, happens inside one lock."""
         monkeypatch.setattr(retention, "MAX_RETAINED_DOWNLOADS", 1)
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             observed: list[bool] = []
             real_remove = retention.remove_temp_file
 
@@ -576,7 +574,7 @@ class TestOffloadedCallsSurviveCancellation:
             return True
 
         monkeypatch.setattr(retention, "remove_temp_file", probing_remove)
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             first = tmp_path / "first.csv"
             logs_module.note_successful_download(str(first), True)
             logs_module.note_successful_download(str(tmp_path / "evicted.csv"), True)
@@ -606,11 +604,9 @@ class TestOffloadedCallsSurviveCancellation:
         monkeypatch.setattr(retention, "note_successful_download", refuse_note)
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned(),
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=logs_module.DownloadRegistry(),
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             payload = await logs_module.download_logs_to_tempfile("abc123")
@@ -656,11 +652,10 @@ class TestCancelledRegistrationKeepsOwnership:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
             download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
@@ -983,7 +978,11 @@ class TestCleanupNeverMasksCancellation:
     async def test_shutdown_cancellation_survives_a_later_close_failure(self, tmp_path, monkeypatch, caplog):
         from nextdns_mcp import resources as lifespan_module
 
-        resources = lifespan_module.ServerResources()
+        resources = lifespan_module.ServerResources(
+            doh_client_owner=doh_module.DohClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+            redirect_client_owner=logs_module.RedirectClientOwner(),
+        )
         csv = tmp_path / "download.csv"
         csv.write_text("a.com,blocked\n")
         resources.downloads.note(str(csv), True)
@@ -1024,7 +1023,11 @@ class TestCleanupNeverMasksCancellation:
     async def test_a_failing_cleanup_worker_still_surfaces_the_cancellation(self, monkeypatch, caplog):
         from nextdns_mcp import resources as lifespan_module
 
-        resources = lifespan_module.ServerResources()
+        resources = lifespan_module.ServerResources(
+            doh_client_owner=doh_module.DohClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+            redirect_client_owner=logs_module.RedirectClientOwner(),
+        )
         entered = threading.Event()
         release = threading.Event()
 

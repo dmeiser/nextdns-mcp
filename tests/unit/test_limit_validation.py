@@ -20,6 +20,8 @@ from nextdns_mcp.apps import dashboard as dash_module
 from nextdns_mcp.apps import plots as plots_module
 from nextdns_mcp.apps.dashboard import data as data_mod
 from nextdns_mcp.apps.tool_base import RenderedView
+from nextdns_mcp.resources import ServerResources
+from tests.unit._serving import serving
 
 
 class _StreamedResponse:
@@ -60,9 +62,9 @@ def mock_api_client(monkeypatch, request):
 
     client.stream = _stream
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    resources_cm = serving(ServerResources(api_client=client_module.ApiClientOwner()))
+    resources_cm.__enter__()
+    request.addfinalizer(lambda: resources_cm.__exit__(None, None, None))
     return client
 
 

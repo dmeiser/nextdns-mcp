@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from ... import clients as client
-from ...errors import ConfigurationError, ErrorCode, error_payload, http_error_payload
+from ...errors import ErrorCode, error_payload, http_error_payload
 from ...transport import access_denied_payload_for
 from . import redirects, retention, stream
 from .guard import DownloadRedirectRefusedError
@@ -290,7 +290,7 @@ async def download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     tool payload returns only the file path, size, row count, and preview —
     never the full CSV text.
 
-    Under a server lifespan or ``downloads_owned``, at most
+    Under a serving server whose ``ServerResources`` owns a registry, at most
     ``MAX_CONCURRENT_DOWNLOADS`` downloads run at once (excess calls queue),
     and concurrent streams share one aggregate disk budget of at least
     ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` (and never below the largest per-download
@@ -326,13 +326,6 @@ async def download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
             # Created off the loop, and shielded: see ``_create_download_path``.
             path = await _create_download_path()
             return await _stream_download(profile_id, path, bind(path), registrations, commits, registry)
-    except ConfigurationError as e:
-        # The per-download cap is parsed to size the byte budget, which happens
-        # before any stream exists for ``_stream_download`` to guard: a bad
-        # ``NEXTDNS_DOWNLOAD_MAX_BYTES`` still owes the typed payload it returned
-        # when the cap was first read mid-stream.
-        logger.error("Invalid download configuration: %s", e)
-        return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     except retention.DownloadBudgetExceededError as e:
         # Admission itself refused (the unreclaimed-path limit): no directory was
         # created, and the same typed code the mid-stream budget check returns.

@@ -6,6 +6,11 @@ per ``FastMCP`` instance and published under one key in the lifespan context
 non-tool HTTP routes). No module ``__getattr__`` shims or ambient resource
 context variables are used.
 
+The two client owners this module builds (API, probe) come from ``clients``;
+the three tool-owned dependencies (DoH client, download registry, redirect
+pool) are injected by the composition layer - ``server_factory`` builds them
+from ``tools`` - so this module never imports the feature layer it sits beside.
+
 SPDX-License-Identifier: MIT
 """
 
@@ -13,7 +18,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
 
 from fastmcp import FastMCP
@@ -25,6 +30,11 @@ from .config import (
 from .config import ServerConfig
 from .config import current_server_config as current_server_config
 from .config import request_resources as request_resources
+from .utils import settle_task
+
+if TYPE_CHECKING:
+    from .tools.doh import DohClientOwner
+    from .tools.logs import DownloadRegistry, RedirectClientOwner
 
 __all__ = [
     "RESOURCES_LIFESPAN_KEY",
@@ -45,8 +55,6 @@ async def _cleanup_downloads(registry: Any, absorbed: list[bool]) -> None:
     ``settle_task`` records absorbed cancellations into ``absorbed`` so a later
     failure or cancellation does not skip the remaining close callbacks.
     """
-    from .tools.logs import settle_task
-
     cleanup = asyncio.ensure_future(asyncio.to_thread(registry.cleanup))
     await settle_task(cleanup, absorbed)
 
@@ -54,17 +62,23 @@ async def _cleanup_downloads(registry: Any, absorbed: list[bool]) -> None:
 class ServerResources:
     """One server instance's explicitly owned mutable dependencies and immutable config."""
 
-    def __init__(self, config: ServerConfig | None = None) -> None:
-        from .tools.doh import DohClientOwner
-        from .tools.logs import DownloadRegistry, RedirectClientOwner
-
+    def __init__(
+        self,
+        config: ServerConfig | None = None,
+        *,
+        api_client: ApiClientOwner | None = None,
+        probe_client: ProbeClientOwner | None = None,
+        doh_client_owner: "DohClientOwner | None" = None,
+        downloads: "DownloadRegistry | None" = None,
+        redirect_client_owner: "RedirectClientOwner | None" = None,
+    ) -> None:
         snapshot = config if config is not None else ServerConfig.from_env()
         self.config = snapshot
-        self.api_client = ApiClientOwner(config=snapshot)
-        self.probe_client = ProbeClientOwner(config=snapshot)
-        self.doh_client = DohClientOwner(config=snapshot)
-        self.downloads = DownloadRegistry()
-        self.redirect_client = RedirectClientOwner(config=snapshot)
+        self.api_client = api_client if api_client is not None else ApiClientOwner(config=snapshot)
+        self.probe_client = probe_client if probe_client is not None else ProbeClientOwner(config=snapshot)
+        self.doh_client = doh_client_owner
+        self.downloads = downloads
+        self.redirect_client = redirect_client_owner
         self.call_log_middleware: Any = None
 
     async def aclose(self) -> None:
@@ -72,16 +86,20 @@ class ServerResources:
 
         Redirect clients close last after in-flight redirect chains drain and
         downloads finish reclaiming; only this instance's clients, registries,
-        and downloads are touched.
+        and downloads are touched. Dependencies this instance was built without
+        (``None``) have nothing to close.
         """
         absorbed: list[bool] = []
         try:
             async with AsyncExitStack() as stack:
                 if self.call_log_middleware is not None:
                     stack.push_async_callback(self.call_log_middleware.aclose)
-                stack.push_async_callback(self.redirect_client.aclose)
-                stack.push_async_callback(_cleanup_downloads, self.downloads, absorbed)
-                stack.push_async_callback(self.doh_client.aclose)
+                if self.redirect_client is not None:
+                    stack.push_async_callback(self.redirect_client.aclose)
+                if self.downloads is not None:
+                    stack.push_async_callback(_cleanup_downloads, self.downloads, absorbed)
+                if self.doh_client is not None:
+                    stack.push_async_callback(self.doh_client.aclose)
                 stack.push_async_callback(self.probe_client.aclose)
                 stack.push_async_callback(self.api_client.aclose)
         except asyncio.CancelledError:

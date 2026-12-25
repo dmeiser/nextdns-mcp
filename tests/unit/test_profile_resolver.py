@@ -21,9 +21,11 @@ from nextdns_mcp import utils as utils_module
 from nextdns_mcp.apps.dashboard import overviewDashboard
 from nextdns_mcp.apps.plots import plotAnalytics
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools.doh import dohLookup
 from nextdns_mcp.utils import resolve_default_profile, resolve_profile_id
+from tests.unit._serving import serving
 
 
 @pytest.fixture
@@ -40,9 +42,9 @@ def mock_api_client(monkeypatch, request):
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    resources_cm = serving(ServerResources(api_client=client_module.ApiClientOwner()))
+    resources_cm.__enter__()
+    request.addfinalizer(lambda: resources_cm.__exit__(None, None, None))
     return client
 
 

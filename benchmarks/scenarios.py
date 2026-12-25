@@ -22,7 +22,8 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -102,6 +103,35 @@ def _attr_any(obj: Any, names: Sequence[str], default: Any = None) -> Any:
         if hasattr(obj, name):
             return getattr(obj, name)
     return default
+
+
+@dataclass
+class _BoundRequest:
+    """Stands in for FastMCP's request context so the resource resolvers bind."""
+
+    lifespan_context: dict[str, Any]
+
+
+@contextlib.contextmanager
+def _serving_owner(owner: Any) -> Generator[None, None, None]:
+    """Publish one owner as the serving server's resource for the block.
+
+    The state resolvers read owners from the request's ``ServerResources``
+    (ADR 0004), so a benchmark driving the tool functions directly binds the
+    way a server lifespan does: the owner rides on a ``ServerResources``
+    published through FastMCP's request context, and the binding is withdrawn
+    on exit.
+    """
+    resources_mod = _import_any(("nextdns_mcp.resources",))
+    config_mod = _import_any(("nextdns_mcp.config",))
+    dependencies = _import_any(("fastmcp.server.dependencies",))
+    resources = resources_mod.ServerResources(api_client=owner)
+    bound = _BoundRequest({config_mod.RESOURCES_LIFESPAN_KEY: resources})
+    token = dependencies.fastmcp_request_ctx.set(bound)
+    try:
+        yield
+    finally:
+        dependencies.fastmcp_request_ctx.reset(token)
 
 
 def _base_environ() -> dict[str, str]:
@@ -1208,7 +1238,6 @@ async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
     client_mod = _import_any(("nextdns_mcp.clients",))
     acc_cls = _attr_any(client_mod, ("AccessControlledClient",))
     owner_cls = _attr_any(client_mod, ("ApiClientOwner",))
-    owner_cm_fn = _attr_any(client_mod, ("api_client_owned",))
     api_request_payload = _attr_any(_import_any(("nextdns_mcp.transport",)), ("api_request_payload",))
     dash_mod = _import_any(("nextdns_mcp.apps.dashboard.tool", "nextdns_mcp.apps.dashboard"))
     overview_fn = _attr_any(dash_mod, ("overviewDashboard",))
@@ -1224,17 +1253,13 @@ async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
     subs: dict[str, dict[str, Any]] = {}
 
     try:
-        with mock.patch.dict(os.environ, env, clear=False):
-            async with contextlib.AsyncExitStack() as stack:
-                stack.enter_context(owner_cm_fn(_owner_with_client_only(owner_cls, acc)))
-                subs["overviewDashboard_all"] = await _b5_overview_sub(measurer, overview_fn, http_state)
-                for n in (50, 100):
-                    subs[f"concurrent_get_{n}"] = await _b5_concurrent_get(
-                        measurer, api_request_payload, http_state, n, f"concurrent_get_{n}"
-                    )
-                subs["sequential_get_20_no_cache"] = await _b5_sequential_get(
-                    measurer, api_request_payload, http_state, 20
+        with mock.patch.dict(os.environ, env, clear=False), _serving_owner(_owner_with_client_only(owner_cls, acc)):
+            subs["overviewDashboard_all"] = await _b5_overview_sub(measurer, overview_fn, http_state)
+            for n in (50, 100):
+                subs[f"concurrent_get_{n}"] = await _b5_concurrent_get(
+                    measurer, api_request_payload, http_state, n, f"concurrent_get_{n}"
                 )
+            subs["sequential_get_20_no_cache"] = await _b5_sequential_get(measurer, api_request_payload, http_state, 20)
     finally:
         await acc.aclose()
 

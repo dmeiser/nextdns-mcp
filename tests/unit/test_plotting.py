@@ -17,6 +17,7 @@ from nextdns_mcp.apps import plots as plots_module
 from nextdns_mcp.apps import themes as chart_ui_module
 from nextdns_mcp.apps.plots import plotAnalytics
 from nextdns_mcp.apps.tool_base import RenderedView as _RenderedView
+from nextdns_mcp.resources import ServerResources
 from tests.unit._import_isolation_support import assert_import_excludes
 
 
@@ -644,7 +645,7 @@ class _StreamedResponse:
 
 
 @pytest.fixture
-def mock_api_client(monkeypatch, request):
+def mock_api_client(monkeypatch):
     """Replace the module-level api_client with an AsyncMock.
 
     Both the generated ``;series`` tools and ``plotAnalytics`` STREAM under a
@@ -662,9 +663,12 @@ def mock_api_client(monkeypatch, request):
 
     client.stream = _stream
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    # Bind only the owner channel: these tests set config (the default
+    # profile) from the process environment after this fixture runs, so the
+    # serving server's config snapshot must stay unbound for those reads -
+    # the same split the response-ceiling tests use.
+    resources = ServerResources(api_client=client_module.ApiClientOwner())
+    monkeypatch.setattr(client_module, "request_resources", lambda: resources)
     return client
 
 

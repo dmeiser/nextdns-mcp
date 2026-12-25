@@ -7,12 +7,14 @@ import httpx
 import pytest
 
 from nextdns_mcp.clients import AccessDeniedError, create_nextdns_client
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools.doh import (
     _build_doh_metadata,
     _normalize_and_validate_record_type,
     dohLookup,
 )
+from tests.unit._serving import serving
 
 
 @pytest.fixture
@@ -52,8 +54,8 @@ async def mock_doh_client(monkeypatch):
     """Install a mock persistent DoH client so no test hits the network.
 
     The persistent client lives behind an explicit owner (issues #149, #642):
-    the fixture adopts the mock into one owner and publishes it for the
-    test's context.
+    the fixture adopts the mock into one owner and binds it as the serving
+    server's resources for the test.
     """
     mock_client = AsyncMock(spec=httpx.AsyncClient)
     mock_response = httpx.Response(
@@ -62,7 +64,7 @@ async def mock_doh_client(monkeypatch):
         json={"Status": 0, "Answer": [{"data": "1.2.3.4"}]},
     )
     mock_client.stream = MagicMock(return_value=_ResponseCM(mock_response))
-    with doh_module.doh_client_owned(doh_module.DohClientOwner(client=mock_client)):
+    with serving(ServerResources(doh_client_owner=doh_module.DohClientOwner(client=mock_client))):
         yield mock_client
 
 

@@ -29,6 +29,7 @@ from nextdns_mcp.tools import doh
 from nextdns_mcp.tools.logs import redirects
 from nextdns_mcp.tools.logs import stream as stream_module
 from nextdns_mcp.utils import resolve_profile_id
+from tests.unit._serving import serving
 
 
 class _FakeResponse:
@@ -276,6 +277,41 @@ def test_snapshot_read_only_typo_raises_at_snapshot_creation(monkeypatch) -> Non
     assert config.is_read_only() is True
 
 
+def test_snapshot_rejects_a_generative_ui_typo_at_creation(monkeypatch) -> None:
+    """The generative-UI decision is validated where it is snapshotted, not mid-build."""
+    monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "maybe")
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_GENERATIVE_UI"):
+        ServerConfig.from_env()
+
+
+def test_snapshot_rejects_an_unknown_tool_search_mode_at_creation(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "hybrid")
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_TOOL_SEARCH"):
+        ServerConfig.from_env()
+
+
+def test_snapshot_rejects_an_escape_formulas_typo_at_creation(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "sure")
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS"):
+        ServerConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "NEXTDNS_REQUEST_MAX_BYTES",
+        "NEXTDNS_DOWNLOAD_MAX_BYTES",
+        "NEXTDNS_REST_MAX_RESPONSE_BYTES",
+        "NEXTDNS_DOH_MAX_RESPONSE_BYTES",
+    ],
+)
+def test_snapshot_rejects_a_bad_byte_cap_at_creation(monkeypatch, name) -> None:
+    """A byte cap that is not a positive integer fails at construction, not mid-request."""
+    monkeypatch.setenv(name, "10mb")
+    with pytest.raises(config.ConfigurationError, match=f"Invalid {name}"):
+        ServerConfig.from_env()
+
+
 def test_per_request_acl_reads_remain_dynamic_after_snapshot(monkeypatch) -> None:
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "off")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
@@ -423,7 +459,7 @@ def test_client_owner_uses_the_snapshot_that_created_it(monkeypatch, mock_api_ke
         return object()
 
     monkeypatch.setattr(client_module, "create_nextdns_client", fake_create_nextdns_client)
-    with client_module.api_client_owned(client_module.ApiClientOwner(config=snapshot)):
+    with serving(ServerResources(api_client=client_module.ApiClientOwner(config=snapshot))):
         assert client_module.get_api_client() is not None
     assert owners == [snapshot]
 
@@ -552,12 +588,11 @@ async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_
         lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: resources}
 
     async with server_lifespan(mcp), fastmcp_request_ctx_binding(_RequestCtx()):
-        # The autouse redirect fixture publishes a config-less override, which wins
-        # over the ambient lifespan (issue #954): publish this snapshot's own owner.
-        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
-            payload = await redirects._follow_redirects_to_tempfile(
-                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-            )
+        # The request channel carries the server's own resources, whose
+        # redirect owner was built from this snapshot - no override needed.
+        payload = await redirects._follow_redirects_to_tempfile(
+            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+        )
         assert payload["size"] == 6
         assert redirect.construct_timeouts == [7.5]
         assert redirect.request_timeouts == [7.5]
@@ -598,10 +633,11 @@ async def test_log_download_applies_the_snapshot_escape_formulas_setting(monkeyp
         lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: resources}
 
     async with server_lifespan(mcp), fastmcp_request_ctx_binding(_RequestCtx()):
-        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
-            payload = await redirects._follow_redirects_to_tempfile(
-                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-            )
+        # The request channel carries the server's own resources, whose
+        # redirect owner was built from this snapshot - no override needed.
+        payload = await redirects._follow_redirects_to_tempfile(
+            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+        )
 
     written = Path(payload["file_path"]).read_bytes()
     assert b"'=cmd|" in written, f"the opted-in snapshot left the export raw: {written!r}"
