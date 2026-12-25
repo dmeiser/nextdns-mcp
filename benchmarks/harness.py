@@ -7,12 +7,13 @@ Usage:
 
 ``--check-budgets`` gates the run against the deterministic ADR 0011 §4 budget
 table: every bound that the selected scenarios measured must hold, or the
-process exits non-zero. Bounds on scenarios that were not run, skipped, or
-failed report SKIP (never a failure), so a partial run such as
-``--scenarios B3,B4,B5`` still gates its own budgets. A bound whose scenario
-*did* run but whose metric is absent or ``None`` is a broken measurement, not
-an unmeasured budget: it reports FAIL so the gate cannot exit clean on a run
-that failed to produce its numbers.
+process exits non-zero. Every row reports strictly PASS or FAIL; a row is SKIP
+only when its scenario was not selected via ``--scenarios``, so a partial run
+such as ``--scenarios B3,B4,B5`` gates its own budgets without blessing
+budgets it never measured. A selected scenario that failed, a subscenario that
+skipped or is absent, or a metric missing from a run result all leave the
+budget undemonstrated: those rows report FAIL so the gate cannot exit clean on
+a run that failed to produce its numbers.
 """
 
 from __future__ import annotations
@@ -620,7 +621,6 @@ class BudgetCheck(NamedTuple):
     metric: str
     op: str
     threshold: float | bool
-    floor_exempt: bool = False
 
 
 class BudgetOutcome(NamedTuple):
@@ -634,27 +634,40 @@ class BudgetOutcome(NamedTuple):
     note: str
 
 
-# The budget table is data, not code: every bound ADR 0011 §4 fixes for the
-# selected scenarios lives here, so --check-budgets can gate any subset of runs
-# deterministically. Metrics are dotted paths into a subscenario result:
-# ``counters.X`` and ``extra.X`` read those maps, ``flag.X`` reads a top-level
-# subscenario key, and anything else (``median_ms``, ``median_us``,
-# ``p95_loop_delay_ms``) reads the subscenario itself.
+# The budget table is data, not code: every bound ADR 0011 §4 fixes lives here
+# one-for-one - no ADR budget omitted, no row without an ADR budget - so
+# --check-budgets can gate any subset of runs deterministically. Metrics are
+# dotted paths into a subscenario result: ``counters.X`` and ``extra.X`` read
+# those maps, ``flag.X`` reads a top-level subscenario key, and anything else
+# (``median_ms``, ``median_us``, ``p95_loop_delay_ms``) reads the subscenario
+# itself. Every row reports strictly PASS or FAIL; SKIP appears only for a
+# scenario that was not selected via --scenarios.
 _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
+    # B1: cold renders on the sealed pre-baked cache, pool-ready hit, one burst.
+    BudgetCheck("B1", "cold_worker_render", "median_ms", "<=", 4500.0),
+    BudgetCheck("B1", "cold_worker_render", "flag.rounds_actual", "==", 3.0),
     BudgetCheck("B1", "pool_ready_render", "median_ms", "<=", 100.0),
+    BudgetCheck("B1", "burst_4_concurrent_cold", "flag.rounds_actual", "==", 1.0),
     BudgetCheck("B1", "burst_4_concurrent_cold", "extra.peak_deno_processes", "<=", 3.0),
+    # B2: bundled renderer HTTP delivery.
     BudgetCheck("B2", "http_gzip", "median_ms", "<=", 160.0),
     BudgetCheck("B2", "http_gzip_q0", "flag.uncompressed_identity_verified", "==", True),
+    # B3: replaceDenylist bulk validation + single encoding.
     BudgetCheck("B3", "replaceDenylist_50000", "median_ms", "<=", 25.0),
     BudgetCheck("B3", "replaceDenylist_50000", "p95_loop_delay_ms", "<=", 10.0),
     BudgetCheck("B3", "replaceDenylist_50000", "counters.jsonschema_iter_errors_count", "==", 0.0),
     BudgetCheck("B3", "replaceDenylist_50000", "counters.pydantic_to_json_count", ">=", 1.0),
     BudgetCheck("B3", "replaceDenylist_1000", "median_ms", "<=", 1.5),
+    # B4: client-acquisition hot paths and the zero-hit search payload.
     BudgetCheck("B4", "get_async_warm", "counters.create_task_count", "==", 0.0),
-    BudgetCheck("B4", "get_async_warm", "median_us", "<=", 0.05, floor_exempt=True),
+    BudgetCheck("B4", "get_async_warm", "median_us", "<=", 0.25),
+    BudgetCheck("B4", "get_sync_warm", "median_us", "<=", 0.05),
     BudgetCheck("B4", "search_tools_zero_hit", "counters.payload_bytes", "<", 2048.0),
+    # B5: singleflight coalescing and the no-cache sequential proof.
     BudgetCheck("B5", "concurrent_get_100", "counters.upstream_request_count", "==", 1.0),
-    BudgetCheck("B5", "sequential_get_20_no_cache", "counters.upstream_request_count", "==", 20.0),
+    BudgetCheck("B5", "sequential_get_100_no_cache", "counters.upstream_request_count", "==", 100.0),
+    BudgetCheck("B5", "sequential_get_100_no_cache", "flag.rounds_actual", ">=", 30.0),
+    # B6: CSV escaping writes exactly one output file.
     BudgetCheck("B6", "csv_escape", "counters.disk_files_created", "==", 1.0),
 )
 
@@ -691,30 +704,16 @@ def _fmt_budget_value(value: Any) -> str:
     return f"{float(value):.4f}"
 
 
-# The B4 warm ``get_async`` bound (0.05 us/call) sits below the bare-coroutine
-# await floor of the interpreter this repo develops against, so no client can
-# reach it. The exemption applies only when the floor measured in the same run
-# is itself over the budget, and then only while the measured cost stays within
-# twice that floor - a client doing real per-call work (task creation, connection
-# setup) costs an order of magnitude more than any coroutine floor, so the
-# 2x boundary separates "interpreter-bound" from "client work" with a wide margin.
-_FLOOR_EXEMPT_MULTIPLIER = 2.0
-
-
 def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
     """Evaluate every budget row against the run, one outcome per row.
 
-    A row whose scenario was not run, failed, or skipped reports SKIP rather
-    than FAIL: the gate is deterministic over the rows it can measure, and a
-    partial run (``--scenarios B3,B4,B5``) must not masquerade its unmeasured
-    budgets as failures. Only those unrun/skipped/failed rows may SKIP: a row
-    whose scenario ran and whose subscenario did not skip or fail has a broken
-    measurement when its metric is absent or ``None``, and reports FAIL so the
-    gate exits non-zero instead of silently blessing a run that produced no
-    numbers. The floor-exempt B4 row reports NOTE (naming the floor) when the
-    budget is unreachable and the measurement is interpreter-bound; anything
-    above twice the floor - or any budget whose floor is reachable - is judged
-    strictly and FAILs when exceeded.
+    Statuses are strictly PASS or FAIL: a row is SKIP only when its scenario
+    was not selected via ``--scenarios``, so a partial run gates its own
+    budgets without blessing budgets it never measured. A selected scenario
+    that failed, a subscenario that skipped or is absent, or a metric missing
+    from a run result all leave the budget undemonstrated, and report FAIL so
+    the gate exits non-zero instead of silently blessing a run that produced
+    no numbers.
     """
     scenarios = data.get("scenarios", {})
     outcomes: list[BudgetOutcome] = []
@@ -723,39 +722,35 @@ def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
         budget = f"{check.op} {check.threshold}"
         sc = scenarios.get(check.scenario_id)
         if sc is None:
-            outcomes.append(BudgetOutcome(label, check.metric, budget, "n/a", "SKIP", "scenario not run"))
+            outcomes.append(
+                BudgetOutcome(label, check.metric, budget, "n/a", "SKIP", "scenario not selected via --scenarios")
+            )
             continue
+        # The scenario was selected: every later gate is a FAIL, never a SKIP,
+        # because an undemonstrated budget must not exit the gate clean.
         if sc.get("failed"):
-            note = f"scenario failed: {sc.get('error')}"
-            outcomes.append(BudgetOutcome(label, check.metric, budget, "n/a", "SKIP", note))
+            note = f"scenario failed: {sc.get('error')}; budget undemonstrated"
+            outcomes.append(BudgetOutcome(label, check.metric, budget, "n/a", "FAIL", note))
             continue
         sub = sc.get("subscenarios", {}).get(check.subscenario)
         if sub is None or sub.get("skipped"):
-            outcomes.append(BudgetOutcome(label, check.metric, budget, "n/a", "SKIP", "subscenario skipped or absent"))
+            outcomes.append(
+                BudgetOutcome(
+                    label,
+                    check.metric,
+                    budget,
+                    "n/a",
+                    "FAIL",
+                    "subscenario skipped or absent in a selected scenario; budget undemonstrated",
+                )
+            )
             continue
-        # Past the three SKIP gates above, this scenario ran and this
-        # subscenario neither skipped nor failed: a missing or None metric is
-        # a broken measurement, never an unmeasured budget.
         value = _resolve_budget_value(sub, check.metric)
         if value is None:
             outcomes.append(
                 BudgetOutcome(label, check.metric, budget, "n/a", "FAIL", "metric absent from a run result")
             )
             continue
-        if check.floor_exempt and float(value) > float(check.threshold):
-            floor = sub.get("extra", {}).get("coroutine_floor_us")
-            if (
-                floor is not None
-                and float(floor) > float(check.threshold)
-                and float(value) <= float(floor) * _FLOOR_EXEMPT_MULTIPLIER
-            ):
-                note = (
-                    f"the {float(check.threshold):.4g} us budget is below the {float(floor):.4f} us "
-                    "bare-coroutine-await floor measured in this run, and the measured cost stays within "
-                    f"{_FLOOR_EXEMPT_MULTIPLIER:.0f}x that floor: interpreter coroutine overhead, not client work"
-                )
-                outcomes.append(BudgetOutcome(label, check.metric, budget, _fmt_budget_value(value), "NOTE", note))
-                continue
         holds = _budget_holds(check.op, float(value), float(check.threshold))
         outcomes.append(
             BudgetOutcome(label, check.metric, budget, _fmt_budget_value(value), "PASS" if holds else "FAIL", "")
@@ -774,10 +769,10 @@ def _print_budget_table(outcomes: list[BudgetOutcome]) -> None:
     for outcome in outcomes:
         note = f"  ({outcome.note})" if outcome.note else ""
         print(_budget_row(outcome) + note)
-    counts = {"PASS": 0, "NOTE": 0, "FAIL": 0, "SKIP": 0}
+    counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     for outcome in outcomes:
         counts[outcome.status] += 1
-    print(f"\nSummary: {counts['PASS']} PASS, {counts['NOTE']} NOTE, {counts['FAIL']} FAIL, {counts['SKIP']} SKIP")
+    print(f"\nSummary: {counts['PASS']} PASS, {counts['FAIL']} FAIL, {counts['SKIP']} SKIP")
 
 
 def _print_current_summary(data: dict[str, Any]) -> None:

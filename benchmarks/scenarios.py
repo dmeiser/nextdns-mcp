@@ -36,6 +36,7 @@ os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
 
 B1_COLD_ROUND_CAP = 3
 B1_BURST_SIZE = 4
+B4_SYNC_BATCH_REPS = 10
 BENCH_PROFILE_ID = "abc123"
 BENCH_BASE_URL = "https://api.nextdns.io"
 
@@ -1027,6 +1028,40 @@ async def _b4_get_async_sub(measurer: MeasurerProtocol, count: int) -> dict[str,
     )
 
 
+async def _b4_get_sync_sub(measurer: MeasurerProtocol, count: int) -> dict[str, Any]:
+    """Tight-batch timing for a warm sync ``get``, reported per batch.
+
+    Each round runs ``B4_SYNC_BATCH_REPS`` back-to-back batches of ``count``
+    warm ``owner.get()`` lookups and reports every batch's per-call cost; the
+    budget takes the median across all reported samples. Back-to-back batches
+    matter: the harness rests between rounds, and the first batch after a
+    rest pays the CPU's idle-ramp penalty, so one batch per round would
+    report the post-idle cost rather than the warm steady-state cost the
+    budget describes.
+    """
+    mod = _import_any(("nextdns_mcp.clients",))
+    owner_cls = _attr_any(mod, ("LazyAsyncClientOwner",))
+    owner = _owner_with_client(owner_cls, _DummyAsyncClient(), lambda _cfg: None)
+
+    def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
+        samples_ms: list[float] = []
+        for _ in range(B4_SYNC_BATCH_REPS):
+            t0 = time.perf_counter_ns()
+            for _ in range(count):
+                owner.get()
+            batch_us = (time.perf_counter_ns() - t0) / 1000.0 / count
+            samples_ms.append(batch_us / 1000.0)
+        return {"timing_samples_ms": samples_ms}
+
+    return await measurer.measure(
+        "get_sync_warm",
+        run_once,
+        iterations_per_round=count * B4_SYNC_BATCH_REPS,
+        tracemalloc_passes=1,
+        min_loop_window_s=0.2,
+    )
+
+
 async def _b4_acl_sub(measurer: MeasurerProtocol, count: int) -> dict[str, Any]:
     mod = _import_any(("nextdns_mcp.profile_access", "nextdns_mcp.config"))
     fn = _attr_any(mod, ("load_profile_access_control",))
@@ -1141,6 +1176,7 @@ async def _b4_call_log_sub(measurer: MeasurerProtocol, iterations: int = 100) ->
 async def run_b4(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
     subs: dict[str, dict[str, Any]] = {}
     subs["get_async_warm"] = await _b4_get_async_sub(measurer, 10_000)
+    subs["get_sync_warm"] = await _b4_get_sync_sub(measurer, 10_000)
     subs["load_profile_access_control"] = await _b4_acl_sub(measurer, 10_000)
     subs["call_log_write"] = await _b4_call_log_sub(measurer, iterations=100)
 
@@ -1156,10 +1192,17 @@ async def run_b4(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
     return _wrap_scenario(
         "B4",
         "Micro hot paths: client acquisition, ACL load, search_tools, call log",
-        "get_async and ACL over 10k lookups/round (median_us, create_task count); search_tools payloads.",
+        "get_async/get_sync warm lookups in 10k-lookup tight-loop batches (median_us, create_task count); "
+        "ACL, call log, and search_tools payloads.",
         "get_async_warm",
         subs,
-        {"get_async_iterations": 10_000, "acl_iterations": 10_000, "call_log_writes_per_round": 100},
+        {
+            "get_async_iterations": 10_000,
+            "get_sync_batch_size": 10_000,
+            "get_sync_batches_per_round": B4_SYNC_BATCH_REPS,
+            "acl_iterations": 10_000,
+            "call_log_writes_per_round": 100,
+        },
         measurer.rounds,
     )
 
@@ -1202,6 +1245,21 @@ def _analytics_handler(state: dict[str, int]) -> Callable[[httpx.Request], Await
                 200, json={"data": [{"status": "default", "queries": 80}, {"status": "blocked", "queries": 20}]}
             )
         return httpx.Response(200, json={"data": rows})
+
+    return handler
+
+
+def _zero_sleep_handler(state: dict[str, int]) -> Callable[[httpx.Request], httpx.Response]:
+    """A zero-sleep mock transport handler for the no-cache structural check.
+
+    Every request is counted and answered instantly, so a sequential batch
+    measures per-call overhead only and any caching or coalescing would show
+    up as fewer upstream requests than GETs issued.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["requests"] += 1
+        return httpx.Response(200, json={"data": [{"id": "dev1", "queries": 10}]})
 
     return handler
 
@@ -1254,11 +1312,17 @@ async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
     data_mod = _optional_import(("nextdns_mcp.apps.dashboard.data",))
 
     http_state = {"requests": 0}
+    no_cache_state = {"requests": 0}
     env = _base_environ()
     acc = acc_cls(
         base_url=BENCH_BASE_URL,
         headers={"X-Api-Key": env["NEXTDNS_API_KEY"]},
         transport=httpx.MockTransport(_analytics_handler(http_state)),
+    )
+    no_cache_acc = acc_cls(
+        base_url=BENCH_BASE_URL,
+        headers={"X-Api-Key": env["NEXTDNS_API_KEY"]},
+        transport=httpx.MockTransport(_zero_sleep_handler(no_cache_state)),
     )
     subs: dict[str, dict[str, Any]] = {}
 
@@ -1269,9 +1333,13 @@ async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
                 subs[f"concurrent_get_{n}"] = await _b5_concurrent_get(
                     measurer, api_request_payload, http_state, n, f"concurrent_get_{n}"
                 )
-            subs["sequential_get_20_no_cache"] = await _b5_sequential_get(measurer, api_request_payload, http_state, 20)
+            with _serving_owner(_owner_with_client_only(owner_cls, no_cache_acc)):
+                subs["sequential_get_100_no_cache"] = await _b5_sequential_get(
+                    measurer, api_request_payload, no_cache_state, 100
+                )
     finally:
         await acc.aclose()
+        await no_cache_acc.aclose()
 
     fanout_conc = _attr_any(data_mod, ("OVERVIEW_FANOUT_CONCURRENCY",), default=None) if data_mod else None
     diagnostics = {
@@ -1279,11 +1347,16 @@ async def run_b5(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
         "overview_fanout_concurrency": fanout_conc,
         "min_waves_for_12_endpoints": (-(-12 // fanout_conc)) if fanout_conc else None,
         "concurrent_gets_via": "transport.api_request_payload -> AccessControlledClient -> 30ms httpx.MockTransport",
+        "sequential_no_cache_via": (
+            "transport.api_request_payload -> AccessControlledClient -> zero-sleep httpx.MockTransport; "
+            "100 sequential GETs per round over all warmup-excluded rounds"
+        ),
     }
     return _wrap_scenario(
         "B5",
         "Dashboard fan-out and singleflight GET coalescing",
-        "overviewDashboard(section='all') and 50/100 concurrent identical GETs against a 30 ms RTT mock transport.",
+        "overviewDashboard(section='all'), 50/100 concurrent identical GETs on a 30 ms RTT mock transport, "
+        "and 100 sequential GETs per round on a zero-sleep transport proving no post-completion caching.",
         "overviewDashboard_all",
         subs,
         diagnostics,
@@ -1328,28 +1401,40 @@ async def _b5_sequential_get(
     http_state: dict[str, int],
     n: int,
 ) -> dict[str, Any]:
+    """``n`` sequential GETs per round across every warmup-excluded round.
+
+    Sequential calls never overlap, so singleflight cannot coalesce them, and
+    the zero-sleep transport keeps ``--rounds 30`` x 100 calls well under two
+    seconds. Counting upstream requests per round proves each completed GET
+    hits the wire again: no post-completion caching and no TTL read cache.
+    """
     url = f"/profiles/{BENCH_PROFILE_ID}/allowlist"
 
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
         r0 = http_state["requests"]
         for _ in range(n):
             await api_request_payload("GET", url)
+        req_delta = http_state["requests"] - r0
 
         def after() -> dict[str, Any]:
-            req_delta = http_state["requests"] - r0
             return {
                 "counters": {"upstream_request_count": req_delta},
                 "extra": {"upstream_requests_per_get": req_delta / n},
             }
 
-        return {"after": after}
+        def verify() -> None:
+            if req_delta != n:
+                raise AssertionError(
+                    f"sequential GETs issued {req_delta} upstream requests for {n} GETs: "
+                    "a cache or coalescer served repeats after completion"
+                )
+
+        return {"after": after, "verify": verify}
 
     return await measurer.measure(
-        "sequential_get_20_no_cache",
+        f"sequential_get_{n}_no_cache",
         run_once,
         iterations_per_round=n,
-        max_rounds=1,
-        warmup_rounds=0,
         tracemalloc_passes=0,
         min_loop_window_s=0.0,
     )
