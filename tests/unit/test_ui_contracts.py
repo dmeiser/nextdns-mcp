@@ -117,6 +117,52 @@ def _mock_analytics_dispatch(method: str, path: str, params: dict[str, Any] | No
     return {"data": []}
 
 
+def _curated_dispatch(method: str, path: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+    """Fixture payloads for the curated-``Rx`` wire tests, in the API's real shape.
+
+    Unlike :func:`_mock_analytics_dispatch`, the series fixture nests ``times``
+    under ``meta.series`` because :func:`nextdns_mcp.charts.extract_series_fields`
+    reads exactly there - ``plotAnalytics`` needs a plottable chart, not NO_DATA.
+    """
+    if "status;series" in path:
+        return {
+            "meta": {
+                "series": {"times": ["2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z", "2026-12-01T02:00:00Z"]},
+                "pagination": {"cursor": None},
+            },
+            "data": [
+                {"status": "default", "queries": [10, 20, 30]},
+                {"status": "blocked", "queries": [1, 2, 3]},
+            ],
+        }
+    if path.endswith("/analytics/status"):
+        return {"data": [{"status": "default", "queries": 900}, {"status": "blocked", "queries": 100}]}
+    if path.endswith("/analytics/domains"):
+        return {
+            "data": [
+                {"domain": "alpha.example", "queries": 500},
+                {"domain": "beta.test", "queries": 300},
+                {"domain": "gamma.example", "queries": 200},
+            ]
+        }
+    return {"data": []}
+
+
+async def _curated_wire(server: FastMCP, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """The real serialized wire tree an MCP Apps host receives for one entry tool.
+
+    Goes through ``build_mcp_server(...)`` -> ``tools/call`` -> ``structured_content``
+    so the assertions below read the exact bytes the Tier-2 browser test
+    (``tests/integration/test_curated_apps_browser.py``) renders live.
+    """
+    with patch("nextdns_mcp.transport._api_request", AsyncMock(side_effect=_curated_dispatch)):
+        res = await server.call_tool(tool, arguments)
+    assert not res.is_error, f"{tool} failed: {res.structured_content}"
+    structured = res.structured_content
+    assert isinstance(structured, dict)
+    return structured
+
+
 class TestCanonicalRendererAndCSP:
     """Single canonical content-hashed renderer resource and dual-layer CSP."""
 
@@ -727,3 +773,139 @@ class TestGenerativeUIArgumentWiring:
             assert not generated.is_error
             assert generated.structured_content == wire
             assert "extra_arg" in getattr(generated.content[-1], "text", "")
+
+
+class TestCuratedRxWireContracts:
+    """ADR 0005 §3 / ADR 0011 §4 wire contracts: view toggles and filtering stay client-side.
+
+    The deterministic half of the contract: on the real serialized wire trees,
+    the ``viewMode`` Select and every ``DataTable`` search control carry zero
+    ``toolCall`` actions, the stacked plot toggle is a local ``toggleState``,
+    and the only MCP round-trips wired are the two read-only callbacks whose
+    ``onSuccess`` bindings consume ``$result`` - never a ``result_key``. The
+    behavioral half (live headless Chrome, ``< 1 ms`` dispatch, zero bridge
+    calls) is enforced by ``tests/integration/test_curated_apps_browser.py``
+    against these exact wires.
+    """
+
+    @pytest.mark.asyncio
+    async def test_dashboard_view_switch_wire_is_pure_client_side_rx(self) -> None:
+        wire = await _curated_wire(
+            build_mcp_server(_make_config(NEXTDNS_TOOL_SEARCH="off")),
+            "overviewDashboard",
+            {"profile_id": "abc123", "section": "overview"},
+        )
+        assert wire["$prefab"] == {"version": "0.3"}
+        assert wire["state"]["viewMode"] == "table"
+
+        nodes = _walk_nodes(wire["view"])
+        selects = [n for n in nodes if n.get("type") == "Select"]
+        assert len(selects) == 1
+        view_select = selects[0]
+        assert view_select["name"] == "viewMode"
+        options = view_select["children"]
+        assert [(o["type"], o["value"], o["label"]) for o in options] == [
+            ("SelectOption", "table", "Table"),
+            ("SelectOption", "bar", "Bar"),
+            ("SelectOption", "pie", "Pie"),
+        ]
+        # The view switch itself must never reach a tool: no toolCall under the Select.
+        assert not any(n.get("action") == "toolCall" for n in _walk_nodes(view_select))
+
+        # If/Elif/Else gates the three views on local state only.
+        gating = [
+            n
+            for n in nodes
+            if n.get("type") == "Condition"
+            and any(str(c.get("when", "")).startswith("{{ viewMode") for c in n.get("cases", []))
+        ]
+        assert len(gating) == 1
+        gate = gating[0]
+        assert [c["when"] for c in gate["cases"]] == ["{{ viewMode == 'table' }}", "{{ viewMode == 'bar' }}"]
+        table_case = gate["cases"][0]["children"]
+        assert len(table_case) == 1
+        assert table_case[0]["type"] == "DataTable" and table_case[0]["rows"] == "{{ rows }}"
+        assert gate["cases"][1]["children"][0]["type"] == "BarChart"
+        assert isinstance(gate["else"], list)
+        assert gate["else"][0]["type"] == "PieChart"
+
+        # Every dashboard table is searchable and paginated 25-at-a-time; the
+        # Rx-bound ones are always paginated, the static lists are not (they
+        # sit below the page size by design).
+        tables = [n for n in nodes if n.get("type") == "DataTable"]
+        assert len(tables) == 4
+        assert all(t["search"] is True and t["pageSize"] == 25 for t in tables)
+        rx_tables = [t for t in tables if isinstance(t["rows"], str)]
+        assert {t["rows"] for t in rx_tables} == {"{{ rows }}", "{{ records }}"}
+        assert all(t["paginated"] is True for t in rx_tables)
+        # Filtering is client-side too: no toolCall hides under any table.
+        assert not any(n.get("action") == "toolCall" for t in tables for n in _walk_nodes(t))
+
+    @pytest.mark.asyncio
+    async def test_dashboard_tool_calls_bind_result_state_without_result_key(self) -> None:
+        wire = await _curated_wire(
+            build_mcp_server(_make_config(NEXTDNS_TOOL_SEARCH="off")),
+            "overviewDashboard",
+            {"profile_id": "abc123", "section": "overview"},
+        )
+        nodes = _walk_nodes(wire["view"])
+        calls = [n for n in nodes if n.get("action") == "toolCall"]
+        assert len(calls) == 2
+        by_tool = {c["tool"]: c for c in calls}
+        assert set(by_tool) == {"refreshDashboardSection", "domainLookup"}
+
+        expected_bindings = {
+            "refreshDashboardSection": {
+                "rows": "{{ $result.rows }}",
+                "chartRows": "{{ $result.chartRows }}",
+                "summary": "{{ $result.summary }}",
+            },
+            "domainLookup": {
+                "records": "{{ $result.records }}",
+                "summary": "{{ $result.summary }}",
+            },
+        }
+        for tool, call in by_tool.items():
+            actions = call["onSuccess"]
+            assert isinstance(actions, list) and actions
+            assert all(a.get("action") == "setState" for a in actions)
+            states = {a["key"]: a["value"] for a in actions}
+            assert states == expected_bindings[tool]
+            assert all("$result" in str(value) for value in states.values())
+            # FastMCP 4.2.9 drops a nonexistent result_key argument silently;
+            # the wire must never carry one (ADR 0005 §3).
+            assert "result_key" not in call and "resultKey" not in call
+        blob = json.dumps(wire)
+        assert "result_key" not in blob and "resultKey" not in blob
+
+    @pytest.mark.asyncio
+    async def test_plot_stacked_toggle_is_local_state_with_zero_tool_calls(self) -> None:
+        wire = await _curated_wire(
+            build_mcp_server(_make_config(NEXTDNS_TOOL_SEARCH="off")),
+            "plotAnalytics",
+            {"metric": "status", "profile_id": "abc123", "interval": 3600},
+        )
+        assert wire["$prefab"] == {"version": "0.3"}
+        assert wire["state"]["stacked"] is False
+        assert isinstance(wire["state"]["summary"], str) and wire["state"]["summary"]
+
+        nodes = _walk_nodes(wire["view"])
+        # Zero MCP calls anywhere: the stacked toggle is pure local state.
+        assert not any(n.get("action") == "toolCall" for n in nodes)
+
+        buttons = [n for n in nodes if n.get("type") == "Button"]
+        assert len(buttons) == 1
+        assert buttons[0]["label"] == "Toggle Stacked"
+        assert buttons[0]["onClick"] == {"action": "toggleState", "key": "stacked"}
+
+        gating = [n for n in nodes if n.get("type") == "Condition"]
+        assert len(gating) == 1
+        gate = gating[0]
+        assert gate["cases"][0]["when"] == "{{ stacked }}"
+        stacked_chart = gate["cases"][0]["children"][0]
+        plain_chart = gate["else"][0]
+        assert stacked_chart["type"] == "AreaChart" and plain_chart["type"] == "AreaChart"
+        assert stacked_chart["stacked"] is True and plain_chart["stacked"] is False
+        # Hex-only series colors on both branches (ADR 0005 §3).
+        for chart in (stacked_chart, plain_chart):
+            assert all(_HEX_COLOR_RE.fullmatch(s["color"]) for s in chart["series"])
