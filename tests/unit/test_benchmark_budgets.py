@@ -4,9 +4,10 @@ The budget table judges ``counters.*`` and ``extra.*`` rows on the min/max
 observed across every measured round, never on the mean or median: a
 minority round that breaks a structural bound must fail the gate even when
 the aggregate blesses it. These tests pin the harness's extrema recording
-(``counters_min``/``counters_max``/``extra_min``/``extra_max``) and the
-fail-closed evaluation of every Round-4 mixed-round counterexample, plus a
-uniform run that must pass all 46 rows with 0 FAIL and 0 SKIP.
+(``counters_min``/``counters_max``/``extra_min``/``extra_max``) - including
+the omission of keys missing from any measured round - and the fail-closed
+evaluation of every Round-4 mixed-round counterexample, plus a uniform run
+that must pass all 46 rows with 0 FAIL and 0 SKIP.
 """
 
 from __future__ import annotations
@@ -78,13 +79,15 @@ def _row(outcomes: list[harness.BudgetOutcome], label: str, metric: str) -> harn
 async def test_roundmeasurer_records_extrema_across_mixed_rounds() -> None:
     """counters_min/max and extra_min/max bracket every round; aggregates stay alongside.
 
-    Round 2 deliberately omits ``custom_counter``: a round that did not
-    report the key demonstrated nothing for it, so the extrema default that
-    round to 0 while ``_counter_means`` keeps averaging the reporting rounds.
+    Round 2 deliberately omits ``custom_counter`` and ``outbound_network_sockets``:
+    a round that did not report the key demonstrated nothing for it, so the
+    extrema maps omit the key entirely - the budget gate fails closed on it -
+    while ``_counter_means`` and the extra median keep summarizing only the
+    reporting rounds.
     """
     rounds: list[dict[str, Any]] = [
         {"custom_counter": 5.0, "payload": 100.0, "sockets": 0.0, "dumps": 0},
-        {"payload": 3000.0, "sockets": 1.0, "dumps": 2},  # custom_counter absent this round
+        {"payload": 3000.0, "dumps": 2},  # custom_counter and sockets absent this round
         {"custom_counter": 7.0, "payload": 200.0, "sockets": 0.0, "dumps": 1},
     ]
     calls = iter(rounds)
@@ -96,26 +99,87 @@ async def test_roundmeasurer_records_extrema_across_mixed_rounds() -> None:
         counters: dict[str, Any] = {"payload_bytes": spec["payload"]}
         if "custom_counter" in spec:
             counters["custom_counter"] = spec["custom_counter"]
-        return {"counters": counters, "extra": {"outbound_network_sockets": spec["sockets"]}}
+        extra: dict[str, Any] = {}
+        if "sockets" in spec:
+            extra["outbound_network_sockets"] = spec["sockets"]
+        return {"counters": counters, "extra": extra}
 
     measurer = harness.RoundMeasurer(rounds=3, warmup=0)
     sub = await measurer.measure("mixed", run_once, min_loop_window_s=0.0, tracemalloc_passes=0)
 
-    # The key missing in round 2 defaults that round to 0 for the extrema.
-    assert sub["counters_min"]["custom_counter"] == 0
-    assert sub["counters_max"]["custom_counter"] == 7
-    # The mean still averages only the reporting rounds, as before.
+    # Partially sampled keys are omitted from the extrema, never defaulted to 0.
+    assert "custom_counter" not in sub["counters_min"]
+    assert "custom_counter" not in sub["counters_max"]
+    assert "outbound_network_sockets" not in sub["extra_min"]
+    assert "outbound_network_sockets" not in sub["extra_max"]
+    # The aggregates still summarize only the reporting rounds, as before.
     assert sub["counters"]["custom_counter"] == 6
+    assert sub["extra"]["outbound_network_sockets"] == 0.0  # the median of [0.0, 0.0]
+    # Keys sampled in every round keep their extrema.
     assert sub["counters_min"]["payload_bytes"] == 100
     assert sub["counters_max"]["payload_bytes"] == 3000
-    assert sub["extra_min"]["outbound_network_sockets"] == 0.0
-    assert sub["extra_max"]["outbound_network_sockets"] == 1.0
-    assert sub["extra"]["outbound_network_sockets"] == 0.0  # the median, still recorded
     # CounterScope saw 0, 2, and 1 json.dumps calls across the three rounds.
     assert sub["counters_min"]["json_dumps_count"] == 0
     assert sub["counters_max"]["json_dumps_count"] == 2
     assert sub["rounds_actual"] == 3
     assert sub["skipped"] is False
+
+
+def test_partially_sampled_keys_omit_extrema_and_fail_closed() -> None:
+    """A key reported in fewer rounds than were measured is omitted and FAILs the gate.
+
+    ``subprocess_spawn_count`` is a STANDARD_COUNTER, and the zero-default
+    loop in ``_build_measurement`` must not re-populate it after
+    ``_sample_extremes`` dropped it for the missing round: an inferred
+    ``(0.0, 0.0)`` would bless ``== 0`` or upper-bound budgets on a run
+    whose rounds never demonstrated them. The partially sampled
+    ``outbound_network_sockets`` is omitted from the extra extrema too, so
+    both rows report FAIL on missing extrema while fully sampled rows still
+    evaluate normally.
+    """
+    sub = harness._build_measurement(
+        name="cold_worker_render",
+        rounds_target=3,
+        n_warm=0,
+        iterations_per_round=1,
+        round_walls_ms=[1.0, 2.0, 3.0],
+        individual_ms=[],
+        delays_ms=[0.5],
+        rss_before_kb=100,
+        rss_after_kb=100,
+        rss_max_sampled_kb=100,
+        vmhwm_kb=100,
+        tm_bytes=[],
+        counter_samples={
+            # STANDARD_COUNTER reported in only 2 of the 3 measured rounds.
+            "subprocess_spawn_count": [1.0, 1.0],
+            "json_dumps_count": [0.0, 0.0, 0.0],
+        },
+        extra_samples={
+            # extra key reported in only 2 of the 3 measured rounds.
+            "outbound_network_sockets": [0.0, 0.0],
+        },
+    )
+    assert "subprocess_spawn_count" not in sub["counters_min"]
+    assert "subprocess_spawn_count" not in sub["counters_max"]
+    assert "outbound_network_sockets" not in sub["extra_min"]
+    assert "outbound_network_sockets" not in sub["extra_max"]
+    # Fully sampled keys keep their extrema; aggregates still summarize.
+    assert sub["counters_min"]["json_dumps_count"] == sub["counters_max"]["json_dumps_count"] == 0
+    assert sub["counters"]["subprocess_spawn_count"] == 1
+    assert sub["extra"]["outbound_network_sockets"] == 0.0
+    outcomes = harness._check_budgets(_run_with("B1", {"cold_worker_render": sub}))
+    spawn = _row(outcomes, "B1.cold_worker_render", "counters.subprocess_spawn_count")
+    assert spawn.status == "FAIL"
+    assert spawn.value == "n/a"
+    assert "extrema" in spawn.note
+    sockets = _row(outcomes, "B1.cold_worker_render", "extra.outbound_network_sockets")
+    assert sockets.status == "FAIL"
+    assert sockets.value == "n/a"
+    assert "extrema" in sockets.note
+    # The non-structural rows in the same subscenario still evaluate.
+    assert _row(outcomes, "B1.cold_worker_render", "median_ms").status == "PASS"
+    assert _row(outcomes, "B1.cold_worker_render", "flag.rounds_actual").status == "PASS"
 
 
 async def test_roundmeasurer_single_round_min_equals_max() -> None:

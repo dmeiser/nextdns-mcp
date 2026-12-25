@@ -1792,19 +1792,24 @@ def _dockerfile_instructions(text: str) -> tuple[list[str], bool]:
     ``\\`` at end of file leaves an unterminated buffer that Docker itself
     refuses to build: the buffer is dropped here and the flag is reported by
     ``_check_dockerfile_terminator``, never read as a completed instruction
-    that would fail open."""
+    that would fail open. The flag is an explicit boolean, not ``bool(buffer)``:
+    a bare ``\\`` line collapses the buffer to empty, and that must still
+    report mid-instruction instead of failing open."""
     instructions: list[str] = []
     buffer = ""
+    dangling = False
     for line in text.splitlines():
         if COMMENT_LINE_RE.match(line) or not line.strip():
             continue
         buffer = f"{buffer} {line.strip()}" if buffer else line.strip()
         if buffer.endswith("\\"):
+            dangling = True
             buffer = buffer[:-1].rstrip()
             continue
         instructions.append(buffer)
         buffer = ""
-    return instructions, bool(buffer)
+        dangling = False
+    return instructions, dangling
 
 
 def _check_dockerfile_terminator(repo_root: Path, errors: list[str]) -> None:

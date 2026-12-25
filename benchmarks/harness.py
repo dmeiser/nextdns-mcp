@@ -339,25 +339,24 @@ def _accumulate(store: dict[str, list[float]], values: dict[str, float]) -> None
 
 
 def _sample_extremes(samples: dict[str, list[float]], rounds_actual: int) -> dict[str, tuple[float, float]]:
-    """Per-round ``(min, max)`` for every sampled key, with missed rounds counted as 0.
+    """Per-round ``(min, max)`` for every key sampled in every measured round.
 
     ``_counter_means`` averages only the rounds a key appeared in, so a
     minority-round violation averages away and a gate built on the mean can
     bless a round that broke it. Extrema bracket every measured round
-    instead. A key absent from one round's sample demonstrated nothing for
-    that round, so the missing round contributes 0 - the same default the
-    aggregate maps use - which fails the gate closed on any spread.
+    instead. A key absent from some rounds' samples demonstrated nothing
+    for those rounds, so it is omitted from the spread entirely: the budget
+    gate fails closed on a key without extrema rather than bless an inferred
+    zero for the missing rounds.
     """
     spread: dict[str, tuple[float, float]] = {}
     for key, vals in samples.items():
         if not vals:
             continue
-        low = min(vals)
-        high = max(vals)
         if rounds_actual > len(vals):
-            low = min(low, 0.0)
-            high = max(high, 0.0)
-        spread[key] = (low, high)
+            # Omit partially sampled keys so the budget gate fails closed.
+            continue
+        spread[key] = (min(vals), max(vals))
     return spread
 
 
@@ -395,10 +394,14 @@ def _build_measurement(
     for key in STANDARD_COUNTERS:
         counters.setdefault(key, 0)
     counter_spread = _sample_extremes(counter_samples, len(round_walls_ms))
-    # Mirror the aggregate's zero defaults into the extrema maps so every key
-    # the gates read has per-round endpoints, never a mean or median.
+    # Mirror the aggregate's zero defaults into the extrema maps only for
+    # STANDARD_COUNTERS no round ever sampled. A key some rounds reported
+    # but others dropped stays omitted from the extrema, so the gate fails
+    # closed on it instead of blessing an inferred (0.0, 0.0).
+    seen_keys = set(counter_samples)
     for key in STANDARD_COUNTERS:
-        counter_spread.setdefault(key, (0.0, 0.0))
+        if key not in seen_keys:
+            counter_spread[key] = (0.0, 0.0)
     extra_spread = _sample_extremes(extra_samples, len(round_walls_ms))
     counters_min = {key: _int_or_float(low) for key, (low, _high) in counter_spread.items()}
     counters_max = {key: _int_or_float(high) for key, (_low, high) in counter_spread.items()}

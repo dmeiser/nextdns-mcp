@@ -2667,6 +2667,31 @@ def test_check_repo_dangling_continuation_fails_closed(tmp_path: Path) -> None:
         dockerfile.write_text(original, encoding="utf-8")
 
 
+def test_check_repo_bare_backslash_eof_fails_closed(tmp_path: Path) -> None:
+    """A bare ``\\`` line appended at EOF collapses the parser's buffer to
+    empty, so the dangling flag must be an explicit boolean rather than
+    ``bool(buffer)`` — or the unterminated continuation fails open. Every
+    instruction above the bare line is complete, yet the file still ends
+    mid-continuation: ``_dockerfile_instructions`` reports it, and ``check_repo``
+    reddens the terminator without reddening any other image contract."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    # A bare backslash line after completed instructions: nothing is truncated
+    # away, yet the file still ends mid-continuation.
+    text = original + "\\\n"
+    instructions, dangling = check_workflows._dockerfile_instructions(text)
+    assert dangling is True
+    assert instructions == check_workflows._dockerfile_instructions(original)[0]
+    dockerfile.write_text(text, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("ends with an unterminated backslash continuation" in err for err in errors), errors
+        assert not any("the runtime stage must end" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
 def test_check_workflows_commented_guard_terminators_fail_closed(tmp_path: Path) -> None:
     """A commented-out exit is not a termination: the fork short-circuit and the
     unreadable-decision branch must really exit inside their guards, so a guard
