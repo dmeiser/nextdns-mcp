@@ -20,6 +20,7 @@ Adopting `FastMCPApp` in `fastmcp==4.2.9` and `prefab-ui==0.21.1` requires solvi
 2. **One canonical content-hashed renderer resource, CSP, and HTTP compression.**
    - Register exactly one bundled self-contained renderer resource at `ui://nextdns/renderer-<sha12>.html` (`PREFAB_BUNDLED_RENDERER=1` default) shared by curated and generative UI ([ADR 0002](0002-generative-ui-opt-in-provider.md)); never advertise upstream auto-renderer URIs or register duplicate `ui://nextdns/...` resources.
    - Declare explicit empty `ResourceCSP` lists (`resourceDomains`, `connectDomains`, `frameDomains`, `baseUriDomains` all `[]`) in resource `meta.ui.csp` and inject `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">` into the HTML.
+   - Enforce the resulting CSP contract live ([ADR 0011](0011-deterministic-gates.md)): under this mandatory no-`'unsafe-eval'` `<meta>` CSP the bundled `prefab-ui==0.21.1` renderer produces `0` external/resource CSP violations and `0` post-render interaction CSP violations across every view toggle, table filter, and plot toggle, permitting at most `1` caught startup violation with `blockedURI` `"eval"` from upstream Zod's JIT feature-detection fallback (`new Function`) during initial bundle load, which the bundle catches and falls back to its non-JIT path.
    - Keep `GzipNegotiationMiddleware` outermost (preventing Starlette's case-sensitive `"gzip"` substring check from compressing `Accept-Encoding: gzip;q=0`) ahead of `GZipMiddleware(compresslevel=5)` (numeric delivery gates in [ADR 0011](0011-deterministic-gates.md)).
 
 3. **Client-side `Rx` layouts, read-only `visibility=["app"]` callbacks, and visibility rules.**
@@ -33,6 +34,6 @@ Adopting `FastMCPApp` in `fastmcp==4.2.9` and `prefab-ui==0.21.1` requires solvi
 
 ## Consequences
 
-- Non-App hosts retain the full JSON surface and receive concise Markdown digests on visual entry tools, while MCP Apps hosts get sub-millisecond zero-call `Rx` view toggles and namespace-safe read-only refresh callbacks.
+- Non-App hosts retain the full JSON surface and receive concise Markdown digests on visual entry tools, while MCP Apps hosts get zero-call `Rx` view toggles that complete synchronous client-side state/event dispatch at warm median `< 1 ms` and commit rendered DOM/SVG updates at warm median `<= 100 ms` (React commit plus Recharts `ResizeObserver` frame layout), plus namespace-safe read-only refresh callbacks.
 - One content-hashed renderer resource eliminates duplicate registrations, ensures explicit dual-layer CSP enforcement, and allows MCP hosts to cache the ~7 MB bundle by URI.
 - Pure `charts.py` and declarative `import-linter` contracts keep OpenAPI tool startup free of `prefab_ui` without brittle source-grepping boundary tests.

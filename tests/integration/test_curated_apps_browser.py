@@ -1,9 +1,15 @@
 """Tier-2 live behavioral contract: curated Rx apps in real headless Chrome.
 
-ADR 0005 §3 / ADR 0011 §4 require that curated ``Rx`` view toggles and
-``DataTable`` filtering update client-side in ``< 1 ms`` with ``0`` MCP
-``tools/call`` or upstream HTTP requests. This module enforces the
-behavioral half against the real rendered apps:
+ADR 0005 §2-§3 / ADR 0011 §4 require that curated ``Rx`` view toggles and
+``DataTable`` filtering complete synchronous client-side state/event
+dispatch at warm median ``< 1 ms`` and commit rendered DOM/SVG updates
+locally at warm median ``<= 100 ms`` (accounting for the React commit plus
+the Recharts ``ResizeObserver`` frame layout) with ``0`` MCP ``tools/call``
+or upstream HTTP requests, and that the bundled ``prefab-ui==0.21.1``
+renderer record ``0`` external or resource CSP violations and ``0`` new
+CSP violations after render under the mandatory no-``'unsafe-eval'``
+``<meta>`` CSP. This module enforces the behavioral half against the
+real rendered apps:
 
 * serves the EXACT ``bundled_renderer_html()`` bytes at ``/renderer.html``
   and an MCP Apps host page (iframe + inline bridge) at ``/`` from a
@@ -13,12 +19,15 @@ behavioral half against the real rendered apps:
   count is snapshotted at delivery and re-checked after every interaction;
 * launches ``google-chrome --headless=new`` with CDP and drives the
   rendered DOM with real clicks and real typing;
-* asserts the contract: warm-median dispatch ``< 1 ms`` (measured in-page
-  with ``performance.now()`` on the iframe document's clock), local DOM
-  update with no async round-trip, ``0`` bridge ``tools/call``, ``0``
+* asserts the contract: warm-median synchronous client-side dispatch
+  ``< 1 ms`` and warm-median rendered DOM/SVG update ``<= 100 ms``
+  (measured in-page with ``performance.now()`` on the iframe document's
+  clock; the update budget covers the React commit plus Recharts
+  ``ResizeObserver`` frame layout), ``0`` bridge ``tools/call``, ``0``
   upstream HTTP after delivery, ``0`` external network requests, ``0``
-  console errors, ``0`` uncaught exceptions, ``0`` Log error entries, and
-  non-zero SVG chart dimensions before and after every toggle.
+  console errors, ``0`` uncaught exceptions, ``0`` Log error entries, a
+  post-render CSP ledger byte-identical to the snapshot taken right after
+  render, and non-zero SVG chart dimensions before and after every toggle.
 
 CSP accounting: the renderer fires exactly one caught violation per load,
 inherent to the upstream prefab-ui 0.21.1 bundle under ADR 0005's CSP
@@ -26,9 +35,13 @@ inherent to the upstream prefab-ui 0.21.1 bundle under ADR 0005's CSP
 ``$ZodObjectJIT`` lazy schema compilation calls ``new Function`` during
 bundle module init (before ``ui/initialize``), Chrome blocks it
 (``blockedURI`` ``"eval"``), the bundle catches the ``EvalError`` and falls
-back to its non-JIT path, and the app renders fine. The tests therefore
-assert zero resource-blocking violations and allow at most that single
-known, caught codegen artifact; everything else must be strictly zero.
+back to its non-JIT path, and the app renders fine. The tests snapshot
+this ledger right after ``await_render`` (before any interaction), require
+it to hold at most that single known, caught startup artifact (pinned by
+``blockedURI`` ``"eval"`` plus the ``/renderer.html`` source file), and
+require the final audit ledger to be byte-identical to the snapshot:
+``0`` new post-render CSP violations of any kind across every view toggle,
+table filter, and plot toggle, and ``0`` external/resource CSP violations.
 
 These tests run LIVE and must pass whenever a Chrome binary is on PATH;
 they skip only when ``google-chrome``/``chromium``/``chromium-browser``
@@ -66,6 +79,11 @@ _CDP_TIMEOUT_S = 30.0
 # A local React render settles in tens of ms; a server-mediated update would
 # take seconds (LLM turn + upstream fetch), so this bounds "no round-trip".
 _UPDATE_BOUND_MS = 500.0
+# Warm-median rendered DOM/SVG update budget (ADR 0005 / ADR 0011 §4): the
+# React commit plus the Recharts ResizeObserver frame layout settle in tens
+# of ms, so a warm median above this bound means the update stopped being
+# purely local.
+_UPDATE_MEDIAN_BOUND_MS = 100.0
 
 
 def _find_chrome() -> str | None:
@@ -132,6 +150,33 @@ def _median(values: list[float]) -> float:
     n = len(ordered)
     mid = n // 2
     return ordered[mid] if n % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _assert_latency_contract(
+    dispatch_samples: list[float], update_samples: list[float], label: str
+) -> tuple[float, float]:
+    """Enforce the two-tier client-side budget for one measured interaction.
+
+    Synchronous client-side state/event dispatch must stay under ``1 ms`` at
+    the warm median, and the rendered DOM/SVG update (React commit plus
+    Recharts ``ResizeObserver`` frame layout) must commit under
+    ``_UPDATE_MEDIAN_BOUND_MS`` at the warm median. Failure messages carry
+    BOTH medians and every sample so a regression or flake is diagnosable
+    from the assertion text alone. Returns ``(dispatch_median, update_median)``.
+    """
+    assert dispatch_samples and update_samples, f"{label}: measured samples are missing"
+    dispatch_median = _median(dispatch_samples)
+    update_median = _median(update_samples)
+    assert dispatch_median < 1.0, (
+        f"{label}: warm synchronous dispatch median {dispatch_median} ms violates < 1 ms "
+        f"(dispatch samples {dispatch_samples} ms; update samples {update_samples} ms)"
+    )
+    assert update_median <= _UPDATE_MEDIAN_BOUND_MS, (
+        f"{label}: warm rendered DOM/SVG update median {update_median} ms exceeds "
+        f"{_UPDATE_MEDIAN_BOUND_MS} ms (dispatch samples {dispatch_samples} ms; "
+        f"update samples {update_samples} ms)"
+    )
+    return dispatch_median, update_median
 
 
 def _is_known_csp_artifact(violation: dict[str, Any]) -> bool:
@@ -660,6 +705,11 @@ class _LiveSession:
     async def plot_toggle(self) -> dict[str, Any]:
         return await self.evaluate("window.__plotToggleOnce()", await_promise=True)
 
+    async def csp_violations(self) -> list[dict[str, Any]]:
+        """Read the iframe CSP ledger; reading never clears or disturbs audit state."""
+        assert self._cdp is not None
+        return await self.evaluate("document.getElementById('app').contentWindow.__cspViolations || []")
+
     def _network_urls(self) -> list[str]:
         assert self._cdp is not None
         return [
@@ -688,7 +738,7 @@ class _LiveSession:
                 for event in events
                 if event.get("method") == "Log.entryAdded" and event["params"]["entry"]["level"] == "error"
             ),
-            "csp_violations": await self.evaluate("document.getElementById('app').contentWindow.__cspViolations || []"),
+            "csp_violations": await self.csp_violations(),
         }
 
 
@@ -708,6 +758,13 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
 
         async with _LiveSession(wire) as session:
             await session.await_render("NextDNS Overview Dashboard")
+            # Snapshot the CSP ledger right after render and BEFORE any
+            # interaction: the bundle-load zod-JIT artifact (if Chrome flags
+            # it) is already recorded here, and every view toggle, filter,
+            # and the final audit must leave this list byte-identical.
+            initial_csp = await session.csp_violations()
+            assert len(initial_csp) <= 1, initial_csp
+            assert all(_is_known_csp_artifact(v) for v in initial_csp), initial_csp
             # The origin served the exact bundled renderer bytes.
             assert session.served_renderer() == bundled_renderer_html().encode("utf-8")
             # Initial state: table view, three seeded rows, series chart rendered.
@@ -723,6 +780,7 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
             await session.toggle("Interactive Explorer", "Pie")
 
             toggle_samples: list[float] = []
+            toggle_updates: list[float] = []
             for i in range(10):
                 label = "Bar" if i % 2 == 0 else "Pie"
                 sample = await session.toggle("Interactive Explorer", label)
@@ -730,12 +788,15 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
                 assert 0 < sample["updateMs"] < _UPDATE_BOUND_MS, sample
                 assert sample["svgs"] and all(s["w"] > 0 and s["h"] > 0 for s in sample["svgs"]), sample
                 toggle_samples.append(sample["dispatchMs"])
+                toggle_updates.append(sample["updateMs"])
             # Return to the table view (also measured; the search contract needs it).
             back = await session.toggle("Interactive Explorer", "Table")
             assert "error" not in back and 0 < back["updateMs"] < _UPDATE_BOUND_MS, back
             toggle_samples.append(back["dispatchMs"])
-            toggle_median = _median(toggle_samples)
-            assert toggle_median < 1.0, f"warm toggle dispatch median {toggle_median} ms violates < 1 ms"
+            toggle_updates.append(back["updateMs"])
+            toggle_median, toggle_update_median = _assert_latency_contract(
+                toggle_samples, toggle_updates, "dashboard viewMode toggle"
+            )
 
             # Functional filter: "example" keeps alpha/gamma and drops beta.test - client-side.
             filtered = await session.search("Interactive Explorer", "example")
@@ -751,14 +812,17 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
             # (Start with "" - the functional check left the filter on "example", and
             # re-setting the same value changes nothing for the poller to detect.)
             search_samples: list[float] = []
+            search_updates: list[float] = []
             for i in range(10):
                 query = "" if i % 2 == 0 else "example"
                 sample = await session.search("Interactive Explorer", query)
                 assert "error" not in sample, sample
                 assert 0 < sample["updateMs"] < _UPDATE_BOUND_MS, sample
                 search_samples.append(sample["dispatchMs"])
-            search_median = _median(search_samples)
-            assert search_median < 1.0, f"warm filter dispatch median {search_median} ms violates < 1 ms"
+                search_updates.append(sample["updateMs"])
+            search_median, search_update_median = _assert_latency_contract(
+                search_samples, search_updates, "dashboard table filter"
+            )
             # Restore the unfiltered state and confirm all three rows came back.
             await session.search("Interactive Explorer", "")
             final_rows = await session.card_rows("Interactive Explorer")
@@ -770,6 +834,11 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
             assert report["console_errors"] == 0, report
             assert report["exceptions"] == 0, report
             assert report["log_errors"] == 0, report
+            # Zero NEW CSP violations of any kind after render: every view
+            # toggle and filter interaction must leave the ledger exactly as
+            # the post-render snapshot found it (at most the one caught
+            # startup zod-JIT artifact, and zero external/resource violations).
+            assert report["csp_violations"] == initial_csp, report
             assert all(_is_known_csp_artifact(v) for v in report["csp_violations"]), report
             assert len(report["csp_violations"]) <= 1, report
         assert mock_fetch.await_count == upstream_at_delivery, "interaction reached upstream HTTP"
@@ -779,9 +848,15 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
                 {
                     "toggle_dispatch_median_ms": toggle_median,
                     "toggle_dispatch_samples_ms": toggle_samples,
+                    "toggle_update_median_ms": toggle_update_median,
+                    "toggle_update_samples_ms": toggle_updates,
                     "search_dispatch_median_ms": search_median,
                     "search_dispatch_samples_ms": search_samples,
+                    "search_update_median_ms": search_update_median,
+                    "search_update_samples_ms": search_updates,
                     "page_svg_dims": page_svgs,
+                    "initial_csp_violations": initial_csp,
+                    "final_csp_violations": report["csp_violations"],
                     "audit": report,
                 }
             ),
@@ -804,6 +879,13 @@ async def test_plot_stacked_toggle_is_client_side_and_preserves_the_chart() -> N
 
         async with _LiveSession(wire) as session:
             await session.await_render("NextDNS Analytics: status")
+            # Snapshot the CSP ledger right after render and BEFORE any
+            # interaction: the bundle-load zod-JIT artifact (if Chrome flags
+            # it) is already recorded here, and every stacked toggle and the
+            # final audit must leave this list byte-identical.
+            initial_csp = await session.csp_violations()
+            assert len(initial_csp) <= 1, initial_csp
+            assert all(_is_known_csp_artifact(v) for v in initial_csp), initial_csp
             assert session.served_renderer() == bundled_renderer_html().encode("utf-8")
             initial = await session.plot_info()
             assert initial["heading"] == "NextDNS Analytics: status", initial
@@ -815,14 +897,15 @@ async def test_plot_stacked_toggle_is_client_side_and_preserves_the_chart() -> N
             await session.plot_toggle()
             await session.plot_toggle()
             samples: list[float] = []
+            updates: list[float] = []
             for _ in range(8):
                 sample = await session.plot_toggle()
                 assert "error" not in sample, sample
                 assert 0 < sample["updateMs"] < _UPDATE_BOUND_MS, sample
                 assert sample["svgs"] and all(svg["w"] > 0 and svg["h"] > 0 for svg in sample["svgs"]), sample
                 samples.append(sample["dispatchMs"])
-            sample_median = _median(samples)
-            assert sample_median < 1.0, f"warm stacked-toggle dispatch median {sample_median} ms violates < 1 ms"
+                updates.append(sample["updateMs"])
+            sample_median, update_median = _assert_latency_contract(samples, updates, "plot stacked toggle")
 
             final = await session.plot_info()
             assert len(final["svgs"]) == len(initial["svgs"]), final
@@ -838,6 +921,11 @@ async def test_plot_stacked_toggle_is_client_side_and_preserves_the_chart() -> N
             assert report["console_errors"] == 0, report
             assert report["exceptions"] == 0, report
             assert report["log_errors"] == 0, report
+            # Zero NEW CSP violations of any kind after render: every stacked
+            # toggle must leave the ledger exactly as the post-render snapshot
+            # found it (at most the one caught startup zod-JIT artifact, and
+            # zero external/resource violations).
+            assert report["csp_violations"] == initial_csp, report
             assert all(_is_known_csp_artifact(v) for v in report["csp_violations"]), report
             assert len(report["csp_violations"]) <= 1, report
         assert mock_fetch.await_count == upstream_at_delivery, "interaction reached upstream HTTP"
@@ -847,8 +935,12 @@ async def test_plot_stacked_toggle_is_client_side_and_preserves_the_chart() -> N
                 {
                     "toggle_dispatch_median_ms": sample_median,
                     "toggle_dispatch_samples_ms": samples,
+                    "toggle_update_median_ms": update_median,
+                    "toggle_update_samples_ms": updates,
                     "initial_svg_dims": initial["svgs"],
                     "final_svg_dims": final["svgs"],
+                    "initial_csp_violations": initial_csp,
+                    "final_csp_violations": report["csp_violations"],
                     "audit": report,
                 }
             ),
