@@ -10,10 +10,12 @@ table: every bound that the selected scenarios measured must hold, or the
 process exits non-zero. Every row reports strictly PASS or FAIL; a row is SKIP
 only when its scenario was not selected via ``--scenarios``, so a partial run
 such as ``--scenarios B3,B4,B5`` gates its own budgets without blessing
-budgets it never measured. A selected scenario that failed, a subscenario that
-skipped or is absent, or a metric missing from a run result all leave the
-budget undemonstrated: those rows report FAIL so the gate cannot exit clean on
-a run that failed to produce its numbers.
+budgets it never measured. Structural ``counters.*`` and ``extra.*`` rows are
+judged on the per-round min/max extrema spanning every measured round, so one
+violating round cannot average or median away. A selected scenario that
+failed, a subscenario that skipped or is absent, or a metric missing from a
+run result all leave the budget undemonstrated: those rows report FAIL so the
+gate cannot exit clean on a run that failed to produce its numbers.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 from unittest import mock
 
 from . import scenarios as scen
@@ -336,6 +338,29 @@ def _accumulate(store: dict[str, list[float]], values: dict[str, float]) -> None
         store.setdefault(key, []).append(float(value))
 
 
+def _sample_extremes(samples: dict[str, list[float]], rounds_actual: int) -> dict[str, tuple[float, float]]:
+    """Per-round ``(min, max)`` for every sampled key, with missed rounds counted as 0.
+
+    ``_counter_means`` averages only the rounds a key appeared in, so a
+    minority-round violation averages away and a gate built on the mean can
+    bless a round that broke it. Extrema bracket every measured round
+    instead. A key absent from one round's sample demonstrated nothing for
+    that round, so the missing round contributes 0 - the same default the
+    aggregate maps use - which fails the gate closed on any spread.
+    """
+    spread: dict[str, tuple[float, float]] = {}
+    for key, vals in samples.items():
+        if not vals:
+            continue
+        low = min(vals)
+        high = max(vals)
+        if rounds_actual > len(vals):
+            low = min(low, 0.0)
+            high = max(high, 0.0)
+        spread[key] = (low, high)
+    return spread
+
+
 def _build_measurement(
     *,
     name: str,
@@ -369,6 +394,16 @@ def _build_measurement(
     counters = _counter_means(counter_samples)
     for key in STANDARD_COUNTERS:
         counters.setdefault(key, 0)
+    counter_spread = _sample_extremes(counter_samples, len(round_walls_ms))
+    # Mirror the aggregate's zero defaults into the extrema maps so every key
+    # the gates read has per-round endpoints, never a mean or median.
+    for key in STANDARD_COUNTERS:
+        counter_spread.setdefault(key, (0.0, 0.0))
+    extra_spread = _sample_extremes(extra_samples, len(round_walls_ms))
+    counters_min = {key: _int_or_float(low) for key, (low, _high) in counter_spread.items()}
+    counters_max = {key: _int_or_float(high) for key, (_low, high) in counter_spread.items()}
+    extra_min = {key: _round_float(low, 4) for key, (low, _high) in extra_spread.items()}
+    extra_max = {key: _round_float(high, 4) for key, (_low, high) in extra_spread.items()}
     delays = sorted(delays_ms)
     return {
         "name": name,
@@ -392,7 +427,11 @@ def _build_measurement(
         "ru_maxrss_kb": rss_summary["ru_maxrss_kb"],
         "tracemalloc_allocated_bytes": _int_or_float(statistics.median(tm_bytes)) if tm_bytes else None,
         "counters": counters,
+        "counters_min": counters_min,
+        "counters_max": counters_max,
         "extra": {key: _round_float(statistics.median(vals), 4) for key, vals in extra_samples.items() if vals},
+        "extra_min": extra_min,
+        "extra_max": extra_max,
     }
 
 
@@ -421,7 +460,11 @@ def skipped_subscenario(name: str, reason: str, rounds_target: int, iterations_p
         "ru_maxrss_kb": None,
         "tracemalloc_allocated_bytes": None,
         "counters": dict.fromkeys(STANDARD_COUNTERS, 0),
+        "counters_min": dict.fromkeys(STANDARD_COUNTERS, 0),
+        "counters_max": dict.fromkeys(STANDARD_COUNTERS, 0),
         "extra": {},
+        "extra_min": {},
+        "extra_max": {},
     }
 
 
@@ -471,7 +514,10 @@ async def _run_selected(selected: Sequence[str], measurer: RoundMeasurer, csv_mb
         print(f"[bench] running {sid} ...", file=sys.stderr, flush=True)
         t0 = time.perf_counter()
         try:
-            result = await runners[sid](measurer, csv_mb)
+            # RoundMeasurer.measure takes the protocol's positional profile plus
+            # keyword-only options; the protocol's ``**kwargs: Any`` is looser
+            # than those options, so mypy's variance rejects the substitution.
+            result = await runners[sid](cast(scen.MeasurerProtocol, measurer), csv_mb)
         except Exception as exc:
             result = scen.failed_scenario(sid, f"{type(exc).__name__}: {exc}")
             print(f"[bench] {sid} FAILED: {result['error']}", file=sys.stderr, flush=True)
@@ -640,8 +686,11 @@ class BudgetOutcome(NamedTuple):
 # dotted paths into a subscenario result: ``counters.X``, ``extra.X``, and
 # ``rss.X`` read those maps, ``flag.X`` reads a top-level subscenario key, and
 # anything else (``median_ms``, ``median_us``, ``p95_loop_delay_ms``) reads the
-# subscenario itself. Every row reports strictly PASS or FAIL; SKIP appears
-# only for a scenario that was not selected via --scenarios.
+# subscenario itself. The ``counters.X`` and ``extra.X`` rows are judged on the
+# per-round min/max extrema (``counters_min``/``counters_max``,
+# ``extra_min``/``extra_max``) spanning every measured round, so one violating
+# round cannot average or median away. Every row reports strictly PASS or
+# FAIL; SKIP appears only for a scenario that was not selected via --scenarios.
 _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
     # B1: cold renders on the sealed pre-baked cache, pool-ready hit, one burst.
     BudgetCheck("B1", "cold_worker_render", "median_ms", "<=", 4500.0),
@@ -728,6 +777,100 @@ def _fmt_budget_value(value: Any) -> str:
     return f"{float(value):.4f}"
 
 
+def _structural_spread(sub: dict[str, Any], metric: str) -> tuple[float, float] | None:
+    """Per-round ``(min, max)`` for a ``counters.``/``extra.`` metric, or None.
+
+    None is the strictly fail-closed signal: the extrema maps lack the key,
+    so the budget is undemonstrated and the caller reports FAIL. The
+    aggregate ``counters``/``extra`` maps are never consulted here - not even
+    when the key exists there with a budget-satisfying value - so a result
+    whose key is absent from ``*_min``/``*_max`` fails closed no matter what
+    the aggregate carries. A producer that measures a structural scalar
+    outside the round loop (B3's ``jsonschema_iter_errors_count``) must
+    therefore record it in the extrema maps as its own endpoints, min == max,
+    as scenarios.py does.
+    """
+    head, _, tail = metric.partition(".")
+    lo_map = sub.get(f"{head}_min")
+    hi_map = sub.get(f"{head}_max")
+    if not isinstance(lo_map, dict) or not isinstance(hi_map, dict):
+        return None
+    lo = lo_map.get(tail)
+    hi = hi_map.get(tail)
+    if lo is None or hi is None:
+        return None
+    return float(lo), float(hi)
+
+
+def _extrema_holds(op: str, lo: float, hi: float, threshold: float) -> bool:
+    """Whether every measured round satisfies the bound, judged on the extrema.
+
+    ``==`` demands both endpoints equal the bound (one round may not differ),
+    upper bounds turn on the maximum, and lower bounds on the minimum: the
+    worst-case round is what the budget describes, not the average round.
+    """
+    if op == "==":
+        return lo == threshold and hi == threshold
+    if op == "<=":
+        return hi <= threshold
+    if op == "<":
+        return hi < threshold
+    if op == ">=":
+        return lo >= threshold
+    raise ValueError(f"unknown budget operator: {op}")
+
+
+def _fmt_extremum(value: float) -> str:
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{value:.4f}"
+
+
+def _fmt_spread_value(op: str, lo: float, hi: float) -> str:
+    """Render the measured range so a spread failure is immediately obvious.
+
+    ``==`` shows the whole ``[min..max]`` span when the rounds disagree; a
+    directional bound shows the endpoint it turns on - the maximum for upper
+    bounds, the minimum for lower bounds.
+    """
+    if lo == hi:
+        return _fmt_extremum(hi)
+    if op == "==":
+        return f"[{_fmt_extremum(lo)}..{_fmt_extremum(hi)}]"
+    return _fmt_extremum(hi) if op in ("<=", "<") else _fmt_extremum(lo)
+
+
+def _structural_outcome(check: BudgetCheck, label: str, budget: str, sub: dict[str, Any]) -> BudgetOutcome:
+    """Evaluate one ``counters.``/``extra.`` row on its per-round extrema.
+
+    The extrema bracket every measured round, so a minority round that broke
+    the bound fails the row even when the mean or median blessed it, and a
+    row whose per-round extrema are undemonstrated fails closed instead of
+    falling back to an aggregate.
+    """
+    spread = _structural_spread(sub, check.metric)
+    if spread is None:
+        return BudgetOutcome(
+            label,
+            check.metric,
+            budget,
+            "n/a",
+            "FAIL",
+            f"no per-round min/max extrema for {check.metric}; budget undemonstrated",
+        )
+    lo, hi = spread
+    holds = _extrema_holds(check.op, lo, hi, float(check.threshold))
+    note = "" if holds else f"measured rounds span [{_fmt_extremum(lo)}..{_fmt_extremum(hi)}], outside {budget}"
+    return BudgetOutcome(
+        label,
+        check.metric,
+        budget,
+        _fmt_spread_value(check.op, lo, hi),
+        "PASS" if holds else "FAIL",
+        note,
+    )
+
+
 def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
     """Evaluate every budget row against the run, one outcome per row.
 
@@ -737,7 +880,9 @@ def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
     that failed, a subscenario that skipped or is absent, or a metric missing
     from a run result all leave the budget undemonstrated, and report FAIL so
     the gate exits non-zero instead of silently blessing a run that produced
-    no numbers.
+    no numbers. ``counters.*`` and ``extra.*`` rows are judged on the
+    per-round min/max extrema across every measured round, never on the mean
+    or median, so one violating round cannot average away.
     """
     scenarios = data.get("scenarios", {})
     outcomes: list[BudgetOutcome] = []
@@ -768,6 +913,9 @@ def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
                     "subscenario skipped or absent in a selected scenario; budget undemonstrated",
                 )
             )
+            continue
+        if check.metric.startswith(("counters.", "extra.")):
+            outcomes.append(_structural_outcome(check, label, budget, sub))
             continue
         value = _resolve_budget_value(sub, check.metric)
         if value is None:
@@ -892,7 +1040,8 @@ async def _main_async(args: argparse.Namespace, selected: Sequence[str]) -> dict
 def _top20(pr: cProfile.Profile, sort_key: str) -> list[dict[str, Any]]:
     stats = pstats.Stats(pr)
     rows = []
-    for (filename, line, funcname), (_cc, nc, tt, ct, _callers) in stats.stats.items():
+    # typeshed omits ``Stats.stats``, the documented per-function stats dict.
+    for (filename, line, funcname), (_cc, nc, tt, ct, _callers) in stats.stats.items():  # type: ignore[attr-defined]
         short_file = filename.replace("\\", "/").split("/")[-1]
         calls = max(1, nc)
         rows.append(

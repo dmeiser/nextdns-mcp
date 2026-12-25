@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -69,7 +69,9 @@ class MeasurerProtocol(Protocol):
     async def measure(
         self,
         name: str,
-        run_once: Callable[[int, bool], Awaitable[dict[str, Any]]],
+        # The harness's RoundMeasurer accepts sync or async round functions
+        # (_invoke_round awaits when awaitable), so the protocol admits Any.
+        run_once: Callable[[int, bool], Any],
         **kwargs: Any,
     ) -> dict[str, Any]: ...
 
@@ -1037,6 +1039,15 @@ async def _b3_spec_sub(
     iter_calls = await _count_iter_errors_once(tool, dict(args))
     sub["counters"]["jsonschema_iter_errors_count"] = iter_calls
     sub["extra"]["jsonschema_iter_errors_per_call"] = float(iter_calls)
+    # The budget gate judges counters.*/extra.* rows strictly on the per-round
+    # extrema maps and never falls back to the aggregates: a key that exists
+    # only in counters/extra fails closed. Record the single post-measurement
+    # count as both endpoints (min == max) so the row is judged, not left
+    # undemonstrated.
+    sub["counters_min"]["jsonschema_iter_errors_count"] = iter_calls
+    sub["counters_max"]["jsonschema_iter_errors_count"] = iter_calls
+    sub["extra_min"]["jsonschema_iter_errors_per_call"] = float(iter_calls)
+    sub["extra_max"]["jsonschema_iter_errors_per_call"] = float(iter_calls)
     return sub
 
 
@@ -1372,7 +1383,7 @@ async def run_b4(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _analytics_handler(state: dict[str, int]) -> Callable[[httpx.Request], Awaitable[httpx.Response]]:
+def _analytics_handler(state: dict[str, int]) -> Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]:
     start = datetime(2026, 11, 1, tzinfo=UTC)
     times = [(start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ") for h in range(48)]
     rows = [
