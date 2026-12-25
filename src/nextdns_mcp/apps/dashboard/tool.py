@@ -455,7 +455,8 @@ async def overviewDashboard(
     view_type: DashboardViewType = "auto",
     domain_view: DomainViewType = "table",
 ) -> RenderedView | ToolResult:
-    """Render interactive visual Prefab UI analytics dashboards and specialized widgets.
+    """Render an interactive visual Prefab UI dashboard or widget (UI ONLY — never use for
+    raw aggregate/time-series analytics queries or profile configuration settings).
 
     This tool is for visual dashboards and interactive UI widgets ONLY — cards, charts,
     progress indicators, and sortable tables. It is NOT for raw analytics JSON: raw
@@ -476,7 +477,9 @@ async def overviewDashboard(
     - "all": Complete dashboard with overview cards plus reasons, devices, root
       domains, IPs, GAFAM, countries, and security cards.
     - "kpi": Top KPI summary cards (Total Queries, Blocked Queries in red, Queries Blocked rate).
-    - "domains": Top resolved domains card with format selection.
+    - "domains": Visual top resolved domains card ONLY — NOT raw domain analytics (to query
+      aggregate domain analytics, call getAnalyticsDomains directly when listed, or
+      find/invoke it via search_tools/call_tool when tool search is enabled).
     - "blocked_domains": Top blocked domains card with format selection.
     - "reasons": Block reasons breakdown (security/privacy filters and blocklists).
     - "devices": Active client devices and models breakdown.

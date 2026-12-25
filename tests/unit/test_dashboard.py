@@ -1364,6 +1364,18 @@ class TestDashboardToolsExecution:
         assert "call them directly when listed" in doc
         assert "tool search is enabled" in doc
 
+    def test_overview_dashboard_domains_bullet_names_the_raw_endpoint(self):
+        """The domains bullet mirrors the security bullet: visual card only, raw data rerouted.
+
+        The one failure in the 99/100 Lightning run: a prompt asking for aggregate
+        analytics for metric "domains" picked ``overviewDashboard(section="domains")``.
+        The bullet now names getAnalyticsDomains as the raw aggregate route, the same
+        distinction the security bullet has always carried.
+        """
+        doc = " ".join((inspect.getdoc(dash_module.overviewDashboard) or "").split())
+        assert "getAnalyticsDomains" in doc
+        assert "NOT raw domain analytics" in doc
+
 
 class TestQuerySeriesNumericHardening:
     """Upstream series counts must be numeric before chart rendering or bucketing."""
