@@ -9,7 +9,10 @@ Usage:
 table: every bound that the selected scenarios measured must hold, or the
 process exits non-zero. Bounds on scenarios that were not run, skipped, or
 failed report SKIP (never a failure), so a partial run such as
-``--scenarios B3,B4,B5`` still gates its own budgets.
+``--scenarios B3,B4,B5`` still gates its own budgets. A bound whose scenario
+*did* run but whose metric is absent or ``None`` is a broken measurement, not
+an unmeasured budget: it reports FAIL so the gate cannot exit clean on a run
+that failed to produce its numbers.
 """
 
 from __future__ import annotations
@@ -704,10 +707,14 @@ def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
     A row whose scenario was not run, failed, or skipped reports SKIP rather
     than FAIL: the gate is deterministic over the rows it can measure, and a
     partial run (``--scenarios B3,B4,B5``) must not masquerade its unmeasured
-    budgets as failures. The floor-exempt B4 row reports NOTE (naming the
-    floor) when the budget is unreachable and the measurement is interpreter-
-    bound; anything above twice the floor - or any budget whose floor is
-    reachable - is judged strictly and FAILs when exceeded.
+    budgets as failures. Only those unrun/skipped/failed rows may SKIP: a row
+    whose scenario ran and whose subscenario did not skip or fail has a broken
+    measurement when its metric is absent or ``None``, and reports FAIL so the
+    gate exits non-zero instead of silently blessing a run that produced no
+    numbers. The floor-exempt B4 row reports NOTE (naming the floor) when the
+    budget is unreachable and the measurement is interpreter-bound; anything
+    above twice the floor - or any budget whose floor is reachable - is judged
+    strictly and FAILs when exceeded.
     """
     scenarios = data.get("scenarios", {})
     outcomes: list[BudgetOutcome] = []
@@ -726,9 +733,14 @@ def _check_budgets(data: dict[str, Any]) -> list[BudgetOutcome]:
         if sub is None or sub.get("skipped"):
             outcomes.append(BudgetOutcome(label, check.metric, budget, "n/a", "SKIP", "subscenario skipped or absent"))
             continue
+        # Past the three SKIP gates above, this scenario ran and this
+        # subscenario neither skipped nor failed: a missing or None metric is
+        # a broken measurement, never an unmeasured budget.
         value = _resolve_budget_value(sub, check.metric)
         if value is None:
-            outcomes.append(BudgetOutcome(label, check.metric, budget, "n/a", "SKIP", "metric absent from result"))
+            outcomes.append(
+                BudgetOutcome(label, check.metric, budget, "n/a", "FAIL", "metric absent from a run result")
+            )
             continue
         if check.floor_exempt and float(value) > float(check.threshold):
             floor = sub.get("extra", {}).get("coroutine_floor_us")

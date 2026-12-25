@@ -228,7 +228,9 @@ def _format_error_location(loc: Sequence[Any], prefix: str = "") -> str:
     return ".".join(parts) if parts else "<arguments>"
 
 
-def format_validation_entries(entries: Sequence[Mapping[str, Any]], *, prefix: str = "") -> str:
+def format_validation_entries(
+    entries: Sequence[Mapping[str, Any]], *, prefix: str = "", total_count: int | None = None
+) -> str:
     """Render structured validator violations as bounded text the caller can branch on.
 
     One reading of the bounded-violation contract shared by the generated-tool
@@ -237,12 +239,19 @@ def format_validation_entries(entries: Sequence[Mapping[str, Any]], *, prefix: s
     at ``VALIDATION_DETAIL_MSG_CHARS`` characters, and the rest are counted -
     never the raw exception text, which carries internal call-shape wrappers
     (``call[toolName]``) and validator documentation URLs.
+
+    ``total_count`` is the exact number of violations behind ``entries`` for
+    callers that keep only a bounded prefix in memory (the chunked body
+    validator retains at most ``VALIDATION_DETAIL_LIMIT`` shifted entries and
+    counts the rest): the ``and N more`` tail then stays exact without the
+    caller ever materializing a million error dicts to count them. Without it,
+    the count is read from ``len(entries)``.
     """
     rendered = [
         f"{_format_error_location(err.get('loc', ()), prefix)}: {str(err.get('msg', ''))[:VALIDATION_DETAIL_MSG_CHARS]}"
         for err in entries[:VALIDATION_DETAIL_LIMIT]
     ]
-    extra = len(entries) - VALIDATION_DETAIL_LIMIT
+    extra = (total_count if total_count is not None else len(entries)) - VALIDATION_DETAIL_LIMIT
     if extra > 0:
         rendered.append(f"and {extra} more")
     return "; ".join(rendered)

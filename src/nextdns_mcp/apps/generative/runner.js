@@ -32,8 +32,6 @@ const pyodide = await loadPyodide({
 });
 const packageLoad = pyodide.loadPackage(["pydantic"]);
 
-console.log = realLog;
-
 if (isBundle && bundleRead) {
   // One sealed read + one in-FS unpack replaces 100+ sequential per-file reads.
   const bytes = await bundleRead;
@@ -56,6 +54,12 @@ if (isBundle && bundleRead) {
   }
 }
 await packageLoad;
+// Restore console.log only AFTER the package load has actually finished:
+// ``loadPackage`` resolves asynchronously, and Pyodide emits its progress
+// lines through ``console.log`` while it resolves. A progress line landing
+// on stdout before the JSON-lines protocol starts corrupts ``_decode_response``
+// on the Python side, so the redirect must outlive the await.
+console.log = realLog;
 
 await pyodide.runPythonAsync("import prefab_ui");
 

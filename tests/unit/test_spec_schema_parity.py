@@ -372,6 +372,44 @@ def test_chunked_validation_reports_whole_list_locations() -> None:
     assert expected in err["error"]
 
 
+def test_chunked_invalid_list_bounds_stored_violations_and_counts_exactly() -> None:
+    """A multi-chunk invalid list refuses in O(1) violation memory.
+
+    The chunked path retains at most ``VALIDATION_DETAIL_LIMIT`` shifted
+    violation dicts - the renderer names at most that many anyway - and counts
+    every chunk's violations into one total, so a list of thousands (or
+    millions) of bad items cannot materialize one error dict per bad item.
+    The reported ``and N more`` overflow count stays exact across chunks, and
+    the first violations stay named with their whole-list locations.
+    """
+    from nextdns_mcp.spec import schema as schema_module
+    from nextdns_mcp.utils import VALIDATION_DETAIL_LIMIT
+
+    body_v = compile_schema(_denylist_item_schema())
+    total_bad = 5_000  # spans three 2,048-item chunks
+    items: list[Any] = [{"nope": i} for i in range(total_bad)]
+
+    real_payload = schema_module._invalid_schema_payload
+    retained: list[tuple[int, int | None]] = []
+
+    def spy(tool_name: str, entries: Any, *, prefix: str = "", total_count: int | None = None) -> dict[str, Any]:
+        retained.append((len(entries), total_count))
+        return real_payload(tool_name, entries, prefix=prefix, total_count=total_count)
+
+    with mock.patch.object(schema_module, "_invalid_schema_payload", spy):
+        encoded, err = encode_and_validate_body("replaceDenylist", items, body_v, 32 * 1024 * 1024, error_prefix="body")
+
+    assert encoded is None
+    assert err is not None
+    assert err["code"] == ErrorCode.INVALID_ARGUMENT
+    assert len(retained) == 1, "the refusal is rendered once, through the patched payload builder"
+    stored, reported = retained[0]
+    assert stored <= VALIDATION_DETAIL_LIMIT, "the chunked path must not retain every violation"
+    assert reported == total_bad, "the overflow count must be exact across chunks"
+    assert f"and {total_bad - VALIDATION_DETAIL_LIMIT} more" in err["error"]
+    assert "body.0.id" in err["error"], "the first violations stay named, locations re-based"
+
+
 def test_chunked_oversize_fails_fast_after_the_first_slice() -> None:
     """The byte ceiling stops the slice loop instead of encoding all 4,000 items."""
     body_v = compile_schema(_denylist_item_schema())

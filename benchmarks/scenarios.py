@@ -499,31 +499,41 @@ async def _b1_burst_subscenario(
         box["sampler"] = sampler
 
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
-        provider = provider_cls()
-        async with provider.lifespan():
-            tools = {str(tool.name): tool for tool in await provider.list_tools()}
-            gen_tool = tools["generate_prefab_ui"]
-            results = await asyncio.gather(*(gen_tool.run({"code": _B1_CODE}) for _ in range(B1_BURST_SIZE)))
+        # The sampler daemon thread ``before`` started is stopped by ``after``
+        # on the happy path. A failure anywhere in the body below would skip
+        # ``after`` and leak the thread - still polling /proc on its interval -
+        # into B2-B6, so the failure path stops it before re-raising.
+        try:
+            provider = provider_cls()
+            async with provider.lifespan():
+                tools = {str(tool.name): tool for tool in await provider.list_tools()}
+                gen_tool = tools["generate_prefab_ui"]
+                results = await asyncio.gather(*(gen_tool.run({"code": _B1_CODE}) for _ in range(B1_BURST_SIZE)))
 
-            def after() -> dict[str, Any]:
-                sampler = box["sampler"]
+                def after() -> dict[str, Any]:
+                    sampler = box["sampler"]
+                    sampler.stop()
+                    size = sum(
+                        len(json.dumps(r.structured_content, separators=(",", ":")).encode("utf-8"))
+                        for r in results
+                        if getattr(r, "structured_content", None) is not None
+                    )
+                    return {
+                        "counters": {"payload_bytes": size},
+                        "extra": {"peak_deno_processes": sampler.peak},
+                    }
+
+                def verify() -> None:
+                    bad = [r for r in results if getattr(r, "is_error", False)]
+                    if bad:
+                        raise AssertionError(f"burst generate_prefab_ui call failed: {bad[0].structured_content}")
+
+                return {"after": after, "verify": verify}
+        except BaseException:
+            sampler = box.get("sampler")
+            if sampler is not None:
                 sampler.stop()
-                size = sum(
-                    len(json.dumps(r.structured_content, separators=(",", ":")).encode("utf-8"))
-                    for r in results
-                    if getattr(r, "structured_content", None) is not None
-                )
-                return {
-                    "counters": {"payload_bytes": size},
-                    "extra": {"peak_deno_processes": sampler.peak},
-                }
-
-            def verify() -> None:
-                bad = [r for r in results if getattr(r, "is_error", False)]
-                if bad:
-                    raise AssertionError(f"burst generate_prefab_ui call failed: {bad[0].structured_content}")
-
-            return {"after": after, "verify": verify}
+            raise
 
     with mock.patch.dict(os.environ, env_patch, clear=False):
         sub = await measurer.measure(

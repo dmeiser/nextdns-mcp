@@ -328,11 +328,18 @@ layers = [
     # (its tool-owned dependencies are injected by the composition layer).
     "spec | apps | tools | resources",
     # The transport stack composes the clients; the clients know nothing of
-    # the transport that serves them.
-    "transport:clients",
+    # the transport that serves them. Two ordered layers, not one: a merged
+    # layer would let ``clients`` import ``transport`` and silently invert
+    # the dependency the comments below forbid.
+    "transport",
+    "clients",
     # The core: the configuration and the ACL resolver sit over the pure
-    # error leaves, which import nothing.
-    "config:profile_access:errors",
+    # error leaves, which import nothing. Three ordered layers so every
+    # reverse edge (``profile_access -> config``, ``errors -> config``, ...)
+    # is strictly forbidden instead of merely discouraged.
+    "config",
+    "profile_access",
+    "errors",
 ]
 
 [tool.uv]

@@ -20,7 +20,7 @@ import pydantic_core
 from pydantic_core import SchemaValidator, ValidationError, core_schema
 
 from ..errors import ConfigurationError, ErrorCode, error_payload
-from ..utils import VALIDATION_DETAIL_MSG_CHARS, format_validation_entries
+from ..utils import VALIDATION_DETAIL_LIMIT, VALIDATION_DETAIL_MSG_CHARS, format_validation_entries
 
 SUPPORTED_VALIDATION_KEYWORDS = frozenset(
     {"type", "properties", "required", "pattern", "anyOf", "enum", "minimum", "maximum", "items"}
@@ -133,12 +133,22 @@ def format_validation_errors(exc: ValidationError, *, prefix: str = "") -> str:
 
 
 def _invalid_schema_payload(
-    tool_name: str, entries: Sequence[Mapping[str, Any]], *, prefix: str = ""
+    tool_name: str,
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    prefix: str = "",
+    total_count: int | None = None,
 ) -> dict[str, Any]:
-    """The typed refusal for schema violations, rendered through the shared bounded renderer."""
+    """The typed refusal for schema violations, rendered through the shared bounded renderer.
+
+    ``total_count`` lets a caller that kept only a bounded prefix of the
+    violations in memory report the exact overflow count (see
+    :func:`~nextdns_mcp.utils.format_validation_entries`).
+    """
+    detail = format_validation_entries(entries, prefix=prefix, total_count=total_count)
     return error_payload(
         ErrorCode.INVALID_ARGUMENT,
-        f"{tool_name} arguments do not match the published schema: {format_validation_entries(entries, prefix=prefix)}",
+        f"{tool_name} arguments do not match the published schema: {detail}",
         hint="the tool's inputSchema is the accepted shape: fix the named values, or omit optional arguments entirely",
     )
 
@@ -214,9 +224,16 @@ def _encode_and_validate_chunked(
     oversized body is refused before the remaining slices are encoded, and
     ``time.sleep(0)`` between slices releases the GIL so the asyncio event loop
     keeps ticking within ADR 0011 §4's loop-delay budget.
+
+    Violation memory is O(1) in the violation count: at most
+    ``VALIDATION_DETAIL_LIMIT`` shifted entries are retained (the renderer
+    names at most that many anyway) while every chunk's violations are counted
+    into ``total_errors``, so a million-item invalid list cannot materialize a
+    million error dicts - yet the refusal's ``and N more`` tail stays exact.
     """
     parts: list[bytes] = []
-    entries: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    total_errors = 0
     total = 2  # the two brackets around every joined slice
     for start in range(0, len(body), _BODY_CHUNK_ITEMS):
         chunk = body[start : start + _BODY_CHUNK_ITEMS]
@@ -224,7 +241,10 @@ def _encode_and_validate_chunked(
             try:
                 body_validator.validate_python(chunk)
             except ValidationError as exc:
-                entries.extend(_shifted_entries(exc.errors(include_input=False, include_url=False), start))
+                chunk_errors = _shifted_entries(exc.errors(include_input=False, include_url=False), start)
+                total_errors += len(chunk_errors)
+                if len(kept) < VALIDATION_DETAIL_LIMIT:
+                    kept.extend(chunk_errors[: VALIDATION_DETAIL_LIMIT - len(kept)])
         try:
             piece = pydantic_core.to_json(chunk)[1:-1]
         except (TypeError, ValueError, pydantic_core.PydanticSerializationError) as exc:
@@ -235,8 +255,8 @@ def _encode_and_validate_chunked(
         parts.append(piece)
         if start + _BODY_CHUNK_ITEMS < len(body):
             time.sleep(0)
-    if entries:
-        return None, _invalid_schema_payload(tool_name, entries, prefix=error_prefix)
+    if total_errors:
+        return None, _invalid_schema_payload(tool_name, kept, prefix=error_prefix, total_count=total_errors)
     return b"[" + b",".join(parts) + b"]", None
 
 

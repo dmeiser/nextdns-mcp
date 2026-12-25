@@ -217,11 +217,13 @@ class TestServerEntrypoints:
     ``__main__`` entrypoint at full statement and branch coverage inside the
     hermetic unit subset.
 
-    The owner lifecycle (publish/reuse/absent), the ``run_server`` composition,
-    the snapshot path of ``build_mcp_server``, and both module entrypoints —
-    the re-exec hand-off and the in-process path — are exercised here with the
-    process boundary stubbed, never with a real ``exec``: the guards run the
-    real module code through ``runpy``, exactly as ``python -m`` would.
+    The ``run_server`` composition, the snapshot path of ``build_mcp_server``,
+    and both module entrypoints — the re-exec hand-off and the in-process path —
+    are exercised here with the process boundary stubbed, never with a real
+    ``exec``: the guards run the real module code through ``runpy``, exactly as
+    ``python -m`` would. The server-ownership lifecycle lives in
+    ``test_lazy_factories.py``, which pins that ``configure()`` is the only
+    build path and that every call builds a fresh, independent server.
     """
 
     def test_delegated_download_logs_resolves_the_module_at_call_time(self, clean_env, monkeypatch):
@@ -241,44 +243,10 @@ class TestServerEntrypoints:
         assert server._delegate_download_logs("abc123") == "downloaded:abc123"
         assert calls == ["abc123"]
 
-    def test_no_owner_is_a_loud_error(self, clean_env):
-        """Without a published owner there is nothing to serve: fail loudly
-        instead of building a stray server."""
-        from nextdns_mcp import server
-        from nextdns_mcp.errors import StateOwnershipError
-
-        token = server.mcp_server_owner.set(None)
-        try:
-            with pytest.raises(StateOwnershipError):
-                server.current_mcp_server_owner()
-        finally:
-            server.mcp_server_owner.reset(token)
-
-    def test_configure_publishes_an_owner_and_builds_once(self, clean_env, monkeypatch):
-        """The first configure() publishes this context's owner and builds the
-        server on purpose; later calls serve that owner's same instance."""
-        from nextdns_mcp import server
-
-        built: list[str] = []
-
-        def build() -> str:
-            built.append("stand-in")
-            return "stand-in-server"
-
-        monkeypatch.setattr(server, "build_mcp_server", build)
-        token = server.mcp_server_owner.set(None)
-        try:
-            first = server.configure()
-            assert first == "stand-in-server"
-            assert built == ["stand-in"]
-            assert server.configure() == "stand-in-server"
-            assert built == ["stand-in"], "the published owner serves the same server, not a rebuild"
-        finally:
-            server.mcp_server_owner.reset(token)
-
     def test_run_server_validates_then_runs(self, clean_env, monkeypatch):
-        """run_server applies the logging setup, validates the configuration,
-        and runs the shared server with the resolved run options."""
+        """run_server applies the logging setup, validates the configuration, and
+        runs the fresh server ``configure()`` builds with the resolved run
+        options: there is no published-owner shortcut, every build is new."""
         from nextdns_mcp import server
 
         ran: list[dict[str, object]] = []
@@ -290,11 +258,7 @@ class TestServerEntrypoints:
         monkeypatch.setattr(server, "configure_logging", lambda: None)
         monkeypatch.setattr(server, "validate_configuration", lambda: None)
         monkeypatch.setattr(server, "build_mcp_server", lambda: StandIn())
-        token = server.mcp_server_owner.set(None)
-        try:
-            server.run_server()
-        finally:
-            server.mcp_server_owner.reset(token)
+        server.run_server()
         assert ran == [{}], "the stripped environment resolves to the stdio transport"
 
     def test_build_mcp_server_uses_the_supplied_snapshot(self, clean_env, monkeypatch):
