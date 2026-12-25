@@ -2397,7 +2397,9 @@ def test_check_repo_runtime_user_spelling_mutations(tmp_path: Path) -> None:
     """The unprivileged-user contract is spelling-proof: however the runtime
     stage's final USER directive is written — indented, tabbed, lowercase, a
     numeric UID, a group suffix, or trailing a comment — a root principal
-    reddens the contract, and only the effective final directive counts."""
+    reddens the contract, and only the effective final directive counts. A
+    malformed argument — a ``#`` glued mid-token or a second word — is an
+    invalid principal that overrides an earlier valid switch, never a skip."""
     root = _write_workflow_repo(tmp_path)
     _run_mutations(
         root,
@@ -2444,20 +2446,40 @@ def test_check_repo_runtime_user_spelling_mutations(tmp_path: Path) -> None:
                 "USER appuser\nUSER root # comment\nLABEL",
                 "the runtime stage must end as the unprivileged appuser user",
             ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER appuser#comment\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser#comment\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER appuser extra\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
         ),
     )
 
 
 def test_check_repo_runtime_user_tolerant_spellings_pass(tmp_path: Path) -> None:
-    """An annotated switch, a grouped principal, a tabbed appuser, and a
-    commented-out root switch all satisfy the unprivileged-user contract: the
-    principal is what counts, not the spelling, and a comment is documentation,
-    never a switch."""
+    """An annotated switch, a grouped principal, a tabbed appuser, a comment
+    after a grouped principal, and a commented-out root switch all satisfy the
+    unprivileged-user contract: the principal is what counts, not the spelling,
+    and a comment is documentation, never a switch."""
     root = _write_workflow_repo(tmp_path)
     dockerfile = root / "Dockerfile"
     original = dockerfile.read_text(encoding="utf-8")
     for annotated in (
         "USER appuser # unprivileged runtime\nLABEL",
+        "USER appuser # comment\nLABEL",
+        "USER appuser:appgroup # comment\nLABEL",
         "USER appuser:appgroup\nLABEL",
         "USER\tappuser\nLABEL",
         "USER appuser\n# USER root\nLABEL",
@@ -2571,8 +2593,9 @@ def test_check_repo_dockerfile_env_comment_and_eof_continuation(tmp_path: Path) 
     assignment: an image whose origin guard and bundled renderer exist only in a
     commented-out continuation misses both. The same comment inside a real
     continuation changes nothing — the assignments around it still land — and a
-    trailing continuation at end of file is an incomplete instruction that reads
-    as missing instead of raising."""
+    trailing continuation at end of file is an incomplete instruction: the
+    truncated buffer never lands as an assignment and the file is reported as
+    unterminated."""
     root = _write_workflow_repo(tmp_path)
     dockerfile = root / "Dockerfile"
     original = dockerfile.read_text(encoding="utf-8")
@@ -2605,6 +2628,41 @@ def test_check_repo_dockerfile_env_comment_and_eof_continuation(tmp_path: Path) 
     try:
         errors = check_workflows.check_repo(root)
         assert any("FASTMCP_HTTP_HOST_ORIGIN_PROTECTION must be 'auto'" in err for err in errors), errors
+        assert any("ends with an unterminated backslash continuation" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
+def test_check_repo_dangling_continuation_fails_closed(tmp_path: Path) -> None:
+    """A shipped image definition that ends mid-instruction fails closed: a
+    trailing backslash at end of file is an unterminated continuation Docker
+    itself refuses to build, so check_repo reports the terminator error instead
+    of reading the truncated buffer as a completed instruction — a truncated
+    ``USER`` switch does not stand in for the real one."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    # ``USER appuser \`` at EOF: the switch is truncated away, so both the
+    # terminator and the unprivileged-user contract redden.
+    truncated_user = original.replace(
+        'USER appuser\nLABEL org.opencontainers.image.version="0.0.0"\n',
+        "USER appuser \\\n",
+    )
+    assert truncated_user != original
+    dockerfile.write_text(truncated_user, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("ends with an unterminated backslash continuation" in err for err in errors), errors
+        assert any("the runtime stage must end as the unprivileged appuser user" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+    # ``RUN echo \`` appended at EOF: the last instruction is unterminated even
+    # though the USER switch above it is intact — the terminator still reddens.
+    dockerfile.write_text(original + "RUN echo \\\n", encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("ends with an unterminated backslash continuation" in err for err in errors), errors
+        assert not any("the runtime stage must end" in err for err in errors), errors
     finally:
         dockerfile.write_text(original, encoding="utf-8")
 
@@ -2915,17 +2973,21 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert any("no workflow checks out the repository" in err for err in errors)
     assert any("lost its container-build checkout" in err for err in errors)
 
-    assert check_workflows._dockerfile_instructions("") == []
-    assert check_workflows._dockerfile_instructions("# only a comment\n\n   \nFROM x") == ["FROM x"]
-    assert check_workflows._dockerfile_instructions("FROM x\n  run echo \\\n\tUSER appuser\n") == [
-        "FROM x",
-        "run echo USER appuser",
-    ]
-    # A comment inside a continuation is documentation, never an argument, and a
-    # trailing continuation at end of file is an incomplete instruction, not a
-    # crash.
-    assert check_workflows._dockerfile_instructions("ENV A=1 \\\n    # not an assignment\n    B=2\n") == ["ENV A=1 B=2"]
-    assert check_workflows._dockerfile_instructions("FROM x\nENV A=1 \\\n") == ["FROM x", "ENV A=1"]
+    assert check_workflows._dockerfile_instructions("") == ([], False)
+    assert check_workflows._dockerfile_instructions("# only a comment\n\n   \nFROM x") == (["FROM x"], False)
+    assert check_workflows._dockerfile_instructions("FROM x\n  run echo \\\n\tUSER appuser\n") == (
+        ["FROM x", "run echo USER appuser"],
+        False,
+    )
+    # A comment inside a continuation is documentation, never an argument.
+    assert check_workflows._dockerfile_instructions("ENV A=1 \\\n    # not an assignment\n    B=2\n") == (
+        ["ENV A=1 B=2"],
+        False,
+    )
+    # A trailing continuation at end of file is an incomplete instruction: the
+    # truncated buffer is dropped, not read as completed, and the flag says so.
+    assert check_workflows._dockerfile_instructions("FROM x\nENV A=1 \\\n") == (["FROM x"], True)
+    assert check_workflows._dockerfile_instructions("RUN echo \\\n") == ([], True)
 
     assert check_workflows._runtime_stage_instructions("RUN echo hi") == []
     assert check_workflows._runtime_stage_instructions("FROM x\nRUN echo hi") == ["RUN echo hi"]
@@ -2946,6 +3008,15 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert check_workflows._runtime_user_switch(["USER root # comment"]) == (0, "root")
     assert check_workflows._runtime_user_switch(["USER appuser # unprivileged"]) == (0, "appuser")
     assert check_workflows._runtime_user_switch(["USER appuser:appgroup"]) == (0, "appuser")
+    assert check_workflows._runtime_user_switch(["USER appuser # comment"]) == (0, "appuser")
+    assert check_workflows._runtime_user_switch(["USER appuser:appgroup # comment"]) == (0, "appuser")
+    # A malformed argument is an invalid principal, never a silent skip: a
+    # ``#`` glued mid-token is part of the username to Docker, a second word is
+    # a build error, and each overrides an earlier valid switch and fails closed.
+    assert check_workflows._runtime_user_switch(["USER appuser#comment"]) == (0, "appuser#comment")
+    assert check_workflows._runtime_user_switch(["USER appuser", "USER appuser#comment"]) == (1, "appuser#comment")
+    assert check_workflows._runtime_user_switch(["USER appuser", "USER appuser extra"]) == (1, "appuser extra")
+    assert check_workflows._runtime_user_switch(["USER appuser", "USER"]) == (1, "")
     assert check_workflows._runtime_user_switch(["COPY src/ /app/src/", "USER appuser"]) == (1, "appuser")
     assert check_workflows._runtime_user_switch(["# USER root", "USER appuser"]) == (1, "appuser")
     assert check_workflows._runtime_user_switch(["# USER root"]) is None
@@ -3039,10 +3110,11 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert check_workflows._image_environment(dockerfile) == {"KEEP": "1", "PREFAB_BUNDLED_RENDERER": "1"}
-    # A trailing continuation at end of file is an incomplete instruction, not a
-    # crash, and never invents an assignment.
+    # A trailing continuation at end of file is an incomplete instruction: the
+    # truncated buffer never lands as an assignment, and check_repo's terminator
+    # check reports the file instead of reading it as completed.
     dockerfile.write_text("FROM base\nENV KEEP=1 \\\n", encoding="utf-8")
-    assert check_workflows._image_environment(dockerfile) == {"KEEP": "1"}
+    assert check_workflows._image_environment(dockerfile) == {}
 
     assert check_workflows._step_position([{"name": "a"}, {"name": "b"}], "b") == 1
     assert check_workflows._step_position([{"name": "a"}], "b") is None

@@ -78,7 +78,14 @@ PUSH_RE = re.compile(
 COMMENT_LINE_RE = re.compile(r"^\s*#")
 FROM_DIRECTIVE_RE = re.compile(r"^FROM\s+", re.IGNORECASE)
 ENV_DIRECTIVE_RE = re.compile(r"^ENV\s+", re.IGNORECASE)
-USER_DIRECTIVE_RE = re.compile(r"^USER\s+([^\s#]+)", re.IGNORECASE)
+# A USER instruction is recognized by its keyword alone so its argument can be
+# judged separately: the principal ends at any ``:group`` suffix and a `` #``
+# comment is documentation, but an argument Docker cannot read — a ``#`` glued
+# mid-token (Dockerfile comments start a line, never a token), a second word,
+# or no argument at all — is an invalid principal that overrides an earlier
+# valid USER switch instead of being silently skipped and failing open.
+USER_INSTRUCTION_RE = re.compile(r"^USER(?:\s+(.*))?$", re.IGNORECASE)
+USER_ARGUMENT_RE = re.compile(r"^([^\s#]+)(?:\s+#.*|\s*)$")
 
 # The E2E suite serializes repo-wide on one queue (WORK-381): a constant group,
 # queued rather than cancelled, and no other workflow may borrow the group.
@@ -1774,15 +1781,18 @@ def _check_pr_check_concurrency(workflows_dir: Path, errors: list[str]) -> None:
 # --- repo root ---------------------------------------------------------------
 
 
-def _dockerfile_instructions(text: str) -> list[str]:
+def _dockerfile_instructions(text: str) -> tuple[list[str], bool]:
     """The Dockerfile's logical instructions, read the way Docker's own parser
-    reads them. Full-line comments and blank lines are dropped *before*
-    backslash continuations are joined, so a ``#`` line inside a continued
-    instruction is documentation and never an argument, and a trailing ``\\`` at
-    end of file is an incomplete instruction instead of an ``IndexError``. Every
-    instruction is one string, so a directive matches only at its own start: a
-    continued ``RUN echo \\`` cannot smuggle in a ``COPY``, ``ENV``, or ``USER``
-    by spelling one out on its continuation."""
+    reads them, and whether the file ends mid-instruction. Full-line comments
+    and blank lines are dropped *before* backslash continuations are joined, so
+    a ``#`` line inside a continued instruction is documentation and never an
+    argument, and every instruction is one string, so a directive matches only
+    at its own start: a continued ``RUN echo \\`` cannot smuggle in a ``COPY``,
+    ``ENV``, or ``USER`` by spelling one out on its continuation. A trailing
+    ``\\`` at end of file leaves an unterminated buffer that Docker itself
+    refuses to build: the buffer is dropped here and the flag is reported by
+    ``_check_dockerfile_terminator``, never read as a completed instruction
+    that would fail open."""
     instructions: list[str] = []
     buffer = ""
     for line in text.splitlines():
@@ -1794,9 +1804,21 @@ def _dockerfile_instructions(text: str) -> list[str]:
             continue
         instructions.append(buffer)
         buffer = ""
-    if buffer:
-        instructions.append(buffer)
-    return instructions
+    return instructions, bool(buffer)
+
+
+def _check_dockerfile_terminator(repo_root: Path, errors: list[str]) -> None:
+    """A shipped image definition must not end mid-instruction: a trailing
+    ``\\`` at end of file is an unterminated continuation Docker itself refuses
+    to build, and reading the truncated buffer as a completed instruction would
+    fail open. The parser drops that buffer; this check reports it."""
+    for name in ("Dockerfile", "Dockerfile.alpine"):
+        path = repo_root / name
+        if not path.is_file():
+            continue
+        _, dangling = _dockerfile_instructions(path.read_text(encoding="utf-8"))
+        if dangling:
+            errors.append(f"{path}: ends with an unterminated backslash continuation")
 
 
 def _image_environment(dockerfile: Path) -> dict[str, str]:
@@ -1807,7 +1829,8 @@ def _image_environment(dockerfile: Path) -> dict[str, str]:
     the same instruction, a continuation joins into one, and a comment is
     neither a reset nor an assignment."""
     pairs: dict[str, str] = {}
-    for instruction in _dockerfile_instructions(dockerfile.read_text(encoding="utf-8")):
+    instructions, _ = _dockerfile_instructions(dockerfile.read_text(encoding="utf-8"))
+    for instruction in instructions:
         if FROM_DIRECTIVE_RE.match(instruction):
             pairs.clear()
         match = ENV_DIRECTIVE_RE.match(instruction)
@@ -1843,7 +1866,7 @@ def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
         path = repo_root / name
         if not path.is_file():
             continue
-        instructions = _dockerfile_instructions(path.read_text(encoding="utf-8"))
+        instructions, _ = _dockerfile_instructions(path.read_text(encoding="utf-8"))
         deno = _marker_line(instructions, DENO_LAYER_MARKER[name])
         src = _marker_line(instructions, SRC_COPY_MARKER)
         user = _marker_line(instructions, USER_SWITCH_MARKER[name])
@@ -1858,7 +1881,7 @@ def _runtime_stage_instructions(text: str) -> list[str]:
     indentation, tabs, and lowercase spellings are the same instruction, a
     continuation joins into one, and a commented-out ``FROM`` neither starts a
     stage nor ends one."""
-    instructions = _dockerfile_instructions(text)
+    instructions, _ = _dockerfile_instructions(text)
     starts = [index for index, instruction in enumerate(instructions) if FROM_DIRECTIVE_RE.match(instruction)]
     if not starts:
         return []
@@ -1872,13 +1895,21 @@ def _runtime_user_switch(instructions: list[str]) -> tuple[int, str] | None:
     logical, so the principal is what counts and not the spelling: a numeric
     UID, a ``:group`` suffix, tabs, and lowercase are the same switch, and a
     ``USER`` spelled out inside a continued ``RUN`` is an argument, never a
-    switch."""
+    switch. An argument Docker cannot read — ``appuser#comment``, a second
+    word, or no argument at all — is itself the principal, so a trailing
+    malformed directive overrides an earlier valid one and fails closed instead
+    of being skipped."""
     positions: list[tuple[int, str]] = []
     for index, instruction in enumerate(instructions):
-        match = USER_DIRECTIVE_RE.match(instruction)
+        match = USER_INSTRUCTION_RE.match(instruction)
         if match is None:
             continue
-        positions.append((index, match.group(1).split(":", 1)[0]))
+        raw = (match.group(1) or "").strip()
+        argument = USER_ARGUMENT_RE.match(raw)
+        if argument is None:
+            positions.append((index, raw))
+        else:
+            positions.append((index, argument.group(1).split(":", 1)[0]))
     return positions[-1] if positions else None
 
 
@@ -1956,6 +1987,7 @@ def _check_env_example(repo_root: Path, errors: list[str]) -> None:
 def check_repo(repo_root: Path) -> list[str]:
     """Return invariant violations in the repository root's shipped files."""
     errors: list[str] = []
+    _check_dockerfile_terminator(repo_root, errors)
     _check_image_environment(repo_root, errors)
     _check_dockerfile_layer_order(repo_root, errors)
     _check_runtime_user(repo_root, errors)
