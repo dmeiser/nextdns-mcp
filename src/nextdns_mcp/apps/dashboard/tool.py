@@ -459,11 +459,13 @@ async def overviewDashboard(
 
     This tool is for visual dashboards and interactive UI widgets ONLY — cards, charts,
     progress indicators, and sortable tables. It is NOT for raw analytics JSON: raw
-    aggregate or time-series analytics come from the getAnalytics* endpoints (find them
-    via search_tools). It is also NOT for reading or updating profile configuration
-    settings such as security, privacy, or parental settings — use search_tools to find
-    getSecuritySettings, getPrivacySettings, getSettings, etc., and call them via
-    call_tool.
+    aggregate or time-series analytics come from the getAnalytics* endpoints (call them
+    directly when listed, or find them via search_tools and invoke via call_tool when
+    tool search is enabled). It is also NOT for reading or updating profile
+    configuration settings (security, privacy, parental, etc.) — those come from
+    getSecuritySettings, getPrivacySettings, getSettings, etc. (call them directly
+    when listed, or find/invoke them via search_tools/call_tool when tool search is
+    enabled).
 
     Use this tool whenever the user asks for a dashboard, visual overview, or interactive widget
     (e.g., 'show dashboard', 'visualize top domains', 'display device widget', 'show security cards').
@@ -484,8 +486,9 @@ async def overviewDashboard(
     - "gafam": Traffic dominance share of Google, Apple, Facebook, Amazon, and Microsoft.
     - "security": Encrypted DNS (DoH/DoT) and DNSSEC query-analytics percentage cards ONLY —
       NOT profile security configuration settings (to read or change security settings such
-      as threatIntelligenceFeeds or googleSafeBrowsing, use search_tools to find
-      getSecuritySettings / updateSecuritySettings).
+      as threatIntelligenceFeeds or cryptojacking, call getSecuritySettings /
+      updateSecuritySettings directly when listed, or via search_tools/call_tool when
+      tool search is enabled).
 
     Fixed-layout sections: `section="ips"` always renders a table and ignores
     `view_type` (it still forwards `limit`); `section="kpi"` and

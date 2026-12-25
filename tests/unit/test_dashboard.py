@@ -1350,7 +1350,9 @@ class TestDashboardToolsExecution:
 
         Live E2E runs kept sending raw analytics JSON and security-settings reads to
         ``overviewDashboard``; the opening paragraph and the ``security`` bullet now
-        name the ``search_tools`` route instead.
+        name the raw endpoints first and phrase the ``search_tools``/``call_tool``
+        route as the fallback, so the wording is accurate both with tool search off
+        (those two tools absent) and with bm25 (both listed).
         """
         doc = " ".join((inspect.getdoc(dash_module.overviewDashboard) or "").split())
         assert "visual dashboards and interactive UI widgets ONLY" in doc
@@ -1359,6 +1361,8 @@ class TestDashboardToolsExecution:
         assert "getSecuritySettings, getPrivacySettings, getSettings" in doc
         assert "query-analytics percentage cards ONLY" in doc
         assert "getSecuritySettings / updateSecuritySettings" in doc
+        assert "call them directly when listed" in doc
+        assert "tool search is enabled" in doc
 
 
 class TestQuerySeriesNumericHardening:

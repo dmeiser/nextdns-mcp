@@ -34,6 +34,21 @@ logger = logging.getLogger(__name__)
 
 PLOT_INTERVAL_MAX = 86400
 
+# Exact ``operationId`` pairs from the OpenAPI spec for every plottable metric:
+# (aggregate, time-series). Every key of ``PLOT_METRICS`` has one entry, so the
+# ``no_data`` hint can name both operations without a fallback branch.
+_METRIC_OPERATIONS: dict[str, tuple[str, str]] = {
+    "status": ("getAnalyticsStatus", "getAnalyticsStatusSeries"),
+    "devices": ("getAnalyticsDevices", "getAnalyticsDevicesSeries"),
+    "protocols": ("getAnalyticsProtocols", "getAnalyticsProtocolsSeries"),
+    "queryTypes": ("getAnalyticsQueryTypes", "getAnalyticsQueryTypesSeries"),
+    "ipVersions": ("getAnalyticsIPVersions", "getAnalyticsIPVersionsSeries"),
+    "dnssec": ("getAnalyticsDNSSEC", "getAnalyticsDNSSECSeries"),
+    "encryption": ("getAnalyticsEncryption", "getAnalyticsEncryptionSeries"),
+    "reasons": ("getAnalyticsReasons", "getAnalyticsReasonsSeries"),
+    "ips": ("getAnalyticsIPs", "getAnalyticsIPsSeries"),
+}
+
 
 def _error_result(payload: dict[str, Any]) -> ToolResult:
     return ToolResult(structured_content=payload, is_error=True)
@@ -194,6 +209,7 @@ def _plot_rendered_series(metric: str, target_profile: str, payload: dict[str, A
         times, series_data = extract_series_fields(payload)
 
         if not times or not series_data:
+            agg_op, series_op = _METRIC_OPERATIONS[metric]
             return _error_result(
                 error_payload(
                     ErrorCode.NO_DATA,
@@ -203,9 +219,8 @@ def _plot_rendered_series(metric: str, target_profile: str, payload: dict[str, A
                     hint=(
                         f"plotAnalytics only renders visual charts when time-series data is present. "
                         f"For raw time-series JSON for '{metric}' (including empty profiles), call "
-                        f"search_tools(query='analytics {metric} series') and invoke the matching "
-                        f"getAnalytics*Series tool; for aggregate totals, call "
-                        f"search_tools(query='analytics {metric}') and invoke the non-series getAnalytics* tool."
+                        f"{series_op} directly (or via call_tool/search_tools when tool search is enabled); "
+                        f"for aggregate totals, call {agg_op} directly (or via call_tool/search_tools)."
                     ),
                 )
             )
@@ -230,7 +245,8 @@ async def plotAnalytics(
 
     Use ONLY when the user asks to plot, chart, or visualize a time series — NOT for raw
     analytics or time-series data queries (for raw JSON aggregate or time-series analytics,
-    use search_tools to find getAnalytics* or getAnalytics*Series tools instead).
+    call getAnalytics* or getAnalytics*Series directly when listed, or discover and invoke
+    them via search_tools/call_tool when tool search is enabled).
 
     The profile should have recent query history; otherwise the tool returns a ``no_data``
     error whose ``hint`` routes the caller to the matching raw analytics endpoint.

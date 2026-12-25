@@ -33,6 +33,17 @@ class TestInstructionsBaseContract:
         assert "call_tool" not in text
         assert "disclosure" not in text.lower()
 
+    def test_base_block_pins_replace_tool_guidance(self) -> None:
+        """Whole-list replacement points at the replace* (PUT) tools in both modes.
+
+        The live Lightning step ``lists.privacy_natives.replace`` stalled on this;
+        the sentence sits in the base block so it holds without naming the
+        disclosure tools, keeping ``test_off_mode_omits_disclosure_block`` green.
+        """
+        for mode in ("off", "bm25"):
+            text = server_instructions(mode)
+            assert "use the matching replace* tool (PUT) rather than add*/remove*" in text
+
     def test_catalog_threshold_constant_removed(self) -> None:
         assert not hasattr(usage, "ADVERTISE_CATALOG_MAX_TOOLS")
 

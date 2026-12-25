@@ -729,14 +729,16 @@ class TestPlotAnalyticsSeriesImpl:
 
         Live runs kept sending raw analytics JSON queries to ``plotAnalytics``; the
         first lines of the description now say in plain terms that this tool renders
-        charts and nothing else, and name the ``search_tools`` route to the raw
-        ``getAnalytics*``/``getAnalytics*Series`` endpoints.
+        charts and nothing else, and name the raw ``getAnalytics*``/``getAnalytics*Series``
+        endpoints first — called directly when listed, or discovered through
+        ``search_tools``/``call_tool`` only when tool search is enabled.
         """
         doc = " ".join((plotAnalytics.__doc__ or "").split())
         assert "Render an interactive visual time-series chart" in doc
         assert "Use ONLY when the user asks to plot, chart, or visualize a time series" in doc
         assert "NOT for raw analytics or time-series data queries" in doc
-        assert "search_tools to find getAnalytics* or getAnalytics*Series tools instead" in doc
+        assert "call getAnalytics* or getAnalytics*Series directly when listed" in doc
+        assert "via search_tools/call_tool when tool search is enabled" in doc
 
     @pytest.mark.asyncio
     async def test_request_within_budget_forwarded_unchanged(self, clean_env, mock_api_client, monkeypatch):
@@ -1045,11 +1047,12 @@ class TestPlotAnalyticsSeriesImpl:
 
         Live E2E runs with a small model kept re-calling ``plotAnalytics`` for raw
         analytics JSON on profiles with no traffic; the metric-aware ``no_data``
-        payload now carries a ``hint`` naming the exact ``search_tools`` queries
-        for the ``getAnalytics*Series`` and aggregate ``getAnalytics*`` tools of
-        the metric that was plotted.
+        payload now carries a ``hint`` naming the exact ``getAnalytics*Series`` and
+        aggregate ``getAnalytics*`` operationIds for the metric that was plotted,
+        phrased so the route holds with tool search on or off.
         """
         metric = "status"
+        agg_op, series_op = plots_module._METRIC_OPERATIONS[metric]
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
         result = _wire(await plots_module.plotAnalytics(metric))
@@ -1057,10 +1060,25 @@ class TestPlotAnalyticsSeriesImpl:
         assert result["hint"] == (
             f"plotAnalytics only renders visual charts when time-series data is present. "
             f"For raw time-series JSON for '{metric}' (including empty profiles), call "
-            f"search_tools(query='analytics {metric} series') and invoke the matching "
-            f"getAnalytics*Series tool; for aggregate totals, call "
-            f"search_tools(query='analytics {metric}') and invoke the non-series getAnalytics* tool."
+            f"{series_op} directly (or via call_tool/search_tools when tool search is enabled); "
+            f"for aggregate totals, call {agg_op} directly (or via call_tool/search_tools)."
         )
+
+    def test_metric_operations_name_exact_published_tools(self):
+        """The hint's operation table is exact: one pair per metric, all published.
+
+        Every ``PLOT_METRICS`` key maps to the real OpenAPI ``operationId`` pair
+        (aggregate + series) and both names ship in ``published_tool_names()``, so
+        a spec rename cannot leave the ``no_data`` hint pointing at a tool the
+        server never publishes.
+        """
+        from nextdns_mcp.server import published_tool_names
+
+        assert plots_module._METRIC_OPERATIONS.keys() == plots_module.PLOT_METRICS
+        published = set(published_tool_names())
+        for agg_op, series_op in plots_module._METRIC_OPERATIONS.values():
+            assert agg_op in published
+            assert series_op in published
 
     @pytest.mark.parametrize(
         "payload",

@@ -21,6 +21,7 @@ def server_instructions(tool_search_mode: str, tool_names: Sequence[str] = ()) -
         "OpenAPI `operationId` (`getAllowlist`, `addToDenylist`, `getAnalyticsDevices`).",
         "Each tool takes that endpoint's own arguments (`profile_id` plus documented",
         "path, query, and body fields); there is no operation to choose.",
+        "When replacing an entire list, use the matching replace* tool (PUT) rather than add*/remove*.",
         "",
         "- `overviewDashboard` and `plotAnalytics` are visual UI tools ONLY: interactive",
         "  dashboards, widgets, and charts — never raw analytics JSON or profile",
