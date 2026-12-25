@@ -66,6 +66,16 @@ PUSH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Dockerfile instruction parsing is whitespace-, case-, and comment-tolerant:
+# indentation, tabs, and lowercase spellings are the same instruction, a
+# ``USER`` argument's principal ends at any ``:group`` suffix, and a ``#``
+# line is documentation, never a directive. The same comment rule serves the
+# shell guards: a commented-out statement is not a statement.
+COMMENT_LINE_RE = re.compile(r"^\s*#")
+FROM_DIRECTIVE_RE = re.compile(r"^\s*FROM\s+", re.IGNORECASE)
+ENV_DIRECTIVE_RE = re.compile(r"^\s*ENV\s+", re.IGNORECASE)
+USER_DIRECTIVE_RE = re.compile(r"^\s*USER\s+([^\s#]+)", re.IGNORECASE)
+
 # The E2E suite serializes repo-wide on one queue (WORK-381): a constant group,
 # queued rather than cancelled, and no other workflow may borrow the group.
 LIVE_API_GROUP = "nextdns-live-api"
@@ -366,10 +376,15 @@ def _triggers(doc: dict[Any, Any]) -> dict[Any, Any]:
 
 
 def _logical_lines(script: str) -> list[str]:
-    """Join backslash continuations so a wrapped gh call is checked as one line."""
+    """Join backslash continuations so a wrapped gh call is checked as one line.
+    Comment lines are dropped before joining: a comment can neither carry a
+    real invocation nor mask one behind a wrapped literal, and a comment that
+    ends in a backslash cannot splice the next line into a fake one."""
     out: list[str] = []
     buf = ""
     for line in script.splitlines():
+        if COMMENT_LINE_RE.match(line):
+            continue
         buf = f"{buf} {line.strip()}" if buf else line.strip()
         if not buf.endswith("\\"):
             out.append(buf)
@@ -609,7 +624,7 @@ def _check_gh_pr_queries(job: dict[Any, Any], path: Path, errors: list[str], lab
         errors.extend(
             f"{path}: {label} calls gh pr without repository context: {line.strip()}"
             for line in _logical_lines(script)
-            if "gh pr " in line and not line.lstrip().startswith("#") and "--repo" not in line and "GH_REPO" not in line
+            if "gh pr " in line and "--repo" not in line and "GH_REPO" not in line
         )
 
 
@@ -818,11 +833,10 @@ def _check_interpreter_isolation(runs: str, path: Path, errors: list[str]) -> No
     """Every interpreter in the write leg runs isolated, on a trusted path.
     Lines are split into shell tokens, so any python/python3/python3.x
     invocation is judged on its own flags and script path — never on a
-    substring. Comment lines run nothing and are skipped before tokenizing;
-    an unparseable code line fails closed."""
+    substring. Comment lines run nothing and never reach the tokenizer:
+    _logical_lines drops them before joining; an unparseable code line fails
+    closed."""
     for line in _logical_lines(runs):
-        if line.lstrip().startswith("#"):
-            continue
         try:
             tokens = shlex.split(line)
         except ValueError:
@@ -1124,8 +1138,12 @@ def _appears_before(body: str, first: str, second: str) -> bool:
 def _guard_terminator(body: str, header: str) -> str | None:
     """The last statement line of the ``if``-style block whose opening line
     contains ``header`` — the first ``fi`` line after the header closes the
-    block. None when the header or its ``fi`` is missing, so the termination
-    contract fails closed."""
+    block. Comment lines are not statements: a commented-out ``exit`` or
+    ``fi`` cannot stand in for the block's real terminator, and a comment
+    trailing a real one cannot mask it. The header's own line always
+    contributes one statement, so the list is never empty. None when the
+    header or its ``fi`` is missing, so the termination contract fails
+    closed."""
     index = body.find(header)
     if index < 0:
         return None
@@ -1133,7 +1151,9 @@ def _guard_terminator(body: str, header: str) -> str | None:
     close = re.search(r"^[ \t]*fi[ \t]*$", rest, re.MULTILINE)
     if close is None:
         return None
-    statements = [line.strip() for line in rest[: close.start()].splitlines() if line.strip()]
+    statements = [
+        line.strip() for line in rest[: close.start()].splitlines() if line.strip() and not COMMENT_LINE_RE.match(line)
+    ]
     return statements[-1]
 
 
@@ -1536,8 +1556,11 @@ def _secret_reference(line: str) -> bool:
 def _passes_secret_on_cli(script: str) -> bool:
     """Whether the script passes the real credential on a command line: a
     --api-key flag line that references it. A secret in argv is readable by
-    anything that can see /proc/<pid>/cmdline, in any quoting or = form."""
-    return any("--api-key" in line and _secret_reference(line) for line in _code_lines(script))
+    anything that can see /proc/<pid>/cmdline, in any quoting or = form —
+    and a flag wrapped across backslash continuations is one logical line,
+    so the wrap cannot hide the pairing. Comment lines are dropped first:
+    a comment can neither leak nor fake the pairing."""
+    return any("--api-key" in line and _secret_reference(line) for line in _logical_lines(script))
 
 
 def _references_secret(script: str) -> bool:
@@ -1562,7 +1585,7 @@ def _check_health_probe(
     secrets context in its script, and inherits no env mapping — workflow,
     job, or step level — that could hand it the real credential."""
     body = str(health.get("run", ""))
-    if not any(HEALTH_FAKE_KEY_ARG in line for line in _code_lines(body)):
+    if not any(HEALTH_FAKE_KEY_ARG in line for line in _logical_lines(body)):
         errors.append(f"{path}: the /health probe must run with its fake literal credential")
     if _references_secret(body):
         errors.append(f"{path}: the /health probe must not reference the real secret in its run body")
@@ -1702,16 +1725,23 @@ def _check_pr_check_concurrency(workflows_dir: Path, errors: list[str]) -> None:
 def _image_environment(dockerfile: Path) -> dict[str, str]:
     """Return the ``KEY=VALUE`` environment the *final* runtime stage inherits:
     every ``FROM`` resets the accumulated map, so a builder stage's ``ENV``
-    can never stand in for the runtime image's contract."""
+    can never stand in for the runtime image's contract. The directives are
+    matched tolerantly — indentation, tabs, and lowercase spellings are the
+    same instruction — and comment lines are documentation, never a reset or
+    an assignment."""
     pairs: dict[str, str] = {}
     lines = dockerfile.read_text(encoding="utf-8").splitlines()
     index = 0
     while index < len(lines):
         line = lines[index]
-        if line.startswith("FROM"):
+        if COMMENT_LINE_RE.match(line):
+            index += 1
+            continue
+        if FROM_DIRECTIVE_RE.match(line):
             pairs.clear()
-        if line.startswith("ENV "):
-            entries = [line[len("ENV ") :].strip()]
+        match = ENV_DIRECTIVE_RE.match(line)
+        if match is not None:
+            entries = [line[match.end() :].strip()]
             while entries[-1].endswith("\\"):
                 entries[-1] = entries[-1][:-1].strip()
                 index += 1
@@ -1737,16 +1767,24 @@ def _check_image_environment(repo_root: Path, errors: list[str]) -> None:
                 errors.append(f"{path}: {key} must be {expected!r} in the image environment")
 
 
+def _code_text(text: str) -> str:
+    """The text with comment lines blanked out line-for-line: a commented-out
+    marker is documentation, not a layer, and must not satisfy an ordering
+    contract while every code line keeps its position."""
+    return "\n".join("" if COMMENT_LINE_RE.match(line) else line for line in text.splitlines())
+
+
 def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
     """WORK-645: in both shipped images the Deno layer is installed before
     ``COPY src/`` — so src edits keep the Deno layer's cache — and both precede
-    the unprivileged ``USER`` switch. A missing marker fails closed; a missing
-    file is already reported by the environment check above."""
+    the unprivileged ``USER`` switch. A missing marker fails closed — including
+    a marker that exists only as a comment — and a missing file is already
+    reported by the environment check above."""
     for name in ("Dockerfile", "Dockerfile.alpine"):
         path = repo_root / name
         if not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
+        text = _code_text(path.read_text(encoding="utf-8"))
         deno = text.find(DENO_LAYER_MARKER[name])
         src = text.find(SRC_COPY_MARKER)
         user = text.find(USER_SWITCH_MARKER[name])
@@ -1757,10 +1795,17 @@ def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
 def _runtime_stage_lines(text: str) -> list[str]:
     """The runtime stage's own lines — everything after the final FROM
     instruction — or [] when the definition has no FROM at all, so every
-    contract below fails closed."""
+    contract below fails closed. The boundary is matched tolerantly:
+    indentation, tabs, and lowercase spellings are the same instruction,
+    and a commented-out FROM neither starts a stage nor ends one."""
     lines = text.splitlines()
     last_from = max(
-        (index for index, line in enumerate(lines) if line.strip().upper().startswith("FROM")), default=None
+        (
+            index
+            for index, line in enumerate(lines)
+            if not COMMENT_LINE_RE.match(line) and FROM_DIRECTIVE_RE.match(line)
+        ),
+        default=None,
     )
     if last_from is None:
         return []
@@ -1769,18 +1814,28 @@ def _runtime_stage_lines(text: str) -> list[str]:
 
 def _runtime_user_switch(lines: list[str]) -> tuple[int, str] | None:
     """The runtime stage's effective USER switch — the line position and
-    argument of its last USER directive — or None when the stage declares no
-    USER directive at all, so the unprivileged-user contract fails closed."""
-    positions = [
-        (index, line.strip()[len("USER ") :].strip()) for index, line in enumerate(lines) if line.startswith("USER ")
-    ]
+    principal of its last USER directive — or None when the stage declares no
+    USER directive at all, so the unprivileged-user contract fails closed.
+    The directive is matched tolerantly — indentation, tabs, lowercase, and
+    trailing comments are the same switch — and the principal is the argument
+    before any ``:group`` suffix, so ``USER root`` cannot ride in as an
+    annotation. Comment lines are documentation, never a switch."""
+    positions: list[tuple[int, str]] = []
+    for index, line in enumerate(lines):
+        if COMMENT_LINE_RE.match(line):
+            continue
+        match = USER_DIRECTIVE_RE.match(line)
+        if match is None:
+            continue
+        positions.append((index, match.group(1).split(":", 1)[0]))
     return positions[-1] if positions else None
 
 
 def _marker_line(lines: list[str], marker: str) -> int | None:
     """The line position of ``marker``'s first occurrence in the stage, or
-    None when the stage does not contain it."""
-    return next((index for index, line in enumerate(lines) if marker in line), None)
+    None when the stage does not contain it; comment lines are documentation
+    and never carry a marker."""
+    return next((index for index, line in enumerate(lines) if marker in line and not COMMENT_LINE_RE.match(line)), None)
 
 
 def _check_runtime_user(repo_root: Path, errors: list[str]) -> None:

@@ -2393,6 +2393,234 @@ def test_check_repo_missing_files_fail_closed(tmp_path: Path) -> None:
         pyproject.write_text(original_pyproject, encoding="utf-8")
 
 
+def test_check_repo_runtime_user_spelling_mutations(tmp_path: Path) -> None:
+    """The unprivileged-user contract is spelling-proof: however the runtime
+    stage's final USER directive is written — indented, tabbed, lowercase, a
+    numeric UID, a group suffix, or trailing a comment — a root principal
+    reddens the contract, and only the effective final directive counts."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\n  USER root\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER\troot\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nuser root\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER 0\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER 0:0\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER root:group\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL",
+                "USER appuser\nUSER root # comment\nLABEL",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+        ),
+    )
+
+
+def test_check_repo_runtime_user_tolerant_spellings_pass(tmp_path: Path) -> None:
+    """An annotated switch, a grouped principal, a tabbed appuser, and a
+    commented-out root switch all satisfy the unprivileged-user contract: the
+    principal is what counts, not the spelling, and a comment is documentation,
+    never a switch."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    for annotated in (
+        "USER appuser # unprivileged runtime\nLABEL",
+        "USER appuser:appgroup\nLABEL",
+        "USER\tappuser\nLABEL",
+        "USER appuser\n# USER root\nLABEL",
+    ):
+        mutated = original.replace("USER appuser\nLABEL", annotated, 1)
+        assert mutated != original
+        dockerfile.write_text(mutated, encoding="utf-8")
+        try:
+            errors = check_workflows.check_repo(root)
+            assert not any("unprivileged appuser" in err for err in errors), errors
+        finally:
+            dockerfile.write_text(original, encoding="utf-8")
+
+
+def test_check_repo_image_environment_spelling_mutations(tmp_path: Path) -> None:
+    """The image ENV contract is spelling-proof: a builder stage's ENV cannot
+    survive an indented or lowercase FROM, an indented, tabbed, or lowercase
+    ENV in the runtime stage is the image's own environment, and a commented-out
+    FROM neither resets the map nor starts a stage."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    # A builder-stage ENV that only an indented, lowercase FROM resets: the
+    # contract must fail when the runtime stage declares no ENV of its own.
+    builder_only = (
+        "FROM python:3.15-slim AS builder\n"
+        "ENV FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto\n"
+        "ENV PREFAB_BUNDLED_RENDERER=1\n"
+        "  from python:3.15-slim\n"
+        "RUN useradd --create-home --shell /usr/sbin/nologin appuser\n"
+        "USER appuser\n"
+    )
+    dockerfile.write_text(builder_only, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("FASTMCP_HTTP_HOST_ORIGIN_PROTECTION must be 'auto'" in err for err in errors)
+        assert any("PREFAB_BUNDLED_RENDERER must be '1'" in err for err in errors)
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+    # The runtime stage's indented, lowercase, and tabbed ENV is recognized:
+    # the contract passes without restating the pristine block.
+    tolerant = original.replace(
+        "ENV PYTHONPATH=/install:/app/src \\\n"
+        "    PATH=/usr/local/bin:$PATH \\\n"
+        "    FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\\n"
+        "    PREFAB_BUNDLED_RENDERER=1\n",
+        "  env FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto\n\tENV\tPREFAB_BUNDLED_RENDERER=1\n",
+        1,
+    )
+    assert tolerant != original
+    dockerfile.write_text(tolerant, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert not any("must be 'auto' in the image environment" in err for err in errors)
+        assert not any("must be '1' in the image environment" in err for err in errors)
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
+def test_check_repo_commented_markers_fail_closed(tmp_path: Path) -> None:
+    """A commented-out COPY src/ is not a copy: the layer-order contract and the
+    runtime-user ordering both fail when the real marker exists only as a
+    comment."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    commented = original.replace("COPY src/ /app/src/\n", "# COPY src/ /app/src/\n", 1)
+    assert commented != original
+    dockerfile.write_text(commented, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("the Deno layer must be installed before COPY src/" in err for err in errors)
+        assert any("the appuser switch must come after the Deno layer and COPY src/" in err for err in errors)
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
+def test_check_workflows_commented_guard_terminators_fail_closed(tmp_path: Path) -> None:
+    """A commented-out exit is not a termination: the fork short-circuit and the
+    unreadable-decision branch must really exit inside their guards, so a guard
+    whose exit exists only as a comment reddens both termination contracts."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                ".github/workflows/auto-release.yml",
+                "            exit 0\n          fi\n          labels=",
+                "            # exit 0\n          fi\n          labels=",
+                "the fork short-circuit must terminate with exit 0 inside its guard block",
+            ),
+            (
+                ".github/workflows/auto-release.yml",
+                "            exit 1\n          fi\n          proceed=",
+                "            # exit 1\n          fi\n          proceed=",
+                "the unreadable-decision branch must terminate with exit 1 inside its guard block",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_guard_terminator_tolerates_comments(tmp_path: Path) -> None:
+    """A comment trailing the guard's real exit is documentation, not the
+    terminator: the annotated fork short-circuit still satisfies its termination
+    contract."""
+    root = _write_workflow_repo(tmp_path)
+    auto = root / ".github" / "workflows" / "auto-release.yml"
+    original = auto.read_text(encoding="utf-8")
+    annotated = original.replace(
+        "            exit 0\n          fi\n          labels=",
+        "            exit 0\n            # the fork short-circuit never falls through\n          fi\n          labels=",
+        1,
+    )
+    assert annotated != original
+    auto.write_text(annotated, encoding="utf-8")
+    try:
+        errors = _all_errors(root)
+        assert not any("inside its guard block" in err for err in errors), errors
+    finally:
+        auto.write_text(original, encoding="utf-8")
+
+
+def test_check_workflows_multiline_cli_secret_mutations(tmp_path: Path) -> None:
+    """SEC-5: a credential wrapped across backslash continuations is still on
+    the command line — the flag and the secret reference are one logical line —
+    while a commented-out flag neither leaks the secret nor satisfies the
+    probe's fake-key requirement."""
+    root = _write_workflow_repo(tmp_path)
+    e2e = root / ".github" / "workflows" / "e2e-container.yml"
+    original = e2e.read_text(encoding="utf-8")
+    live_anchor = '          echo "running the live suite under the repo-wide queue"'
+    for leaked in (
+        "          uv run python scripts/run_container_e2e.py \\\n"
+        "            --api-key \\\n"
+        '            "${NEXTDNS_API_KEY}"',
+        "          uv run python scripts/run_container_e2e.py \\\n"
+        "            --api-key \\\n"
+        '            "${{ secrets.NEXTDNS_API_KEY }}"',
+    ):
+        mutated = original.replace(live_anchor, leaked, 1)
+        assert mutated != original
+        e2e.write_text(mutated, encoding="utf-8")
+        try:
+            errors = _all_errors(root)
+            assert any("must not put the real credential on the command line" in err for err in errors), errors
+        finally:
+            e2e.write_text(original, encoding="utf-8")
+    # The probe's fake key existing only as a comment is not on its command
+    # line: the probe must carry the literal for real.
+    commented = original.replace(
+        '            --api-key "e2e-invalid-key-not-a-real-credential"\n',
+        '            # --api-key "e2e-invalid-key-not-a-real-credential"\n',
+        1,
+    )
+    assert commented != original
+    e2e.write_text(commented, encoding="utf-8")
+    try:
+        errors = _all_errors(root)
+        assert any("the /health probe must run with its fake literal credential" in err for err in errors), errors
+    finally:
+        e2e.write_text(original, encoding="utf-8")
+
+
 def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     """The shape helpers, probed at the boundaries the fixtures never reach."""
     mapping = yaml.compose("a: 1\n")
@@ -2423,6 +2651,8 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert check_workflows._logical_lines("a \\\nb") == ["a \\ b"]
     assert check_workflows._logical_lines("echo one \\\n") == ["echo one \\"]
     assert check_workflows._logical_lines("") == []
+    assert check_workflows._logical_lines("# drop me\necho hi") == ["echo hi"]
+    assert check_workflows._logical_lines("uv x \\\n# mid\nb") == ["uv x \\ b"]
 
     empty_ext = tmp_path / "ext-dir"
     empty_ext.mkdir()
@@ -2491,14 +2721,38 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
 
     assert check_workflows._runtime_stage_lines("RUN echo hi") == []
     assert check_workflows._runtime_stage_lines("FROM x\nRUN echo hi") == ["RUN echo hi"]
+    assert check_workflows._runtime_stage_lines("FROM base\nRUN x\n# FROM other\nRUN y\n") == [
+        "RUN x",
+        "# FROM other",
+        "RUN y",
+    ]
+    assert check_workflows._runtime_stage_lines("  from base\nRUN x\n") == ["RUN x"]
+    assert check_workflows._runtime_stage_lines("# FROM base\nRUN x\n") == []
     assert check_workflows._runtime_user_switch(["USER appuser", "USER root"]) == (1, "root")
     assert check_workflows._runtime_user_switch([]) is None
+    assert check_workflows._runtime_user_switch(["USER appuser", "  USER root"]) == (1, "root")
+    assert check_workflows._runtime_user_switch(["USER\troot"]) == (0, "root")
+    assert check_workflows._runtime_user_switch(["user root"]) == (0, "root")
+    assert check_workflows._runtime_user_switch(["USER 0"]) == (0, "0")
+    assert check_workflows._runtime_user_switch(["USER 0:0"]) == (0, "0")
+    assert check_workflows._runtime_user_switch(["USER root:group"]) == (0, "root")
+    assert check_workflows._runtime_user_switch(["USER root # comment"]) == (0, "root")
+    assert check_workflows._runtime_user_switch(["USER appuser # unprivileged"]) == (0, "appuser")
+    assert check_workflows._runtime_user_switch(["USER appuser:appgroup"]) == (0, "appuser")
+    assert check_workflows._runtime_user_switch(["COPY src/ /app/src/", "USER appuser"]) == (1, "appuser")
+    assert check_workflows._runtime_user_switch(["# USER root", "USER appuser"]) == (1, "appuser")
+    assert check_workflows._runtime_user_switch(["# USER root"]) is None
     assert check_workflows._marker_line(["a", "b"], "b") == 1
     assert check_workflows._marker_line(["a"], "z") is None
+    marker = check_workflows.SRC_COPY_MARKER
+    assert check_workflows._marker_line(["# COPY src/ /app/src/", "COPY src/ /app/src/"], marker) == 1
+    assert check_workflows._marker_line(["# COPY src/ /app/src/"], marker) is None
 
     assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\nfi\n", "if [ x ]") == "exit 0"
     assert check_workflows._guard_terminator("echo hi\n", "if [ x ]") is None
     assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\n", "if [ x ]") is None
+    assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\n  # trailing\nfi\n", "if [ x ]") == "exit 0"
+    assert check_workflows._guard_terminator("if [ x ]; then\n  # exit 0\nfi\n", "if [ x ]") == "if [ x ]; then"
 
     assert check_workflows._checkout_targets({"steps": [{"uses": "actions/checkout@abc"}]}) == ["."]
     assert check_workflows._checkout_targets(
@@ -2522,11 +2776,33 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert not check_workflows._secret_reference("export OTHER=1")
     assert check_workflows._passes_secret_on_cli('--api-key "${{ secrets.NEXTDNS_API_KEY }}"')
     assert not check_workflows._passes_secret_on_cli('# --api-key "${NEXTDNS_API_KEY}"\necho hi')
+    assert check_workflows._passes_secret_on_cli('uv run x \\\n  --api-key \\\n  "${NEXTDNS_API_KEY}"')
+    assert check_workflows._passes_secret_on_cli('uv run x \\\n  --api-key \\\n  "${{ secrets.NEXTDNS_API_KEY }}"')
+    assert not check_workflows._passes_secret_on_cli('# --api-key \\\n  "${NEXTDNS_API_KEY}"\necho hi')
     assert check_workflows._references_secret("secrets.NEXTDNS_API_KEY")
     assert not check_workflows._references_secret("echo hi")
     assert check_workflows._health_env_leaks({"NEXTDNS_API_KEY": "literal"})
     assert check_workflows._health_env_leaks({"PROBE_KEY": "${{ secrets.NEXTDNS_API_KEY }}"})
     assert not check_workflows._health_env_leaks({"CI": "true"})
+
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM base AS builder\n"
+        "  env BUILDER_ONLY=1\n"
+        "# FROM evil\n"
+        "  from runtime\n"
+        "\tENV FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\\n"
+        "    PREFAB_BUNDLED_RENDERER=1\n",
+        encoding="utf-8",
+    )
+    assert check_workflows._image_environment(dockerfile) == {
+        "FASTMCP_HTTP_HOST_ORIGIN_PROTECTION": "auto",
+        "PREFAB_BUNDLED_RENDERER": "1",
+    }
+    dockerfile.write_text("FROM base\nENV KEEP=1\n# FROM other\n", encoding="utf-8")
+    assert check_workflows._image_environment(dockerfile) == {"KEEP": "1"}
+    dockerfile.write_text("FROM base AS builder\nENV KEEP=1\n  from runtime\n", encoding="utf-8")
+    assert check_workflows._image_environment(dockerfile) == {}
 
     assert check_workflows._step_position([{"name": "a"}, {"name": "b"}], "b") == 1
     assert check_workflows._step_position([{"name": "a"}], "b") is None
