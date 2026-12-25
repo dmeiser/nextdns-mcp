@@ -122,7 +122,8 @@ class CallLogWriter:
             fh.close()
 
     def close(self) -> None:
-        """Close the persistent log handle if open."""
+        """Serialized by the write lock, so a close racing an in-flight write
+        cannot half-close the handle out from under it."""
         with self._lock:
             self._close_locked()
 

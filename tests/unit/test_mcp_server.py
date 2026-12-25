@@ -1,4 +1,8 @@
-"""Unit tests for MCP server creation (server_factory.py create_mcp_server)."""
+"""Pin the composition contract of ``create_mcp_server``: the middleware
+chain and its order, the disclosure and call-log machinery, and lazily
+owned clients - with an empty catalog until ``build_mcp_server`` registers
+the generated tools. As the composition root, any drift here changes what
+every MCP caller sees."""
 
 import logging
 from unittest.mock import AsyncMock, MagicMock
@@ -16,10 +20,7 @@ from tests.unit._serving import serving
 
 
 class TestCreateMcpServer:
-    """Tests for the create_mcp_server() function."""
-
     def test_returns_named_fastmcp_instance(self, mock_api_key, monkeypatch):
-        """create_mcp_server returns a configured FastMCP instance."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         result = create_mcp_server()
@@ -28,7 +29,6 @@ class TestCreateMcpServer:
         assert result.name == "NextDNS MCP Server"
 
     def test_registers_two_middleware_chain_without_strip_extra_fields(self, mock_api_key, monkeypatch):
-        """create_mcp_server installs CallToolShapeMiddleware then CallLogMiddleware."""
         from nextdns_mcp.call_log import CallLogMiddleware
         from nextdns_mcp.disclosure import CallToolShapeMiddleware
 
@@ -60,7 +60,6 @@ class TestCreateMcpServer:
         assert tools == []
 
     def test_logs_default_profile_when_set(self, mock_api_key, monkeypatch, caplog):
-        """create_mcp_server logs the default profile when one is configured."""
         caplog.set_level(logging.INFO)
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
@@ -70,7 +69,6 @@ class TestCreateMcpServer:
         assert "Default profile: abc123" in caplog.text
 
     def test_no_default_profile_log(self, mock_api_key, monkeypatch, caplog):
-        """create_mcp_server does not log a default profile when none is set."""
         caplog.set_level(logging.INFO)
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
@@ -134,7 +132,6 @@ class TestProductionServerTools:
         assert set(analytics_model_tool_names()) <= set(catalog.composite_tool_names())
 
     def test_composite_module_attributes_are_not_shims(self):
-        """Composite functions live on their tool modules; server.py has no __getattr__ shim."""
         from nextdns_mcp import server as server_module
         from nextdns_mcp.apps.plots import plotAnalytics
 
@@ -287,7 +284,6 @@ class TestServerLifespan:
 
     @pytest.mark.asyncio
     async def test_server_lifespan_closes_http_clients(self, mock_api_key, monkeypatch):
-        """Server lifespan exit must close every long-lived client owned by the server."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         from nextdns_mcp import resources as lifespan_module
@@ -376,7 +372,6 @@ class TestServerLifespan:
 
     @pytest.mark.asyncio
     async def test_a_sibling_servers_shutdown_leaves_this_servers_clients_open(self, mock_api_key, monkeypatch):
-        """One embedded server's shutdown must not close another live server's clients."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         from nextdns_mcp import resources as lifespan_module

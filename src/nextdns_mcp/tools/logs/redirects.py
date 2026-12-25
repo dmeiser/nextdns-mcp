@@ -250,7 +250,9 @@ async def _follow_redirects_to_tempfile(
 async def stream_download_to_path(
     profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
 ) -> dict[str, Any]:
-    """Stream the log download for ``profile_id`` into ``path`` and return the payload."""
+    """The initial request is the only authenticated hop; any redirect it answers
+    with is handed to the unauthenticated chain fetcher, so the API key never
+    leaves the API origin."""
     async with (await clients.get_api_client_async()).stream(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:

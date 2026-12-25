@@ -766,9 +766,7 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
             initial_csp = await session.csp_violations()
             assert len(initial_csp) <= 1, initial_csp
             assert all(_is_known_csp_artifact(v) for v in initial_csp), initial_csp
-            # The origin served the exact bundled renderer bytes.
             assert session.served_renderer() == bundled_renderer_html().encode("utf-8")
-            # Initial state: table view, three seeded rows, series chart rendered.
             rows0 = await session.card_rows("Interactive Explorer")
             assert rows0 is not None and len(rows0) == 3, rows0
             domains = ("alpha.example", "beta.test", "gamma.example")
@@ -790,7 +788,7 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
                 assert sample["svgs"] and all(s["w"] > 0 and s["h"] > 0 for s in sample["svgs"]), sample
                 toggle_samples.append(sample["dispatchMs"])
                 toggle_updates.append(sample["updateMs"])
-            # Return to the table view (also measured; the search contract needs it).
+            # Also measured: the filter contract below needs the table view.
             back = await session.toggle("Interactive Explorer", "Table")
             assert "error" not in back and 0 < back["updateMs"] < _UPDATE_BOUND_MS, back
             toggle_samples.append(back["dispatchMs"])
@@ -799,7 +797,6 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
                 toggle_samples, toggle_updates, "dashboard viewMode toggle"
             )
 
-            # Functional filter: "example" keeps alpha/gamma and drops beta.test - client-side.
             filtered = await session.search("Interactive Explorer", "example")
             assert "error" not in filtered and 0 < filtered["updateMs"] < _UPDATE_BOUND_MS, filtered
             assert filtered["after"] == 2, filtered
@@ -809,9 +806,8 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
             assert any("gamma.example" in text for text in kept), kept
             assert not any("beta.test" in text for text in kept), kept
 
-            # Filter dispatch benchmark: alternate the query; warm median must stay < 1 ms.
-            # (Start with "" - the functional check left the filter on "example", and
-            # re-setting the same value changes nothing for the poller to detect.)
+            # Start with "" - the functional check left the filter on "example", and
+            # re-setting the same value changes nothing for the poller to detect.
             search_samples: list[float] = []
             search_updates: list[float] = []
             for i in range(10):
@@ -824,7 +820,6 @@ async def test_dashboard_view_toggles_and_search_filter_stay_client_side() -> No
             search_median, search_update_median = _assert_latency_contract(
                 search_samples, search_updates, "dashboard table filter"
             )
-            # Restore the unfiltered state and confirm all three rows came back.
             await session.search("Interactive Explorer", "")
             final_rows = await session.card_rows("Interactive Explorer")
             assert final_rows is not None and len(final_rows) == 3, final_rows
@@ -894,7 +889,7 @@ async def test_plot_stacked_toggle_is_client_side_and_preserves_the_chart() -> N
             assert initial["svgs"] and all(svg["w"] > 0 and svg["h"] > 0 for svg in initial["svgs"]), initial
             assert len(initial["areaPaths"]) >= 2, initial
 
-            # Warm the toggle path, then measure real clicks on the real button.
+            # Two unmeasured cycles first: the < 1 ms contract measures warm dispatch.
             await session.plot_toggle()
             await session.plot_toggle()
             samples: list[float] = []

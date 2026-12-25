@@ -105,7 +105,9 @@ def _int_or_float(value: float) -> int | float:
 
 
 class CounterScope:
-    """In-process function call counters active for one measured round."""
+    """Function-call counters patched in for one measured round only: the
+    warmup rounds run outside the scope, so their calls never pollute the
+    structural counts the budget gate judges."""
 
     def __init__(self) -> None:
         self.counts: dict[str, int] = dict.fromkeys(
@@ -149,7 +151,9 @@ def _resolve_target(target: str) -> Callable[..., Any]:
 
 
 class LoopProbe:
-    """Concurrent asyncio ticker measuring event-loop scheduling delay and RSS samples."""
+    """A ticker running concurrently with the measured code: each overshoot
+    past its expected wake time is event-loop scheduling delay the code under
+    test imposes, and its cadence samples RSS alongside."""
 
     def __init__(self, interval_s: float = 0.001, rss_stride: int = 10) -> None:
         self.interval_s = interval_s
@@ -223,7 +227,9 @@ def _unpack_round(raw: dict[str, Any], scope_counts: dict[str, int]) -> tuple[di
 
 
 class RoundMeasurer:
-    """Runs warmup-excluded rounds and aggregates timing, loop, RSS, tracemalloc, and counters."""
+    """Runs the measured rounds with the warmup rounds excluded from every
+    aggregate: cold caches and one-time initialization would otherwise pollute the timing,
+    loop, RSS, tracemalloc, and counter samples the budget gate judges."""
 
     def __init__(self, rounds: int, warmup: int) -> None:
         self.rounds = max(1, rounds)
@@ -702,7 +708,6 @@ class BudgetOutcome(NamedTuple):
 # round cannot average or median away. Every row reports strictly PASS or
 # FAIL; SKIP appears only for a scenario that was not selected via --scenarios.
 _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
-    # B1: cold renders on the sealed pre-baked cache, pool-ready hit, one burst.
     BudgetCheck("B1", "cold_worker_render", "median_ms", "<=", 4500.0),
     BudgetCheck("B1", "cold_worker_render", "flag.rounds_actual", "==", 3.0),
     BudgetCheck("B1", "cold_worker_render", "counters.subprocess_spawn_count", "==", 1.0),
@@ -713,13 +718,11 @@ _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
     BudgetCheck("B1", "pool_ready_render", "counters.subprocess_spawn_count", "==", 0.0),
     BudgetCheck("B1", "burst_4_concurrent_cold", "flag.rounds_actual", "==", 1.0),
     BudgetCheck("B1", "burst_4_concurrent_cold", "extra.peak_deno_processes", "<=", 3.0),
-    # B2: bundled renderer HTTP delivery.
     BudgetCheck("B2", "http_gzip", "median_ms", "<=", 160.0),
     BudgetCheck("B2", "http_gzip", "flag.rounds_actual", ">=", 30.0),
     BudgetCheck("B2", "http_gzip", "extra.nextdns_renderer_uri_count", "==", 1.0),
     BudgetCheck("B2", "http_gzip_q0", "flag.uncompressed_identity_verified", "==", True),
     BudgetCheck("B2", "http_gzip_q0", "flag.rounds_actual", ">=", 30.0),
-    # B3: replaceDenylist bulk validation + single encoding.
     BudgetCheck("B3", "replaceDenylist_50000", "median_ms", "<=", 25.0),
     BudgetCheck("B3", "replaceDenylist_50000", "p95_loop_delay_ms", "<=", 10.0),
     BudgetCheck("B3", "replaceDenylist_50000", "flag.rounds_actual", ">=", 30.0),
@@ -735,7 +738,6 @@ _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
     BudgetCheck("B3", "replaceDenylist_1000", "counters.pydantic_to_json_count", "==", 1.0),
     BudgetCheck("B3", "replaceDenylist_1000", "extra.json_body_kwarg_count", "==", 0.0),
     BudgetCheck("B3", "replaceDenylist_1000", "extra.content_kwarg_count", "==", 1.0),
-    # B4: client-acquisition hot paths and the zero-hit search payload.
     BudgetCheck("B4", "get_async_warm", "counters.create_task_count", "==", 0.0),
     BudgetCheck("B4", "get_async_warm", "median_us", "<=", 0.25),
     BudgetCheck("B4", "get_async_warm", "flag.rounds_actual", ">=", 30.0),
@@ -743,12 +745,10 @@ _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
     BudgetCheck("B4", "get_sync_warm", "flag.rounds_actual", ">=", 30.0),
     BudgetCheck("B4", "search_tools_zero_hit", "counters.payload_bytes", "<", 2048.0),
     BudgetCheck("B4", "search_tools_zero_hit", "flag.rounds_actual", ">=", 30.0),
-    # B5: singleflight coalescing and the no-cache sequential proof.
     BudgetCheck("B5", "concurrent_get_100", "counters.upstream_request_count", "==", 1.0),
     BudgetCheck("B5", "concurrent_get_100", "flag.rounds_actual", ">=", 30.0),
     BudgetCheck("B5", "sequential_get_100_no_cache", "counters.upstream_request_count", "==", 100.0),
     BudgetCheck("B5", "sequential_get_100_no_cache", "flag.rounds_actual", ">=", 30.0),
-    # B6: CSV escaping writes exactly one 0600 output file, bounded RSS, exact row count.
     BudgetCheck("B6", "csv_escape", "counters.disk_files_created", "==", 1.0),
     BudgetCheck("B6", "csv_escape", "extra.output_mode_0600", "==", 1.0),
     BudgetCheck("B6", "csv_escape", "extra.exact_logical_row_count", "==", 1.0),
@@ -758,7 +758,6 @@ _BUDGET_CHECKS: tuple[BudgetCheck, ...] = (
 
 
 def _resolve_budget_value(sub: dict[str, Any], metric: str) -> Any:
-    """Look up one budget metric inside a subscenario result, or None when absent."""
     head, _, tail = metric.partition(".")
     if head in ("counters", "extra", "rss"):
         return sub.get(head, {}).get(tail)

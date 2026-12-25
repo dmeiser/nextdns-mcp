@@ -1,9 +1,5 @@
 """Unit tests for the AI E2E CLI entry point (``scripts/ai_e2e_cli.py``).
 
-Covers flag overrides, targeted selection, ``--summarize`` / ``--print-steps``
-early exits, ``--env-file`` loading, the missing-key skip path, exit codes for
-passed / failed / skipped verdicts, and ``--quiet`` / ``--verbose`` reporting.
-
 SPDX-License-Identifier: MIT
 """
 
@@ -30,7 +26,6 @@ def _stub_probe_httpx(monkeypatch: Any):
 
 @pytest.fixture
 def passed_run(monkeypatch: Any, tmp_path: Path) -> AsyncMock:
-    """Set an API key, keep cwd isolated, and stub ``run_harness`` with one passed check."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.chdir(tmp_path)
     run = AsyncMock(return_value=Report(results=[CheckResult("s1", "profiles", "create", "passed")]))

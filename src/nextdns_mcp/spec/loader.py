@@ -16,7 +16,9 @@ WITHHELD_OPERATIONS = frozenset({"streamLogs"})
 
 
 def load_spec(path: Path = SPEC_PATH) -> dict[str, Any]:
-    """Read the shipped OpenAPI document using CSafeLoader."""
+    """The spec is data, never code: CSafeLoader (the C-backed safe loader)
+    refuses to construct arbitrary Python objects, so a tampered document
+    cannot execute anything while loading."""
     with path.open(encoding="utf-8") as handle:
         spec: dict[str, Any] = yaml.load(handle, Loader=yaml.CSafeLoader)
     return spec

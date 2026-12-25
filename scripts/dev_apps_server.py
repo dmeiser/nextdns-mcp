@@ -25,7 +25,9 @@ if TYPE_CHECKING:
 
 
 def build_dev_server() -> FastMCP:
-    """Default the update check off, then build the full NextDNS MCP server."""
+    """Default the update check off before the server import runs: importing
+    first would execute FastMCP's update check, which stalls an offline dev
+    session."""
     os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
     from nextdns_mcp.server import build_mcp_server
 

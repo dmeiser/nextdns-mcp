@@ -205,7 +205,6 @@ class ContainerE2ERunner:
 
     @property
     def _pace_seconds(self) -> float:
-        """Current inter-call delay (delegates to the pacing controller)."""
         return self.pacing.pace_seconds
 
     def record_result(
@@ -218,11 +217,9 @@ class ContainerE2ERunner:
         duration: float = 0.0,
         error_msg: str = "",
     ) -> None:
-        """Write call result to the JSONL report."""
         self.executor.record_result(tool, status, schema_status, schema_error, args, duration, error_msg)
 
     def record_skip(self, tool: str, reason: str) -> None:
-        """Record a skipped tool call."""
         self.executor.record_skip(tool, reason)
 
     def _call_failure(
@@ -263,7 +260,6 @@ class ContainerE2ERunner:
         return await self.executor.execute_call(session, tool_name, args, max_retries, retry_delay, retry_on_error)
 
     async def check_endpoint_readiness(self, max_attempts: int = 30, client: httpx.AsyncClient | None = None) -> bool:
-        """Wait for MCP HTTP endpoint to become responsive."""
         return await check_endpoint_readiness(self.endpoint, max_attempts, client)
 
     async def check_health(self, client: httpx.AsyncClient | None = None) -> bool:
@@ -339,7 +335,6 @@ class ContainerE2ERunner:
 
     @asynccontextmanager
     async def _open_session(self) -> AsyncGenerator[ClientSession]:
-        """Open an initialized MCP session against the served container."""
         async with open_session(self.endpoint) as session:
             yield session
 
@@ -445,7 +440,6 @@ class ContainerE2ERunner:
         return await self._run_mode()
 
     def _log_summary(self) -> None:
-        """Log the execution summary."""
         log_info("")
         log_info("================================")
         log_info(f"Execution Summary ({self.variant})")
@@ -476,7 +470,6 @@ def _env_mode(parser: argparse.ArgumentParser) -> RunMode:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse command line arguments."""
     parser = argparse.ArgumentParser(description="NextDNS MCP Container E2E Validation")
     parser.add_argument(
         "--endpoint",

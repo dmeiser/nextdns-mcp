@@ -1,4 +1,6 @@
-"""Offline unit tests for the canonical component registry and single-pass AST checks."""
+"""Pin the component registry and AST checks as offline invariants: the
+vendored renderer's registered types, the sandbox prelude's exports, and the
+banned-prop usability hints must stay in sync without a running server."""
 
 from __future__ import annotations
 
@@ -168,22 +170,18 @@ def test_reassigned_tab_name_and_non_tab_tuple_do_not_false_positive() -> None:
 
 
 def test_unknown_kwarg_and_snake_case_checks() -> None:
-    # Negative usability #1: DataTable(searchable=True) -> did you mean 'search'?
     with pytest.raises(ValueError, match=r"did you mean 'search'"):
         validate_code("DataTable(columns=[], rows=[], searchable=True)\n")
 
-    # Negative usability #2: snake_case accepted, unknown prop rejected.
     validate_code("BarChart(data=[], series=[ChartSeries(data_key='q', label='Q')], x_axis='day')\n")
     with pytest.raises(ValueError, match=r"BarChart got unknown keyword 'unknown_prop'"):
         validate_code("BarChart(data=[], series=[], unknown_prop=1)\n")
 
-    # Banned prop explicit hint.
     with pytest.raises(ValueError, match="not allowed in generated UIs"):
         validate_code("Card(dangerouslySetInnerHTML={'__html': 'x'})\n")
     with pytest.raises(ValueError, match="not allowed in generated UIs"):
         validate_code("Div(style={'color': 'red'})\n")
 
-    # result_key on allowed class and disallowed CallTool.
     with pytest.raises(ValueError, match="silent no-op"):
         validate_code("Button(label='x', result_key='r')\n")
     with pytest.raises(ValueError, match="silent no-op"):

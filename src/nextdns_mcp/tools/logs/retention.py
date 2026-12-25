@@ -263,7 +263,6 @@ class DownloadRegistry:
             self.release_bytes(path)
 
     def release_bytes(self, path: str) -> None:
-        """Release an in-flight download's byte reservation."""
         with self._bytes_lock:
             self._reserved_total -= self._reserved_bytes.pop(path, 0)
 
@@ -430,7 +429,9 @@ def note_successful_download(path: str, downloaded: bool, *, evict: bool = True)
 
 
 def commit_download(path: str, abort: threading.Event | None = None) -> bool:
-    """Commit a successful handoff by evicting the retained CSVs past the cap."""
+    """The deferred half of registration: eviction happens here, at the
+    committed handoff, so a cancelled registration can never evict a CSV
+    already returned to a caller."""
     return current_download_registry().commit(path, abort)
 
 

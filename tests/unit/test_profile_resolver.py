@@ -30,7 +30,6 @@ from tests.unit._serving import serving
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """Clean environment for each test."""
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
     return monkeypatch.setenv
@@ -38,7 +37,6 @@ def clean_env(monkeypatch):
 
 @pytest.fixture
 def mock_api_client(monkeypatch, request):
-    """Replace the module-level api_client with a mock."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
@@ -58,8 +56,6 @@ _DELEGATED_PROFILE_ID_SITES = ["downloadLogs"]
 
 
 class TestResolveProfileIdWithDefault:
-    """Tests for resolve_profile_id with default fallback (allow_default=True)."""
-
     @pytest.mark.parametrize("profile_id", ["abc123", "ab12xyz0", "abc123def0"])
     def test_returns_explicit_valid_profile_string(self, profile_id):
         resolved, error = resolve_profile_id(profile_id)
@@ -155,8 +151,6 @@ class TestResolveProfileIdWithDefault:
 
 
 class TestResolveProfileIdMandatory:
-    """Tests for resolve_profile_id without default fallback (allow_default=False)."""
-
     def test_accepts_valid_profile_string(self):
         resolved, error = resolve_profile_id("abc123", allow_default=False)
         assert resolved == "abc123"

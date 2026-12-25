@@ -19,7 +19,6 @@ from tests.unit._serving import serving
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """Clean environment for each test."""
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
     return monkeypatch.setenv
@@ -37,8 +36,6 @@ def allow_doh_read_access(monkeypatch, clean_env):
 
 
 class _ResponseCM:
-    """Minimal async context manager yielding a canned response."""
-
     def __init__(self, response: httpx.Response) -> None:
         self._response = response
 
@@ -69,10 +66,7 @@ async def mock_doh_client(monkeypatch):
 
 
 class TestCreateNextDNSClient:
-    """Tests for create_nextdns_client function."""
-
     def test_creates_client_with_api_key(self, clean_env):
-        """Test creating client with API key set in static headers at initialization."""
         clean_env("NEXTDNS_API_KEY", "test-key")
         clean_env("NEXTDNS_HTTP_TIMEOUT", "30")
 
@@ -83,7 +77,6 @@ class TestCreateNextDNSClient:
         assert client.base_url == "https://api.nextdns.io"
 
     def test_client_has_correct_headers(self, clean_env):
-        """Test client has all required headers."""
         clean_env("NEXTDNS_API_KEY", "test-key")
 
         client = create_nextdns_client()
@@ -93,10 +86,9 @@ class TestCreateNextDNSClient:
 
 
 class TestAccessDeniedError:
-    """Tests for the typed AccessDeniedError raised by the ACL layer (issue #178)."""
+    """The typed AccessDeniedError raised by the ACL layer (issue #178)."""
 
     def test_carries_reason_code_and_profile(self):
-        """The exception carries the denial reason, typed code, and profile id."""
         error = AccessDeniedError("Write denied", code="write_access_denied", profile_id="abc123")
 
         assert str(error) == "Write denied"
@@ -104,24 +96,19 @@ class TestAccessDeniedError:
         assert error.profile_id == "abc123"
 
     def test_default_code_and_profile(self):
-        """The typed code defaults to access_denied and profile_id to empty."""
         error = AccessDeniedError("denied")
 
         assert error.code == "access_denied"
         assert error.profile_id == ""
 
     def test_is_plain_exception_not_httpx(self):
-        """ACL denials are typed exceptions, not fake httpx responses."""
         import httpx
 
         assert not isinstance(AccessDeniedError("denied"), httpx.HTTPError)
 
 
 class TestNormalizeAndValidateRecordType:
-    """Tests for _normalize_and_validate_record_type function."""
-
     def test_validates_valid_types(self):
-        """Test validates valid DNS record types."""
         valid_types = ["A", "AAAA", "CNAME", "MX", "TXT"]
 
         for record_type in valid_types:
@@ -130,23 +117,18 @@ class TestNormalizeAndValidateRecordType:
             assert normalized == record_type.upper()
 
     def test_validates_lowercase_types(self):
-        """Test validates lowercase record types."""
         is_valid, normalized = _normalize_and_validate_record_type("a")
         assert is_valid is True
         assert normalized == "A"
 
     def test_rejects_invalid_types(self):
-        """Test rejects invalid DNS record types."""
         is_valid, normalized = _normalize_and_validate_record_type("INVALID")
         assert is_valid is False
         assert normalized == "INVALID"
 
 
 class TestBuildDohMetadata:
-    """Tests for _build_doh_metadata function."""
-
     def test_builds_metadata_dict(self):
-        """Test builds metadata dictionary."""
         doh_url = "https://dns.nextdns.io/abc123"
         metadata = _build_doh_metadata("abc123", "example.com", "A", doh_url, 0)
 
@@ -158,7 +140,6 @@ class TestBuildDohMetadata:
         assert metadata["status_description"] == "NOERROR - Success"
 
     def test_includes_doh_url(self):
-        """Test includes DoH URL in metadata."""
         doh_url = "https://dns.nextdns.io/abc123"
         metadata = _build_doh_metadata("abc123", "example.com", "A", doh_url, None)
 
@@ -168,11 +149,8 @@ class TestBuildDohMetadata:
 
 
 class TestDohLookupImpl:
-    """Tests for dohLookup function."""
-
     @pytest.mark.asyncio
     async def test_no_profile_returns_error(self, clean_env):
-        """Test returns error when no profile_id and no default."""
         result = await dohLookup("example.com", None, "A")
 
         assert "error" in result
@@ -181,7 +159,6 @@ class TestDohLookupImpl:
 
     @pytest.mark.asyncio
     async def test_invalid_record_type_returns_error(self, clean_env):
-        """Test returns error for invalid record type."""
         clean_env("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         result = await dohLookup("example.com", "abc123", "INVALID")
@@ -191,7 +168,6 @@ class TestDohLookupImpl:
 
     @pytest.mark.asyncio
     async def test_successful_lookup(self, clean_env, mock_doh_client):
-        """Test successful DNS lookup."""
         clean_env("NEXTDNS_HTTP_TIMEOUT", "30")
 
         result = await dohLookup("example.com", "abc123", "A")
@@ -201,7 +177,6 @@ class TestDohLookupImpl:
 
     @pytest.mark.asyncio
     async def test_http_error_returns_error_dict(self, clean_env, mock_doh_client):
-        """Test HTTP error returns error dict."""
         clean_env("NEXTDNS_HTTP_TIMEOUT", "30")
 
         mock_doh_client.stream = MagicMock(side_effect=httpx.HTTPError("Connection failed"))

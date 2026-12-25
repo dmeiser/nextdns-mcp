@@ -99,7 +99,8 @@ def prefab_source_dir() -> Path:
 
 
 def lockfile_digest() -> str:
-    """Return the 16-hex-char SHA-256 prefix of the vendored ``deno.lock``."""
+    """The Deno cache is named after this digest, so a dependency-set change
+    orphans the old cache instead of reusing stale modules."""
     return hashlib.sha256(DENO_LOCK.read_bytes()).hexdigest()[:16]
 
 
@@ -155,7 +156,6 @@ def _cache_lock_path(cache_dir: Path) -> Path:
 
 
 def _cache_staging_path(cache_dir: Path) -> Path:
-    """The private staging directory a bootstrap populates before publishing the cache."""
     return cache_dir.parent / f".{cache_dir.name}.staging"
 
 
@@ -191,7 +191,9 @@ def _walk_no_follow(root: Path) -> list[Path]:
 
 
 def _unseal_sandbox_cache(path: Path) -> None:
-    """Restore owner write permission on non-symlink directories in a sandbox tree."""
+    """A sealed cache is read-only, so removal has to restore owner write
+    permission on its directories first; symlinks and non-directories are never
+    touched."""
     if not path.exists() and not path.is_symlink():
         return
     root_info = path.lstat()
@@ -305,7 +307,6 @@ def _acquire_cache_bootstrap_lock(cache_dir: Path) -> int:
 
 
 def _release_cache_bootstrap_lock(fd: int) -> None:
-    """Unlock and close a bootstrap lock descriptor (``-1`` is a no-op)."""
     if fd < 0:
         return
     import fcntl
@@ -739,7 +740,8 @@ class DenoPyodideSandbox:
             return procs, scratch_dir, self._stopped_reap_done
 
     def stop(self) -> None:
-        """Terminate the worker, wait for active reaps, and remove its scratch dir."""
+        """Terminate the worker and wait out any reaps still in flight before
+        removing its scratch dir, so no live process can touch files being deleted."""
         procs, scratch_dir, stopped_reap_done = self._take_shutdown_processes()
         if procs:
             try:
@@ -854,7 +856,9 @@ class DenoPyodideSandbox:
             await asyncio.to_thread(_release_cache_bootstrap_lock, fd)
 
     async def _populate_staged_cache(self, cache_dir: Path, scratch_dir: Path) -> None:
-        """Populate a private staging dir, seal it, then atomically publish it as cache_dir."""
+        """Build the cache in a private staging dir so a failed or partial
+        populate is never visible at the cache path, then seal it and publish
+        it with an atomic rename."""
         staging_dir = _cache_staging_path(cache_dir)
         seal_task: asyncio.Task[None] | None = None
         try:

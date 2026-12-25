@@ -32,7 +32,8 @@ def _format_top_items(items: list[tuple[str, int]], limit: int = 5) -> str:
 
 
 def format_items_summary(title: str, noun: str | None, items: list[tuple[str, int]], total: int) -> str:
-    """Format a compact factual digest for a list-based visual card."""
+    """The digest is the model's only record of a rendered card, so it carries the
+    card's facts - title, totals, and top items - in bounded form."""
     top_str = _format_top_items(items)
     count_phrase = f"{len(items)} {noun}, " if noun is not None else ""
     base = f"[Rendered {title} ({count_phrase}{total:,} queries)"
@@ -40,17 +41,14 @@ def format_items_summary(title: str, noun: str | None, items: list[tuple[str, in
 
 
 def gafam_summary_items(chart_data: list[dict[str, Any]]) -> list[tuple[str, int]]:
-    """Format ``(label, queries)`` pairs for the GAFAM dominance summary."""
     return [(row["label"], row["queries"]) for row in chart_data]
 
 
 def ip_summary_items(data: list[dict[str, Any]]) -> list[tuple[str, int]]:
-    """Format ``(ip, queries)`` pairs for IP analytics summary."""
     return shape_items(data, ip_label)
 
 
 def overview_top_summary(resolved_items: list[tuple[str, int]], blocked_items: list[tuple[str, int]]) -> str:
-    """Summarize leading resolved and blocked domains from already-shaped rows."""
     top_res = _format_top_items(resolved_items)
     top_blk = _format_top_items(blocked_items)
     return cap_summary_markdown(f"Top resolved: {top_res or 'none'}; Top blocked: {top_blk or 'none'}")

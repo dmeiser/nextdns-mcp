@@ -99,11 +99,6 @@ def bound_json(value: Any, spec: BoundSpec, depth: int = 0) -> tuple[Any, bool]:
     string form during the same walk so the result is strict-JSON safe.
     Containers are rebuilt rather than edited, so the document the caller
     still holds is untouched by the walk.
-
-    Args:
-        value: Any JSON-decoded value.
-        spec: The caps and marks to apply at every depth.
-        depth: The level of ``value`` in the document; the entry point is 0.
     """
     return _bound(value, spec, depth, _Budget(spec.max_nodes))
 

@@ -49,21 +49,16 @@ def create_mcp_server(
     instance, so every server owns its state explicitly and embedded servers
     never share it.
 
-        Args:
-        tool_names: Accepted for caller compatibility and passed to
-            ``server_instructions``; initialize never enumerates the catalog.
-        endpoints: ``tool name -> (method, path template)`` for the call log,
-            built once from the parsed routes by the server, so the log and the
-            tool surface are two views of one parse. ``None`` falls back to the
-            shipped document's own parse; a caller registering tools from a
-            modified document must pass the parse it registered from.
-        config: The immutable configuration snapshot this server owns. A
-            caller building a full server may take one snapshot and pass it
-            here so the catalog and the resources agree; ``None`` snapshots
-            the environment at creation.
-
-    Returns:
-        FastMCP: Configured MCP server instance
+    ``tool_names`` is accepted for caller compatibility and passed to
+    ``server_instructions``; initialize never enumerates the catalog.
+    ``endpoints`` (``tool name -> (method, path template)``) is built once from
+    the parsed routes by the server, so the call log and the tool surface are
+    two views of one parse; ``None`` falls back to the shipped document's own
+    parse, but a caller registering tools from a modified document must pass
+    the parse it registered from. ``config`` is the immutable snapshot this
+    server owns: a caller building a full server may take one snapshot and pass
+    it here so the catalog and the resources agree, and ``None`` snapshots the
+    environment at creation.
     """
     logger.info("Creating NextDNS MCP server...")
     snapshot = config if config is not None else ServerConfig.from_env()

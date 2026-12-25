@@ -193,7 +193,6 @@ def _report_records(runner: ContainerE2ERunner) -> list[dict]:
 
 
 def test_search_components_failure_rejects_an_error_result_and_a_missing_payload():
-    """An error flag or a bare-text-only answer is a failure, not an unvalidated pass."""
     assert "error result" in _search_components_failure(_search_result(is_error=True))
     assert "no structured payload" in _search_components_failure(_search_result(payload=None))
 
@@ -213,7 +212,6 @@ def test_generative_ui_failure_names_the_missing_deno_runtime():
 
 
 def test_generative_ui_failure_rejects_an_error_result_and_a_missing_payload():
-    """Either half of a broken answer fails: the error flag, or no $prefab document."""
     errored = _prefab_result(is_error=True, text="{}")
     empty = _prefab_result(payload={})
     assert "error result" in _generative_ui_failure(errored, parse_response_content(errored))
@@ -242,7 +240,6 @@ def _ui_runner(tmp_path: Path) -> ContainerE2ERunner:
 
 
 async def test_generative_ui_only_calls_the_tool_in_the_container(tmp_path):
-    """--generative-ui-only lists the catalog, calls both generative-UI tools, and passes."""
     runner = _ui_runner(tmp_path)
     session = AsyncMock()
     session.list_tools.return_value = MagicMock(
@@ -270,7 +267,6 @@ async def test_generative_ui_only_calls_the_tool_in_the_container(tmp_path):
 
 
 async def test_generative_ui_only_fails_when_the_tool_is_not_served(tmp_path):
-    """NEXTDNS_GENERATIVE_UI=on but no generate_prefab_ui in tools/list: the run fails."""
     runner = _ui_runner(tmp_path)
     session = AsyncMock()
     session.list_tools.return_value = SimpleNamespace(tools=[SimpleNamespace(name="listProfiles")])
@@ -313,7 +309,6 @@ async def test_generative_ui_only_fails_when_the_sandbox_has_no_deno(tmp_path):
 
 
 async def test_generative_ui_only_fails_when_search_payload_is_missing(tmp_path):
-    """A wrapped-tool answer with no structured content is a failed enabled-container check."""
     runner = _ui_runner(tmp_path)
     session = AsyncMock()
     session.list_tools.return_value = SimpleNamespace(
@@ -452,7 +447,6 @@ def test_parse_args_generative_ui(monkeypatch):
 
 
 def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
-    """Passing both single-mode flags on the CLI exits with code 2."""
     monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
     monkeypatch.delenv("HEALTH_ONLY", raising=False)
     with (
@@ -464,7 +458,6 @@ def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
 
 
 def test_parse_args_rejects_conflicting_mode_env(monkeypatch):
-    """Setting both single-mode env vars to true exits with code 2."""
     monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
     monkeypatch.setenv("HEALTH_ONLY", "true")
     with patch("sys.argv", ["run_container_e2e.py"]), pytest.raises(SystemExit) as exc_info:

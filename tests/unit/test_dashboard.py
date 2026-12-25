@@ -768,8 +768,6 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_all_sections_single_stage_bounded_concurrency(self, monkeypatch):
-        """Assert section='all' gathers all 12 calls in one stage with max concurrency <= 4."""
-
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         current_concurrency = 0
@@ -832,7 +830,6 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_all_sections_status_error(self, monkeypatch):
-        """Assert section='all' surfaces status error payload."""
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         async def fake_status_err(pid, endpoint, params=None):
@@ -847,8 +844,6 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_overview_concurrency_bounded(self, monkeypatch):
-        """Assert section='overview' issues only 4 calls and respects concurrency limit."""
-
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         current_concurrency = 0

@@ -50,7 +50,6 @@ def test_expected_tools_match_registered_and_schema_tools():
 
 
 def test_expected_tools_are_derived_at_runner_construction_not_import(tmp_path: Path, monkeypatch):
-    """The expected catalog is computed from the spec the runner actually loads."""
     spec_file = tmp_path / "one-read.yaml"
     spec_file.write_text(
         "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n"
@@ -116,7 +115,6 @@ def test_read_arguments_come_from_the_served_schema(runner: ContainerE2ERunner):
 
 
 def test_record_result(runner: ContainerE2ERunner, tmp_path: Path):
-    """Test that record_result appends valid JSON lines."""
     runner.record_result(
         tool="listProfiles",
         status="OK",
@@ -137,7 +135,6 @@ def test_record_result(runner: ContainerE2ERunner, tmp_path: Path):
 
 
 def test_record_skip(runner: ContainerE2ERunner):
-    """Test that record_skip appends skip lines and updates skipped count."""
     runner.record_skip(tool="plotAnalytics", reason="No profile")
     assert runner.skipped_count == 1
 
@@ -151,7 +148,6 @@ def test_record_skip(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_execute_call_success(runner: ContainerE2ERunner):
-    """Test successful tool call with JSON response."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -199,7 +195,6 @@ async def test_execute_call_decodes_a_tool_result_once(runner: ContainerE2ERunne
 
 @pytest.mark.asyncio
 async def test_execute_call_error_in_json(runner: ContainerE2ERunner):
-    """Test tool call returning an error field in JSON payload."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -241,7 +236,6 @@ async def test_execute_call_error_key_marks_call_failed_even_when_value_is_falsy
 
 @pytest.mark.asyncio
 async def test_execute_call_retry_on_exception(runner: ContainerE2ERunner):
-    """Test tool call retry on transient exception."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -343,7 +337,6 @@ async def test_execute_call_fails_honestly_when_the_rate_limit_outlasts_the_atte
 
 
 def test_rate_limit_payload_is_recognised_by_status_or_upstream_code(runner: ContainerE2ERunner):
-    """Either signal marks the payload: the status alone, or the upstream code alone."""
     assert runner._is_rate_limited(RATE_LIMITED_PAYLOAD) is True
     assert runner._is_rate_limited({"status_code": 429}) is True
     assert runner._is_rate_limited({"upstream_code": "rateLimit"}) is True
@@ -359,7 +352,6 @@ def test_rate_limit_delay_honours_an_advertised_retry_after(runner: ContainerE2E
 
 
 def test_rate_limit_delay_walks_the_backoff_table_and_holds_its_last_entry(tmp_path: Path):
-    """Attempt 1 gets the first delay, and attempts past the table get the last one."""
     runner = ContainerE2ERunner(
         _make_config(tmp_path, pacing=PacingConfig(rate_limit_backoff=(5.0, 10.0), read_delay=0.0))
     )
@@ -382,7 +374,6 @@ def test_rate_limit_delay_honours_an_upstream_rate_limit_reset(runner: Container
 
 
 def test_rate_limit_delay_ignores_a_past_or_unparseable_rate_limit_reset(runner: ContainerE2ERunner):
-    """A reset that already passed or is not a number falls back to the table."""
     import time
 
     assert runner._rate_limit_delay({"rate_limit_reset": str(time.time() - 10)}, attempt=1) == 0.0
@@ -408,7 +399,6 @@ def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: Contain
 
 
 def test_rate_limit_delay_is_clamped_to_the_suite_wide_wait_budget(tmp_path: Path):
-    """429 waits share one suite budget, not a fresh ladder per tool call."""
     r = ContainerE2ERunner(
         _make_config(
             tmp_path,
@@ -426,7 +416,6 @@ def test_rate_limit_delay_is_clamped_to_the_suite_wide_wait_budget(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_retry_stops_when_the_suite_wait_budget_is_exhausted(tmp_path: Path, monkeypatch):
-    """A throttled call fails fast once the suite-wide 429 budget is spent."""
     from mcp.types import TextContent
 
     sleep_calls: list[float] = []
@@ -481,7 +470,6 @@ def test_non_finite_advertised_limits_fall_back_to_the_backoff_table(runner: Con
 
 @pytest.mark.asyncio
 async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monkeypatch):
-    """A suite that spent the 429 budget must not leave deleteProfile with no wait."""
     from scripts import container_e2e_phases as phases
 
     sleep_calls: list[float] = []
@@ -518,7 +506,6 @@ async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monk
 
 @pytest.mark.asyncio
 async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: Path, monkeypatch):
-    """Teardown outlasts a throttle window by one attempt more than a suite call."""
     from scripts import container_e2e_phases as phases
     from scripts.run_container_e2e import DEFAULT_MAX_RETRIES
 
@@ -550,7 +537,6 @@ async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: P
 
 
 def test_generative_ui_tool_names_come_from_the_server_catalog():
-    """The script's generative-UI names are the server's, not a second copy."""
     from nextdns_mcp import server as mcp_server
     from scripts import run_container_e2e as e2e
 
@@ -562,7 +548,6 @@ def test_generative_ui_tool_names_come_from_the_server_catalog():
 
 @pytest.mark.asyncio
 async def test_execute_call_plot_prefab_content(runner: ContainerE2ERunner):
-    """Test plotAnalytics returns interactive Prefab UI content."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -578,7 +563,6 @@ async def test_execute_call_plot_prefab_content(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_check_endpoint_readiness_success(runner: ContainerE2ERunner):
-    """Test endpoint readiness check succeeding."""
     mock_resp = MagicMock()
     mock_resp.status_code = 400
 
@@ -589,7 +573,6 @@ async def test_check_endpoint_readiness_success(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_check_endpoint_readiness_failure(runner: ContainerE2ERunner):
-    """Test endpoint readiness check failing."""
     with patch("httpx.AsyncClient.get", side_effect=RuntimeError("connection refused")):
         ready = await runner.check_endpoint_readiness(max_attempts=1)
         assert ready is False
@@ -597,7 +580,6 @@ async def test_check_endpoint_readiness_failure(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_run_preflight_fails_on_missing_tools(runner: ContainerE2ERunner):
-    """Test that runner fails preflight when tools are missing."""
     mock_tools_res = MagicMock()
     mock_tools_res.tools = [Tool(name="dohLookup", description="", input_schema={})]
 
@@ -622,9 +604,7 @@ async def test_run_preflight_fails_on_missing_tools(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_run_success_read_only(runner: ContainerE2ERunner):
-    """Test a complete read-only run with mocked session.
-
-    The plot sweep needs a data-bearing profile to target; without one the
+    """The plot sweep needs a data-bearing profile to target; without one the
     nine plotAnalytics calls record skips, and skips fail the run (a call
     that never executed certifies nothing), so this run gets one.
     """
@@ -802,7 +782,6 @@ class TestWaitForContainerReadyScript:
         assert result.returncode == 1
 
     def test_a_real_http_status_still_reports_ready(self, tmp_path: Path):
-        """A non-empty status other than 000 keeps the existing ready path."""
         result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nprintf '200'\nexit 0\n")
         assert "Container is ready (HTTP 200" in result.stdout
         assert result.returncode == 0
@@ -946,8 +925,6 @@ def test_settings_write_tools_come_from_the_shared_catalog():
 
 
 def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
-    """The plot sweep iterates the server's own nine chartable metrics, not a copy."""
-
     session = AsyncMock()
     mock_call_res = MagicMock()
     mock_call_res.is_error = False
@@ -962,7 +939,6 @@ def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
 
 
 def test_plot_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_path: Path):
-    """A supplied plot_profile_id is honored even when self.plot_profile is empty."""
     session = AsyncMock()
     mock_call_res = MagicMock()
     mock_call_res.is_error = False
@@ -978,7 +954,6 @@ def test_plot_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_pa
 
 
 def test_dashboard_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_path: Path):
-    """A supplied plot_profile_id is honored even when self.plot_profile is empty."""
     session = AsyncMock()
     mock_call_res = MagicMock()
     mock_call_res.is_error = False
@@ -1286,7 +1261,6 @@ async def test_run_deletes_the_created_profile_when_the_suite_raises(tmp_path: P
 
 
 def test_parse_args(monkeypatch):
-    """Test argument parsing defaults and overrides."""
     monkeypatch.setenv("MCP_ENDPOINT", "http://test:8000/mcp")
     monkeypatch.setenv("ALLOW_LIVE_WRITES", "true")
     monkeypatch.setenv("VARIANT", "alpine")
@@ -1300,7 +1274,6 @@ def test_parse_args(monkeypatch):
 
 
 def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
-    """--health-only and --generative-ui-only are mutually exclusive (exit 2)."""
     for var in ("HEALTH_ONLY", "GENERATIVE_UI_ONLY"):
         monkeypatch.delenv(var, raising=False)
 
@@ -1313,7 +1286,6 @@ def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
 
 
 def test_parse_args_rejects_conflicting_mode_env_vars(monkeypatch):
-    """HEALTH_ONLY=true together with GENERATIVE_UI_ONLY=true is rejected (exit 2)."""
     monkeypatch.setenv("HEALTH_ONLY", "true")
     monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
 
@@ -1323,7 +1295,6 @@ def test_parse_args_rejects_conflicting_mode_env_vars(monkeypatch):
 
 
 def test_parse_args_explicit_mode_flag_overrides_single_env_var(monkeypatch):
-    """An explicit CLI mode flag wins over a single mode env var from the shell."""
     monkeypatch.setenv("HEALTH_ONLY", "true")
     monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
 

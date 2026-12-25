@@ -62,10 +62,8 @@ def _parse_series_timestamp(value: str) -> datetime:
     fractions of any length).
 
     A value carrying no timezone is anchored to UTC, so the same string always
-    denotes the same instant no matter which machine resolves it.
-
-    Raises:
-        ValueError: If the value matches none of the supported formats.
+    denotes the same instant no matter which machine resolves it; a value
+    matching none of the supported formats raises ``ValueError``.
     """
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:

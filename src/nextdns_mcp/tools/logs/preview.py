@@ -58,11 +58,9 @@ class PreviewCarry:
 
     @property
     def nbytes(self) -> int:
-        """Total UTF-8 bytes buffered so far."""
         return self._nbytes
 
     def add(self, fragment: str) -> None:
-        """Buffer one unterminated tail fragment and its UTF-8 byte length."""
         if fragment:
             self._fragments.append(fragment)
             self._nbytes += len(fragment.encode("utf-8"))

@@ -26,7 +26,6 @@ def _spec_with_get_operation(operation_id: str, schema: dict) -> dict:
 
 
 def test_repeated_refs_in_siblings_each_resolve():
-    """Repeated $ref pointers in sibling branches must each resolve fully."""
     spec = {
         **_spec_with_get_operation(
             "getNames",
@@ -52,7 +51,6 @@ def test_repeated_refs_in_siblings_each_resolve():
 
 
 def test_cyclic_ref_invalid_response_fails():
-    """An invalid response on a cyclic $ref must fail schema validation instead of passing."""
     spec = {
         **_spec_with_get_operation(
             "getNode",
@@ -114,7 +112,6 @@ def test_cyclic_ref_tool_response_validation():
 
 
 def test_cyclic_ref_array_items_invalid_response_fails():
-    """A cyclic $ref in array items must validate the items' expected type."""
     spec = {
         **_spec_with_get_operation(
             "getTree",
@@ -145,7 +142,6 @@ def test_cyclic_ref_array_items_invalid_response_fails():
 
 
 def test_cyclic_ref_nested_cycle_invalid_response_fails():
-    """A nested cyclic $ref must validate the expected type and fail on invalid data."""
     spec = {
         **_spec_with_get_operation(
             "getItem",
@@ -309,7 +305,6 @@ def test_validate_tool_response_download_logs_receipt():
 
 
 def test_integer_typed_property_rejects_boolean_value():
-    """End-to-end: a bool value fails an integer-typed property instead of passing."""
     spec = {
         "paths": {
             "/things": {
@@ -741,7 +736,6 @@ def test_enum_membership_is_enforced():
 
 
 def test_enum_behind_a_component_ref_is_enforced():
-    """``enum`` constraints must be checked through resolved ``$ref`` pointers."""
     spec = {
         **_spec_with_get_operation(
             "getThingState",

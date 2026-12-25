@@ -265,7 +265,6 @@ async def run_plot_sweep(runner: ContainerE2ERunner, session: ClientSession, plo
 
 
 async def run_dashboard_sweep(runner: ContainerE2ERunner, session: ClientSession, plot_profile_id: str) -> None:
-    """Exercise overviewDashboard across all section options."""
     dashboard_sections = DASHBOARD_SECTIONS
     profile = plot_profile_id or runner.plot_profile
     if profile:

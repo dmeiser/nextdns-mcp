@@ -319,7 +319,6 @@ class TestExtraSectionBinding:
 
     @pytest.mark.asyncio
     async def test_name_list_built_differently_from_fetch_order_keeps_sections_on_their_own_payloads(self, monkeypatch):
-        """With the name list reversed against the fetch order, each field still carries its own endpoint's rows."""
         started = []
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", self._distinct_fetch(started))
         real_build = data_mod._build_extra_tasks

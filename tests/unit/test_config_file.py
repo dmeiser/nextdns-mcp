@@ -1,4 +1,5 @@
-"""Unit tests for file-based configuration."""
+"""Exercise the file-backed and environment-backed configuration paths of
+``nextdns_mcp.config`` against controlled inputs."""
 
 import logging
 import subprocess
@@ -12,14 +13,16 @@ from nextdns_mcp import config
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Clean API key environment variables before each test."""
+    """A leaked ``NEXTDNS_API_KEY`` shadows the key file under test, so both
+    sources must start absent."""
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
 
 @pytest.fixture
 def active_config():
-    """Get the currently loaded nextdns_mcp.config module."""
+    """Resolve through ``sys.modules`` so tests exercise the same module
+    instance the rest of the suite holds, even if another test reloaded it."""
     import sys
 
     return sys.modules.get("nextdns_mcp.config", config)
@@ -27,14 +30,14 @@ def active_config():
 
 @pytest.fixture
 def mock_logger(monkeypatch, active_config):
-    """Mock nextdns_mcp.config.logger for testing error logs."""
+    """Swap in a mock logger so error-path tests can assert on the log lines
+    config emits instead of relying on real log output."""
     logger_mock = Mock(spec=logging.Logger)
     monkeypatch.setattr(active_config, "logger", logger_mock)
     return logger_mock
 
 
 def test_get_api_key_from_file(monkeypatch, active_config, tmp_path):
-    """Test reading API key from file."""
     key_file = tmp_path / "api_key.txt"
     key_file.write_text("test-api-key-from-file\n")
 
@@ -58,7 +61,6 @@ def test_get_api_key_from_empty_file_is_none(monkeypatch, active_config, tmp_pat
 
 
 def test_get_api_key_file_not_found(monkeypatch, active_config, mock_logger):
-    """Test handling of missing API key file."""
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", "/nonexistent/file")
 
@@ -67,7 +69,8 @@ def test_get_api_key_file_not_found(monkeypatch, active_config, mock_logger):
 
 
 def test_get_api_key_file_error(monkeypatch, active_config, mock_logger):
-    """Test handling of API key file read error."""
+    """Opening the key file must degrade to unset on any I/O failure (here:
+    permissions) - never crash the server or leak the file's contents."""
 
     def mock_open(*args, **kwargs):
         raise PermissionError("Access denied")
@@ -81,7 +84,8 @@ def test_get_api_key_file_error(monkeypatch, active_config, mock_logger):
 
 
 def test_get_api_key_file_unicode_error(monkeypatch, active_config, mock_logger):
-    """Test handling of API key file unicode decode error."""
+    """Binary junk in the key file must fail the same way as any other read
+    error: unset key plus one log line, never an unhandled decode crash."""
 
     def mock_open(*args, **kwargs):
         raise UnicodeDecodeError("utf-8", b"", 0, 1, "invalid start byte")
@@ -96,7 +100,6 @@ def test_get_api_key_file_unicode_error(monkeypatch, active_config, mock_logger)
 
 
 def test_parse_profile_list_empty(active_config):
-    """Test parsing empty profile lists."""
     assert active_config.parse_profile_list("") is None
     assert active_config.parse_profile_list("  ") is None
     assert active_config.parse_profile_list(",") is None
@@ -119,12 +122,10 @@ def test_parse_profile_list_empty(active_config):
     ],
 )
 def test_parse_profile_list_variants(active_config, input_str, expected):
-    """Test parse_profile_list with various inputs."""
     assert active_config.parse_profile_list(input_str) == expected
 
 
 def test_get_api_key_from_env(monkeypatch, active_config):
-    """Test reading API key directly from environment."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "env-key")
     monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
     assert active_config.get_api_key() == "env-key"

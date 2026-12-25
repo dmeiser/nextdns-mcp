@@ -96,7 +96,6 @@ def _profile_steps(targets: TaskTargets) -> list[Step]:
 
 
 def _settings_steps() -> list[Step]:
-    """settings: read + update per category."""
     steps: list[Step] = []
     for cat, spec in SETTINGS_CATEGORIES.items():
         read_tool, write_tool = _SETTINGS_OPS[cat]
@@ -130,7 +129,6 @@ def _settings_steps() -> list[Step]:
 
 
 def _list_steps(targets: TaskTargets) -> list[Step]:
-    """lists: read/replace/add/update/remove per type."""
     tag = targets.tag
     entries = targets.list_entries
     steps: list[Step] = []
@@ -230,7 +228,6 @@ def _list_steps(targets: TaskTargets) -> list[Step]:
 
 
 def _rewrite_steps(targets: TaskTargets) -> list[Step]:
-    """rewrites: list, add each of 3, delete each."""
     tag = targets.tag
     steps: list[Step] = []
     steps.append(
@@ -288,7 +285,6 @@ def _rewrite_steps(targets: TaskTargets) -> list[Step]:
 
 
 def _analytics_steps() -> list[Step]:
-    """analytics: aggregate + series per metric."""
     steps: list[Step] = []
     for metric in AGGREGATE_METRICS:
         vdata: dict[str, Any] = {"metric": metric}
@@ -336,7 +332,6 @@ def _analytics_steps() -> list[Step]:
 
 
 def _doh_step() -> list[Step]:
-    """doh: the single DoH lookup step."""
     return [
         Step(
             id="doh.lookup",
@@ -353,7 +348,6 @@ def _doh_step() -> list[Step]:
 
 
 def _plot_steps() -> list[Step]:
-    """plots: every metric."""
     return [
         Step(
             id=f"plots.{metric}",
@@ -486,7 +480,6 @@ def _answer_routes(wanted: str, routes: Any) -> tuple[str, ...]:
 
 
 def _dashboard_steps() -> list[Step]:
-    """dashboard: overview and specialized widgets."""
     _assert_dashboard_table_complete()
     steps: list[Step] = []
     for step_id, section, task_prompt in _DASHBOARD_SPECS:
@@ -512,7 +505,6 @@ def _dashboard_steps() -> list[Step]:
 
 
 def _log_steps() -> list[Step]:
-    """logs: get, download, clear."""
     steps: list[Step] = []
     steps.append(
         Step(

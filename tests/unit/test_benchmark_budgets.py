@@ -577,7 +577,6 @@ def _uniform_run() -> dict[str, Any]:
 
 
 def test_uniform_valid_run_passes_all_46_rows() -> None:
-    """Every budget row PASSes when all measured rounds are uniform and valid."""
     assert len(harness._BUDGET_CHECKS) == 46  # the ADR 0011 §4 table, one-for-one
     outcomes = harness._check_budgets(_uniform_run())
     assert len(outcomes) == 46

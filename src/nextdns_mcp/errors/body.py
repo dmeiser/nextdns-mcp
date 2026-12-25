@@ -99,21 +99,9 @@ BODY_SLICE_BYTES = MAX_RESPONSE_BODY_CHARS * _UTF8_MAX_CODEPOINT_BYTES + _UTF8_M
 
 
 def _bound_value(value: Any, spec: BoundSpec = _BODY_BOUNDS, depth: int = 1) -> tuple[Any, bool]:
-    """Bound every free-form string and oversized number in a JSON value.
-
-    Strings and numbers are capped at ``spec.max_string_chars`` (at most
-    ``MAX_RESPONSE_BODY_CHARS``) and cut values carry ``TRUNCATION_MARKER``;
-    dicts and lists are rebuilt with their elements bounded.
-
-    Args:
-        value: Any JSON-decoded value.
-        spec: The bounds to apply; defaults to the document field spec.
-        depth: The level of ``value`` in the document (1 by default: the value
-            sits one level below the document root).
-
-    Returns:
-        A ``(bounded_value, truncated)`` pair.
-    """
+    """The package's one seam to the shared bounder, so every caller here caps
+    strings and containers with identical semantics; ``depth`` keeps the nesting
+    count accurate for values below the document root."""
     return bound_json(value, spec, depth=depth)
 
 
@@ -138,17 +126,9 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     document can stall or crash the failure handler with its shape alone. Any
     key, item, or subtree the caps dropped flags the cut,
     so the payload's ``response_body_truncated`` marker still names a
-    shortened document.
-
-    Args:
-        payload: The structured error document; read only, never written to.
-
-    Returns:
-        A ``(bounded_payload, truncated)`` pair: the bounded copy the caller
-        serves, and True when at least one key or value was truncated. The
-        document handed in keeps its contents, so a caller that still holds it
-        (a log line, a retry, the next failure built from the same parsed body)
-        cannot be handed a half-rewritten version of it.
+    shortened document. The payload handed in is only read, never written to:
+    a caller that still holds it (a log line, a retry, the next failure built
+    from the same parsed body) cannot be handed a half-rewritten version of it.
     """
     typed, free = _split_typed_fields(payload)
     bounded: dict[str, Any] = {}

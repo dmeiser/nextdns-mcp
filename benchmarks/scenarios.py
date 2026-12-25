@@ -1,4 +1,6 @@
-"""Reproducible offline scenarios B1-B6 against mocked/simulated-transport seams.
+"""Reproducible offline scenarios B1-B6 against mocked/simulated-transport
+seams: the budget gate's numbers must not depend on a live account or its
+state, so nothing here touches the real API.
 
 Each scenario returns a common result dictionary plus named ``subscenarios``
 whose timing, loop-ticker, RSS, tracemalloc, and structural counters are

@@ -201,18 +201,12 @@ def normalize_arguments(
     aliases: Mapping[str, str] | None = None,
     tool_name: str = "",
 ) -> NormalizedArgs:
-    """Normalize top-level arguments once against a tool's parameter schema.
-
-    1. Drops unknown top-level keys and records them with an actionable hint.
-    2. Resolves explicit caller aliases (such as ``from``/``to`` -> ``from_time``/``to_time``).
-    3. Coerces stringified scalars only when input is a ``str`` (never ``bool`` -> ``int``
-       or nested body dicts).
-    4. Coerces integer ``profile_id`` values (excluding ``bool``) to ``str``.
-    5. Applies ``NEXTDNS_DEFAULT_PROFILE`` uniformly when ``profile_id`` is declared
-       and omitted or blank.
-    6. Applies analytics query normalizers (``from``, ``to``, ``partials``) when mapped
-       as query parameters.
-    """
+    """One pass so downstream code never re-handles caller aliases, stringified
+    scalars, or the default profile. Coercion stays narrow on purpose — only
+    ``str`` inputs, never ``bool`` -> ``int`` and never nested body dicts —
+    because a JSON ``false`` silently becoming ``0`` would change what the
+    upstream API does. Unknown keys are dropped but reported with an
+    actionable hint instead of failing a call that would otherwise work."""
     properties = parameters_properties(schema)
     raw = arguments or {}
     kept, ignored = _apply_aliases(raw, properties, aliases)
@@ -248,7 +242,8 @@ def normalize_arguments(
 
 
 def mapped_location(parameter_map: Mapping[str, Any], name: str) -> tuple[str, Any]:
-    """Return ``(openapi_name, location)`` for a flattened parameter name."""
+    """Flat tool argument names are not always the upstream OpenAPI names; this
+    resolves both so no caller has to guess which name the API expects."""
     mapped = parameter_map.get(name) or {}
     return str(mapped.get("openapi_name") or name), mapped.get("location")
 

@@ -105,6 +105,8 @@ def _execute_prefab(_code, _data):
 
 await pyodide.runPythonAsync(HARNESS);
 
+// Boot is finished: revoke host read/write/net so nothing spawned by generated
+// code can reach the Deno host's filesystem or network at runtime.
 for (const name of ["read", "write", "net"]) {
   await Deno.permissions.revoke({ name });
 }
@@ -125,6 +127,8 @@ for await (const line of readLines(Deno.stdin)) {
     realLog(JSON.stringify({ ...JSON.parse(resultStr), id: requestId }));
   } catch (err) {
     const msg = String(err.message || err);
+    // Drop blank lines and Pyodide's "For further information visit ..." docs
+    // footer so the last remaining line is the actionable error.
     const lines = msg.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("For further information visit "));
     const short = lines[lines.length - 1] || msg;
     realLog(JSON.stringify({ id: requestId, error: short }));

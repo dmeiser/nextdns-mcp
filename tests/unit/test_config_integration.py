@@ -1,4 +1,5 @@
-"""Integration tests for config validation - actually executes the code."""
+"""Exercises the real config validation code paths instead of mocking them, so
+the environment handling that ships to users is what gets verified."""
 
 import os
 import sys
@@ -9,15 +10,14 @@ import pytest
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """Clean environment for each test."""
+    """Wipe ambient variables so a developer's shell (or an earlier test) cannot
+    quietly change which config code path runs."""
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
     return monkeypatch.setenv
 
 
 def test_validate_configuration_raises_on_missing_api_key(clean_env):
-    """Test that validate_configuration raises MissingApiKeyError when no API key."""
-
     if "nextdns_mcp.config" in sys.modules:
         del sys.modules["nextdns_mcp.config"]
 
@@ -28,7 +28,6 @@ def test_validate_configuration_raises_on_missing_api_key(clean_env):
 
 
 def test_log_api_key_error_calls_logger(clean_env):
-    """Test that _log_api_key_error actually logs messages."""
     if "nextdns_mcp.config" in sys.modules:
         del sys.modules["nextdns_mcp.config"]
 
@@ -47,7 +46,6 @@ def test_log_api_key_error_calls_logger(clean_env):
 
 
 def test_validate_configuration_logs_access_control(clean_env):
-    """Test that validate_configuration calls _log_access_control_settings."""
     clean_env("NEXTDNS_API_KEY", "test-key")
 
     if "nextdns_mcp.config" in sys.modules:

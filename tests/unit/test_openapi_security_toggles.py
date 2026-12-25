@@ -45,7 +45,6 @@ def _load_spec() -> dict:
 
 
 def _security_schemas() -> dict[str, dict]:
-    """Return the security settings schemas keyed by operation (get response, patch body)."""
     spec = _load_spec()
     security = spec["paths"]["/profiles/{profile_id}/security"]
     return {
@@ -55,7 +54,6 @@ def _security_schemas() -> dict[str, dict]:
 
 
 def test_security_schemas_declare_early_access_toggles():
-    """Both the GET response and PATCH request schemas list all five new keys."""
     for operation, schema in _security_schemas().items():
         properties = schema["properties"]
         for key in EARLY_ACCESS_TOGGLES:
@@ -85,7 +83,6 @@ def test_early_access_toggles_match_existing_toggle_style():
 
 
 def test_early_access_toggles_are_flagged_as_undocumented():
-    """Each new key's description says it is early-access and not in the official docs."""
     for operation, schema in _security_schemas().items():
         for key in EARLY_ACCESS_TOGGLES:
             description = schema["properties"][key].get("description", "")
@@ -94,8 +91,8 @@ def test_early_access_toggles_are_flagged_as_undocumented():
 
 
 def test_served_update_tool_schema_surfaces_toggles():
-    """The generated tool schema the server publishes — what an LLM actually reads —
-    carries all five toggles as arguments, flattened from the document's body."""
+    """An LLM only ever sees the published tool schema, so a flattening bug that
+    drops a key here would make the toggle undiscoverable despite the document listing it."""
     routes = {route.operation_id: route for route in spec_routes()}
     properties = routes["updateSecuritySettings"].flat_param_schema["properties"]
     for key in EARLY_ACCESS_TOGGLES:

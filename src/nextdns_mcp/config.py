@@ -207,18 +207,10 @@ def get_api_base(environ: Mapping[str, str] | None = None) -> str:
     """Get the API base URL from ``environ`` (the process environment by default).
 
     Passing the mapping a server snapshotted at creation is what keeps its
-    base URL stable while the process environment moves on.
-
-    Returns:
-        str: The configured base URL with any trailing slash removed
-            (default ``https://api.nextdns.io``).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_API_BASE is malformed, does not use
-            https:// with a host, or carries userinfo, a query, or a fragment.
-            Validation runs on every read, not only at startup validation, so
-            a runtime change cannot silently redirect the API key or expose it
-            in a log line.
+    base URL stable while the process environment moves on. The value is read
+    with any trailing slash removed, and validation runs on *every* read, not
+    only at startup validation, so a runtime change cannot silently redirect
+    the API key or expose it in a log line.
     """
     env = _effective_environ(environ)
     base_url = env.get("NEXTDNS_API_BASE", DEFAULT_API_BASE).rstrip("/")
@@ -260,14 +252,9 @@ def get_api_key(environ: Mapping[str, str] | None = None) -> str | None:
 
 
 def get_http_timeout(environ: Mapping[str, str] | None = None) -> float:
-    """Get HTTP timeout from ``environ`` (the process environment by default).
-
-    Returns:
-        float: Configured HTTP timeout in seconds (default 30.0).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_HTTP_TIMEOUT is not a positive finite number.
-    """
+    """Reads ``NEXTDNS_HTTP_TIMEOUT`` as seconds; anything that is not a
+    positive finite number fails as ``ConfigurationError`` rather than hanging
+    or spinning a request."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_HTTP_TIMEOUT")
     if raw is None:
@@ -286,18 +273,8 @@ def get_http_timeout(environ: Mapping[str, str] | None = None) -> float:
 
 
 def get_download_max_bytes(environ: Mapping[str, str] | None = None) -> int:
-    """Get the download cap from ``environ`` (the process environment by default).
-
-    The cap is read from the ``NEXTDNS_DOWNLOAD_MAX_BYTES`` environment
-    variable; see :data:`DEFAULT_DOWNLOAD_MAX_BYTES` for the default.
-
-    Returns:
-        int: Configured maximum bytes a log download may stream to disk
-            (default 1 GiB).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_DOWNLOAD_MAX_BYTES is not a positive integer.
-    """
+    """Get the log-download disk cap from ``NEXTDNS_DOWNLOAD_MAX_BYTES``
+    (default 1 GiB); a non-positive value fails as ``ConfigurationError``."""
     return _positive_int_env(_effective_environ(environ), "NEXTDNS_DOWNLOAD_MAX_BYTES", DEFAULT_DOWNLOAD_MAX_BYTES)
 
 
@@ -316,18 +293,8 @@ def get_doh_max_response_bytes(environ: Mapping[str, str] | None = None) -> int:
 
 
 def get_request_max_bytes(environ: Mapping[str, str] | None = None) -> int:
-    """Get the request-body byte ceiling from ``environ`` (the process environment by default).
-
-    The cap is read from the ``NEXTDNS_REQUEST_MAX_BYTES`` environment
-    variable; see :data:`DEFAULT_REQUEST_MAX_BYTES` for the default.
-
-    Returns:
-        int: Configured maximum serialized JSON bytes a request body may
-            carry (default 32 MiB).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_REQUEST_MAX_BYTES is not a positive integer.
-    """
+    """Get the request-body byte ceiling from ``NEXTDNS_REQUEST_MAX_BYTES``
+    (default 32 MiB); a non-positive value fails as ``ConfigurationError``."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_REQUEST_MAX_BYTES")
     if raw is None:
@@ -366,14 +333,9 @@ def get_sandbox_cache_root(environ: Mapping[str, str] | None = None) -> str | No
 
 
 def is_generative_ui_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Check if Generative UI (on-the-fly Prefab UI generation) is enabled.
-
-    Opt-in beta feature (disabled by default). Can be enabled by setting
-    NEXTDNS_GENERATIVE_UI to 'true', '1', 'on', or 'yes'.
-
-    Raises:
-        ConfigurationError: If NEXTDNS_GENERATIVE_UI holds an unrecognized token.
-    """
+    """Opt-in beta feature, off by default: ``NEXTDNS_GENERATIVE_UI`` accepts
+    the shared boolean tokens, and an unrecognized token fails as
+    ``ConfigurationError`` rather than guessing a mode."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_GENERATIVE_UI", "off")
     parsed = parse_bool_env(raw)
@@ -390,12 +352,9 @@ def is_download_escape_formulas_enabled(environ: Mapping[str, str] | None = None
     Opt-in and off by default: the raw export is the fidelity contract, and the
     size cap, preview decoding and write coalescing are all measured on the raw
     chunk bytes. Enable it with NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS set to 'true',
-    '1', 'on', or 'yes'; the download then writes no cell that spreadsheet
+    '1', 'on', or 'yes' (an unrecognized token fails as ``ConfigurationError``
+    rather than guessing); the download then writes no cell that spreadsheet
     software would evaluate as a formula (CWE-1236).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS holds an
-            unrecognized token.
     """
     return strict_bool_env("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "", environ)
 
@@ -406,20 +365,11 @@ DEFAULT_TOOL_SEARCH_MODE = "bm25"
 
 
 def get_tool_search_mode(environ: Mapping[str, str] | None = None) -> str:
-    """Get the tool-search mode from ``environ`` (the process environment by default).
-
-    Reads ``NEXTDNS_TOOL_SEARCH``: ``"bm25"`` (the default) enables FastMCP's
+    """Reads ``NEXTDNS_TOOL_SEARCH``: ``"bm25"`` (the default) enables FastMCP's
     search transform, which hides the real tool catalog behind a
     ``search_tools`` + ``call_tool`` pair; ``"off"`` keeps the normal full
-    listing. Unset or empty means ``"bm25"``.
-
-    Returns:
-        str: One of ``"off"`` or ``"bm25"`` (default ``"bm25"``).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_TOOL_SEARCH is not one of the accepted
-            values.
-    """
+    listing. Unset or empty means ``"bm25"``, and any other value fails as
+    ``ConfigurationError`` instead of silently choosing a mode."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_TOOL_SEARCH", "").strip().lower()
     if not raw:
@@ -619,7 +569,8 @@ def current_access_control() -> ProfileAccessControl:
 
 
 def _log_api_key_error() -> None:
-    """Log error message for missing API key."""
+    """Name both ways to supply the key, so the operator is not left guessing
+    which mechanism this deployment is supposed to use."""
     logger.critical("NEXTDNS_API_KEY is required")
     logger.critical("Set either:")
     logger.critical("  - NEXTDNS_API_KEY environment variable")
@@ -654,7 +605,8 @@ def _log_protected_profiles(access: ProfileAccessControl) -> None:
 
 
 def _log_access_control_settings() -> None:
-    """Log current access control configuration."""
+    """Make the resolved access decisions visible at startup, so a
+    misconfigured ACL is auditable from the log alone."""
     access = load_profile_access_control()
     read_only = access.read_only
 
@@ -668,15 +620,9 @@ def _log_access_control_settings() -> None:
 
 
 def validate_configuration() -> None:
-    """Validate required configuration is present and valid.
-
-    Raises:
-        MissingApiKeyError: If no API key is configured. This is a
-            ``ConfigurationError`` subclass, so a single
-            ``except ConfigurationError`` also covers the invalid-value cases
-            below.
-        ConfigurationError: If configuration values are invalid.
-    """
+    """Fail fast at startup on a missing or invalid setting: the missing-key
+    case raises a ``ConfigurationError`` subclass, so one ``except
+    ConfigurationError`` covers every failure this function can produce."""
     if not get_api_key():
         _log_api_key_error()
         raise MissingApiKeyError(

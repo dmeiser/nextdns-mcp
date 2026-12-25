@@ -308,7 +308,8 @@ def register_spec_tools(
     routes: list[HTTPRoute] | None = None,
     delegated_handlers: dict[str, DelegatedHandler] | None = None,
 ) -> list[str]:
-    """Register one ``SpecApiTool`` per offerable operation and return their names."""
+    """The returned names are the published surface: callers record them for
+    disclosure and call-log attribution instead of re-deriving them from the spec."""
     handlers = delegated_handlers or {}
     names: list[str] = []
     for route in spec_routes() if routes is None else routes:

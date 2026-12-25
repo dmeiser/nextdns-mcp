@@ -57,7 +57,6 @@ __all__ = [
 
 @asynccontextmanager
 async def open_session(endpoint: str) -> AsyncGenerator[ClientSession]:
-    """Open an initialized MCP session against the served container."""
     async with (
         streamable_http_client(endpoint) as (read_stream, write_stream),
         ClientSession(read_stream, write_stream) as session,
@@ -83,7 +82,6 @@ async def readiness_client() -> AsyncGenerator[httpx.AsyncClient]:
 
 
 async def _poll_endpoint(client: httpx.AsyncClient, endpoint: str, max_attempts: int) -> bool:
-    """Poll the MCP endpoint once a second until it answers or the attempts run out."""
     for attempt in range(1, max_attempts + 1):
         try:
             resp = await client.get(endpoint)
@@ -277,7 +275,6 @@ class ToolExecutor:
         duration: float = 0.0,
         error_msg: str = "",
     ) -> None:
-        """Write call result to jsonl report."""
         record: dict[str, Any] = {
             "tool": tool,
             "status": status,
@@ -294,7 +291,6 @@ class ToolExecutor:
             f.write(json.dumps(record) + "\n")
 
     def record_skip(self, tool: str, reason: str) -> None:
-        """Record a skipped tool call."""
         record = {
             "tool": tool,
             "status": "SKIPPED",

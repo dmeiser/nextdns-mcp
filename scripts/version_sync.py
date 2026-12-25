@@ -81,7 +81,6 @@ def _load_pyproject(path: Path) -> dict[str, object]:
 
 
 def _extract_project_version(data: object, path: Path) -> str:
-    """Pull ``project.version`` out of a parsed pyproject dict."""
     if not isinstance(data, dict):
         raise VersionError(f"'project.version' not found in {path}")
     project = data.get("project")
@@ -187,7 +186,6 @@ def cmd_get(args: argparse.Namespace) -> int:
 
 
 def cmd_bump(args: argparse.Namespace) -> int:
-    """Bump from the baseline version and rewrite the tracked files."""
     root = Path(args.root)
     baseline = Path(args.baseline) if args.baseline else root
     current = read_pyproject_version(baseline)
@@ -227,7 +225,6 @@ def _extract_check_versions(root: Path, baseline: Path) -> tuple[str, str, dict[
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Verify the tracked files agree with each other and exceed the baseline."""
     root = Path(args.root)
     baseline = Path(args.baseline)
     try:
@@ -255,7 +252,6 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_check_changelog(root: Path) -> int:
-    """Verify ``root/CHANGELOG.md`` carries a heading for the pyproject.toml version."""
     version = read_pyproject_version(root)
     if not changelog_has_version_heading(root, version):
         print(f"❌ CHANGELOG.md has no ## [{version}] heading for version {version}.")

@@ -259,7 +259,6 @@ def test_main_check_flag_verifies_changelog_heading(
 
 
 def test_main_rejects_check_with_subcommand_and_requires_a_command() -> None:
-    """``--check`` is standalone, and a bare invocation still demands a subcommand."""
     with pytest.raises(SystemExit):
         version_sync.main(["--check", "get"])
     with pytest.raises(SystemExit):

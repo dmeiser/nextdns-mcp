@@ -1,8 +1,6 @@
 """Unit tests for the E2E harness's step machinery.
 
-Covers profile-scoped call matching, checklist expectation shape, verify step
-verdicts, the missing-profile-id gate, server-call evidence, step prompts and
-ranges. The rest of the harness suite lives in ``test_ai_e2e_harness.py``,
+The rest of the harness suite lives in ``test_ai_e2e_harness.py``,
 ``test_ai_e2e_measure.py``, ``test_ai_e2e_safety.py``, and
 ``test_ai_e2e_run.py``.
 
@@ -401,7 +399,6 @@ class TestMissingProfileIdNeverLaunchesTheActor:
 
 @pytest.fixture(scope="module")
 def all_steps(harness):
-    """The full checklist a run would execute."""
     return harness.build_steps(harness.TaskTargets(profile_name="P", tag="t0"))
 
 

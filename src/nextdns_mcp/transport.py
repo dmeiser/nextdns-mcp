@@ -74,7 +74,9 @@ def access_denied_payload_for(exc: AccessDeniedError) -> dict[str, Any]:
 
 
 def _handle_api_error(e: NextDNSError) -> dict[str, Any]:
-    """The standardized error payload for a raised :class:`NextDNSError`."""
+    """Routes a raised failure to the payload that describes it: an httpx cause
+    or a carried response becomes an HTTP payload; anything else stays an
+    ``internal_error`` rather than inventing a status the caller cannot trust."""
     cause = getattr(e, "__cause__", None)
     if cause is not None and isinstance(cause, httpx.HTTPError):
         return http_error_payload(str(e), cause)
@@ -586,7 +588,8 @@ async def _request_capped(
     *,
     content: bytes | None = None,
 ) -> httpx.Response:
-    """Stream a NextDNS API request under the caller's decoded-byte ceiling."""
+    """Body-less GETs coalesce through the single-flight map so concurrent
+    identical reads share one wire request; every other shape streams directly."""
     client = await clients.get_api_client_async()
     if method.upper() == "GET" and json_body is None and content is None:
         return await _singleflight_get(client, method, url, params, max_response_bytes)
@@ -649,7 +652,6 @@ def _response_error_parts(response: Any) -> tuple[Any, Any]:
 
 
 def _typed_http_error(message: str, status_code: int | None, response_body: str | None) -> NextDNSError:
-    """Build the NextDNSError subclass matching an upstream HTTP status."""
     if status_code in (401, 403):
         return NextDNSAuthError(message, status_code=status_code, response_body=response_body)
     if status_code == 429:

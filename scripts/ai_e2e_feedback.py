@@ -65,7 +65,6 @@ def _actor_read_the_instrument(run: ActorRun, call_log: str | os.PathLike[str]) 
 
 
 def _summarize_calls(run: ActorRun) -> list[dict[str, Any]]:
-    """Compact record of each tool call the actor made."""
     return [{"tool": c.name, "args": c.args, "ok": c.ok, "result": (c.result_text or "")[:300]} for c in run.tool_calls]
 
 

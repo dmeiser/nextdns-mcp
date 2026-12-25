@@ -369,7 +369,6 @@ async def test_the_cap_counts_decoded_bytes_of_a_gzipped_body(stub_nextdns_api):
 
 @pytest.mark.asyncio
 async def test_the_cap_boundary_is_exact_a_single_chunk_exactly_at_the_cap_parses(stub_nextdns_api):
-    """Exactly the cap is not "exceeded": a one-chunk body of cap bytes parses."""
     body = json.dumps({"data": [f"row-{i}" for i in range(300)]})
     _serve(200, body)
     payload = await transport.api_request_payload("GET", "/profiles", max_response_bytes=len(body))

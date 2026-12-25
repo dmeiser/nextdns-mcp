@@ -193,7 +193,6 @@ async def test_direct_downloads_are_bounded_by_the_per_server_semaphore(install_
         assert tracker.active == 2
         assert sum(gate.entered.is_set() for gate in gates) == 2
 
-        # Finishing one active download admits exactly the next queued download.
         next(gate for gate in gates if gate.entered.is_set()).release.set()
         while sum(gate.entered.is_set() for gate in gates) < 3:
             await asyncio.sleep(0)
@@ -229,7 +228,6 @@ async def test_redirected_download_waits_for_a_slot_before_calling_upstream(inst
         await asyncio.wait_for(direct_gate.entered.wait(), 1.0)
         second = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.sleep(0.02)
-        # The queued download has not even sent its authenticated API request yet.
         api_client = cast(_FakeClient, client_module.current_api_client_owner()._client)
         assert len(api_client.calls) == 1
 
@@ -761,7 +759,6 @@ async def test_unremovable_temp_paths_stop_admitting_new_directories(
     assert len(created) == limit, "a new temp directory was allocated past the unreclaimed-path limit"
     assert len(registry._failed_reclaims) == limit
 
-    # Recovery: once deletion works the backlog drains and the tool serves again.
     monkeypatch.setattr(retention, "remove_temp_file", real_remove)
     with install_owners(registry, [_Response(API_URL, chunks=[b"host,reason\na.com,blocked\n"])]):
         recovered = await logs_module.download_logs_to_tempfile("abc123")

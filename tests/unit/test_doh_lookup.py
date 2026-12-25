@@ -1,4 +1,6 @@
-"""Unit tests for the custom dohLookup tool."""
+"""Cover the dohLookup contract: the access gate runs before argument
+validation, one persistent client is reused across lookups, and no error path
+leaks the merged query string into logs."""
 
 import json
 import logging
@@ -84,11 +86,8 @@ async def mock_doh_client(monkeypatch):
 
 
 class TestDohLookup:
-    """Test the dohLookup custom tool."""
-
     @pytest.mark.asyncio
     async def test_doh_lookup_denies_unreadable_profile(self, mock_profile_id, monkeypatch):
-        """Test that dohLookup respects read access controls."""
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "zzz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "zzz999")
         result = await dohLookup("example.com", mock_profile_id, "A")
@@ -115,7 +114,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_rejects_invalid_profile_id(self, monkeypatch):
-        """Test that dohLookup rejects unsafe profile IDs."""
         result = await dohLookup("example.com", "abc/def", "A")
         assert "error" in result
         assert "Invalid profile_id format" in result["error"]
@@ -123,7 +121,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_basic_query(self, mock_profile_id):
-        """Test basic DoH lookup."""
         result = await dohLookup("google.com", mock_profile_id, "A")
 
         assert "Status" in result["data"]
@@ -135,7 +132,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_uses_default_profile(self, monkeypatch, mock_doh_client):
-        """Test that dohLookup uses NEXTDNS_DEFAULT_PROFILE when profile_id not provided."""
         test_profile = "abc123"
 
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", test_profile)
@@ -153,7 +149,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_no_profile_error(self, monkeypatch):
-        """Test error when no profile_id provided and no default set."""
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
 
         result = await dohLookup("example.com", None, "A")
@@ -164,7 +159,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_invalid_record_type(self, mock_profile_id):
-        """Test error handling for invalid record type."""
         result = await dohLookup("example.com", mock_profile_id, "INVALID")
 
         assert "error" in result
@@ -193,7 +187,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_valid_record_types(self, mock_profile_id):
-        """Test all valid DNS record types are accepted."""
         valid_types = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "TXT", "SRV", "CAA"]
 
         for record_type in valid_types:
@@ -204,7 +197,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_adds_metadata(self, mock_profile_id):
-        """Test that dohLookup adds helpful metadata to response."""
         result = await dohLookup("example.com", mock_profile_id, "A")
 
         assert "_metadata" in result
@@ -215,7 +207,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_status_descriptions(self, mock_profile_id, mock_doh_client):
-        """Test that status codes get human-readable descriptions."""
         status_tests = [
             (0, "NOERROR - Success"),
             (2, "SERVFAIL - Server failure"),
@@ -247,7 +238,8 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_http_error(self, mock_profile_id, mock_doh_client):
-        """Test error handling for HTTP errors surfaces a typed http_error payload."""
+        """An upstream HTTP failure must surface as the typed http_error
+        payload callers branch on, never a raw exception escaping the tool."""
         http_exc = httpx.HTTPError("Connection failed")
         # ``content`` is bytes on a real httpx.Response (the bounded body read
         # slices it), so the mock stays faithful to that shape.
@@ -292,7 +284,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_generic_exception(self, mock_profile_id, mock_doh_client):
-        """Test error handling for unexpected exceptions."""
         mock_doh_client.stream_side_effect = Exception("Unexpected error")
 
         result = await dohLookup("example.com", mock_profile_id, "A")
@@ -303,7 +294,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_correct_url_format(self, mock_profile_id):
-        """Test that DoH endpoint URL is correctly formatted."""
         result = await dohLookup("example.com", mock_profile_id, "A")
 
         expected_url = f"https://dns.nextdns.io/{mock_profile_id}/dns-query?name=example.com&type=A"
@@ -312,7 +302,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_case_insensitive_record_type(self, mock_profile_id):
-        """Test that record type is case-insensitive."""
         result = await dohLookup("example.com", mock_profile_id, "a")
         assert "_metadata" in result
         assert result["_metadata"]["query_type"] == "A"
@@ -425,7 +414,8 @@ class TestDohClientReuse:
 
 
 class TestOptionalProfileIdCoercion:
-    """Test TypedArgumentTool normalizes int profile_id to str and rejects non-int/non-str."""
+    """Numeric-only profile IDs arrive from some hosts as ints: TypedArgumentTool
+    must coerce int to str but reject bool/list/dict - only int counts numeric."""
 
     @pytest.mark.asyncio
     async def test_integer_profile_id_coerced_to_str(self) -> None:

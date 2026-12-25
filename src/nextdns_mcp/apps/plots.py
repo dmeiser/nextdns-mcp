@@ -1,4 +1,8 @@
-"""Analytics plotting entry tool returning ``RenderedView`` with client-side ``Rx`` stacking.
+"""Analytics plotting entry tool returning ``RenderedView``.
+
+Prefab fixes a chart's ``stacked`` mode at build time, so both chart variants are
+pre-built and switched client-side through an ``Rx`` toggle - flipping the view
+costs no refetch and no server round-trip.
 
 SPDX-License-Identifier: MIT
 """
@@ -59,7 +63,9 @@ def _build_series_chart(
     times: list[str],
     series_data: list[dict[str, Any]],
 ) -> RenderedView | ToolResult:
-    """Build an interactive Prefab chart view with client-side ``stacked`` ``Rx`` toggle."""
+    """Both stacked variants are built up front and switched through ``If``/``Else``
+    on the ``stacked`` state: Prefab renders ``stacked`` at build time, so a live
+    toggle cannot re-stack a single chart."""
     from prefab_ui.actions import ToggleState
     from prefab_ui.app import PrefabApp
     from prefab_ui.components import Button, Column, Heading, Metric, Row

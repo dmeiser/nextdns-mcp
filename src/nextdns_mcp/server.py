@@ -135,14 +135,9 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
     performs itself (``plotAnalytics``, ``dohLookup``, ``overviewDashboard``), which the document cannot
     describe because there is no endpoint to describe.
 
-    Args:
-        config: A configuration snapshot taken by the caller. Without one, the
-            build takes its own snapshot — including exactly one read of the
-            generative-UI setting — and uses it for the catalog, the provider,
-            and the resources attached to the server.
-
-    Returns:
-        FastMCP: Configured MCP server instance with all tools registered
+    ``config`` is a snapshot taken by the caller; without one, the build takes its
+    own snapshot — including exactly one read of the generative-UI setting — and
+    uses it for the catalog, the provider, and the resources attached to the server.
     """
     snapshot = config
     if snapshot is None:
@@ -202,9 +197,6 @@ def configure() -> FastMCP:
     no cached owner to hand back - so repeated calls do not share state.
     Embedded servers that need their own instance build one explicitly with
     :func:`build_mcp_server` instead.
-
-    Returns:
-        FastMCP: The configured MCP server instance.
     """
     apply_fastmcp_update_default()
     return build_mcp_server()

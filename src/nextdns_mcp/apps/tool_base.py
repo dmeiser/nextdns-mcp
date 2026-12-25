@@ -73,7 +73,9 @@ def _validation_refusal(name: str, entries: list[dict[str, Any]]) -> ToolResult:
 
 @dataclass(frozen=True)
 class RenderedView:
-    """Pair a compact Markdown digest with a ``PrefabApp`` for native FastMCP conversion."""
+    """FastMCP's native conversion only accepts Prefab objects, so the model-visible
+    Markdown digest rides alongside the app and ``DigestTool`` re-attaches it as the
+    result content."""
 
     summary_markdown: str
     app: Any
@@ -106,7 +108,8 @@ class TypedArgumentTool(FunctionTool):
     with_ignored_fn: ClassVar[Callable[[ToolResult, Sequence[str], str], ToolResult] | None] = None
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        """Normalize arguments when hooks are wired, run validation/body, and report dropped arguments."""
+        """Normalization runs before signature validation so alias spellings resolve
+        to the same typed refusals; an unwired base skips straight to validation."""
         normalizer = type(self).normalizer
         if normalizer is None:
             return await self._validated_run(arguments or {})
@@ -134,7 +137,8 @@ class TypedArgumentTool(FunctionTool):
         return result
 
     async def _validated_run(self, arguments: dict[str, Any]) -> ToolResult:
-        """Run the function body, turning a validation failure into the typed refusal."""
+        """Signature-validation failures become typed refusals here, so a bad call
+        never escapes as a framework exception a host cannot render."""
         try:
             return await super().run(arguments)
         except ValidationError as exc:

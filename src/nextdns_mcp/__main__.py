@@ -23,7 +23,8 @@ from dotenv import load_dotenv
 
 
 def main() -> None:
-    """Load the operator's .env, default the update check off, and run the server."""
+    """The one entry point that can set env defaults before FastMCP imports (see above);
+    kept deliberately thin so the ordering guarantee stays auditable."""
     load_dotenv()
     os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
     from nextdns_mcp.server import run_server

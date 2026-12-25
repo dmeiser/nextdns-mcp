@@ -290,6 +290,8 @@ def _check_section_parity(sections: set[str], page: set[str], widgets: set[str])
     raise RuntimeError(f"DashboardSection and the section handlers drifted: {sorted(drifted)}")
 
 
+# Run at import, not per request: a section vocabulary that drifted from either
+# table must fail on server start, not on the first call that renders it.
 _check_section_parity(set(DASHBOARD_SECTIONS), set(_PAGE_SECTIONS), set(_WIDGET_DISPATCH))
 
 

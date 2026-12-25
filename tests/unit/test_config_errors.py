@@ -1,5 +1,3 @@
-"""Unit tests for error handling in configuration."""
-
 import logging
 from unittest.mock import Mock, call
 
@@ -12,7 +10,6 @@ from nextdns_mcp.config import ConfigurationError, MissingApiKeyError
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Clean configuration environment variables before each test."""
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
@@ -37,7 +34,6 @@ def mock_logger(monkeypatch, active_config):
 
 
 def test_log_api_key_error(active_config, mock_logger):
-    """Test API key error logging."""
     active_config._log_api_key_error()
 
     calls = [
@@ -53,13 +49,11 @@ def test_log_api_key_error(active_config, mock_logger):
 
 
 def test_get_api_key_returns_value(monkeypatch, active_config):
-    """Test get_api_key returns the configured key."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "some-key")
     assert active_config.get_api_key() == "some-key"
 
 
 def test_log_access_control_settings_restricted(monkeypatch, active_config, mock_logger):
-    """Test access control logging with both readable and writable restrictions."""
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile2")
@@ -76,7 +70,6 @@ def test_log_access_control_settings_restricted(monkeypatch, active_config, mock
 
 
 def test_log_access_control_settings_unrestricted(monkeypatch, active_config, mock_logger):
-    """Test access control logging with no restrictions."""
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
@@ -95,7 +88,6 @@ def test_log_access_control_settings_unrestricted(monkeypatch, active_config, mo
 
 
 def test_log_access_control_settings_default_deny(monkeypatch, active_config, mock_logger):
-    """Test access control logging with default deny-all (no profiles set)."""
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
     monkeypatch.delenv("NEXTDNS_READABLE_PROFILES", raising=False)
     monkeypatch.delenv("NEXTDNS_WRITABLE_PROFILES", raising=False)
@@ -112,7 +104,6 @@ def test_log_access_control_settings_default_deny(monkeypatch, active_config, mo
 
 
 def test_log_access_control_settings_writable_restricted(monkeypatch, active_config, mock_logger):
-    """Test access control logging when writable profiles are restricted and read-only is disabled."""
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "profile1")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile2")
@@ -129,7 +120,6 @@ def test_log_access_control_settings_writable_restricted(monkeypatch, active_con
 
 
 def test_validate_configuration_raises_on_missing_api_key(monkeypatch, active_config, mock_logger):
-    """Test validate_configuration raises when API key is missing."""
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
@@ -149,7 +139,6 @@ def test_validate_configuration_raises_on_missing_api_key(monkeypatch, active_co
 
 
 def test_validate_configuration_logs_settings(monkeypatch, active_config, mock_logger):
-    """Test validate_configuration logs access control settings when API key exists."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
@@ -191,13 +180,11 @@ def test_validate_configuration_logs_settings(monkeypatch, active_config, mock_l
     ],
 )
 def test_get_http_timeout_valid_values(monkeypatch, active_config, env_val, expected):
-    """Test get_http_timeout returns expected float for valid inputs."""
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", env_val)
     assert active_config.get_http_timeout() == expected
 
 
 def test_get_http_timeout_default_when_unset(monkeypatch, active_config):
-    """Test get_http_timeout returns 30.0 when NEXTDNS_HTTP_TIMEOUT is unset."""
     monkeypatch.delenv("NEXTDNS_HTTP_TIMEOUT", raising=False)
     assert active_config.get_http_timeout() == 30.0
 
@@ -207,7 +194,6 @@ def test_get_http_timeout_default_when_unset(monkeypatch, active_config):
     ["abc", "not-a-number", "10s", "True", "None"],
 )
 def test_get_http_timeout_invalid_raises_configuration_error(monkeypatch, active_config, invalid_val):
-    """Test get_http_timeout raises ConfigurationError with actionable message on invalid strings."""
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", invalid_val)
     with pytest.raises(ConfigurationError) as exc_info:
         active_config.get_http_timeout()
@@ -225,7 +211,6 @@ def test_get_http_timeout_invalid_raises_configuration_error(monkeypatch, active
     ["", "   ", "\t", "\n", " \t \n "],
 )
 def test_get_http_timeout_empty_raises_configuration_error(monkeypatch, active_config, empty_val):
-    """Test get_http_timeout raises ConfigurationError with actionable message on empty/whitespace values."""
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", empty_val)
     with pytest.raises(ConfigurationError) as exc_info:
         active_config.get_http_timeout()
@@ -242,7 +227,6 @@ def test_get_http_timeout_empty_raises_configuration_error(monkeypatch, active_c
     ["0", "0.0", "-0.0", "-1", "-0.001", "-30", "nan", "-nan", "inf", "-inf"],
 )
 def test_get_http_timeout_boundary_invalid_raises_configuration_error(monkeypatch, active_config, boundary_val):
-    """Test get_http_timeout raises ConfigurationError for non-positive or non-finite boundary values."""
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", boundary_val)
     with pytest.raises(ConfigurationError) as exc_info:
         active_config.get_http_timeout()
@@ -259,13 +243,11 @@ def test_get_http_timeout_boundary_invalid_raises_configuration_error(monkeypatc
     [("1000", 1000), ("536870912", 536870912), ("  1073741824  ", 1073741824)],
 )
 def test_get_download_max_bytes_valid_values(monkeypatch, active_config, env_val, expected):
-    """Test get_download_max_bytes returns expected int for valid inputs."""
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", env_val)
     assert active_config.get_download_max_bytes() == expected
 
 
 def test_get_download_max_bytes_default_when_unset(monkeypatch, active_config):
-    """Test get_download_max_bytes returns 1 GiB when NEXTDNS_DOWNLOAD_MAX_BYTES is unset."""
     monkeypatch.delenv("NEXTDNS_DOWNLOAD_MAX_BYTES", raising=False)
     assert active_config.get_download_max_bytes() == active_config.DEFAULT_DOWNLOAD_MAX_BYTES == 1024 * 1024 * 1024
 
@@ -275,7 +257,6 @@ def test_get_download_max_bytes_default_when_unset(monkeypatch, active_config):
     ["abc", "not-a-number", "0", "-5", "1.5", ""],
 )
 def test_get_download_max_bytes_invalid_raises_configuration_error(monkeypatch, active_config, invalid_val):
-    """Test get_download_max_bytes raises ConfigurationError with actionable message on invalid strings."""
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", invalid_val)
     with pytest.raises(ConfigurationError) as exc_info:
         active_config.get_download_max_bytes()
@@ -293,13 +274,11 @@ def test_get_download_max_bytes_invalid_raises_configuration_error(monkeypatch, 
     [("1024", 1024), ("67108864", 67108864), ("  33554432  ", 33554432)],
 )
 def test_get_request_max_bytes_valid_values(monkeypatch, active_config, env_val, expected):
-    """Test get_request_max_bytes returns expected int for valid inputs."""
     monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", env_val)
     assert active_config.get_request_max_bytes() == expected
 
 
 def test_get_request_max_bytes_default_when_unset(monkeypatch, active_config):
-    """Test get_request_max_bytes returns 32 MiB when NEXTDNS_REQUEST_MAX_BYTES is unset."""
     monkeypatch.delenv("NEXTDNS_REQUEST_MAX_BYTES", raising=False)
     assert active_config.get_request_max_bytes() == active_config.DEFAULT_REQUEST_MAX_BYTES == 32 * 1024 * 1024
 
@@ -309,7 +288,6 @@ def test_get_request_max_bytes_default_when_unset(monkeypatch, active_config):
     ["abc", "not-a-number", "0", "-5", "1.5", ""],
 )
 def test_get_request_max_bytes_invalid_raises_configuration_error(monkeypatch, active_config, invalid_val):
-    """Test get_request_max_bytes raises ConfigurationError with actionable message on invalid strings."""
     monkeypatch.setenv("NEXTDNS_REQUEST_MAX_BYTES", invalid_val)
     with pytest.raises(ConfigurationError) as exc_info:
         active_config.get_request_max_bytes()
@@ -323,7 +301,6 @@ def test_get_request_max_bytes_invalid_raises_configuration_error(monkeypatch, a
 
 
 def test_validate_configuration_raises_on_non_https_api_base(monkeypatch, active_config):
-    """Test validate_configuration raises when NEXTDNS_API_BASE is not https."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_API_BASE", "http://api.nextdns.io")
 
@@ -334,7 +311,6 @@ def test_validate_configuration_raises_on_non_https_api_base(monkeypatch, active
 
 
 def test_validate_configuration_raises_on_invalid_download_max_bytes(monkeypatch, active_config):
-    """Test validate_configuration raises ConfigurationError when the download cap is invalid."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "invalid-cap")
 
@@ -347,7 +323,6 @@ def test_validate_configuration_raises_on_invalid_download_max_bytes(monkeypatch
 
 
 def test_validate_configuration_raises_on_invalid_timeout(monkeypatch, active_config):
-    """Test validate_configuration raises ConfigurationError when timeout is invalid."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "invalid-timeout")
 
@@ -360,7 +335,6 @@ def test_validate_configuration_raises_on_invalid_timeout(monkeypatch, active_co
 
 
 def test_validate_configuration_raises_on_empty_timeout(monkeypatch, active_config):
-    """Test validate_configuration raises ConfigurationError when timeout is empty."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "")
 
@@ -372,7 +346,6 @@ def test_validate_configuration_raises_on_empty_timeout(monkeypatch, active_conf
 
 
 def test_validate_configuration_raises_on_boundary_zero_timeout(monkeypatch, active_config):
-    """Test validate_configuration raises ConfigurationError when timeout is zero."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "0")
 
@@ -434,7 +407,6 @@ def test_missing_api_key_is_catchable_as_configuration_error(active_config):
 
 
 def test_validate_configuration_raises_on_invalid_read_only(monkeypatch, active_config):
-    """Test validate_configuration raises ConfigurationError on bad NEXTDNS_READ_ONLY."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "ture")
 
@@ -446,7 +418,6 @@ def test_validate_configuration_raises_on_invalid_read_only(monkeypatch, active_
 
 
 def test_validate_configuration_raises_on_invalid_generative_ui(monkeypatch, active_config):
-    """Test validate_configuration raises ConfigurationError on bad NEXTDNS_GENERATIVE_UI."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "enabled")
 

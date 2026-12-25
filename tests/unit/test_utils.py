@@ -82,7 +82,6 @@ def test_parameters_properties_reads_an_already_fetched_schema():
 
 
 async def test_await_uninterruptibly_caller_cancel_racing_completion_returns_true():
-    """A caller cancel landing as the inner task finishes must report cancelled=True."""
     import asyncio
 
     inner = asyncio.create_task(asyncio.sleep(0.01, result="ok"))

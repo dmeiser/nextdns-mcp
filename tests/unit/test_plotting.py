@@ -31,7 +31,6 @@ def _wire(res):
 
 
 def _make_response(json_data):
-    """Build a mock httpx.Response returning ``json_data``."""
     response = MagicMock()
     response.status_code = 200
     response.content = b'{"dummy": true}'
@@ -60,8 +59,6 @@ class TestNoPrefabInGeneratedToolPath:
 
 
 class TestExtractSeriesLabel:
-    """Tests for _extract_series_label."""
-
     def test_name_label(self):
         assert chart_ui_module._extract_series_label({"name": "example.com"}, 0) == "example.com"
 
@@ -123,8 +120,6 @@ class TestPaletteConstants:
 
 
 class TestSeriesColor:
-    """Tests for series color determination."""
-
     def test_series_color(self):
         assert chart_ui_module._series_color({"status": "blocked"}) == "#ef4444"
         assert chart_ui_module._series_color({"status": "default"}) == "#3b82f6"
@@ -133,8 +128,6 @@ class TestSeriesColor:
 
 
 class TestParseSeriesTimestamp:
-    """Tests for _parse_series_timestamp."""
-
     def test_parses_z_timestamp(self):
         ts = charts_module._parse_series_timestamp("2024-01-15T10:30:00Z")
         assert ts.year == 2024
@@ -188,8 +181,6 @@ class TestParseSeriesTimestamp:
 
 
 class TestBuildSeriesChart:
-    """Tests for Prefab chart construction helpers."""
-
     def test_build_chart_point_validates_and_aligns(self):
         query_lists = charts_module._extract_series_queries(
             [
@@ -320,10 +311,7 @@ class TestTimeseriesAreaChartFactory:
 
 
 class TestChartSeriesDownsampling:
-    """Tests for charts.downsample_chart_series and payload bounding in _build_series_chart."""
-
     def test_downsample_at_or_below_budget_retains_full_resolution(self):
-        """At or below PLOT_CHART_MAX_POINTS, data is returned unchanged."""
         times = [f"2024-01-01T{i:02d}:00:00Z" for i in range(10)]
         series_data = [{"name": "example.com", "queries": list(range(10))}]
         out_times, out_series = charts_module.downsample_chart_series(times, series_data)
@@ -338,7 +326,6 @@ class TestChartSeriesDownsampling:
         assert out_series_250 == series_250
 
     def test_downsample_above_budget_bounds_points_and_preserves_totals(self):
-        """Above PLOT_CHART_MAX_POINTS, series is downsampled into <= 250 buckets with sums."""
         times_251 = [f"2024-01-01T{i:05d}" for i in range(251)]
         series_251 = [{"name": "s1", "queries": [3] * 251}]
         out_times_251, out_series_251 = charts_module.downsample_chart_series(times_251, series_251)
@@ -370,7 +357,6 @@ class TestChartSeriesDownsampling:
             assert sum(out_series_5000[i]["queries"]) == 5000 * (i + 1)
 
     def test_downsample_handles_missing_or_short_queries(self):
-        """Missing or shorter queries lists sum gracefully without error."""
         times = [f"2024-01-01T{i:05d}" for i in range(252)]
         series_data = [
             {"name": "none_queries", "queries": None},
@@ -385,7 +371,6 @@ class TestChartSeriesDownsampling:
         assert sum(out_series[2]["queries"]) == 30
 
     def test_build_series_chart_payload_bounded_and_totals_preserved(self):
-        """_build_series_chart downsamples structured_content data when points exceed budget."""
         n_points = 2001
         times = [f"2024-01-01T{(i // 3600) % 24:02d}:{(i // 60) % 60:02d}:{i % 60:02d}" for i in range(n_points)]
         data = [{"name": "qname:example.com", "queries": [3] * n_points}]
@@ -674,7 +659,6 @@ def mock_api_client(monkeypatch):
 
 @pytest.fixture
 def sample_series_payload():
-    """Return a sample time-series API payload."""
     return {
         "meta": {
             "series": {
@@ -688,8 +672,6 @@ def sample_series_payload():
 
 
 class TestPlotAnalyticsSeriesImpl:
-    """Tests for plotAnalytics."""
-
     @pytest.mark.asyncio
     async def test_unsupported_metric_returns_error(self, clean_env):
         result = _wire(await plots_module.plotAnalytics("notametric"))
@@ -742,7 +724,6 @@ class TestPlotAnalyticsSeriesImpl:
 
     @pytest.mark.asyncio
     async def test_request_within_budget_forwarded_unchanged(self, clean_env, mock_api_client, monkeypatch):
-        """A request that already fits the point budget is sent exactly as asked."""
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(charts_module, "current_time", lambda: 1_700_000_000.0)
         mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
@@ -950,7 +931,6 @@ class TestPlotAnalyticsSeriesImpl:
 
     @pytest.mark.asyncio
     async def test_unknown_partials_is_refused_by_name_before_any_request(self, clean_env: None) -> None:
-        """An unaccepted ``partials`` spelling names the values that work, not a raw 400."""
         result = _wire(await plots_module.plotAnalytics("status", partials="sometimes"))
         assert result["code"] == "invalid_argument"
         assert "partials must be one of: none, all" in result["error"]
@@ -1161,8 +1141,6 @@ class TestPlotRenderedSeriesErrorHandling:
 
 
 class TestPlotAnalyticsToolWrapper:
-    """Smoke tests for the generic plotAnalytics wrapper."""
-
     @pytest.mark.asyncio
     async def test_plot_analytics_wrapper(self, clean_env):
         result = _wire(await plotAnalytics("status"))
@@ -1293,8 +1271,6 @@ class TestPlotFetchUsesSharedWrapper:
 
 
 class TestRangeReportingAndProfileGuard:
-    """What a rejected range says, and what happens when no profile comes back."""
-
     def test_an_unresolved_time_point_is_named_as_unresolved(self):
         """The budget error names the range it computed.
 

@@ -1,11 +1,8 @@
 """Unit tests for the E2E harness's run lifecycle and scratch isolation.
 
-Covers the harness profile lifecycle, the step-range CLI, failure-mode
-summaries, actor stream collection, scratch isolation and run-scoped safety
-helpers, the creation-receipt gate, evidence-backed extraction, and the
-never-delete id normalization. The rest of the harness suite lives in
-``test_ai_e2e_harness.py``, ``test_ai_e2e_measure.py``,
-``test_ai_e2e_safety.py``, and ``test_ai_e2e_steps.py``.
+The rest of the harness suite lives in ``test_ai_e2e_harness.py``,
+``test_ai_e2e_measure.py``, ``test_ai_e2e_safety.py``, and
+``test_ai_e2e_steps.py``.
 
 SPDX-License-Identifier: MIT
 """

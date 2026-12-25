@@ -75,7 +75,8 @@ async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | N
 
 
 def is_safe_profile_id(value: str | int) -> bool:
-    """Return True if value is a valid NextDNS profile ID."""
+    """The one shape check every profile id passes through, defined in
+    ``constants`` so no caller restates — and cannot drift from — it."""
     return bool(SAFE_PROFILE_ID_PATTERN.match(str(value)))
 
 
@@ -160,20 +161,10 @@ def resolve_profile_id(
     *,
     allow_default: bool = True,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Resolve and validate a NextDNS profile ID with optional default fallback.
-
-    Args:
-        profile_id: The profile ID to resolve and validate, or None.
-        allow_default: If True (default), fall back to the configured default
-            profile when profile_id is None or empty. If False, profile_id is
-            mandatory.
-
-    Returns:
-        A tuple of ``(resolved_profile_id, error_payload)``. On success, the
-        first element is the validated profile ID string and the second is
-        None. On failure, the first element is None and the second
-        is a standardized error payload dict.
-    """
+    """Returns ``(resolved_id, None)`` or ``(None, payload)`` — never both,
+    never neither — so every caller branches on one shape.
+    ``allow_default=False`` refuses to consult ``NEXTDNS_DEFAULT_PROFILE``,
+    for operations that must name their own target."""
     if allow_default:
         target_profile: str | int | None = _defaulted_profile(profile_id)
         if target_profile is None or _profile_id_missing(target_profile):
@@ -450,7 +441,8 @@ def _query_bool(value: Any) -> Any:
 
 
 def build_query_params(**kwargs: Any) -> dict[str, Any]:
-    """Build a query-param dict, dropping None values and normalizing booleans."""
+    """``None`` means the argument was not sent and is dropped rather than
+    sent as a null; booleans are rendered the way the API reads them."""
     return {k: _query_bool(v) for k, v in kwargs.items() if v is not None}
 
 

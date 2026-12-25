@@ -39,7 +39,6 @@ class TestLazyApiClient:
     """The API client must be created lazily, not at import time."""
 
     def test_owner_caches_instance(self, monkeypatch, mock_api_key):
-        """First call creates the client; subsequent calls return the same object."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         owner = client_module.ApiClientOwner()
 
@@ -49,7 +48,6 @@ class TestLazyApiClient:
         assert first is second
 
     def test_get_api_client_uses_the_published_owner(self, monkeypatch, mock_api_key):
-        """The module factory serves the current owner's client."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         sentinel = object()
         monkeypatch.setattr(client_module, "create_nextdns_client", lambda: sentinel)
@@ -64,12 +62,10 @@ class TestLazyApiClient:
             client_module.get_api_client()
 
     def test_module_getattr_unknown_name_raises(self):
-        """Unknown attribute names still raise AttributeError."""
         with pytest.raises(AttributeError):
             _ = client_module.does_not_exist_xyz
 
     def test_api_key_read_at_creation_not_import(self, monkeypatch):
-        """The API key is captured when the client is created, not at import."""
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         owner = client_module.ApiClientOwner()
 
@@ -304,7 +300,6 @@ class TestLazyApiClient:
         assert threading.get_native_id() not in open_tids
 
     def test_aclose_resets_the_owner_for_a_fresh_client(self, monkeypatch, mock_api_key):
-        """Closing an owner releases its client; the next get builds a new one."""
         import asyncio
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
@@ -364,7 +359,6 @@ class TestLazyMcpServer:
         assert not hasattr(server, "mcp_server_owner")
 
     def test_module_getattr_unknown_name_raises(self):
-        """Unknown attribute names still raise AttributeError."""
         with pytest.raises(AttributeError):
             _ = server.does_not_exist_xyz
 
@@ -468,7 +462,6 @@ class TestConfigureLogging:
     """Root logging must be configurable without import-time side effects."""
 
     def test_configure_logging_calls_basic_config(self):
-        """configure_logging configures root logging via basicConfig."""
         with patch("logging.basicConfig") as mock_basic_config:
             config.configure_logging()
 
@@ -488,7 +481,6 @@ class TestRunServer:
             server.run_server()
 
     def test_run_server_validates_then_runs(self, monkeypatch, mock_api_key):
-        """With a valid key, configuration is validated and the server runs."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         ran = []
@@ -509,7 +501,6 @@ class TestRunServer:
         assert ran == [{}]
 
     def test_run_server_raises_on_invalid_timeout(self, monkeypatch, mock_api_key):
-        """Invalid NEXTDNS_HTTP_TIMEOUT raises ConfigurationError when running server."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "invalid-timeout")
 

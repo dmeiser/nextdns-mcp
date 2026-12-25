@@ -87,11 +87,9 @@ async def close_doh_client() -> None:
 
 
 def _normalize_and_validate_record_type(record_type: str) -> tuple[bool, str]:
-    """Validate DNS record type.
-
-    Returns:
-        Tuple of (is_valid, record_type_upper)
-    """
+    """The resolver matches types case-insensitively, so the type is canonicalized
+    to upper case once here; the flag lets the caller refuse an unknown type with
+    the published list instead of sending a query that would fail upstream."""
     record_type_upper = record_type.upper()
     is_valid = record_type_upper in VALID_DNS_RECORD_TYPES
     return is_valid, record_type_upper
@@ -100,7 +98,9 @@ def _normalize_and_validate_record_type(record_type: str) -> tuple[bool, str]:
 def _build_doh_metadata(
     profile_id: str, domain: str, record_type: str, doh_url: str, status: int | None
 ) -> dict[str, Any]:
-    """Build metadata for DoH response."""
+    """Context that travels with the answer — the exact endpoint queried and a
+    plain-language DNS status — so a lookup can be reported or replayed without
+    re-deriving either from the raw payload."""
     metadata: dict[str, Any] = {
         "profile_id": profile_id,
         "query_domain": domain,

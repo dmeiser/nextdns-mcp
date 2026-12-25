@@ -42,14 +42,17 @@ def _find_bundled_html_path() -> Path:
 
 @cache
 def bundled_renderer_html() -> str:
-    """Return the self-contained bundled renderer HTML with the CSP meta tag injected."""
+    """Return the bundled renderer HTML with the CSP meta tag injected here rather
+    than at call sites, so the resource body, the content-hash URI, and the rendered
+    iframe all carry the same policy-carrying bytes."""
     raw = _find_bundled_html_path().read_text(encoding="utf-8")
     return raw.replace("<head>", f"<head>\n    {BUNDLED_RENDERER_CSP_META}", 1)
 
 
 @cache
 def canonical_renderer_uri() -> str:
-    """Return ``ui://nextdns/renderer-<sha12>.html`` over the final CSP-injected HTML."""
+    """Content-hash URI over the final CSP-injected HTML: the digest covers exactly
+    the bytes a host renders, so a cached renderer entry can never outlive its policy."""
     digest = hashlib.sha256(bundled_renderer_html().encode("utf-8")).hexdigest()[:12]
     return f"ui://nextdns/renderer-{digest}.html"
 
@@ -65,7 +68,9 @@ def bundled_renderer_csp() -> ResourceCSP:
 
 
 def build_renderer_resource(uri: str | None = None) -> Resource:
-    """Build the single canonical renderer resource with explicit ``_meta.ui.csp``."""
+    """One canonical, content-hashed URI per renderer build, with the empty-origin
+    policy published as ``_meta.ui.csp`` so spec-compliant hosts enforce it without
+    relying on the in-document meta tag."""
     target_uri = uri if uri is not None else canonical_renderer_uri()
     return Resource.from_function(
         bundled_renderer_html,

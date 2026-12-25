@@ -502,7 +502,6 @@ def _extract_tool_error(res: Any) -> str | None:
 
 
 def _structured(res: Any) -> Any:
-    """Pull the structured payload out of a captured tool result."""
     if isinstance(res, dict):
         return res.get("structured")
     return None
@@ -841,7 +840,8 @@ def _rewrites_contains(rest_resp: Any, names: list[str]) -> bool:
 
 
 def _row_has_count(row: dict[str, Any]) -> bool:
-    """Whether a row carries a positive numeric count."""
+    """Whether a row carries a positive numeric count; booleans never count
+    as numbers."""
     return any(isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 for value in row.values())
 
 

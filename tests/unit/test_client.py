@@ -1,5 +1,3 @@
-"""Unit tests for HTTP client creation."""
-
 import httpx
 import pytest
 
@@ -10,10 +8,7 @@ from tests.unit._serving import serving
 
 
 class TestCreateNextdnsClient:
-    """Test the create_nextdns_client() function."""
-
     def test_create_client_returns_async_client(self, monkeypatch, mock_api_key):
-        """Test that create_nextdns_client returns an AsyncClient."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         import sys
@@ -28,7 +23,6 @@ class TestCreateNextdnsClient:
         assert not isinstance(client, httpx.AsyncClient)  # composition, not inheritance (issue #639)
 
     def test_create_client_has_correct_base_url(self, monkeypatch, mock_api_key):
-        """Test that client has correct base URL."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         from nextdns_mcp.clients import create_nextdns_client
@@ -82,7 +76,6 @@ class TestCreateNextdnsClient:
             create_nextdns_client()
 
     def test_create_client_has_api_key_header(self, monkeypatch, mock_api_key):
-        """Test that X-Api-Key header is set as a static header during client creation."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         import sys
@@ -101,7 +94,6 @@ class TestCreateNextdnsClient:
         assert not isinstance(client, httpx.AsyncClient)
 
     def test_create_client_has_correct_headers(self, monkeypatch, mock_api_key):
-        """Test that client has all required headers including the API key set during client creation."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         import sys
@@ -120,7 +112,6 @@ class TestCreateNextdnsClient:
         assert client.headers["Content-Type"] == "application/json"
 
     def test_create_client_has_timeout(self, monkeypatch, mock_api_key):
-        """Test that client has timeout configured."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "45")
 
@@ -151,7 +142,6 @@ class TestCreateNextdnsClient:
         assert client.follow_redirects is False
 
     def test_create_client_uses_custom_timeout(self, monkeypatch, mock_api_key):
-        """Test that client uses custom timeout from environment."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "120")
 
@@ -327,7 +317,6 @@ class TestCreateNextdnsClient:
 
     @pytest.mark.asyncio
     async def test_close_api_client_closes_and_resets(self, monkeypatch, mock_api_key):
-        """close_api_client closes the published owner's client and resets it."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         import nextdns_mcp.clients as client_module
 
@@ -343,7 +332,6 @@ class TestCreateNextdnsClient:
 
     @pytest.mark.asyncio
     async def test_close_api_client_noop_when_none(self, monkeypatch):
-        """close_api_client is a safe no-op when no client was created."""
         import nextdns_mcp.clients as client_module
 
         owner = client_module.ApiClientOwner()

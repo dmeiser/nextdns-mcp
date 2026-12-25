@@ -119,7 +119,6 @@ async def _close_streams(streams: Iterable[httpcore.AsyncNetworkStream]) -> None
 
 
 async def _close_all(streams: list[httpcore.AsyncNetworkStream]) -> None:
-    """Close a batch of streams concurrently."""
     async with asyncio.TaskGroup() as group:
         for stream in streams:
             group.create_task(stream.aclose())

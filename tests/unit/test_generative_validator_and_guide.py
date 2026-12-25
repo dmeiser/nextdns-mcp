@@ -1,4 +1,6 @@
-"""Offline unit tests for wire-tree validation, JSON data sanitization, and 10 canonical recipes."""
+"""Pin the gates every generated UI must pass before reaching the renderer:
+wire-tree validation, JSON data sanitization, and the 10 canonical recipes all
+hold offline, with no sandbox or browser in the loop."""
 
 from __future__ import annotations
 
@@ -86,7 +88,6 @@ def test_slice_charts_require_literal_data() -> None:
         RadialChart(data=Rx("slices"), dataKey="value", nameKey="name")
     with pytest.raises(ValueError, match="literal list"):
         validate_generated_tree(radial.to_json())
-    # Literal slice data with delimiter-free labels passes, empty lists included.
     literal = PrefabApp()
     with literal:
         PieChart(
@@ -96,7 +97,7 @@ def test_slice_charts_require_literal_data() -> None:
         )
     validate_generated_tree(literal.to_json())
     validate_generated_tree(_wire({"type": "PieChart", "data": [], "dataKey": "v"}))
-    # Missing, reactive, or plain-string data on a slice chart is refused.
+
     for bad in [
         _wire({"type": "PieChart", "dataKey": "v"}),
         _wire({"type": "PieChart", "data": "{{ slices }}", "dataKey": "v"}),
@@ -186,7 +187,6 @@ def test_data_position_promotion_and_dns_txt_positive_control() -> None:
 
 
 def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
-    # Valid actions & components.
     validate_generated_tree(
         _wire(
             {
@@ -214,7 +214,6 @@ def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
             }
         )
     )
-    # Valid chart with var(--chart-1).
     validate_generated_tree(
         _wire(
             {
@@ -225,7 +224,6 @@ def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
             }
         )
     )
-    # Invalid actions, links, markdown, charts, datatable columns, and conditions.
     for bad in [
         _wire({"type": "Button", "label": "x", "onClick": {"action": "toolCall", "tool": "listProfiles"}}),
         _wire({"type": "Button", "label": "x", "onClick": {"action": "fetch", "url": "https://evil.test"}}),
@@ -271,7 +269,6 @@ def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
     ]:
         with pytest.raises(ValueError, match="Generated UI rejected"):
             validate_generated_tree(bad)
-    # Non-list series/columns and Markdown with escaped punctuation inside URL pass.
     validate_generated_tree(_wire({"type": "BarChart", "data": [], "series": "ignored"}))
     validate_generated_tree(_wire({"type": "DataTable", "columns": "ignored", "rows": []}))
     validate_generated_tree(_wire({"type": "Markdown", "content": "[ok](https://example.com/a\\(b\\))"}))
@@ -311,7 +308,6 @@ def test_actions_urls_markdown_charts_datatables_and_conditions() -> None:
 
 
 def test_validated_payload_and_json_limits() -> None:
-    # None and blank JSON strings.
     assert validated_payload("x = 1", None).data is None
     assert validated_payload("x = 1", "   ").data is None
     assert validated_payload("x = 1", "null").data is None
@@ -327,7 +323,6 @@ def test_validated_payload_and_json_limits() -> None:
     assert vp.json_text is not None
     assert json.loads(vp.json_text)["7"] == "ok"
 
-    # String data parsed & sanitized.
     vp2 = validated_payload("x = 1", '{"label": "hi{{x}}"}')
     assert vp2.data == {"label": "hi{ {x} }"}
 
@@ -335,7 +330,6 @@ def test_validated_payload_and_json_limits() -> None:
     vp3 = validated_payload("x = 1", {"{{": (1, 2), "{ {": "override"})
     assert vp3.data == {"{ {": "override"}
 
-    # Byte caps.
     with pytest.raises(ValueError, match="code exceeds maximum size"):
         validated_payload("x" * (MAX_CODE_BYTES + 1), None)
     with pytest.raises(ValueError, match="data exceeds maximum size"):
@@ -343,7 +337,6 @@ def test_validated_payload_and_json_limits() -> None:
     with pytest.raises(ValueError, match="data exceeds maximum size"):
         validated_payload("x = 1", {"big": "a" * MAX_DATA_BYTES})
 
-    # Invalid JSON / non-object / NaN / non-serializable / cycles / depth.
     with pytest.raises(ValueError, match="Invalid JSON"):
         validated_payload("x = 1", "{bad")
     with pytest.raises(ValueError, match="not a valid JSON number"):
@@ -378,10 +371,8 @@ def test_validated_payload_and_json_limits() -> None:
 
 
 def test_markdown_and_data_edge_branches() -> None:
-    # Deep recursion string caught by json.loads RecursionError (if reachable) + valid shared sub-object.
     shared = {"ok": 1}
     check_json_limits({"a": shared, "b": shared, "empty": []})
-    # Dict with nested empty list.
     assert validated_payload("x = 1", {"a": []}).data == {"a": []}
     # Inline destination ending immediately at space without backslash.
     with pytest.raises(ValueError, match="Markdown target"):
@@ -404,7 +395,8 @@ def test_markdown_and_data_edge_branches() -> None:
     # Unclosed angle bracket.
     with pytest.raises(ValueError, match="Markdown target"):
         validate_generated_tree(_wire({"type": "Markdown", "content": "[a](<http://x.test)"}))
-    # Check _parse_data_input RecursionError branch directly.
+    # Patch json.loads to raise RecursionError so the depth guard's mapping
+    # branch is exercised deterministically, whatever the real parser does.
     import json as real_json
     from unittest.mock import patch
 

@@ -195,16 +195,8 @@ def _extract_profile_id_from_path(path: str | None) -> str | None:
 
 
 def extract_profile_id_from_url(url: str) -> str | None:
-    """Extract profile_id from a URL path.
-
-    Args:
-        url: The URL path (e.g., "/profiles/abc123/settings")
-
-    Returns:
-        The profile_id if found and safe, None otherwise. Traversal payloads
-        and absolute URLs are rejected (returns None) so callers can fail
-        closed instead of silently skipping the access check.
-    """
+    """Traversal payloads and absolute URLs are rejected (None) so callers
+    fail closed instead of silently skipping the access check."""
     return _extract_profile_id_from_path(_normalized_request_path(_parse_request_url(url)))
 
 
@@ -388,12 +380,10 @@ class _WrappedHttpxClient:
         await self._client.__aexit__(exc_type, exc_value, traceback)
 
     async def aclose(self) -> None:
-        """Close the wrapped httpx client."""
         await self._client.aclose()
 
     @property
     def base_url(self) -> httpx.URL:
-        """The base URL the wrapped client resolves relative requests against."""
         return self._client.base_url
 
     @property
@@ -403,7 +393,6 @@ class _WrappedHttpxClient:
 
     @property
     def is_closed(self) -> bool:
-        """Whether the wrapped client has been closed."""
         return self._client.is_closed
 
 
@@ -443,16 +432,14 @@ class AccessControlledClient(_WrappedHttpxClient):
 
     @property
     def timeout(self) -> httpx.Timeout:
-        """The configured request timeout."""
         return self._client.timeout
 
     @property
     def follow_redirects(self) -> bool:
-        """Whether the wrapped client follows redirects (always False here)."""
+        """Always False here: this client never follows redirects."""
         return self._client.follow_redirects
 
     def _check_write_access(self, profile_id: str, access: ProfileAccessControl) -> None:
-        """Check write access against the request snapshot; raise AccessDeniedError if denied."""
         if access.can_write(profile_id):
             return
 
@@ -467,7 +454,6 @@ class AccessControlledClient(_WrappedHttpxClient):
         raise AccessDeniedError(error_msg, code=ErrorCode.WRITE_ACCESS_DENIED, profile_id=profile_id)
 
     def _check_read_access(self, profile_id: str, access: ProfileAccessControl) -> None:
-        """Check read access against the request snapshot; raise AccessDeniedError if denied."""
         if access.can_read(profile_id):
             return
 
@@ -520,14 +506,12 @@ class AccessControlledClient(_WrappedHttpxClient):
             raise AccessDeniedError(error_msg, code=ErrorCode.READ_ACCESS_DENIED)
 
     def _check_access(self, profile_id: str, method: str, access: ProfileAccessControl) -> None:
-        """Check access control for profile operations; raise AccessDeniedError if denied."""
         if is_write_operation(method):
             self._check_write_access(profile_id, access)
         else:
             self._check_read_access(profile_id, access)
 
     def _check_collection_access(self, method: str, access: ProfileAccessControl) -> None:
-        """Check access control for collection operations; raise AccessDeniedError if denied."""
         if is_write_operation(method):
             self._check_collection_write_access(access)
         else:
@@ -560,19 +544,10 @@ class AccessControlledClient(_WrappedHttpxClient):
     async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         """Make an HTTP request with access control checks.
 
-        Args:
-            method: HTTP method
-            url: Request URL
-            **kwargs: Additional request arguments
-
-        Raises:
-            AccessDeniedError: If the destination host is not an approved
-                NextDNS host, or if the request is denied by the profile access
-                control layer (read/write ACL, read-only mode, or fail-closed
-                URL classification). No network request is made.
-
-        Returns:
-            Response from the API
+        Raises AccessDeniedError before any network request when the
+        destination host is not an approved NextDNS host or the profile
+        access control layer denies the request (read/write ACL, read-only
+        mode, or fail-closed URL classification).
         """
         logged_path = redacted(url)
         logger.info("HTTP Request: %s %s", method, logged_path)
@@ -674,17 +649,9 @@ def _authenticated_client_kwargs(config: ServerConfig | None = None) -> dict[str
 def create_nextdns_client(config: ServerConfig | None = None) -> AccessControlledClient:
     """Create an authenticated HTTP client for NextDNS API with access control.
 
-    Args:
-        config: A server's creation-time configuration snapshot. Standalone
-            callers without one keep reading the process environment here.
-
-    Returns:
-        AccessControlledClient: Configured async HTTP client with authentication
-            and access control
-
-    Raises:
-        ConfigurationError: If the API key is absent or empty, or
-            NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
+    Fails with ``ConfigurationError`` when the API key is absent or empty.
+    Standalone callers without a creation-time snapshot keep reading the
+    process environment here.
     """
     kwargs = _authenticated_client_kwargs(config)
     if config is not None:
@@ -713,20 +680,9 @@ class RawProbeTransport(_WrappedHttpxClient):
         super().__init__(httpx.AsyncClient(**kwargs), configured_base)
 
     async def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        """Send a request with NO profile ACL check; the destination allow-list still applies.
-
-        Args:
-            method: HTTP method
-            url: Request URL
-            **kwargs: Additional request arguments
-
-        Returns:
-            The unmodified response from the API.
-
-        Raises:
-            AccessDeniedError: If the destination host is not an approved
-                NextDNS host. No network request is made.
-        """
+        """Send a request with NO profile ACL check; the destination allow-list
+        still applies, and AccessDeniedError is raised before any network
+        request when the destination host is not an approved NextDNS host."""
         self._guard_destination(method, url)
         return await self._client.request(method, url, **kwargs)
 
@@ -749,17 +705,8 @@ class RawProbeTransport(_WrappedHttpxClient):
         does not route ``HEAD`` costs the readiness probe a status line instead of
         a document, and no unconsumed stream is left open on the transport.
 
-        Args:
-            url: Request URL
-            **kwargs: Additional request arguments (timeout, params, headers)
-
-        Returns:
-            The response, already closed: its status and headers are populated,
-            its body was never read.
-
-        Raises:
-            AccessDeniedError: If the destination host is not an approved
-                NextDNS host. No network request is made.
+        The returned response is already closed: its status and headers are
+        populated, its body was never read.
         """
         self._guard_destination("GET", url)
         request = self._client.build_request("GET", url, **kwargs)
@@ -775,13 +722,9 @@ class RawProbeTransport(_WrappedHttpxClient):
 def create_raw_probe_client(config: ServerConfig | None = None) -> RawProbeTransport:
     """Create the authenticated, ACL-free transport used by server-level probes.
 
-    Args:
-        config: A server's creation-time configuration snapshot. Standalone
-            callers without one keep reading the process environment here.
-
-    Raises:
-        ConfigurationError: If the API key is absent or empty, or
-            NEXTDNS_HTTP_TIMEOUT is not a positive number of seconds.
+    Fails with ``ConfigurationError`` when the API key is absent or empty.
+    Standalone callers without a creation-time snapshot keep reading the
+    process environment here.
     """
     return RawProbeTransport(**_authenticated_client_kwargs(config))
 
@@ -852,9 +795,9 @@ class LazyAsyncClientOwner[ClientT: SupportsAclose]:
     def get(self) -> ClientT:
         """Return this owner's client, creating it synchronously on first use.
 
-        Raises:
-            StateOwnershipError: When the slot is empty and an async build is
-                pending on this owner; async callers must use ``get_async()``.
+        Raises StateOwnershipError when the slot is empty and an async build
+        is already pending on this owner; async callers must use
+        ``get_async()`` instead.
         """
         if self._client is None and self._pending_builds:
             raise StateOwnershipError(
@@ -956,13 +899,11 @@ class ApiClientOwner(LazyAsyncClientOwner[AccessControlledClient]):
 def current_api_client_owner() -> ApiClientOwner:
     """Return the owner of the API client state for the current context.
 
-    Resolution: the resources of the FastMCP server serving this request (or
-    the server lifespan this task runs in), through ``request_resources()``.
-
-    Raises:
-        StateOwnershipError: When no server is serving. Code reached outside a
-            server context must bind a ``ServerResources`` holding an owner -
-            what a server lifespan does - or use an ``ApiClientOwner`` directly.
+    Resolution runs through ``request_resources()``: the resources of the
+    FastMCP server serving this request (or the server lifespan this task
+    runs in). Outside any serving server it raises ``StateOwnershipError``;
+    such code must bind a ``ServerResources`` holding an owner - what a
+    server lifespan does - or use an ``ApiClientOwner`` directly.
     """
     resources = request_resources()
     owner = getattr(resources, "api_client", None) if resources is not None else None

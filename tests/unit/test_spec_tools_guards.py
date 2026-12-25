@@ -153,7 +153,6 @@ class TestRefusalsBeforeTransport:
         assert calls == []
 
     async def test_a_null_path_value_is_missing_not_the_text_none(self, monkeypatch, calls):
-        """An explicit null for a path parameter means "not filled in"."""
         tool = self._tool(monkeypatch, calls, "getDenylist")
         result = await tool.run({"profile_id": None})
         payload = result.structured_content
@@ -500,7 +499,6 @@ class TestGeneratedSeriesBudget:
         assert calls, "the guard bounds what is returned, after the bounded fetch"
 
     async def test_a_budgeted_series_answer_passes_the_ceiling(self, monkeypatch, calls):
-        """A small, budgeted answer goes through untouched."""
         tool = self._tool(monkeypatch, calls)
         result = await tool.run({"profile_id": "abc123", "from": "-365d", "interval": 86400})
         assert result.structured_content == {"data": []}

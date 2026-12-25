@@ -224,12 +224,10 @@ def test_cmd_resolve_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps
     dockerfile.write_text(_slim_pin_text(), encoding="utf-8")
     out = tmp_path / "gh_out.txt"
 
-    # Unknown variant -> config error, exit 1.
     args = argparse.Namespace(variant="bad", dockerfile=str(dockerfile), arg="SLIM_BASE", github_output=str(out))
     assert db.cmd_resolve(args) == 1
     assert "::error::unknown variant" in capsys.readouterr().out
 
-    # Registry failure -> warning, empty digest, exit 0.
     def _weather(scope: str, tag: str) -> str:
         raise db.RegistryWeatherError("timeout")
 
@@ -242,7 +240,6 @@ def test_cmd_resolve_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps
     assert "reference=python:3.14-slim\n" in captured
     assert "digest=\n" in captured
 
-    # Success via GITHUB_OUTPUT env var.
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(db, "fetch_index_digest", lambda scope, tag: DIGEST_B)
     assert db.cmd_resolve(args) == 0
@@ -251,7 +248,6 @@ def test_cmd_resolve_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caps
     assert f"digest={DIGEST_B}\n" in text
     assert "Resolved python:3.14-slim" in capsys.readouterr().out
 
-    # Missing Dockerfile -> exit 1.
     args.dockerfile = str(tmp_path / "absent")
     assert db.cmd_resolve(args) == 1
     assert "::error::" in capsys.readouterr().out
@@ -297,14 +293,12 @@ def test_drift_accumulator_and_build_drift_report(tmp_path: Path) -> None:
     _write_checkout(tmp_path)
     pin = db.parse_pinned_base(_slim_pin_text(), db.VARIANTS[0])
 
-    # All unavailable -> global warning.
     acc = db._DriftAccumulator([], [], [], [], [])
     acc.collect(pin, {}, lambda s, t: (_ for _ in ()).throw(db.RegistryWeatherError("down")))
     assert acc.summarize(1) is True
     assert "every pin" in acc.warnings[-1]
     assert acc.unavailable_pins[0]["dockerfile"] == "Dockerfile"
 
-    # Partially unavailable -> scoped warning.
     acc2 = db._DriftAccumulator([], [], [], [], [])
     acc2.collect(pin, {}, lambda s, t: (_ for _ in ()).throw(db.RegistryWeatherError("down")))
     acc2.collect(
@@ -313,12 +307,10 @@ def test_drift_accumulator_and_build_drift_report(tmp_path: Path) -> None:
     assert acc2.summarize(2) is False
     assert "unresolved: library/python:3.14-slim" in acc2.warnings[-1]
 
-    # Fully available with no unavailable pins.
     acc3 = db._DriftAccumulator([], [], [], [], [])
     acc3.collect(pin, {"python:3.14-slim": DIGEST_A}, lambda s, t: DIGEST_A)
     assert acc3.summarize(1) is False and acc3.warnings == []
 
-    # End-to-end report: slim drifts to DIGEST_B, alpine hits registry weather.
     built = json.dumps({"python:3.14-slim": DIGEST_B, "alpine:3.22": DIGEST_B})
 
     def _mixed(scope: str, tag: str) -> str:
@@ -342,7 +334,6 @@ def test_cmd_drift(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
 
     built = json.dumps({"python:3.14-slim": DIGEST_B, "alpine:3.22": DIGEST_B})
     args = argparse.Namespace(root=str(tmp_path), base_sha="abc", built_bases=built, output=str(out))
-    # Registry weather on both pins -> all unavailable, still writes report.
     import unittest.mock as mock
 
     with mock.patch.object(db, "fetch_index_digest", side_effect=db.RegistryWeatherError("down")):
@@ -351,7 +342,7 @@ def test_cmd_drift(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert report["all_unavailable"] is True
     assert "warning:" in capsys.readouterr().err
 
-    # Output path that cannot be written -> exit 1.
+    # A directory cannot hold the report file, so the write must fail.
     args.output = str(tmp_path)
     with mock.patch.object(db, "fetch_index_digest", return_value=DIGEST_A):
         assert db.cmd_drift(args) == 1
@@ -454,7 +445,6 @@ def test_extract_build_digest_and_cmd_record(tmp_path: Path, capsys: pytest.Capt
     assert db.cmd_record(args) == 0
     assert "::warning::the pre-build registry read failed" in capsys.readouterr().out
 
-    # Bad metadata -> exit 1.
     args.metadata = "{not-json"
     assert db.cmd_record(args) == 1
     assert "::error::" in capsys.readouterr().err

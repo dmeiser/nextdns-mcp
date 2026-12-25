@@ -50,7 +50,10 @@ class _StreamedResponse:
 
 @pytest.fixture
 def mock_api_client(monkeypatch, request):
-    """Replace the module-level api_client; ``.stream`` records the call."""
+    """Stand in for the real API client so the tests can prove whether upstream
+    was touched at all - the pre-flight rejection tests assert on an empty
+    ``stream_calls`` record. The finalizer closes the ``serving`` context so
+    the mock cannot leak into later tests."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()
     client.stream_state = {"body": json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()}

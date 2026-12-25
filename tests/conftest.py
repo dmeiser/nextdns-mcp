@@ -1,5 +1,3 @@
-"""Pytest configuration and fixtures for NextDNS MCP Server tests."""
-
 import os
 import sys
 import tempfile
@@ -27,13 +25,11 @@ class _FakeServer(SimpleNamespace):
 
 @pytest.fixture
 def mock_api_key() -> str:
-    """Provide a mock API key for testing."""
     return "test_api_key_12345"
 
 
 @pytest.fixture
 def mock_profile_id() -> str:
-    """Provide a mock profile ID for testing."""
     return "abc123"
 
 
@@ -84,7 +80,6 @@ def restore_nextdns_modules() -> Iterator[None]:
 
 @pytest.fixture
 def temp_api_key_file(mock_api_key: str) -> Iterator[Path]:
-    """Create a temporary file with an API key."""
     with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
         f.write(mock_api_key)
         temp_path = Path(f.name)

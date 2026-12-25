@@ -315,7 +315,6 @@ def test_encode_and_validate_body_and_offload_threshold() -> None:
     assert err_noval is None
     assert encoded_noval == b'{"a":1}'
 
-    # Root-level validation error with empty loc formats as "<arguments>"
     root_v = compile_schema({"type": "integer"})
     with pytest.raises(pydantic_core.ValidationError) as exc_info:
         root_v.validate_python("not-int")
@@ -411,7 +410,6 @@ def test_chunked_invalid_list_bounds_stored_violations_and_counts_exactly() -> N
 
 
 def test_chunked_oversize_fails_fast_after_the_first_slice() -> None:
-    """The byte ceiling stops the slice loop instead of encoding all 4,000 items."""
     body_v = compile_schema(_denylist_item_schema())
     items = [{"id": "a.com"} for _ in range(4_000)]
     calls = 0
@@ -432,7 +430,6 @@ def test_chunked_oversize_fails_fast_after_the_first_slice() -> None:
 
 
 def test_shifted_entries_leave_a_root_level_violation_alone() -> None:
-    """A violation with no item index passes through the re-basing unchanged."""
     entries = [{"type": "list_type", "loc": (), "msg": "Input should be a valid list"}]
     shifted = _shifted_entries(entries, 2048)
     assert shifted == entries

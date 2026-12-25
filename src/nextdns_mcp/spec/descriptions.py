@@ -13,7 +13,9 @@ DESCRIPTION_MAX_CHARS = 1200
 
 
 def describe(route: HTTPRoute) -> str:
-    """Render summary, detail, and endpoint line truncated to ``DESCRIPTION_MAX_CHARS``."""
+    """Upstream summaries can be long; trim at a sentence boundary rather than
+    mid-word so a truncated description still reads cleanly to the model that
+    selects tools from it."""
     summary = (route.summary or "").strip()
     detail = (route.description or "").strip()
     parts = [part for part in (summary, detail) if part]
@@ -22,5 +24,6 @@ def describe(route: HTTPRoute) -> str:
 
 
 def required(route: HTTPRoute) -> list[str]:
-    """Return the argument names the published schema marks required."""
+    """Reads the *published* schema as the single source of truth, so a missing-argument
+    hint can never name an argument the client's validation would reject anyway."""
     return schema_required(route.flat_param_schema)

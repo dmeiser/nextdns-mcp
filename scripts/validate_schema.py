@@ -618,7 +618,6 @@ def _report_verdict(tool_name: str, status: str, errors: list[str]) -> None:
 
 
 def main() -> None:
-    """Main entry point for schema validation."""
     if len(sys.argv) < 3:
         _print_usage_and_exit()
 

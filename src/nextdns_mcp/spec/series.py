@@ -31,7 +31,9 @@ def _interval_seconds(value: Any) -> int | None:
 
 
 def series_budget_for_generated_call(route: HTTPRoute, query: dict[str, Any]) -> dict[str, Any] | None:
-    """Refuse a generated ``;series`` call whose range or interval exceeds the point budget."""
+    """Prices a generated ``;series`` call against the point budget *before* the
+    request goes out, so an over-budget range is refused locally instead of
+    burning an upstream call that would only be refused anyway."""
     if ";series" not in route.path or query.get("from") is None:
         return None
     return _price_series_range(query["from"], query.get("to"), _interval_seconds(query.get("interval")))
@@ -69,7 +71,8 @@ class TransportCapabilities(NamedTuple):
 
 
 def transport_capabilities(request: Callable[..., Any]) -> TransportCapabilities:
-    """Read cap and pre-encoded content capabilities from one transport callable."""
+    """Probes the injected transport's signature instead of assuming support: a
+    transport that cannot enforce a cap must never be handed cap kwargs."""
     accepts_cap, accepts_content = _probe_transport_signature(request)
     enforces_cap = bool(getattr(request, RESPONSE_CAP_ENFORCEMENT_ATTRIBUTE, False))
     return TransportCapabilities(accepts_cap, enforces_cap, accepts_content)
@@ -81,7 +84,9 @@ def _rest_ceiling() -> int:
 
 
 def capped_transport_kwargs(route: HTTPRoute, capabilities: TransportCapabilities) -> dict[str, Any]:
-    """Return response-cap kwargs for ``;series`` or general REST calls."""
+    """The series ceiling is fixed while the REST ceiling is operator-configured;
+    a transport that cannot accept a cap gets empty kwargs rather than an
+    argument it would reject."""
     if not capabilities.accepts_cap:
         return {}
     if ";series" in route.path:
@@ -110,7 +115,9 @@ def _probe_transport_signature(request: Callable[..., Any]) -> tuple[bool, bool]
 
 
 def series_refusal(route: HTTPRoute, payload: Any, ceiling_measured_on_the_wire: bool = False) -> dict[str, Any] | None:
-    """Return the typed ceiling refusal for a ``;series`` result, or None if within budget."""
+    """None means the result is within budget. When the ceiling was already
+    measured on the wire, the transport enforced it and re-checking here would
+    only double-refuse an answer the caller never saw."""
     if ";series" not in route.path or not isinstance(payload, dict):
         return None
     if payload.get("code") == ErrorCode.RESPONSE_TOO_LARGE:

@@ -1,8 +1,8 @@
 """Tier-2 live Deno/Pyodide sandbox integration tests (ADR 0002, ADR 0011).
 
-Executes all 10 canonical recipes, negative usability checks, adversarial
-security rejections, and the 10-render cross-call hermeticity canary against
-the real Deno+Pyodide sandbox using the persistent local cache.
+The real sandbox, not a double: the gates under test - wire-size bounds,
+literal-data validation, cross-call hermeticity - are properties of the
+Deno+Pyodide worker and its persistent local cache.
 """
 
 from __future__ import annotations
@@ -43,7 +43,6 @@ async def test_live_negative_usability_and_adversarial_rejections() -> None:
     provider = PrefabGenerativeUI()
     tool = await _gen_tool(provider)
 
-    # Negative usability checks.
     bad_search = await tool.fn(code="with PrefabApp() as app:\n    DataTable(columns=[], rows=[], searchable=True)\n")
     assert bad_search.is_error is True and "did you mean 'search'" in bad_search.structured_content["error"]
 
@@ -57,7 +56,8 @@ async def test_live_negative_usability_and_adversarial_rejections() -> None:
     assert bad_state.is_error is True
     assert "$" in bad_state.structured_content["error"] or "reserved" in bad_state.structured_content["error"].lower()
 
-    # Adversarial security rejections (including aliased imports bypassing AST pre-check).
+    # Aliased imports bypass the AST pre-check, so these payloads exercise the
+    # sandbox's own rejection rather than the pre-check's.
     for code in [
         "from prefab_ui.components import Embed as E\nwith PrefabApp() as app:\n    E(html='<script>1</script>')\n",
         (
@@ -107,7 +107,6 @@ async def test_live_slice_chart_reactive_data_rejected() -> None:
     )
     assert radial.is_error is True and "literal" in radial.structured_content["error"]
 
-    # Literal slice data still renders through the sandbox untouched.
     literal = await tool.fn(
         code=(
             "with PrefabApp() as app:\n"
@@ -169,7 +168,6 @@ async def test_live_non_ascii_text_is_measured_as_raw_utf8() -> None:
     provider = PrefabGenerativeUI()
     tool = await _gen_tool(provider)
 
-    # Non-ASCII content round-trips verbatim through the worker's JSON line.
     res = await tool.fn(code="with PrefabApp() as app:\n    Text('やほ 🎉')\n")
     assert res.is_error is False
     assert res.structured_content["view"]["children"][0]["content"] == "やほ 🎉"
@@ -184,7 +182,9 @@ async def test_live_non_ascii_text_is_measured_as_raw_utf8() -> None:
 @requires_deno
 @pytest.mark.asyncio
 async def test_live_ten_render_hermeticity_canary() -> None:
-    """Interleave Card.EVIL and builtins.PWNED mutations with clean probes across 10 pooled renders."""
+    """Pooled renders must not leak one render's mutations into the next:
+    poison renders (Card.EVIL, builtins.PWNED) alternate with clean probes,
+    and every probe must still read the clean defaults."""
     poison = (
         "import builtins\nCard.EVIL = 'poisoned'\nbuiltins.PWNED = True\nwith PrefabApp() as app:\n    Text('poison')\n"
     )

@@ -38,7 +38,6 @@ class TestRequestResourcesResolution:
         assert state_module.request_resources() is None
 
     def test_a_non_dict_lifespan_context_resolves_to_none(self):
-        """A request bound without this package's lifespan yields no resources."""
         from fastmcp.server.dependencies import fastmcp_request_ctx
 
         class _BoundRequest:

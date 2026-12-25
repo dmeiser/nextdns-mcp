@@ -57,7 +57,6 @@ def _policy_errors(bump_count: int, no_release: bool) -> tuple[str, ...]:
 
 
 def evaluate(labels: list[str]) -> PolicyDecision:
-    """Evaluate the release-label policy against a PR's label names."""
     names = set(labels)
     bumps = sorted(BUMP_LABELS[name] for name in names & BUMP_LABELS.keys())
     no_release = NO_RELEASE_LABEL in names

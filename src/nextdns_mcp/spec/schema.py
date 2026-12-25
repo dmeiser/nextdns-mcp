@@ -123,12 +123,14 @@ def _compile_core_schema(schema: dict[str, Any]) -> core_schema.CoreSchema:
 
 
 def compile_schema(schema: dict[str, Any] | None) -> SchemaValidator:
-    """Compile a JSON Schema dict into one reusable ``pydantic_core.SchemaValidator``."""
+    """Compiled once per route and reused for every call: compilation is the
+    expensive step, and per-call compilation would stall the request path."""
     return SchemaValidator(_compile_core_schema(schema or {}), config=core_schema.CoreConfig(cache_strings="keys"))
 
 
 def format_validation_errors(exc: ValidationError, *, prefix: str = "") -> str:
-    """Render at most 5 violations capped at 300 chars each, plus remaining count."""
+    """The refusal text is read by a model, so violations are rendered bounded
+    with an exact remaining count instead of an unbounded list."""
     return format_validation_entries(exc.errors(include_input=False, include_url=False), prefix=prefix)
 
 
@@ -158,7 +160,9 @@ def schema_validation_payload(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Validate non-null top-level arguments against a compiled ``SchemaValidator``."""
+    """``None`` values are stripped before validation: a model sending an
+    explicit null for an optional argument means "not sent", and rejecting
+    that would fail calls the upstream API would accept."""
     cleaned = {name: value for name, value in arguments.items() if value is not None}
     try:
         validator.validate_python(cleaned)

@@ -22,7 +22,8 @@ _RATE_LIMIT_HEADER_FIELDS = (
 
 
 def _parse_http_date_delay(text: str) -> float | None:
-    """Parse an HTTP-date string into seconds from now, clamped at zero."""
+    """A stale HTTP-date would yield a negative delay; the clamp keeps a 429's
+    retry hint usable instead of negative, and unparsable text yields None."""
     if not text:
         return None
     try:
@@ -34,7 +35,9 @@ def _parse_http_date_delay(text: str) -> float | None:
 
 
 def _parse_retry_after(raw: Any) -> float | None:
-    """Parse an HTTP Retry-After value (seconds or HTTP-date) into non-negative seconds."""
+    """Accepts both Retry-After dialects (delta-seconds, HTTP-date); a non-string
+    or non-finite header yields None so a malformed value never crashes the
+    failure path or becomes a negative wait."""
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -46,7 +49,8 @@ def _parse_retry_after(raw: Any) -> float | None:
 
 
 def _attach_x_ratelimit_metadata(payload: dict[str, Any], headers: Any) -> None:
-    """Copy non-empty X-RateLimit-* header strings onto a 429 error payload."""
+    """Only non-empty string headers ride along, and ``setdefault`` never
+    overwrites a field the composer already resolved."""
     for header_name, field in _RATE_LIMIT_HEADER_FIELDS:
         raw = headers.get(header_name)
         if isinstance(raw, str) and raw.strip():

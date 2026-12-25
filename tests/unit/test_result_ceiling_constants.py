@@ -28,7 +28,6 @@ CEILING_CONSUMERS = (chart_ui_module, generative_module, sandbox_module)
 
 
 def test_the_result_ceiling_is_one_definition():
-    """Every consumer reads the shared ceiling value."""
     assert constants.MAX_RESULT_BYTES == 256 * 1024
     for module in CEILING_CONSUMERS:
         assert module.MAX_RESULT_BYTES == constants.MAX_RESULT_BYTES, module.__name__
@@ -40,7 +39,6 @@ def test_the_sandbox_wire_cap_still_derives_from_the_ceiling():
 
 
 def test_wire_measure_matches_the_serializer_the_wire_uses():
-    """``json_wire_bytes`` charges exactly what pydantic writes for the same payload."""
     # A finite float whose pydantic encoding differs from stdlib's (1e-5 -> 0.00001).
     payload = {"view": {"type": "Text", "props": {"n": 1e-5, "text": "café — 例え"}}}
     wire = TypeAdapter(Any).dump_json(payload)
@@ -70,7 +68,6 @@ def test_both_render_ceilings_measure_the_same_bytes():
 
 
 def test_reap_waits_the_named_timeout(monkeypatch: pytest.MonkeyPatch):
-    """The terminate grace period comes from ``SANDBOX_REAP_TIMEOUT``."""
     monkeypatch.setattr(sandbox_module, "SANDBOX_REAP_TIMEOUT", 7.0)
     proc = MagicMock(name="proc")
     proc.poll.return_value = None

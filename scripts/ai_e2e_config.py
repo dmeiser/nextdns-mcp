@@ -296,9 +296,9 @@ def _pin_run_account(env: dict[str, str], config: HarnessConfig | None = None) -
 
     The credential overlay is applied by :func:`effective_child_env` before it
     would resolve one; this is the base overlay and the backstop for a map built
-    without going through it. An
-    empty pinned key IS an answer: the probe found no credential for this run,
-    and no consumer may resolve one for itself afterwards.
+    without going through it. An empty pinned key IS an answer: the probe found
+    no credential for this run, and no consumer may resolve one for itself
+    afterwards.
     """
     if config is None:
         return env
@@ -474,7 +474,6 @@ class HarnessConfig:
         self.operator_protected = source.operator_protected
 
     def render_argv(self, values: dict[str, str]) -> list[str]:
-        """Expand the command template's placeholders into a concrete argv."""
         return render_argv(self.command, values)
 
 
@@ -557,7 +556,8 @@ def _apply_server_env_defaults(cfg: HarnessConfig) -> None:
 
 
 def _as_argv(value: Any) -> list[str]:
-    """Accept either a JSON array or a shell-ish string and return an argv list."""
+    """Accept a list or a shell-ish string; anything else falls back to the
+    default harness command."""
     if isinstance(value, list):
         return [str(v) for v in value]
     if isinstance(value, str) and value.strip():
@@ -575,7 +575,6 @@ def _is_dangling_flag(rendered: list[str], index: int) -> bool:
 
 
 def _drop_empty_flags(rendered: list[str]) -> list[str]:
-    """Drop tokens that rendered empty, and any flag left without its value."""
     argv: list[str] = []
     for index, tok in enumerate(rendered):
         if tok == "" or _is_dangling_flag(rendered, index):
@@ -1036,7 +1035,6 @@ def _revert_run_env_writes(config: HarnessConfig) -> None:
 
 
 def _revert_one_run_write(env: dict[str, str], key: str, entry: _RunEnvWrite) -> None:
-    """Undo one recorded write: subtract an append, restore an overwrite."""
     if entry.added:
         _revert_run_id_additions(env, key, entry.added)
     if entry.overwritten:

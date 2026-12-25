@@ -49,7 +49,6 @@ def acl_client():
 
 
 def _count_acl_snapshot_calls(monkeypatch) -> dict[str, int]:
-    """Count how many times a request asks the ACL parser for a snapshot."""
     from nextdns_mcp import profile_access
 
     counts = {"snapshots": 0}

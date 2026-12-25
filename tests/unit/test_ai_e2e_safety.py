@@ -737,7 +737,6 @@ class TestEffectiveChildEnvironment:
         )
         cfg = harness.HarnessConfig()
         cfg_mod._profile_protection_probe(cfg)
-        # Run one's plot resolution writes through the journaled setter.
         cfg_mod.set_run_plot_profile(cfg, "dataprofile")
         assert cfg.effective_env().get("NEXTDNS_PLOT_PROFILE") == "dataprofile"
         # Run two over the SAME config re-probes; its origin must be restored.
@@ -875,7 +874,6 @@ class TestEffectiveChildEnvironment:
         from scripts import ai_e2e_actor
 
         assert ai_e2e_actor._child_env(tmp_path, cfg).get("NEXTDNS_API_KEY") is None
-        # And the next run over the same config re-probes the now-credentialed account.
         listings = [{"data": [{"id": "lateprofile"}]}]
         _paging_pages(monkeypatch, listings)
         cfg_mod._profile_protection_probe(cfg)
@@ -1012,9 +1010,7 @@ class TestEffectiveChildEnvironment:
         cfg = harness.HarnessConfig()
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-one"
         cfg_mod._profile_protection_probe(cfg)
-        # Run one's generated answers (probe denylist + plot selection).
         cfg_mod.set_run_plot_profile(cfg, "one-data")
-        # The caller replaces the configured credential (and base) for the next run.
         cfg.server["env"]["NEXTDNS_API_KEY"] = "sk-account-two"
         cfg.server["env"]["NEXTDNS_API_BASE"] = "https://account-two.example"
         cfg_mod._profile_protection_probe(cfg)
@@ -1022,7 +1018,6 @@ class TestEffectiveChildEnvironment:
         assert cfg.run_probe_api_base == "https://account-two.example"
         assert "two1" in cfg.auto_protected
         assert "one1" not in cfg.auto_protected
-        # ... while run one's plot selection still expires.
         assert "NEXTDNS_PLOT_PROFILE" not in cfg.server["env"]
         assert len(calls) == 2
 
@@ -1049,7 +1044,6 @@ class TestEffectiveChildEnvironment:
         cfg.server["env"]["NEXTDNS_TOOL_SEARCH"] = "bm25"
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] == "op1,acct1"
-        # The caller edits their own input between the two runs.
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1,op2"
         cfg.server["env"]["NEXTDNS_TOOL_SEARCH"] = "off"
         cfg_mod._profile_protection_probe(cfg)
@@ -1130,7 +1124,6 @@ class TestEffectiveChildEnvironment:
         assert cfg.operator_protected == frozenset({"op1"})
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"acct1", "dataprofile"})
-        # The caller protects one more profile before the next run.
         cfg.server["env"]["NEXTDNS_PROTECTED_PROFILES"] = "op1,op2"
         cfg_mod._profile_protection_probe(cfg)
         assert cfg.auto_protected == frozenset({"acct1", "dataprofile"}), "op2 is the operator's, not the probe's"

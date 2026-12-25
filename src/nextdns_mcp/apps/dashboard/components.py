@@ -76,7 +76,6 @@ TABLE_PAGE_SIZE = 25
 
 
 def _data_table(columns: list[DataTableColumn], rows: Any, *, search: bool = True) -> DataTable:
-    """Build one bounded, searchable, paginated dashboard table."""
     if isinstance(rows, list):
         rendered: Any = rows[:MAX_TABLE_ROWS]
         paginated = len(rendered) > TABLE_PAGE_SIZE
@@ -93,7 +92,6 @@ def _data_table(columns: list[DataTableColumn], rows: Any, *, search: bool = Tru
 
 
 def _build_kpi_row(kpis: dict[str, Any]) -> Row:
-    """Build the three top KPI metric cards using uniform ``p-6`` padding."""
     with Row(gap=6, css_class="w-full") as row:
         with Card(css_class="flex-1 text-center p-6"):
             Text(f"{kpis['total']:,}", css_class="text-3xl font-bold")
@@ -108,7 +106,6 @@ def _build_kpi_row(kpis: dict[str, Any]) -> Row:
 
 
 def _build_queries_series_card(chart_data: list[dict[str, Any]], chart_series_data: list[dict[str, Any]]) -> Card:
-    """Build the queries evolution chart card from prepared, downsampled series rows."""
     with Card(css_class="w-full") as card:
         with CardHeader():
             CardTitle("Queries")
@@ -119,7 +116,6 @@ def _build_queries_series_card(chart_data: list[dict[str, Any]], chart_series_da
 
 
 def _bar_chart(chart_data: Any, label: str, color: str = DEFAULT_BAR_COLOR) -> BarChart:
-    """Build a horizontal bar chart with hex-only color and rounded pill bars."""
     safe_color = hex_color_or_default(color)
     safe_label = sanitize_curated_label(label)
     safe_data: Any = (
@@ -145,7 +141,6 @@ def _bar_chart(chart_data: Any, label: str, color: str = DEFAULT_BAR_COLOR) -> B
 
 
 def _pie_chart(chart_data: Any) -> PieChart:
-    """Build a donut pie chart with sanitized slice labels and clamped non-negative counts."""
     if isinstance(chart_data, list):
         clamped: Any = cap_chart_categories(
             [
@@ -241,7 +236,6 @@ def build_domains_card(
     view_type: str = "table",
     color: str = DEFAULT_BAR_COLOR,
 ) -> Card:
-    """Build a domain card from already-shaped summary labels."""
     return _build_analytics_card(
         title,
         description,
@@ -264,7 +258,6 @@ def _reasons_table(items: list[tuple[str, int]]) -> DataTable:
 
 
 def build_reasons_card(items: list[tuple[str, int]], view_type: str = "auto") -> Card:
-    """Build the reasons card from already-shaped summary labels."""
     return _build_analytics_card(
         "Reasons for Blocking",
         "Security, Privacy and/or Parental Control settings that blocked the most queries.",
@@ -314,7 +307,6 @@ def _render_device_content(data: list[dict[str, Any]], items: list[tuple[str, in
 
 
 def build_devices_card(data: list[dict[str, Any]], items: list[tuple[str, int]], view_type: str = "auto") -> Card:
-    """Build the devices card from fetched rows and summary labels."""
     return _build_analytics_card(
         "Devices",
         "Devices making the queries.",
@@ -386,7 +378,6 @@ def build_gafam_card(
     table_rows: list[dict[str, Any]],
     view_type: str = "auto",
 ) -> Card:
-    """Build the GAFAM dominance donut chart and table card."""
     return _build_analytics_card(
         "GAFAM Dominance",
         "Traffic share of dominant internet companies (Google, Apple, Facebook, Amazon, Microsoft).",
@@ -412,7 +403,6 @@ def _render_security_content(encryption_rate: tuple[int, int, float], dnssec_rat
 
 
 def build_security_card(encryption_rate: tuple[int, int, float], dnssec_rate: tuple[int, int, float]) -> Card:
-    """Build the security card from encrypted DNS and DNSSEC rate tuples."""
     return _build_analytics_card(
         "Security & Privacy",
         "Encryption and DNSSEC validation rates.",
@@ -448,7 +438,6 @@ def _render_destination_content(data: list[dict[str, Any]], items: list[tuple[st
 
 
 def build_destinations_card(data: list[dict[str, Any]], items: list[tuple[str, int]], view_type: str = "auto") -> Card:
-    """Build the destination card from fetched rows and summary labels."""
     return _build_analytics_card(
         "Traffic Destination",
         "Top destination countries based on DNS queries.",
@@ -457,7 +446,6 @@ def build_destinations_card(data: list[dict[str, Any]], items: list[tuple[str, i
 
 
 def _build_interactive_explorer_card() -> Card:
-    """Build the client-side ``Rx`` explorer card with read-only app callbacks."""
     with Card(css_class="w-full") as card:
         with CardHeader():
             CardTitle("Interactive Explorer")
@@ -534,7 +522,6 @@ def assemble_overview_layout(
     blocked_items: list[tuple[str, int]],
     domain_view: str = "table",
 ) -> Column:
-    """Build the main overview layout with KPI strip, time series, explorer, and domain cards."""
     with Column(gap=6, css_class="p-6") as view:
         Heading("NextDNS Overview Dashboard", level=1)
         _build_kpi_row(kpis)
@@ -583,7 +570,6 @@ def append_extra_cards(
     domain_view: str = "table",
     view_type: str = "auto",
 ) -> None:
-    """Append the reasons, devices, IPs, root-domain, GAFAM, countries, and security cards."""
     items = _extra_items(sections)
     with view:
         with Row(gap=4):
@@ -600,14 +586,12 @@ def append_extra_cards(
 
 
 def build_page_app(view: Column, state: dict[str, Any] | None = None) -> PrefabApp:
-    """Wrap an assembled dashboard view in the served ``PrefabApp``."""
     if state is None:
         return PrefabApp(view=view, theme=DASHBOARD_THEME)
     return PrefabApp(view=view, theme=DASHBOARD_THEME, state=state)
 
 
 def build_kpi_app(kpis: dict[str, Any]) -> PrefabApp:
-    """Build the standalone KPI page using uniform ``p-6`` KPI cards."""
     with Column(gap=4, css_class="p-6") as view:
         _build_kpi_row(kpis)
     return build_page_app(view)

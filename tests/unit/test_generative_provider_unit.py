@@ -1,4 +1,7 @@
-"""Offline unit tests for PrefabGenerativeUI provider, pool discipline, and tools."""
+"""Pin PrefabGenerativeUI's contract offline: the worker pool refills and
+shuts down without duplicate or leaked workers, read-only mode refuses
+generation, and every sandbox failure maps to a typed error that never leaks
+host paths or sandbox internals."""
 
 from __future__ import annotations
 
@@ -103,7 +106,6 @@ async def test_provider_tools_generate_and_search_contract(monkeypatch: pytest.M
     gen_tool = tools["generate_prefab_ui"]
     search_tool = tools["search_prefab_components"]
 
-    # Read-only mode refuses generate_prefab_ui.
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
     ro_res = await gen_tool.fn(code="with PrefabApp() as app:\n    Text('x')\n")
     assert isinstance(ro_res, ToolResult)
@@ -117,7 +119,6 @@ async def test_provider_tools_generate_and_search_contract(monkeypatch: pytest.M
     assert bad_kw.structured_content["code"] == "invalid_argument"
     assert "did you mean 'search'" in bad_kw.structured_content["error"]
 
-    # Valid run returns ToolResult directly with short summary + validated wire dict.
     valid_wire = {
         "$prefab": {"version": "0.3"},
         "view": {"type": "Column", "children": [{"type": "Text", "content": "hi"}]},
@@ -130,14 +131,12 @@ async def test_provider_tools_generate_and_search_contract(monkeypatch: pytest.M
     assert ok_res.structured_content == valid_wire
     assert "Column" in str(ok_res.content[0])
 
-    # Invalid wire tree returned by sandbox is rejected.
     bad_wire = {"$prefab": {"version": "0.3"}, "view": {"type": "Embed", "html": "1"}}
     with patch.object(gen_ui, "_new_worker", return_value=_worker(bad_wire)):
         rej = await gen_tool.fn(code="with PrefabApp() as app:\n    Text('hi')\n")
     assert rej.is_error is True
     assert rej.structured_content["code"] == "invalid_argument"
 
-    # search_prefab_components appends compatibility footer and enforces limit bounds.
     with patch.object(prefab_generative, "search_components", return_value="upstream text") as spy:
         out = search_tool.fn(query="table", detail=False, limit=5)
     spy.assert_called_once_with("table", detail=False, limit=5)
@@ -216,7 +215,6 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     res_wb = await prov._run_guarded(wire_too_big, "x=1", ValidatedPayload(None, None))
     assert isinstance(res_wb, ToolResult) and _sc(res_wb)["code"] == "response_too_large"
 
-    # Idle-dead pooled worker triggers warning and re-start.
     gen_ui = prov.PrefabGenerativeUI()
     dead = _worker(live=False)
     gen_ui._ready_workers.append(dead)
@@ -224,7 +222,6 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     dead.start.assert_awaited_once()
     assert dead.closed is True
 
-    # Start & execute timeout wrappers.
     slow = _worker()
 
     async def hang(*_a: Any, **_kw: Any) -> Any:
@@ -237,7 +234,6 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     with patch.object(prov, "EXECUTION_TIMEOUT", 0.01), pytest.raises(TimeoutError, match="execution exceeded"):
         await prov._execute_within_budget("x=1", None, slow)
 
-    # Custom tool names and include_generate_tool=False.
     no_gen = prov.PrefabGenerativeUI(
         include_generate_tool=False,
         include_components_tool=True,
@@ -248,11 +244,9 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     assert await no_gen.list_resources() == []
     assert no_gen._pool_size == 0
 
-    # Pool/warm/discard/shutdown edge branches.
     gen2 = prov.PrefabGenerativeUI()
     gen2._fill_pool()  # pool closed -> no-op
 
-    # Failed warm task is logged and pruned.
     async def boom_coro() -> None:
         raise RuntimeError("warm boom")
 
@@ -343,7 +337,6 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     await ok_stop_task
     assert await prov._await_worker_stop(ok_stop_task) is False
 
-    # _wire_summary when view is absent/non-dict.
     assert prov._wire_summary({"$prefab": {"version": "0.3"}}) == "Rendered generated Prefab UI (PrefabApp)."
 
     # _build_generate_tool skips validation on _run_guarded ToolResult error.
@@ -394,7 +387,6 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     await gen4._stop_workers()
     assert gen4._active_workers == set()
 
-    # _build_generate_tool skips validation when read_only=False and invalid tree returns ToolResult.
     gen5 = prov.PrefabGenerativeUI(include_components_tool=False)
     assert [t.name for t in await gen5.list_tools()] == ["generate_prefab_ui"]
     assert gen5._pool_size == prov.WORKER_POOL_SIZE
@@ -424,7 +416,6 @@ async def test_wired_generative_tools_strip_unknown_args_and_coerce_types(monkey
     search_tool = tools["search_prefab_components"]
     gen_tool = tools["generate_prefab_ui"]
 
-    # Unknown argument stripped and reported; the search itself still succeeds.
     with patch.object(prefab_generative, "search_components", return_value="library text") as spy:
         stripped = await search_tool.run({"query": "Card", "extra_arg": 1})
     assert isinstance(stripped, ToolResult)
@@ -432,7 +423,6 @@ async def test_wired_generative_tools_strip_unknown_args_and_coerce_types(monkey
     assert _sc(stripped)["ignored_arguments"] == ["extra_arg"]
     spy.assert_called_once_with("Card", detail=None, limit=None)
 
-    # A stringified limit is coerced to int before validation.
     with patch.object(prefab_generative, "search_components", return_value="library text") as spy:
         coerced = await search_tool.run({"query": "Card", "limit": "5"})
     assert isinstance(coerced, ToolResult)
@@ -441,7 +431,6 @@ async def test_wired_generative_tools_strip_unknown_args_and_coerce_types(monkey
     assert call is not None
     assert call.kwargs["limit"] == 5
 
-    # generate_prefab_ui strips the unknown arg and carries the note (mocked sandbox).
     wire = {"$prefab": {"version": "0.3"}, "view": {"type": "Text", "content": "hi"}}
     w = _worker(wire)
     with patch.object(wired, "_new_worker", return_value=w):
@@ -451,7 +440,6 @@ async def test_wired_generative_tools_strip_unknown_args_and_coerce_types(monkey
     assert generated.structured_content == wire
     assert "extra_arg" in _note_text(generated)
 
-    # The default unwired base still refuses the unknown argument with the typed payload.
     plain_tools: dict[str, Any] = {t.name: t for t in await prov.PrefabGenerativeUI().list_tools()}
     refused = await plain_tools["search_prefab_components"].run({"query": "Card", "extra_arg": 1})
     assert isinstance(refused, ToolResult)

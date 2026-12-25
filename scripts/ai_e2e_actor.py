@@ -477,7 +477,6 @@ async def _reap_killed_process(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
-    """Cancel and gather pending pipe drains, then reap the actor process."""
     for drain in drains:
         drain.cancel()
     with contextlib.suppress(Exception):
@@ -786,7 +785,6 @@ def _close_spool(spool: BinaryIO | None) -> str:
 
 
 def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> None:
-    """Copy the bounded capture results onto the attempt's ActorRun."""
     run.raw_log_path = str(spool_path) if capture.spool_bytes else ""
     if not capture.spool_bytes:
         # Best-effort cleanup: a blocked parent (not a directory) or a spool
@@ -802,7 +800,6 @@ def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> 
 
 
 def _apply_stream_flags(run: ActorRun, capture: _StreamCapture) -> None:
-    """Propagate capture bounds, transient detection, and drain errors onto the run."""
     _apply_stream_bounds(run, capture)
     _apply_stream_errors(run, capture)
 

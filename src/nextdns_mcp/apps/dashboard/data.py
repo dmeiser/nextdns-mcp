@@ -46,7 +46,6 @@ def build_analytics_params(
     limit: int | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Build normalized query parameters for analytics endpoints."""
     return build_query_params(
         **{
             "from": normalize_time_value(from_time),
@@ -109,12 +108,10 @@ def shape_items(rows: list[dict[str, Any]], label: Callable[[dict[str, Any]], st
 
 
 def _blocked_queries(item: dict[str, Any]) -> int:
-    """Extract blocked query count for a status item."""
     return item_queries(item) if item.get("status") == "blocked" else 0
 
 
 def calculate_status_kpis(data: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute summary KPIs from status totals."""
     total = sum(item_queries(item) for item in data)
     blocked = sum(_blocked_queries(item) for item in data)
     rate = (blocked / total * 100.0) if total > 0 else 0.0
@@ -122,17 +119,14 @@ def calculate_status_kpis(data: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def domain_label(item: dict[str, Any], key_name: str = "domain") -> str:
-    """Extract domain label."""
     return sanitize_label(item.get(key_name) or item.get("domain") or "-")
 
 
 def reason_label(item: dict[str, Any]) -> str:
-    """Extract reason or blocklist name."""
     return sanitize_label(item.get("name") or item.get("id") or "Unknown")
 
 
 def reason_row(name: str, queries: int, total: int) -> dict[str, Any]:
-    """Format one reasons-table row from an already-shaped label and count."""
     return {
         "name": name,
         "queries": queries,
@@ -151,13 +145,11 @@ def reason_rows(items: list[tuple[str, int]], total: int) -> list[dict[str, Any]
 
 
 def _device_name(item: dict[str, Any]) -> str:
-    """Extract a human-readable device name."""
     dev_id = sanitize_label(item.get("id") or "-")
     return "Unidentified" if dev_id == "__UNIDENTIFIED__" else sanitize_label(item.get("name") or dev_id)
 
 
 def device_label(item: dict[str, Any]) -> str:
-    """Extract human-readable device name and model."""
     dev_name = _device_name(item)
     model = sanitize_label(item.get("model") or "")
     if model and model != "-" and model != dev_name:
@@ -166,7 +158,6 @@ def device_label(item: dict[str, Any]) -> str:
 
 
 def device_row(item: dict[str, Any], total: int, device: str, queries: int) -> dict[str, Any]:
-    """Format one device row with the label and count already shaped for the summary."""
     return {
         "device": device,
         "model": sanitize_label(item.get("model") or "-"),
@@ -186,7 +177,6 @@ def device_rows(data: list[dict[str, Any]], items: list[tuple[str, int]], total:
 
 
 def _location_string(geo: dict[str, Any]) -> str:
-    """Format city and country into a readable location string."""
     city = geo.get("city")
     country = geo.get("country")
     if not city and not country:
@@ -196,12 +186,10 @@ def _location_string(geo: dict[str, Any]) -> str:
 
 
 def ip_label(item: dict[str, Any]) -> str:
-    """Extract a sanitized IP label."""
     return sanitize_label(item.get("ip") or "-")
 
 
 def ip_row(item: dict[str, Any], ip: str) -> dict[str, Any]:
-    """Format one IP address row with the IP already shaped for the summary."""
     geo_raw = item.get("geo")
     geo = geo_raw if isinstance(geo_raw, dict) else {}
     network_raw = item.get("network")
@@ -215,7 +203,6 @@ def ip_row(item: dict[str, Any], ip: str) -> dict[str, Any]:
 
 
 def _single_gafam_row(item: dict[str, Any], total: int) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Format single company entry for GAFAM donut chart and table."""
     name = sanitize_label(item.get("company") or "others").capitalize()
     q = item_queries(item)
     return {"label": name, "company": name, "queries": q}, {
@@ -226,7 +213,6 @@ def _single_gafam_row(item: dict[str, Any], total: int) -> tuple[dict[str, Any],
 
 
 def gafam_rows(data: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Format data rows for the GAFAM donut chart and data table."""
     total = sum(item_queries(item) for item in data)
     pairs = [_single_gafam_row(item, total) for item in data]
     table_rows: list[dict[str, Any]] = [p[1] for p in pairs]
@@ -257,7 +243,6 @@ def prepare_queries_series(series_payload: dict[str, Any]) -> tuple[list[dict[st
 
 
 def _matching_queries(item: dict[str, Any], flag_key: str) -> int:
-    """Return queries when flag condition is satisfied."""
     return item_queries(item) if item.get(flag_key) is True else 0
 
 
@@ -329,7 +314,6 @@ def payload_data(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
 
 
 def _overview_interval(from_time: str | int, to_time: str | int) -> int:
-    """Pick interval based on span: 3600 for <= 2 days, 86400 for longer."""
     now = current_time()
     start = resolve_time_point(from_time, now)
     end = resolve_time_point(to_time, now)
@@ -343,7 +327,6 @@ def _overview_interval(from_time: str | int, to_time: str | int) -> int:
 def _validate_card_data(
     payload: dict[str, Any] | None, endpoint: str, pid: str
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
-    """Extract list data from payload or return a typed failure."""
     if payload is None:
         return None, error_payload(ErrorCode.NO_DATA, f"No {endpoint} data available", profile_id=pid)
     data = payload.get("data")
@@ -472,8 +455,6 @@ def _first_error(*errs: Any) -> dict[str, Any] | None:
 
 
 class ExtraDashboardPayloads(NamedTuple):
-    """Named data lists for extra dashboard sections."""
-
     reasons: list[dict[str, Any]]
     devices: list[dict[str, Any]]
     ips: list[dict[str, Any]]
@@ -519,7 +500,6 @@ class PreparedExtraSections(NamedTuple):
 
 
 def prepare_extra_sections(payloads: ExtraDashboardPayloads) -> PreparedExtraSections:
-    """Compute the aggregates the extra dashboard cards render from."""
     gafam_chart, gafam_table = gafam_rows(payloads.gafam)
     return PreparedExtraSections(
         reasons=payloads.reasons,
@@ -691,7 +671,6 @@ async def fetch_overview_payloads(
 async def fetch_security_payloads(
     profile_id: str, params: dict[str, Any]
 ) -> tuple[tuple[dict[str, Any] | None, dict[str, Any] | None], tuple[dict[str, Any] | None, dict[str, Any] | None]]:
-    """Fetch the encryption and dnssec payloads for one profile in parallel."""
     return await asyncio.gather(
         _fetch_analytics_payload(profile_id, "encryption", params),
         _fetch_analytics_payload(profile_id, "dnssec", params),

@@ -1,4 +1,5 @@
-"""Tests for profile access control configuration."""
+"""Cover the profile ACL configuration surface: defaults, ALL, explicit lists,
+read-only mode, and the audit logging that reports the effective policy."""
 
 import logging
 import os
@@ -9,13 +10,13 @@ import pytest
 
 @pytest.fixture
 def mock_logger():
-    """Mock logger for tests."""
     return Mock(spec=logging.Logger)
 
 
 @pytest.fixture
 def patch_env(monkeypatch):
-    """Fixture to patch environment for each test."""
+    """Start from a wiped environment so each test's ACL assertions reflect
+    only the variables that test sets, not the developer's shell."""
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
 
@@ -23,7 +24,8 @@ def patch_env(monkeypatch):
 
 
 def test_profile_access_defaults(patch_env):
-    """Test default profile access (deny all when not specified)."""
+    """Unconfigured ACLs must deny everything: the default is deny-all, not
+    allow-all."""
     from nextdns_mcp import config
 
     assert not config.can_read_profile("any-profile")
@@ -31,7 +33,6 @@ def test_profile_access_defaults(patch_env):
 
 
 def test_profile_access_all(patch_env):
-    """Test profile access when set to ALL (allow all)."""
     patch_env("NEXTDNS_READABLE_PROFILES", "ALL")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "ALL")
 
@@ -42,7 +43,6 @@ def test_profile_access_all(patch_env):
 
 
 def test_readable_profiles_restricted(patch_env):
-    """Test readable profiles restrictions."""
     patch_env("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "profile3")
 
@@ -60,7 +60,6 @@ def test_readable_profiles_restricted(patch_env):
 
 
 def test_writable_profiles_restricted(patch_env):
-    """Test writable profiles restrictions."""
     patch_env("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "profile1,profile2")
 
@@ -78,7 +77,8 @@ def test_writable_profiles_restricted(patch_env):
 
 
 def test_readable_profiles_include_writable(patch_env):
-    """Test that writable profiles are also readable."""
+    """Write access implies read: a profile writable-but-not-listed as readable
+    must still be readable."""
     patch_env("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "profile2,profile3")
 
@@ -126,7 +126,8 @@ def test_all_profiles_sentinel_is_immutable():
 
 
 def test_read_only_mode_blocks_writes(patch_env):
-    """Test read-only mode disables all writes."""
+    """Read-only mode is the kill switch: even profiles listed as writable
+    must lose write access while reads keep working."""
     patch_env("NEXTDNS_READ_ONLY", "true")
     patch_env("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "profile1,profile2")
@@ -145,7 +146,6 @@ def test_read_only_mode_blocks_writes(patch_env):
 
 
 def test_log_access_control_all_access(mock_logger, patch_env):
-    """Test logging with all access granted."""
     patch_env("NEXTDNS_READABLE_PROFILES", "ALL")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "ALL")
 
@@ -159,7 +159,7 @@ def test_log_access_control_all_access(mock_logger, patch_env):
 
 
 def test_log_access_control_read_only(mock_logger, patch_env):
-    """Test logging in read-only mode."""
+    """The read-only banner must be loud and unambiguous in operator logs."""
     patch_env("NEXTDNS_READ_ONLY", "true")
     with patch("nextdns_mcp.config.logger", mock_logger):
         from nextdns_mcp import config
@@ -170,7 +170,6 @@ def test_log_access_control_read_only(mock_logger, patch_env):
 
 
 def test_log_access_control_restricted(mock_logger, patch_env):
-    """Test logging with profile restrictions."""
     patch_env("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     patch_env("NEXTDNS_WRITABLE_PROFILES", "profile2")
 

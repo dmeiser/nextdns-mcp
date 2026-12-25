@@ -54,7 +54,9 @@ _CURATED_LABEL_MAX_LEN = 80
 
 
 def sanitize_curated_label(value: Any) -> str:
-    """Strip control/bidi/brace/CSS/template delimiters and cap length at 80 chars."""
+    """Labels come from remote API data and land in rendered UI text and CSS, so
+    control/bidi characters and CSS/template delimiters are stripped and the length
+    capped here rather than trusted at each call site."""
     text = _CSS_TEMPLATE_DELIMITERS_RE.sub("", sanitize_label(value))
     capped, _ = cap_with_marker(text, _CURATED_LABEL_MAX_LEN, "")
     return capped
@@ -70,7 +72,9 @@ def _non_negative_queries(value: Any) -> int:
 
 
 def capped_chart_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return sanitized, non-negative-clamped chart rows capped at 24 plus an ``Other`` rollup."""
+    """The rendered chart is byte-bounded, so rows are sanitized, clamped to
+    non-negative counts, and capped with the remainder rolled into ``Other``: the
+    chart stays small while its totals still account for every row fetched."""
     prepared = [
         {
             "label": sanitize_curated_label(row.get("label") or row.get("domain") or "-"),

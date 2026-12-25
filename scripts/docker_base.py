@@ -582,7 +582,6 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the CLI parser."""
     parser = argparse.ArgumentParser(
         prog="docker_base.py",
         description="Shared Docker base variant, parsing, index resolution, and provenance CLI.",

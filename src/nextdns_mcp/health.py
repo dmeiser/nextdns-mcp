@@ -52,14 +52,9 @@ class _HealthFailure(NamedTuple):
     Both fields are reported to the server log (`_log_readiness_failure`) and
     never over ``/health``: the HTTP transport is unauthenticated by design, so
     the class and reason would tell any host that can reach the port whether the
-    configured API key is accepted.
-
-    Attributes:
-        failure_class: ``"auth"`` or ``"unreachable"``.
-        reason: Short operator-facing explanation. Built only from the HTTP
-            status code, the exception type name, and configuration state, so it
-            can never carry API key material, auth headers, or the upstream
-            response body.
+    configured API key is accepted. The reason is built only from the HTTP
+    status code, the exception type name, and configuration state, so it can
+    never carry API key material, auth headers, or the upstream response body.
     """
 
     failure_class: str
@@ -97,10 +92,6 @@ class ReadinessProber:
         The probe transport comes from this prober's own
         :class:`~nextdns_mcp.clients.ProbeClientOwner` - the one the serving
         server's ``ServerResources`` holds (the ACL-free probe transport).
-
-        Returns:
-            None when the configured credentials work against NextDNS,
-            otherwise a _HealthFailure describing why the service is not ready.
         """
         fresh, failure = self._cached()
         if fresh:
@@ -138,10 +129,6 @@ class ReadinessProber:
         authentication state. Only the status code and the exception type
         name are reported, never the API key, the auth headers, or the response
         body.
-
-        Returns:
-            None when NextDNS accepted the credentials, otherwise a
-            _HealthFailure.
         """
         try:
             probe_client = await self._probe_client.get_async()
@@ -172,9 +159,6 @@ def register_health_route(mcp: FastMCP) -> None:
     server, so two embedded servers never share readiness state, and it probes
     through the probe transport owner on the same server's ``ServerResources``,
     so the transport is closed by the same lifespan that owns the route.
-
-    Args:
-        mcp: The FastMCP server to attach the route to.
     """
     prober = ReadinessProber(server_resources(mcp).probe_client)
 
