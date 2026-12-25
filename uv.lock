@@ -858,7 +858,7 @@ wheels = [
 
 [[package]]
 name = "nextdns-mcp"
-version = "4.4.1"
+version = "5.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
