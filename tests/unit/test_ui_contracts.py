@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -480,6 +480,22 @@ class TestPhase3AReviewFixes:
             if tool.meta and tool.meta.get("ui", {}).get("resourceUri")
         )
 
+    def test_catalog_generative_partition_and_read_only_gate(self) -> None:
+        """The catalog's own accessor and both gating decisions, decided once each.
+
+        ``generative_ui_tool_names()`` is the set scripts and tests read as
+        their own; the enabled gate joins the partition only when the feature
+        is on, and the read-only gate withholds the content tool while the
+        component search - annotated ``read_only_hint=True`` - stays published.
+        """
+        from nextdns_mcp import catalog
+
+        assert catalog.generative_ui_tool_names() == ("generate_prefab_ui", "search_prefab_components")
+        assert catalog.enabled_generative_ui_tool_names(True, True) == ("search_prefab_components",)
+        assert catalog.enabled_generative_ui_tool_names(True, False) == catalog.generative_ui_tool_names()
+        assert catalog.enabled_generative_ui_tool_names(False, False) == ()
+        assert catalog.enabled_generative_ui_tool_names(False, True) == ()
+
     def test_renderer_resource_matches_custom_uri(self) -> None:
         from nextdns_mcp.apps.generative.provider import PrefabGenerativeUI
         from nextdns_mcp.apps.renderer import build_renderer_resource, canonical_renderer_uri
@@ -655,3 +671,59 @@ class TestPhase3AReviewFixes:
         assert out.summary_markdown.endswith(suffix)
         assert out.summary_markdown.startswith("éé")
         assert len(out.summary_markdown.encode("utf-8")) <= MAX_SUMMARY_BYTES
+
+
+class TestGenerativeUIArgumentWiring:
+    """The server-injected normalizer reaches the generative provider's live tools (review round 2, R1).
+
+    ``server`` wires the spec layer's normalizers into the provider's tool base
+    through ``register_generative_ui_provider(tool_cls=...)``, so a live call
+    strips unknown arguments and reports them instead of refusing the call, and
+    a stringified ``limit`` is coerced to ``int`` before validation.
+    """
+
+    @pytest.mark.asyncio
+    async def test_live_generative_tools_strip_unknown_args_and_coerce(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nextdns_mcp.apps.generative import provider as prov
+
+        monkeypatch.setenv("NEXTDNS_READ_ONLY", "false")
+        wire: dict[str, Any] = {
+            "$prefab": {"version": "0.3"},
+            "view": {"type": "Column", "children": [{"type": "Text", "content": "hi"}]},
+        }
+        worker = MagicMock()
+        worker.closed = False
+        worker.reap_finished = False
+        worker.has_live_worker = MagicMock(return_value=True)
+        worker.start = AsyncMock()
+        worker.run = AsyncMock(return_value=wire)
+
+        def _reap() -> None:
+            worker.closed = True
+            worker.reap_finished = True
+
+        worker.stop.side_effect = _reap
+
+        with (
+            patch.object(prov, "DenoPyodideSandbox", lambda: worker),
+            patch("prefab_ui.generative.search_components", return_value="library text") as search_spy,
+        ):
+            server = build_mcp_server(_make_config(NEXTDNS_TOOL_SEARCH="off", NEXTDNS_GENERATIVE_UI="on"))
+
+            stripped = await server.call_tool("search_prefab_components", {"query": "Card", "extra_arg": 1})
+            assert not stripped.is_error
+            assert stripped.structured_content is not None
+            assert stripped.structured_content["ignored_arguments"] == ["extra_arg"]
+
+            coerced = await server.call_tool("search_prefab_components", {"query": "Card", "limit": "5"})
+            assert not coerced.is_error
+            call = search_spy.call_args
+            assert call is not None
+            assert call.kwargs["limit"] == 5
+
+            generated = await server.call_tool(
+                "generate_prefab_ui", {"code": "with PrefabApp() as app:\n    Text('hi')\n", "extra_arg": 1}
+            )
+            assert not generated.is_error
+            assert generated.structured_content == wire
+            assert "extra_arg" in getattr(generated.content[-1], "text", "")

@@ -103,7 +103,14 @@ def _wire_summary(wire: dict[str, Any]) -> str:
 
 
 class PrefabGenerativeUI(Provider):
-    """Opt-in Generative UI provider with disposable 1+2 worker pool and closed wire validation."""
+    """Opt-in Generative UI provider with disposable 1+2 worker pool and closed wire validation.
+
+    The composition layer (``server``) injects the normalization-wired tool
+    base through ``tool_cls`` so both published tools strip unknown arguments
+    and report the dropped names exactly like the rest of the hand-written
+    tools. The default base still refuses an unknown argument with the typed
+    validation payload - it just has no normalizer to strip and report with.
+    """
 
     def __init__(
         self,
@@ -114,6 +121,7 @@ class PrefabGenerativeUI(Provider):
         include_generate_tool: bool = True,
         renderer_uri: str | None = None,
         include_renderer_resource: bool = True,
+        tool_cls: type[TypedArgumentTool] = TypedArgumentTool,
     ) -> None:
         super().__init__()
         tool_name, components_tool_name = _resolve_tool_names(tool_name, components_tool_name)
@@ -121,9 +129,9 @@ class PrefabGenerativeUI(Provider):
         app_config = AppConfig(resource_uri=uri)
         self._tools: list[Tool] = []
         if include_generate_tool:
-            self._tools.append(_build_generate_tool(tool_name, app_config, self._run_in_sandbox))
+            self._tools.append(_build_generate_tool(tool_name, app_config, self._run_in_sandbox, tool_cls))
         if include_components_tool:
-            self._tools.append(_build_components_tool(components_tool_name))
+            self._tools.append(_build_components_tool(components_tool_name, tool_cls))
         self._resources: list[Resource] = [build_renderer_resource(uri=uri)] if include_renderer_resource else []
         self._include_generate_tool = include_generate_tool
         self._active_workers: set[DenoPyodideSandbox] = set()
@@ -298,6 +306,7 @@ def _build_generate_tool(
     name: str,
     app_config: AppConfig,
     run: Callable[[str, ValidatedPayload | dict[str, Any] | None], Awaitable[dict[str, Any]]],
+    tool_cls: type[TypedArgumentTool] = TypedArgumentTool,
 ) -> Tool:
     async def generate_ui(code: str, data: str | dict[str, Any] | None = None) -> ToolResult:
         if current_access_control().read_only:
@@ -324,7 +333,7 @@ def _build_generate_tool(
             return _generation_error(ErrorCode.INVALID_ARGUMENT, str(exc))
         return ToolResult(content=_wire_summary(result), structured_content=result)
 
-    return TypedArgumentTool.from_function(
+    return tool_cls.from_function(
         generate_ui,
         name=name,
         description=GENERATE_DOC,
@@ -333,7 +342,7 @@ def _build_generate_tool(
     )
 
 
-def _build_components_tool(name: str) -> Tool:
+def _build_components_tool(name: str, tool_cls: type[TypedArgumentTool] = TypedArgumentTool) -> Tool:
     def search_prefab_components(
         query: str = "",
         detail: bool | None = None,
@@ -347,7 +356,7 @@ def _build_components_tool(name: str) -> Tool:
         return prefab_generative.search_components(query, detail=detail, limit=limit) + COMPATIBILITY_FOOTER
 
     doc = (prefab_generative.search_components.__doc__ or "") + COMPATIBILITY_FOOTER
-    return TypedArgumentTool.from_function(
+    return tool_cls.from_function(
         search_prefab_components,
         name=name,
         description=doc,

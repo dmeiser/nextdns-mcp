@@ -75,9 +75,9 @@ select = [
     "RUF",
     "LOG",
     "G",
-    "C901",
-    "SLF001",
-    "PLC2701",
+    "complex-structure",
+    "private-member-access",
+    "import-private-name",
 ]
 
 [tool.ruff.lint.mccabe]
@@ -85,35 +85,35 @@ max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 # Entry points bootstrap the repo root and src/ onto sys.path before package imports.
-"scripts/ai_e2e_harness.py" = ["E402", "SLF001"]
-"scripts/validate_schema.py" = ["E402"]
+"scripts/ai_e2e_harness.py" = ["module-import-not-at-top-of-file", "private-member-access"]
+"scripts/validate_schema.py" = ["module-import-not-at-top-of-file"]
 # Implements httpcore.AsyncNetworkBackend, whose signature requires a `timeout` parameter.
-"src/nextdns_mcp/tools/logs/guard.py" = ["ASYNC109"]
+"src/nextdns_mcp/tools/logs/guard.py" = ["async-function-with-timeout"]
 # Live E2E harness scripts share private helpers across sibling modules.
-"scripts/ai_e2e_cli.py" = ["SLF001"]
-"scripts/ai_e2e_config.py" = ["SLF001"]
-"scripts/ai_e2e_measure.py" = ["SLF001"]
-"scripts/ai_e2e_run.py" = ["SLF001"]
-"scripts/ai_e2e_steps.py" = ["SLF001"]
-"scripts/ai_e2e_verify.py" = ["SLF001"]
-"scripts/container_e2e_phases.py" = ["SLF001"]
-"scripts/container_e2e_validation.py" = ["SLF001", "ASYNC109"]
-"scripts/run_container_e2e.py" = ["E402", "SLF001"]
+"scripts/ai_e2e_cli.py" = ["private-member-access"]
+"scripts/ai_e2e_config.py" = ["private-member-access"]
+"scripts/ai_e2e_measure.py" = ["private-member-access"]
+"scripts/ai_e2e_run.py" = ["private-member-access"]
+"scripts/ai_e2e_steps.py" = ["private-member-access"]
+"scripts/ai_e2e_verify.py" = ["private-member-access"]
+"scripts/container_e2e_phases.py" = ["private-member-access"]
+"scripts/container_e2e_validation.py" = ["private-member-access", "async-function-with-timeout"]
+"scripts/run_container_e2e.py" = ["module-import-not-at-top-of-file", "private-member-access"]
 # Tests exercise internal helpers, async stubs, tmp_path fixtures, and exact literal checks.
 "tests/**" = [
-    "SLF001",
-    "PLC2701",
-    "RUF029",
-    "ASYNC109",
-    "ASYNC110",
-    "ASYNC119",
-    "ASYNC240",
-    "RUF069",
-    "RUF043",
-    "RUF027",
-    "C901",
-    "B903",
-    "RUF012",
+    "private-member-access",
+    "import-private-name",
+    "unused-async",
+    "async-function-with-timeout",
+    "async-busy-wait",
+    "yield-in-context-manager-in-async-generator",
+    "blocking-path-call-in-async-function",
+    "float-equality-comparison",
+    "pytest-raises-ambiguous-pattern",
+    "possibly-missing-f-string-prefix",
+    "complex-structure",
+    "class-as-data-structure",
+    "mutable-class-default",
 ]
 
 [tool.mypy]

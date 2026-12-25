@@ -26,6 +26,7 @@ from fastmcp import FastMCP
 
 from .apps.analytics import ANALYTICS_TOOL_DECLARATIONS
 from .apps.analytics import analytics_app_only_tool_names as analytics_app_only_tool_names
+from .apps.tool_base import TypedArgumentTool
 from .config import is_generative_ui_enabled, is_read_only
 from .constants import GENERATIVE_UI_CONTENT_TOOL_NAMES as _GENERATIVE_UI_CONTENT_TOOLS
 
@@ -108,8 +109,15 @@ def register_generative_ui_provider(
     *,
     renderer_uri: str | None = None,
     include_renderer_resource: bool = True,
+    tool_cls: type[TypedArgumentTool] = TypedArgumentTool,
 ) -> None:
-    """Register the generative-UI provider on ``server``, sharing the canonical renderer URI."""
+    """Register the generative-UI provider on ``server``, sharing the canonical renderer URI.
+
+    ``tool_cls`` is the tool base the composition layer injects: the server
+    passes the normalization-wired subclass so the provider's tools strip
+    unknown arguments and report the dropped names through the same reporter
+    every other hand-written tool uses.
+    """
     if _generative_ui_enabled(enabled):
         from .apps.generative.provider import PrefabGenerativeUI
 
@@ -118,5 +126,6 @@ def register_generative_ui_provider(
                 include_generate_tool=not _read_only_decision(read_only),
                 renderer_uri=renderer_uri,
                 include_renderer_resource=include_renderer_resource,
+                tool_cls=tool_cls,
             )
         )

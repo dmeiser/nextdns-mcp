@@ -73,8 +73,11 @@ _COMPOSITE_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=F
 
 # The composition layer wires the spec layer's normalizers into the tool base
 # here, once: ``server`` sits above both layers, so this is the one place the
-# two meet. The apps/spec packages stay independent of each other.
-_DohToolBase = bind_normalization(
+# two meet. The apps/spec packages stay independent of each other. The bound
+# base serves every hand-written tool family - the DoH tool and the
+# generative-UI provider's tools - so all of them strip unknown arguments and
+# report the dropped names through the same reporter.
+_NormalizedToolBase = bind_normalization(
     TypedArgumentTool, normalizer=normalize_arguments, with_ignored_fn=with_ignored_arguments
 )
 
@@ -95,7 +98,7 @@ def _with_error_flag(tool_fn: Any) -> Any:
 def _register_doh_tool(server: FastMCP) -> None:
     """Register the plain JSON ``dohLookup`` tool alongside ``FastMCPApp("analytics")``."""
     server.add_tool(
-        _DohToolBase.from_function(
+        _NormalizedToolBase.from_function(
             _with_error_flag(dohLookup),
             name=dohLookup.__name__,
             title=title_of(dohLookup.__name__),
@@ -170,6 +173,7 @@ def build_mcp_server(config: ServerConfig | None = None) -> FastMCP:
         read_only,
         renderer_uri=renderer_uri,
         include_renderer_resource=False,
+        tool_cls=_NormalizedToolBase,
     )
     return server
 

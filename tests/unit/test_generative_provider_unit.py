@@ -15,12 +15,24 @@ from nextdns_mcp.apps.generative import COMPATIBILITY_FOOTER
 from nextdns_mcp.apps.generative import provider as prov
 from nextdns_mcp.apps.generative.sandbox import ResultTooLarge, SandboxFailure
 from nextdns_mcp.apps.generative.validator import ValidatedPayload
+from nextdns_mcp.apps.tool_base import TypedArgumentTool, bind_normalization
 from nextdns_mcp.constants import MAX_RESULT_BYTES
+from nextdns_mcp.spec.normalize import normalize_arguments, with_ignored_arguments
 
 
 def _sc(res: ToolResult) -> dict[str, Any]:
     assert res.structured_content is not None
     return res.structured_content
+
+
+def _wired_tool_base() -> type[TypedArgumentTool]:
+    """The composition layer's bound base - the hooks ``server`` injects into both tool families."""
+    return bind_normalization(TypedArgumentTool, normalizer=normalize_arguments, with_ignored_fn=with_ignored_arguments)
+
+
+def _note_text(res: ToolResult) -> str:
+    """Every text block of ``res`` joined, so a test can assert on the ignored-argument note."""
+    return "\n".join(getattr(block, "text", "") for block in res.content)
 
 
 def _worker(wire: dict[str, Any] | None = None, *, live: bool = True) -> MagicMock:
@@ -394,3 +406,54 @@ async def test_run_guarded_error_mappings_and_idle_dead_worker() -> None:
     t5: Any = prov._build_generate_tool("g5", AppConfig(resource_uri="ui://nextdns/r.html"), err_runner)
     r5 = await t5.fn(code="with PrefabApp() as app:\n    Text('x')\n")
     assert isinstance(r5, ToolResult) and r5.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_wired_generative_tools_strip_unknown_args_and_coerce_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ``tool_cls`` wiring reaches both provider tools (review round 2, R1).
+
+    The unwired base refuses an unknown argument with the typed validation
+    payload; the base ``server`` injects strips it, runs the call, and reports
+    the dropped name - ``ignored_arguments`` on the search result, the note on
+    the generated UI wire. A stringified ``limit`` is coerced to ``int`` before
+    validation instead of leaning on pydantic's lax mode.
+    """
+    monkeypatch.setenv("NEXTDNS_READ_ONLY", "false")
+    wired = prov.PrefabGenerativeUI(tool_cls=_wired_tool_base())
+    tools: dict[str, Any] = {t.name: t for t in await wired.list_tools()}
+    search_tool = tools["search_prefab_components"]
+    gen_tool = tools["generate_prefab_ui"]
+
+    # Unknown argument stripped and reported; the search itself still succeeds.
+    with patch.object(prefab_generative, "search_components", return_value="library text") as spy:
+        stripped = await search_tool.run({"query": "Card", "extra_arg": 1})
+    assert isinstance(stripped, ToolResult)
+    assert stripped.is_error is False
+    assert _sc(stripped)["ignored_arguments"] == ["extra_arg"]
+    spy.assert_called_once_with("Card", detail=None, limit=None)
+
+    # A stringified limit is coerced to int before validation.
+    with patch.object(prefab_generative, "search_components", return_value="library text") as spy:
+        coerced = await search_tool.run({"query": "Card", "limit": "5"})
+    assert isinstance(coerced, ToolResult)
+    assert coerced.is_error is False
+    call = spy.call_args
+    assert call is not None
+    assert call.kwargs["limit"] == 5
+
+    # generate_prefab_ui strips the unknown arg and carries the note (mocked sandbox).
+    wire = {"$prefab": {"version": "0.3"}, "view": {"type": "Text", "content": "hi"}}
+    w = _worker(wire)
+    with patch.object(wired, "_new_worker", return_value=w):
+        generated = await gen_tool.run({"code": "with PrefabApp() as app:\n    Text('hi')\n", "extra_arg": 1})
+    assert isinstance(generated, ToolResult)
+    assert generated.is_error is False
+    assert generated.structured_content == wire
+    assert "extra_arg" in _note_text(generated)
+
+    # The default unwired base still refuses the unknown argument with the typed payload.
+    plain_tools: dict[str, Any] = {t.name: t for t in await prov.PrefabGenerativeUI().list_tools()}
+    refused = await plain_tools["search_prefab_components"].run({"query": "Card", "extra_arg": 1})
+    assert isinstance(refused, ToolResult)
+    assert refused.is_error is True
+    assert _sc(refused)["code"] == "invalid_argument"
