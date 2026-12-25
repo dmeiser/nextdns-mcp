@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import posixpath
 import re
 import shlex
 import sys
@@ -109,6 +110,13 @@ USER_SWITCH_MARKER = {
     "Dockerfile.alpine": "RUN adduser",
 }
 SRC_COPY_MARKER = "COPY src/ /app/src/"
+
+# The runtime image's own user contract: the runtime stage — everything after
+# the final FROM — must declare USER directives, and its effective final
+# directive must be the unprivileged appuser, so a later USER root or a
+# dropped directive fails closed and the switch comes after the Deno layer and
+# the src copy.
+RUNTIME_USER = "appuser"
 
 # Workflows with a contract pinned below; every one must exist.
 CONTRACT_WORKFLOWS = (
@@ -1015,7 +1023,7 @@ def _check_release_creation(steps: list[dict[Any, Any]], path: Path, errors: lis
     own target_commitish argument is what is judged: a target_commitish
     spelling elsewhere in the script does not stand in for it, and any value
     that is not the tested-head variable fails closed."""
-    create = next((step for step in steps if step.get("name") == "Generate Release Notes and Create Release"), None)
+    create = next((step for step in steps if step.get("name") == CREATE_RELEASE_STEP), None)
     if create is None:
         errors.append(f"{path}: auto-release must create the release")
         return
@@ -1033,12 +1041,14 @@ def _check_release_creation(steps: list[dict[Any, Any]], path: Path, errors: lis
 # subdirectory — actions/checkout deletes the contents of its target when that
 # target is not a git repository, so a checkout into the workspace root (or
 # two checkouts sharing a directory) would delete the helper checkouts a later
-# step still needs. The label step consults the one shared policy CLI, with
-# the fork/deleted-head short-circuit ahead of it (the fork flag reads back as
-# "null" on a deleted head repository, so the full-name comparison is the
-# eligible test), and it validates the decision's shape before deriving
-# proceed; the version step extracts the tag through the workflow revision's
-# helper against the release tree.
+# step still needs; targets are compared as normalized POSIX paths, so ``./``
+# cannot hide the root target and ``../`` cannot leave the workspace. The
+# label step consults the one shared policy CLI, with the fork/deleted-head
+# short-circuit ahead of it (the fork flag reads back as "null" on a deleted
+# head repository, so the full-name comparison is the eligible test), and it
+# validates the decision's shape before deriving proceed; the version step
+# extracts the tag through the workflow revision's helper against the release
+# tree; and every downstream step gates on the label step's published proceed.
 LABEL_POLICY_STEP = "Find merged PR and validate release labels"
 VERSION_STEP = "Extract Project Version"
 WORKFLOW_REF_HELPER = "workflow-ref/scripts/release_policy.py"
@@ -1056,6 +1066,52 @@ PROCEED_DERIVATION = "proceed=$(printf"
 VERSION_EXTRACTION = "workflow-ref/scripts/version_sync.py get"
 RELEASE_TREE_ROOT = "--root release-tree"
 
+# The label step's identity and termination contracts: ``id: pr`` keeps the
+# proceed output reachable by the downstream gates; the fork short-circuit ends
+# with exit 0 so an ineligible head never falls through to the policy helper;
+# the unreadable-decision branch ends with exit 1 so a malformed policy never
+# proceeds; the proceed derivation keeps the pinned predicate verbatim and
+# publishes its result to $GITHUB_OUTPUT after deriving it.
+LABEL_STEP_ID = "pr"
+GUARD_TERMINATIONS = (
+    (
+        HEAD_REPO_GUARD,
+        "exit 0",
+        "the fork short-circuit must terminate with exit 0 inside its guard block",
+    ),
+    (
+        DECISION_SHAPE_CHECK,
+        "exit 1",
+        "the unreadable-decision branch must terminate with exit 1 inside its guard block",
+    ),
+)
+PROCEED_JQ_DERIVATION = (
+    """proceed=$(printf '%s' "$policy" | jq -r 'if .valid and .bump != null then "true" else "false" end')"""
+)
+PROCEED_OUTPUT = 'echo "proceed=$proceed" >> "$GITHUB_OUTPUT"'
+
+# Every downstream step gates on the label step's published proceed output: a
+# step that runs without it could act on a malformed or no-bump decision.
+PROCEED_GATE = "steps.pr.outputs.proceed == 'true'"
+CREATE_RELEASE_STEP = "Generate Release Notes and Create Release"
+
+# The helpers land before the steps that consume them; a missing step fails
+# closed because the order cannot then be proven.
+WORKFLOW_REF_CHECKOUT_STEP = "Checkout workflow revision (release helpers)"
+RELEASE_TREE_CHECKOUT_STEP = "Checkout release tree"
+STEP_ORDER_REQUIRED = (
+    (WORKFLOW_REF_CHECKOUT_STEP, LABEL_POLICY_STEP),
+    (WORKFLOW_REF_CHECKOUT_STEP, VERSION_STEP),
+    (RELEASE_TREE_CHECKOUT_STEP, VERSION_STEP),
+    (VERSION_STEP, CREATE_RELEASE_STEP),
+)
+DOWNSTREAM_GATE_STEPS = (RELEASE_TREE_CHECKOUT_STEP, VERSION_STEP, CREATE_RELEASE_STEP)
+
+# The version step's verbatim tag extraction and its tag= output publication:
+# a hardcoded tag or a dropped output write cannot ride along.
+VERSION_ASSIGNMENT = 'TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root release-tree)"'
+VERSION_TAG_OUTPUT = 'echo "tag=$TAG" >> "$GITHUB_OUTPUT"'
+
 
 def _appears_before(body: str, first: str, second: str) -> bool:
     """Whether ``first`` appears before ``second`` in ``body``; a missing
@@ -1065,17 +1121,51 @@ def _appears_before(body: str, first: str, second: str) -> bool:
     return first_index >= 0 and second_index >= 0 and first_index < second_index
 
 
+def _guard_terminator(body: str, header: str) -> str | None:
+    """The last statement line of the ``if``-style block whose opening line
+    contains ``header`` — the first ``fi`` line after the header closes the
+    block. None when the header or its ``fi`` is missing, so the termination
+    contract fails closed."""
+    index = body.find(header)
+    if index < 0:
+        return None
+    rest = body[index:]
+    close = re.search(r"^[ \t]*fi[ \t]*$", rest, re.MULTILINE)
+    if close is None:
+        return None
+    statements = [line.strip() for line in rest[: close.start()].splitlines() if line.strip()]
+    return statements[-1]
+
+
+def _checkout_targets(job: dict[Any, Any]) -> list[str]:
+    """Each checkout step's target the way actions/checkout resolves it: the
+    ``with.path`` normalized as a POSIX path relative to the workspace root,
+    defaulting to the root itself when the step declares no path."""
+    return [posixpath.normpath(str((step.get("with") or {}).get("path") or ".")) for step in _checkout_steps(job)]
+
+
+def _escapes_workspace(target: str) -> bool:
+    """Whether a normalized checkout target leaves the workspace root: an
+    absolute path or a ``..`` segment climbs out of it."""
+    return target.startswith(("/", "../")) or target == ".."
+
+
 def _check_auto_release_checkouts(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
     """Every checkout in the release job owns a distinct subdirectory and none
-    targets the workspace root: a root checkout deletes the other checkouts'
-    contents, since the root is not a git repository before the first
-    checkout runs."""
-    targets = [str((step.get("with") or {}).get("path") or ".") for step in _checkout_steps(job)]
+    targets or escapes the workspace root: a root checkout deletes the other
+    checkouts' contents, since the root is not a git repository before the
+    first checkout runs. Targets are compared as normalized POSIX paths, so
+    ``./`` and ``.`` cannot hide the root target, ``./x`` cannot dodge a
+    duplicate, and ``../`` cannot leave the workspace."""
+    targets = _checkout_targets(job)
     if not targets:
         errors.append(f"{path}: the release job lost its checkouts")
         return
     if "." in targets:
         errors.append(f"{path}: a checkout targets the workspace root and would delete the other checkouts: {targets}")
+    escapes = sorted(target for target in targets if _escapes_workspace(target))
+    if escapes:
+        errors.append(f"{path}: a checkout target escapes the workspace root: {escapes}")
     shared = sorted(target for target in targets if targets.count(target) > 1)
     if shared:
         errors.append(f"{path}: checkouts share a directory: {shared}")
@@ -1107,12 +1197,35 @@ def _check_auto_release_label_policy(job: dict[Any, Any], path: Path, errors: li
         )
     if not _appears_before(body, DECISION_SHAPE_CHECK, PROCEED_DERIVATION):
         errors.append(f"{path}: the label step must validate the decision's shape before deriving proceed")
+    _check_label_step_contract(step, body, path, errors)
+
+
+def _check_label_step_contract(step: dict[Any, Any], body: str, path: Path, errors: list[str]) -> None:
+    """The label step's identity and termination contracts: ``id: pr`` keeps
+    the proceed output reachable by the downstream gates, the fork
+    short-circuit ends with exit 0 so an ineligible head never falls through
+    to the policy helper, the unreadable-decision branch ends with exit 1 so
+    a malformed policy never proceeds, the proceed derivation keeps the
+    pinned predicate verbatim, and the derived value is published to
+    $GITHUB_OUTPUT after it is derived."""
+    if step.get("id") != LABEL_STEP_ID:
+        errors.append(f"{path}: the label step must keep id: pr so its proceed output is addressable")
+    errors.extend(
+        f"{path}: {message}"
+        for header, terminator, message in GUARD_TERMINATIONS
+        if _guard_terminator(body, header) != terminator
+    )
+    if PROCEED_JQ_DERIVATION not in body:
+        errors.append(f"{path}: the proceed derivation must use the pinned .valid-and-.bump-null jq predicate")
+    if not _appears_before(body, PROCEED_JQ_DERIVATION, PROCEED_OUTPUT):
+        errors.append(f"{path}: the label step must publish the derived proceed to $GITHUB_OUTPUT")
 
 
 def _check_auto_release_version_step(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
     """The version step extracts the tag through the workflow revision's
-    helper against the release tree, so a proceed=true release reaches its
-    tag after both checkouts have run."""
+    helper against the release tree — verbatim, so a hardcoded tag cannot
+    ride along — and publishes it as the tag= output the release creation
+    consumes."""
     step = next((candidate for candidate in _steps(job) if candidate.get("name") == VERSION_STEP), None)
     if step is None:
         errors.append(f"{path}: the release job lost its version-extraction step")
@@ -1122,11 +1235,59 @@ def _check_auto_release_version_step(job: dict[Any, Any], path: Path, errors: li
         errors.append(f"{path}: the version step must extract the tag through the workflow revision's helper")
     if RELEASE_TREE_ROOT not in body:
         errors.append(f"{path}: the version step must read the release tree's version")
+    if VERSION_ASSIGNMENT not in body:
+        errors.append(
+            f"{path}: the version step must assign the tag verbatim from the helper's output, never hardcode it"
+        )
+    if VERSION_TAG_OUTPUT not in body:
+        errors.append(f"{path}: the version step must publish its tag as the tag= output")
+
+
+def _step_position(steps: list[dict[Any, Any]], name: str) -> int | None:
+    """The index of the step named ``name``; None when the job does not define
+    it, so an ordering contract cannot be proven and fails closed."""
+    for index, step in enumerate(steps):
+        if step.get("name") == name:
+            return index
+    return None
+
+
+def _ordering_holds(steps: list[dict[Any, Any]], earlier: str, later: str) -> bool:
+    """Whether the step named ``earlier`` runs before the step named ``later``."""
+    first = _step_position(steps, earlier)
+    second = _step_position(steps, later)
+    return first is not None and second is not None and first < second
+
+
+def _check_auto_release_step_order(steps: list[dict[Any, Any]], path: Path, errors: list[str]) -> None:
+    """The helpers land before the steps that consume them: the workflow-ref
+    checkout precedes the label step and the version step, the release-tree
+    checkout precedes the version step, and release creation follows version
+    extraction. A missing step fails closed: the order cannot then be proven."""
+    errors.extend(
+        f"{path}: {earlier} must run before {later}"
+        for earlier, later in STEP_ORDER_REQUIRED
+        if not _ordering_holds(steps, earlier, later)
+    )
+
+
+def _check_downstream_proceed_gates(steps: list[dict[Any, Any]], path: Path, errors: list[str]) -> None:
+    """Every downstream release step gates on the label step's published
+    proceed output: a step that runs without it could act on a malformed or
+    no-bump decision. A step the job lost is judged by the check that owns
+    that step, so only present steps are gated here."""
+    for name in DOWNSTREAM_GATE_STEPS:
+        step = next((candidate for candidate in steps if candidate.get("name") == name), None)
+        if step is None:
+            continue
+        if PROCEED_GATE not in str(step.get("if", "")):
+            errors.append(f"{path}: {name} must gate on steps.pr.outputs.proceed == 'true'")
 
 
 def _check_auto_release(path: Path, errors: list[str]) -> None:
     """Guards for single, post-merge-gated release ownership (#986) and the
-    release job's checkout, label-policy, and step-structure contracts (#1059)."""
+    release job's checkout, label-policy, step-order, and proceed-gate
+    contracts (#1059)."""
     doc = _load_workflow(path)
     _check_auto_release_triggers(doc, path, errors)
     job = _job(doc, "release", path, errors)
@@ -1144,6 +1305,8 @@ def _check_auto_release(path: Path, errors: list[str]) -> None:
     _check_auto_release_checkouts(job, path, errors)
     _check_auto_release_label_policy(job, path, errors)
     _check_auto_release_version_step(job, path, errors)
+    _check_auto_release_step_order(steps, path, errors)
+    _check_downstream_proceed_gates(steps, path, errors)
     _check_ref_cleanup(steps, path, errors)
     _check_release_creation(steps, path, errors)
 
@@ -1268,16 +1431,20 @@ def _check_e2e_concurrency(workflows_dir: Path, errors: list[str]) -> None:
 # SEC-5/SEC-7: the live suite's credential reaches the runner only through the
 # step environment — a command-line secret is readable by anything that can
 # see /proc/<pid>/cmdline — while the /health probe's deliberately fake key
-# stays on its command line and holds no secret. The live container runs the
-# data-bearing plot profile on the write denylist, the way the actor harness
-# protects it.
+# stays on its command line and holds no secret, inheriting none through any
+# env mapping. The live container runs the data-bearing plot profile on the
+# write denylist, the way the actor harness protects it.
 E2E_LIVE_RUN_STEP = "Run E2E validation"
 E2E_HEALTH_RUN_STEP = "Validate /health"
 E2E_LIVE_START_STEP = "Start MCP Server Container"
-CLI_SECRET_PATTERN = '--api-key "${NEXTDNS_API_KEY}"'
-FAKE_KEY_FLAG = "--api-key"
+# The health probe's deliberately fake credential, verbatim: the probe must run
+# with this literal and nothing that references the real secret.
+HEALTH_FAKE_KEY_ARG = '--api-key "e2e-invalid-key-not-a-real-credential"'
 PLOT_PROTECT_FRAGMENT = 'NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}"'
 PLOT_GUARD_FRAGMENT = 'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]'
+# The protected-env array the live container's start helper must forward: the
+# plot profile's write denylist only reaches the container through it.
+PROTECTED_ENV_ARGS = '${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"}'
 
 # WORK-508: all three container starts delegate detach, port mapping, and the
 # readiness wait to scripts/start_container.sh, so the three starts cannot
@@ -1335,11 +1502,93 @@ def _step_named_with_prefix(steps: list[dict[Any, Any]], prefix: str) -> dict[An
 def _step_env(step: dict[Any, Any]) -> dict[Any, Any]:
     """The step's env mapping; anything that is not a mapping reads as empty,
     the same shape the workflow-level checks above use."""
-    env = step.get("env")
-    return env if isinstance(env, dict) else {}
+    return _env_mapping(step.get("env"))
 
 
-def _check_e2e_secrets(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+def _env_mapping(node: Any) -> dict[Any, Any]:
+    """A node as an env mapping; anything that is not a mapping reads as empty."""
+    return node if isinstance(node, dict) else {}
+
+
+def _merged_step_env(job: dict[Any, Any], workflow_env: Any, step: dict[Any, Any]) -> dict[Any, Any]:
+    """The env mappings the step actually runs under, merged in GitHub's
+    resolution order — workflow-level, then job-level, then step-level — so a
+    later level's key wins and an inherited alias cannot hide."""
+    merged: dict[Any, Any] = {}
+    for source in (workflow_env, job.get("env"), step.get("env")):
+        merged.update(_env_mapping(source))
+    return merged
+
+
+def _code_lines(script: str) -> list[str]:
+    """The script's lines with shell comments dropped: a comment naming the
+    secret is documentation, not a reference, and must not trip the checks
+    that judge real code."""
+    return [line for line in script.splitlines() if not line.lstrip().startswith("#")]
+
+
+def _secret_reference(line: str) -> bool:
+    """Whether a line references the real credential: the NEXTDNS_API_KEY
+    variable or a secrets context."""
+    return "NEXTDNS_API_KEY" in line or "secrets." in line
+
+
+def _passes_secret_on_cli(script: str) -> bool:
+    """Whether the script passes the real credential on a command line: a
+    --api-key flag line that references it. A secret in argv is readable by
+    anything that can see /proc/<pid>/cmdline, in any quoting or = form."""
+    return any("--api-key" in line and _secret_reference(line) for line in _code_lines(script))
+
+
+def _references_secret(script: str) -> bool:
+    """Whether the script references the real credential — the
+    NEXTDNS_API_KEY variable or a secrets context — on any line that is not
+    a comment."""
+    return any(_secret_reference(line) for line in _code_lines(script))
+
+
+def _health_env_leaks(merged: dict[Any, Any]) -> bool:
+    """Whether the health probe's merged env hands it a real credential: a
+    NEXTDNS_API_KEY variable of any value, or any variable whose value
+    references a secrets context."""
+    return any(key == "NEXTDNS_API_KEY" or "secrets." in str(value) for key, value in merged.items())
+
+
+def _check_health_probe(
+    health: dict[Any, Any], job: dict[Any, Any], workflow_env: Any, path: Path, errors: list[str]
+) -> None:
+    """The /health probe stays credential-free: it runs with the fake literal
+    key on its command line, references neither the secret's variable nor a
+    secrets context in its script, and inherits no env mapping — workflow,
+    job, or step level — that could hand it the real credential."""
+    body = str(health.get("run", ""))
+    if not any(HEALTH_FAKE_KEY_ARG in line for line in _code_lines(body)):
+        errors.append(f"{path}: the /health probe must run with its fake literal credential")
+    if _references_secret(body):
+        errors.append(f"{path}: the /health probe must not reference the real secret in its run body")
+    if _health_env_leaks(_merged_step_env(job, workflow_env, health)):
+        errors.append(f"{path}: the /health probe must not inherit the real secret through any env mapping")
+
+
+def _check_live_start_protection(body: str, path: Path, errors: list[str]) -> None:
+    """The plot profile's write denylist must actually reach the container:
+    the denylist fragments are present, the NEXTDNS_PLOT_PROFILE guard
+    precedes the shared start helper's invocation, and the invocation — joined
+    across its backslash continuations — forwards ${PROTECTED_ENV[@]+...} in
+    its arguments."""
+    errors.extend(
+        f"{path}: the live container must deny writes to the plot profile (missing {fragment!r})"
+        for fragment in (PLOT_PROTECT_FRAGMENT, PLOT_GUARD_FRAGMENT)
+        if fragment not in body
+    )
+    if not _appears_before(body, PLOT_GUARD_FRAGMENT, E2E_START_HELPER):
+        errors.append(f"{path}: the plot-profile guard must precede the live container's start helper invocation")
+    starts = [line for line in _logical_lines(body) if E2E_START_HELPER in line]
+    if not starts or not all(PROTECTED_ENV_ARGS in line for line in starts):
+        errors.append(f"{path}: the live container's start helper must forward the protected env array")
+
+
+def _check_e2e_secrets(job: dict[Any, Any], workflow_env: Any, path: Path, errors: list[str]) -> None:
     """SEC-5/SEC-7: the live credential reaches the runner through the step
     environment only, the /health probe's fake literal credential stays off
     the secret and on its command line, and the live container runs the
@@ -1351,22 +1600,14 @@ def _check_e2e_secrets(job: dict[Any, Any], path: Path, errors: list[str]) -> No
     if live is None or health is None or live_start is None:
         errors.append(f"{path}: the E2E job lost its live-suite, /health-probe, or live-container step")
         return
-    if CLI_SECRET_PATTERN in str(live.get("run", "")):
+    if _passes_secret_on_cli(str(live.get("run", ""))):
         errors.append(f"{path}: the live suite must not put the real credential on the command line")
     if "NEXTDNS_API_KEY" not in _step_env(live):
         errors.append(f"{path}: the live suite must receive NEXTDNS_API_KEY through its step env")
-    if FAKE_KEY_FLAG not in str(health.get("run", "")):
-        errors.append(f"{path}: the /health probe must run with its fake literal credential")
-    if "NEXTDNS_API_KEY" in _step_env(health):
-        errors.append(f"{path}: the /health probe must not hold the real secret")
+    _check_health_probe(health, job, workflow_env, path, errors)
     if "NEXTDNS_PLOT_PROFILE" not in _step_env(live_start):
         errors.append(f"{path}: the live container must receive NEXTDNS_PLOT_PROFILE through its step env")
-    body = str(live_start.get("run", ""))
-    errors.extend(
-        f"{path}: the live container must deny writes to the plot profile (missing {fragment!r})"
-        for fragment in (PLOT_PROTECT_FRAGMENT, PLOT_GUARD_FRAGMENT)
-        if fragment not in body
-    )
+    _check_live_start_protection(str(live_start.get("run", "")), path, errors)
 
 
 def _check_e2e_start_step(
@@ -1412,7 +1653,7 @@ def _check_e2e_container(workflows_dir: Path, errors: list[str]) -> None:
     path = workflows_dir / "e2e-container.yml"
     doc = _load_workflow(path)
     job = _job(doc, "e2e", path, errors)
-    _check_e2e_secrets(job, path, errors)
+    _check_e2e_secrets(job, doc.get("env"), path, errors)
     _check_e2e_start_helpers(job, path, errors)
 
 
@@ -1513,6 +1754,56 @@ def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
             errors.append(f"{path}: the Deno layer must be installed before COPY src/ and both before the USER switch")
 
 
+def _runtime_stage_lines(text: str) -> list[str]:
+    """The runtime stage's own lines — everything after the final FROM
+    instruction — or [] when the definition has no FROM at all, so every
+    contract below fails closed."""
+    lines = text.splitlines()
+    last_from = max(
+        (index for index, line in enumerate(lines) if line.strip().upper().startswith("FROM")), default=None
+    )
+    if last_from is None:
+        return []
+    return lines[last_from + 1 :]
+
+
+def _runtime_user_switch(lines: list[str]) -> tuple[int, str] | None:
+    """The runtime stage's effective USER switch — the line position and
+    argument of its last USER directive — or None when the stage declares no
+    USER directive at all, so the unprivileged-user contract fails closed."""
+    positions = [
+        (index, line.strip()[len("USER ") :].strip()) for index, line in enumerate(lines) if line.startswith("USER ")
+    ]
+    return positions[-1] if positions else None
+
+
+def _marker_line(lines: list[str], marker: str) -> int | None:
+    """The line position of ``marker``'s first occurrence in the stage, or
+    None when the stage does not contain it."""
+    return next((index for index, line in enumerate(lines) if marker in line), None)
+
+
+def _check_runtime_user(repo_root: Path, errors: list[str]) -> None:
+    """The runtime image must not run as root: the runtime stage (after the
+    final FROM) declares USER directives, and its effective final directive is
+    the unprivileged appuser — a later USER root or a dropped directive fails
+    closed — and that switch comes after the Deno layer and the src copy, so
+    the build's root layers precede the unprivileged runtime."""
+    for name in ("Dockerfile", "Dockerfile.alpine"):
+        path = repo_root / name
+        if not path.is_file():
+            continue
+        lines = _runtime_stage_lines(path.read_text(encoding="utf-8"))
+        switch = _runtime_user_switch(lines)
+        if switch is None or switch[1] != RUNTIME_USER:
+            errors.append(f"{path}: the runtime stage must end as the unprivileged {RUNTIME_USER} user")
+            continue
+        deno = _marker_line(lines, DENO_LAYER_MARKER[name])
+        src = _marker_line(lines, SRC_COPY_MARKER)
+        if deno is None or src is None or not (deno < src < switch[0]):
+            errors.append(f"{path}: the {RUNTIME_USER} switch must come after the Deno layer and COPY src/")
+
+
 def _check_ignore_hygiene(repo_root: Path, errors: list[str]) -> None:
     """#416/.worktrees, #594/artifacts, and #1023/base-record stay out of git
     and the image build context; a ``!artifacts/`` negation below an excluded
@@ -1559,6 +1850,7 @@ def check_repo(repo_root: Path) -> list[str]:
     errors: list[str] = []
     _check_image_environment(repo_root, errors)
     _check_dockerfile_layer_order(repo_root, errors)
+    _check_runtime_user(repo_root, errors)
     _check_ignore_hygiene(repo_root, errors)
     _check_ruff_excludes(repo_root, errors)
     _check_env_example(repo_root, errors)

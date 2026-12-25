@@ -684,6 +684,7 @@ jobs:
           TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root release-tree)"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: Generate Release Notes and Create Release
+        if: steps.pr.outputs.proceed == 'true'
         uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
         with:
           script: |
@@ -1080,12 +1081,13 @@ jobs:
 DOCKERFILE_SLIM = """\
 FROM python:3.15-slim AS builder
 ENV BUILDER_ONLY=1
-COPY --from=builder /deno/deno /usr/local/bin/deno
+RUN mkdir -p /deno && touch /deno/deno
 FROM python:3.15-slim
 ENV PYTHONPATH=/install:/app/src \\
     PATH=/usr/local/bin:$PATH \\
     FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\
     PREFAB_BUNDLED_RENDERER=1
+COPY --from=builder /deno/deno /usr/local/bin/deno
 COPY src/ /app/src/
 RUN useradd --create-home --shell /usr/sbin/nologin appuser
 USER appuser
@@ -1598,18 +1600,34 @@ def test_check_workflows_auto_release_mutations(tmp_path: Path) -> None:
 
 
 def test_check_workflows_auto_release_contract_mutations(tmp_path: Path) -> None:
-    """The #1059 release-job contracts: every checkout owns a distinct
-    subdirectory (a root checkout deletes the helper checkouts a later step
-    still needs), the label step consults the one shared policy CLI with the
-    ineligible-head short-circuit ahead of it and the decision shape validated
-    before proceed is derived, and the version step extracts the tag through
-    the workflow revision's helper against the release tree."""
+    """The #1059 release-job contracts: every checkout owns a distinct,
+    non-escaping subdirectory (a root checkout deletes the helper checkouts a
+    later step still needs), the label step consults the one shared policy CLI
+    with the ineligible-head short-circuit ahead of it and the decision shape
+    validated before proceed is derived, both guard blocks terminate verbatim
+    and the derivation publishes its result, the helpers are checked out
+    before the steps that consume them, the version step assigns the tag
+    verbatim from the helper's output and publishes it, and every downstream
+    step gates on the label step's proceed."""
     root = _write_workflow_repo(tmp_path)
     _run_mutations(
         root,
         (
             (WF + "auto-release.yml", "path: workflow-ref", "path: .", "a checkout targets the workspace root"),
             (WF + "auto-release.yml", "path: release-tree", "path: workflow-ref", "checkouts share a directory"),
+            (WF + "auto-release.yml", "path: release-tree", "path: ./workflow-ref", "checkouts share a directory"),
+            (
+                WF + "auto-release.yml",
+                "path: release-tree",
+                "path: ../outside",
+                "a checkout target escapes the workspace root",
+            ),
+            (
+                WF + "auto-release.yml",
+                "path: release-tree",
+                "path: /etc",
+                "a checkout target escapes the workspace root",
+            ),
             (
                 WF + "auto-release.yml",
                 "- name: Find merged PR and validate release labels",
@@ -1698,6 +1716,115 @@ def test_check_workflows_auto_release_contract_mutations(tmp_path: Path) -> None
                 "must extract the tag through the workflow revision's helper",
             ),
             (WF + "auto-release.yml", "--root release-tree", "--root .", "must read the release tree's version"),
+            (
+                WF + "auto-release.yml",
+                "            echo \"Head repository '${head_repo:-unavailable}' is not $REPO; skipping release.\"\n"
+                '            echo "proceed=false" >> "$GITHUB_OUTPUT"\n'
+                "            exit 0\n"
+                "          fi\n",
+                "            echo \"Head repository '${head_repo:-unavailable}' is not $REPO; skipping release.\"\n"
+                '            echo "proceed=false" >> "$GITHUB_OUTPUT"\n'
+                "          fi\n",
+                "the fork short-circuit must terminate with exit 0 inside its guard block",
+            ),
+            (
+                WF + "auto-release.yml",
+                '            echo "::error::release_policy.py returned an unreadable decision; refusing to release." '
+                ">&2\n"
+                "            exit 1\n"
+                "          fi\n",
+                '            echo "::error::release_policy.py returned an unreadable decision; refusing to release." '
+                ">&2\n"
+                "          fi\n",
+                "the unreadable-decision branch must terminate with exit 1 inside its guard block",
+            ),
+            (
+                WF + "auto-release.yml",
+                'if .valid and .bump != null then "true" else "false" end',
+                'if .valid and .bump then "true" else "false" end',
+                "the proceed derivation must use the pinned .valid-and-.bump-null jq predicate",
+            ),
+            (
+                WF + "auto-release.yml",
+                "        id: pr\n",
+                "",
+                "the label step must keep id: pr so its proceed output is addressable",
+            ),
+            (
+                WF + "auto-release.yml",
+                '          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"\n',
+                "",
+                "the label step must publish the derived proceed to $GITHUB_OUTPUT",
+            ),
+            (
+                WF + "auto-release.yml",
+                '          TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root release-tree)"\n',
+                "          python3 workflow-ref/scripts/version_sync.py get --root release-tree > /dev/null\n"
+                '          TAG="v0.0.0"\n',
+                "the version step must assign the tag verbatim from the helper's output, never hardcode it",
+            ),
+            (
+                WF + "auto-release.yml",
+                '          echo "tag=$TAG" >> "$GITHUB_OUTPUT"\n',
+                "",
+                "the version step must publish its tag as the tag= output",
+            ),
+            (
+                WF + "auto-release.yml",
+                "      - name: Checkout release tree\n"
+                "        if: steps.pr.outputs.proceed == 'true'\n"
+                f"        uses: {PIN} # v7.0.1\n"
+                "        with:\n"
+                "          ref: ${{ github.event.workflow_run.head_sha }}\n"
+                "          path: release-tree\n"
+                "          persist-credentials: false\n"
+                "      - name: Extract Project Version\n"
+                "        if: steps.pr.outputs.proceed == 'true'\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root release-tree)"\n'
+                '          echo "tag=$TAG" >> "$GITHUB_OUTPUT"\n',
+                "      - name: Extract Project Version\n"
+                "        if: steps.pr.outputs.proceed == 'true'\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          TAG="v$(python3 workflow-ref/scripts/version_sync.py get --root release-tree)"\n'
+                '          echo "tag=$TAG" >> "$GITHUB_OUTPUT"\n'
+                "      - name: Checkout release tree\n"
+                "        if: steps.pr.outputs.proceed == 'true'\n"
+                f"        uses: {PIN} # v7.0.1\n"
+                "        with:\n"
+                "          ref: ${{ github.event.workflow_run.head_sha }}\n"
+                "          path: release-tree\n"
+                "          persist-credentials: false\n",
+                "Checkout release tree must run before Extract Project Version",
+            ),
+            (
+                WF + "auto-release.yml",
+                "      - name: Checkout workflow revision (release helpers)\n"
+                f"        uses: {PIN} # v7.0.1\n"
+                "        with:\n"
+                "          ref: ${{ github.workflow_sha }}\n"
+                "          path: workflow-ref\n"
+                "          sparse-checkout: scripts\n"
+                "          persist-credentials: false\n",
+                "",
+                "Checkout workflow revision (release helpers) must run before "
+                "Find merged PR and validate release labels",
+            ),
+            (
+                WF + "auto-release.yml",
+                "      - name: Generate Release Notes and Create Release\n"
+                "        if: steps.pr.outputs.proceed == 'true'\n",
+                "      - name: Generate Release Notes and Create Release\n",
+                "Generate Release Notes and Create Release must gate on steps.pr.outputs.proceed == 'true'",
+            ),
+            (
+                WF + "auto-release.yml",
+                "- name: Generate Release Notes and Create Release",
+                "- name: Generate Notes and Create Release",
+                "auto-release must create the release",
+            ),
         ),
     )
 
@@ -1821,10 +1948,14 @@ def test_check_workflows_e2e_queue_mutations(tmp_path: Path) -> None:
 def test_check_workflows_e2e_step_contract_mutations(tmp_path: Path) -> None:
     """The E2E job's secret handling (SEC-5/SEC-7) and shared start delegation
     (WORK-508): the real credential reaches the runner only through the step
-    env, the /health probe's fake key stays off the secret and on its command
-    line, the live container denies writes to the plot profile, and every
-    start delegates to the shared helper with its own image, name/port, and
-    env assignments — never a private docker run block or readiness wait."""
+    env — never on a command line in any quoting or = form, never inherited
+    through a workflow-, job-, or step-level env mapping, and never referenced
+    in the /health probe's script — the /health probe's fake key stays off the
+    secret and on its command line, the live container denies writes to the
+    plot profile with its guard ahead of the start helper and the helper
+    invocation forwarding the protected env array, and every start delegates
+    to the shared helper with its own image, name/port, and env assignments —
+    never a private docker run block or readiness wait."""
     root = _write_workflow_repo(tmp_path)
     _run_mutations(
         root,
@@ -1859,7 +1990,7 @@ def test_check_workflows_e2e_step_contract_mutations(tmp_path: Path) -> None:
                 "        env:\n"
                 "          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n"
                 "        run: |\n",
-                "the /health probe must not hold the real secret",
+                "the /health probe must not inherit the real secret through any env mapping",
             ),
             (
                 WF + "e2e-container.yml",
@@ -1929,6 +2060,64 @@ def test_check_workflows_e2e_step_contract_mutations(tmp_path: Path) -> None:
                 '            MCP_PORT="8000" \\\n            ${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"}\n',
                 '            MCP_PORT="8000"\n          wait_for_container_ready 8000\n',
                 "must delegate wait_for_container_ready to the shared start helper",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '          echo "running the live suite under the repo-wide queue"\n',
+                '          echo "running the live suite under the repo-wide queue"\n'
+                "          uv run python scripts/run_container_e2e.py --api-key=${NEXTDNS_API_KEY}\n",
+                "the live suite must not put the real credential on the command line",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '          echo "running the live suite under the repo-wide queue"\n',
+                '          echo "running the live suite under the repo-wide queue"\n'
+                '          uv run python scripts/run_container_e2e.py --api-key "${{ secrets.NEXTDNS_API_KEY }}"\n',
+                "the live suite must not put the real credential on the command line",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "          uv run python scripts/run_container_e2e.py \\\n",
+                '          export NEXTDNS_API_KEY="${{ secrets.NEXTDNS_API_KEY }}"\n'
+                "          uv run python scripts/run_container_e2e.py \\\n",
+                "the /health probe must not reference the real secret in its run body",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '            --api-key "e2e-invalid-key-not-a-real-credential"',
+                '            --api-key "${{ secrets.NEXTDNS_API_KEY }}"',
+                "the /health probe must not reference the real secret in its run body",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "    permissions:\n      contents: read\n",
+                "    permissions:\n      contents: read\n"
+                "    env:\n      NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n",
+                "the /health probe must not inherit the real secret through any env mapping",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "permissions:\n  contents: read\n",
+                "permissions:\n  contents: read\n\nenv:\n  PROBE_KEY: ${{ secrets.NEXTDNS_API_KEY }}\n",
+                "the /health probe must not inherit the real secret through any env mapping",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '            MCP_PORT="8000" \\\n            ${PROTECTED_ENV[@]+"${PROTECTED_ENV[@]}"}',
+                '            MCP_PORT="8000"',
+                "the live container's start helper must forward the protected env array",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '          if [ -n "${NEXTDNS_PLOT_PROFILE}" ]; then\n'
+                '            PROTECTED_ENV=(NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}")\n'
+                "          fi\n"
+                "          bash scripts/start_container.sh \\\n",
+                "          bash scripts/start_container.sh \\\n"
+                '          if [ -n "${NEXTDNS_PLOT_PROFILE}" ]; then\n'
+                '            PROTECTED_ENV=(NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}")\n'
+                "          fi\n",
+                "the plot-profile guard must precede the live container's start helper invocation",
             ),
         ),
     )
@@ -2090,8 +2279,9 @@ def test_check_workflows_version_guard_and_pr_concurrency_mutations(tmp_path: Pa
 
 
 def test_check_repo_root_mutations(tmp_path: Path) -> None:
-    """The image ENV contract, Deno-layer ordering, ignore hygiene, ruff
-    excludes, and the env example."""
+    """The image ENV contract, Deno-layer ordering, the runtime stage's
+    unprivileged USER contract, ignore hygiene, ruff excludes, and the env
+    example."""
     root = _write_workflow_repo(tmp_path)
     _run_mutations(
         root,
@@ -2140,6 +2330,42 @@ def test_check_repo_root_mutations(tmp_path: Path) -> None:
                 "# NEXTDNS_API_BASE=https://api.nextdns.io\n",
                 "",
                 "must document # NEXTDNS_API_BASE=https://api.nextdns.io",
+            ),
+            (
+                "Dockerfile",
+                "RUN useradd --create-home --shell /usr/sbin/nologin appuser\nUSER appuser\n",
+                "RUN useradd --create-home --shell /usr/sbin/nologin appuser\n",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "USER appuser\nLABEL org.opencontainers.image.version",
+                "USER appuser\nUSER root\nLABEL org.opencontainers.image.version",
+                "the runtime stage must end as the unprivileged appuser user",
+            ),
+            (
+                "Dockerfile",
+                "COPY --from=builder /deno/deno /usr/local/bin/deno\n"
+                "COPY src/ /app/src/\n"
+                "RUN useradd --create-home --shell /usr/sbin/nologin appuser\n"
+                "USER appuser\n",
+                "COPY --from=builder /deno/deno /usr/local/bin/deno\n"
+                "USER appuser\n"
+                "COPY src/ /app/src/\n"
+                "RUN useradd --create-home --shell /usr/sbin/nologin appuser\n",
+                "the appuser switch must come after the Deno layer and COPY src/",
+            ),
+            (
+                "Dockerfile",
+                "COPY src/ /app/src/\n",
+                "",
+                "the appuser switch must come after the Deno layer and COPY src/",
+            ),
+            (
+                "Dockerfile.alpine",
+                "RUN adduser -D -s /sbin/nologin appuser\nUSER appuser\n",
+                "RUN adduser -D -s /sbin/nologin appuser\n",
+                "the runtime stage must end as the unprivileged appuser user",
             ),
         ),
     )
@@ -2262,6 +2488,51 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     check_workflows._check_checkout_credentials(empty_wf, errors)
     assert any("no workflow checks out the repository" in err for err in errors)
     assert any("lost its container-build checkout" in err for err in errors)
+
+    assert check_workflows._runtime_stage_lines("RUN echo hi") == []
+    assert check_workflows._runtime_stage_lines("FROM x\nRUN echo hi") == ["RUN echo hi"]
+    assert check_workflows._runtime_user_switch(["USER appuser", "USER root"]) == (1, "root")
+    assert check_workflows._runtime_user_switch([]) is None
+    assert check_workflows._marker_line(["a", "b"], "b") == 1
+    assert check_workflows._marker_line(["a"], "z") is None
+
+    assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\nfi\n", "if [ x ]") == "exit 0"
+    assert check_workflows._guard_terminator("echo hi\n", "if [ x ]") is None
+    assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\n", "if [ x ]") is None
+
+    assert check_workflows._checkout_targets({"steps": [{"uses": "actions/checkout@abc"}]}) == ["."]
+    assert check_workflows._checkout_targets(
+        {"steps": [{"uses": "actions/checkout@abc", "with": {"path": "./release-tree"}}]}
+    ) == ["release-tree"]
+    assert check_workflows._escapes_workspace("/etc")
+    assert check_workflows._escapes_workspace("..")
+    assert check_workflows._escapes_workspace("../outside")
+    assert not check_workflows._escapes_workspace("release-tree")
+
+    assert check_workflows._env_mapping({"A": "b"}) == {"A": "b"}
+    assert check_workflows._env_mapping("scalar") == {}
+    assert check_workflows._step_env({"env": [1]}) == {}
+    assert check_workflows._merged_step_env({"env": {"A": "1"}}, {"A": "0"}, {"env": {"B": "2"}}) == {
+        "A": "1",
+        "B": "2",
+    }
+
+    assert check_workflows._code_lines("# comment\nreal") == ["real"]
+    assert check_workflows._secret_reference("export NEXTDNS_API_KEY=1")
+    assert not check_workflows._secret_reference("export OTHER=1")
+    assert check_workflows._passes_secret_on_cli('--api-key "${{ secrets.NEXTDNS_API_KEY }}"')
+    assert not check_workflows._passes_secret_on_cli('# --api-key "${NEXTDNS_API_KEY}"\necho hi')
+    assert check_workflows._references_secret("secrets.NEXTDNS_API_KEY")
+    assert not check_workflows._references_secret("echo hi")
+    assert check_workflows._health_env_leaks({"NEXTDNS_API_KEY": "literal"})
+    assert check_workflows._health_env_leaks({"PROBE_KEY": "${{ secrets.NEXTDNS_API_KEY }}"})
+    assert not check_workflows._health_env_leaks({"CI": "true"})
+
+    assert check_workflows._step_position([{"name": "a"}, {"name": "b"}], "b") == 1
+    assert check_workflows._step_position([{"name": "a"}], "b") is None
+    assert check_workflows._ordering_holds([{"name": "a"}, {"name": "b"}], "a", "b")
+    assert not check_workflows._ordering_holds([{"name": "b"}, {"name": "a"}], "a", "b")
+    assert not check_workflows._ordering_holds([{"name": "b"}], "a", "b")
 
 
 def test_produced_check_run_names_probe(tmp_path: Path) -> None:
