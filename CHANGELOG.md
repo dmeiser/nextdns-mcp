@@ -38,9 +38,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slice-chart (`PieChart`/`RadialChart`) data and label checks that close the
   CSS injection bypass, HTTPS-only links and Markdown, and local-state-only
   actions. It sanitizes untrusted strings and errors, `Video.poster`, and
-  dotted or padded `$` state keys. The Deno/Pyodide workers are single-use
-  with no `--allow-net` access, the sandbox cache publishes atomically under a
-  file lock, and temp-directory cleanup is symlink-safe and PID-checked.
+  dotted or padded `$` state keys. The single-use Deno/Pyodide render workers
+  run `--cached-only` with no `--allow-net` access;
+  `--allow-net=cdn.jsdelivr.net:443` is granted only during one-time
+  host-cache bootstrap when no pre-populated cache exists. The sandbox cache
+  publishes atomically under a file lock, and temp-directory cleanup is
+  symlink-safe and PID-checked.
 - Bounded the Prefab component search limit.
 - Replaced the private `httpx` SSL pool access in the log download guard with
   `ssl.create_default_context()`.
