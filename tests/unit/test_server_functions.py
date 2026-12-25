@@ -210,3 +210,220 @@ class TestDohLookupImpl:
 
         assert "error" in result
         assert "HTTP error" in result["error"]
+
+
+class TestServerEntrypoints:
+    """The entrypoint contracts that keep ``server.py`` and the package
+    ``__main__`` entrypoint at full statement and branch coverage inside the
+    hermetic unit subset.
+
+    The owner lifecycle (publish/reuse/absent), the ``run_server`` composition,
+    the snapshot path of ``build_mcp_server``, and both module entrypoints —
+    the re-exec hand-off and the in-process path — are exercised here with the
+    process boundary stubbed, never with a real ``exec``: the guards run the
+    real module code through ``runpy``, exactly as ``python -m`` would.
+    """
+
+    def test_delegated_download_logs_resolves_the_module_at_call_time(self, clean_env, monkeypatch):
+        """The downloadLogs handler forwards to the guarded downloader, resolved on
+        its module at call time so the boundary is stubbable without a real client."""
+        from nextdns_mcp import server
+        from nextdns_mcp.tools import logs as logs_module
+
+        calls: list[str] = []
+
+        def fake_download(profile_id: str) -> str:
+            calls.append(profile_id)
+            return f"downloaded:{profile_id}"
+
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", fake_download)
+
+        assert server._delegate_download_logs("abc123") == "downloaded:abc123"
+        assert calls == ["abc123"]
+
+    def test_no_owner_is_a_loud_error(self, clean_env):
+        """Without a published owner there is nothing to serve: fail loudly
+        instead of building a stray server."""
+        from nextdns_mcp import server
+        from nextdns_mcp.errors import StateOwnershipError
+
+        token = server.mcp_server_owner.set(None)
+        try:
+            with pytest.raises(StateOwnershipError):
+                server.current_mcp_server_owner()
+        finally:
+            server.mcp_server_owner.reset(token)
+
+    def test_configure_publishes_an_owner_and_builds_once(self, clean_env, monkeypatch):
+        """The first configure() publishes this context's owner and builds the
+        server on purpose; later calls serve that owner's same instance."""
+        from nextdns_mcp import server
+
+        built: list[str] = []
+
+        def build() -> str:
+            built.append("stand-in")
+            return "stand-in-server"
+
+        monkeypatch.setattr(server, "build_mcp_server", build)
+        token = server.mcp_server_owner.set(None)
+        try:
+            first = server.configure()
+            assert first == "stand-in-server"
+            assert built == ["stand-in"]
+            assert server.configure() == "stand-in-server"
+            assert built == ["stand-in"], "the published owner serves the same server, not a rebuild"
+        finally:
+            server.mcp_server_owner.reset(token)
+
+    def test_run_server_validates_then_runs(self, clean_env, monkeypatch):
+        """run_server applies the logging setup, validates the configuration,
+        and runs the shared server with the resolved run options."""
+        from nextdns_mcp import server
+
+        ran: list[dict[str, object]] = []
+
+        class StandIn:
+            def run(self, **kwargs: object) -> None:
+                ran.append(kwargs)
+
+        monkeypatch.setattr(server, "configure_logging", lambda: None)
+        monkeypatch.setattr(server, "validate_configuration", lambda: None)
+        monkeypatch.setattr(server, "build_mcp_server", lambda: StandIn())
+        token = server.mcp_server_owner.set(None)
+        try:
+            server.run_server()
+        finally:
+            server.mcp_server_owner.reset(token)
+        assert ran == [{}], "the stripped environment resolves to the stdio transport"
+
+    def test_build_mcp_server_uses_the_supplied_snapshot(self, clean_env, monkeypatch):
+        """A caller-supplied snapshot is used as-is; the environment is not read
+        again behind the caller's back."""
+        from nextdns_mcp import server
+        from nextdns_mcp.config import ServerConfig
+
+        snapshot = ServerConfig.from_env()
+
+        def refuse_env_snapshot(**kwargs: object) -> ServerConfig:
+            raise AssertionError("the supplied snapshot must not re-read the environment")
+
+        monkeypatch.setattr(server.ServerConfig, "from_env", refuse_env_snapshot)
+        built = server.build_mcp_server(snapshot)
+        assert isinstance(built, server.FastMCP)
+
+    def test_module_entrypoint_reexecs_when_not_shell_exported(self, clean_env, monkeypatch):
+        """fastmcp was already imported before load_dotenv could run, so the
+        module entrypoint hands off to the package entrypoint instead of
+        serving with a stale settings object."""
+        import sys
+
+        import dotenv
+
+        from nextdns_mcp import server
+
+        monkeypatch.delenv("FASTMCP_CHECK_FOR_UPDATES", raising=False)
+        monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+
+        execs: list[tuple[str, list[str], dict[str, str]]] = []
+
+        def fake_execvpe(program: str, args: list[str], env: dict[str, str]) -> None:
+            execs.append((program, args, env))
+            raise SystemExit(0)
+
+        monkeypatch.setattr(server.os, "execvpe", fake_execvpe)
+        monkeypatch.setattr(server, "run_server", lambda: pytest.fail("the re-exec path must not run in-process"))
+
+        with pytest.raises(SystemExit):
+            server._run_module_entrypoint()
+
+        assert len(execs) == 1
+        assert execs[0][0] == sys.executable
+        assert execs[0][1][:3] == [sys.executable, "-m", "nextdns_mcp"]
+        assert os.environ.get("FASTMCP_CHECK_FOR_UPDATES") == "off"
+
+    def test_module_entrypoint_runs_in_process_when_shell_exported(self, clean_env, monkeypatch):
+        """A shell-exported value already took effect when fastmcp was imported:
+        the entrypoint runs the server in this process, no re-exec."""
+        import dotenv
+
+        from nextdns_mcp import server
+
+        monkeypatch.setenv("FASTMCP_CHECK_FOR_UPDATES", "stable")
+        monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+
+        ran: list[bool] = []
+        monkeypatch.setattr(server, "run_server", lambda: ran.append(True))
+
+        server._run_module_entrypoint()
+
+        assert ran == [True]
+        assert os.environ.get("FASTMCP_CHECK_FOR_UPDATES") == "stable"
+
+    def test_server_module_main_guard_runs_the_entrypoint(self, clean_env, monkeypatch):
+        """``python -m nextdns_mcp.server`` reaches the module guard and hands
+        off through the package entrypoint. The real module code runs through
+        runpy with the exec boundary stubbed; the dropped module is restored by
+        the autouse fixture, exactly as the config-import tests do."""
+        import runpy
+        import sys
+
+        import dotenv
+
+        from nextdns_mcp import server
+
+        monkeypatch.delenv("FASTMCP_CHECK_FOR_UPDATES", raising=False)
+        monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+
+        def fake_execvpe(program: str, args: list[str], env: dict[str, str]) -> None:
+            raise SystemExit(0)
+
+        monkeypatch.setattr(server.os, "execvpe", fake_execvpe)
+        sys.modules.pop("nextdns_mcp.server", None)
+
+        with pytest.raises(SystemExit):
+            runpy.run_module("nextdns_mcp.server", run_name="__main__")
+
+    def test_package_main_loads_env_and_runs_the_server(self, clean_env, monkeypatch):
+        """The package entrypoint loads the operator's .env, defaults the update
+        check off, and runs the server. The server module is resolved through
+        importlib (not the package attribute) because main() binds run_server
+        from a fresh sys.modules import."""
+        import importlib
+
+        import nextdns_mcp.__main__ as entry
+
+        server = importlib.import_module("nextdns_mcp.server")
+        monkeypatch.delenv("FASTMCP_CHECK_FOR_UPDATES", raising=False)
+
+        loaded: list[bool] = []
+        monkeypatch.setattr(entry, "load_dotenv", lambda *args, **kwargs: loaded.append(True))
+        ran: list[bool] = []
+        monkeypatch.setattr(server, "run_server", lambda: ran.append(True))
+
+        entry.main()
+
+        assert loaded == [True]
+        assert ran == [True]
+        assert os.environ.get("FASTMCP_CHECK_FOR_UPDATES") == "off"
+
+    def test_package_main_guard_runs_main(self, clean_env, monkeypatch):
+        """``python -m nextdns_mcp`` reaches the package guard and runs main();
+        runpy executes the real module code the way the interpreter does."""
+        import importlib
+        import runpy
+        import sys
+
+        import dotenv
+
+        monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+        server = importlib.import_module("nextdns_mcp.server")
+
+        ran: list[bool] = []
+        monkeypatch.setattr(server, "run_server", lambda: ran.append(True))
+
+        sys.modules.pop("nextdns_mcp.__main__", None)
+        runpy.run_module("nextdns_mcp", run_name="__main__")
+
+        assert ran == [True]
+        assert os.environ.get("FASTMCP_CHECK_FOR_UPDATES") == "off"

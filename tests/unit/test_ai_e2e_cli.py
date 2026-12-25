@@ -204,6 +204,8 @@ def test_a_key_file_credential_does_not_skip_the_run(
     key_file.write_text("sk-from-file\n", encoding="utf-8")
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_REPO_ROOT", tmp_path, raising=False)
 
     assert cli.main(["--report", "-", "--quiet"]) == 0
     api_key, _ = _awaited_args(passed_run)

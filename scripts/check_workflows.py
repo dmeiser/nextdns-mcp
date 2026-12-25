@@ -1,12 +1,34 @@
 #!/usr/bin/env python3
-"""Validate GitHub Actions workflow security invariants."""
+"""Validate GitHub Actions workflow security invariants and repo hygiene pins.
+
+Two scans run together:
+
+* the ``.github`` tree (the default ``--root``): every workflow's pinned uses
+  and permission shape, plus the per-workflow contracts the release pipeline
+  depends on — checkout credentials (WORK-476), the weekly gate's required
+  checks and merge binding, the version bumper's read/write leg split (#964),
+  the version guard's baseline-only label policy (#1059), Auto Release's
+  single SHA-targeted release (#986), and the E2E workflow's repo-wide
+  live-API queue (WORK-381);
+* the repository root (``--root``'s parent): the shipped images' ENV block,
+  the ignore-file hygiene rules (#416/#594/#1023), and the ruff exclude that
+  keeps stale worktrees out of the linter's view.
+
+Every rule fails closed. The rules are exercised in
+``tests/unit/test_check_scripts.py`` against synthetic fixtures; no test
+reads the live repository, so a workflow edit cannot pass CI by being
+"tested" against whatever happens to be on disk.
+"""
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import re
 import sys
+import tomllib
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -30,6 +52,139 @@ EXPECTED_PUBLISH_CONDITION = (
     "((github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && "
     "needs.quality.result == 'success'))"
 )
+
+# WORK-476: a job that pushes may keep its checkout credential; every other
+# job's checkout must drop it, so a later PR-controlled step never executes
+# against a .git/config holding a write token.
+PUSH_RE = re.compile(
+    r"\bgit\s+push\b|\bgh\s+pr\s+create\b|create-pull-request|stefanzweifel/git-auto-commit",
+    re.IGNORECASE,
+)
+
+# The E2E suite serializes repo-wide on one queue (WORK-381): a constant group,
+# queued rather than cancelled, and no other workflow may borrow the group.
+LIVE_API_GROUP = "nextdns-live-api"
+
+# The workflows whose check-runs the weekly gate waits on. The CodeQL results
+# check-run is reported by github-advanced-security outside any workflow file,
+# so it is the one declared name that no producer file can derive.
+GATE_PRODUCERS = (
+    "unit-tests.yml",
+    "dependency-audit.yml",
+    "codeql.yml",
+    "premerge-container-build.yml",
+    "e2e-container.yml",
+    "version-guard.yml",
+    "openapi-lint.yml",
+)
+RESULTS_CHECK_RUNS = {"CodeQL"}
+
+# PR-check workflows must never hold a repo-wide concurrency lock: a constant
+# group would supersede other refs' pending required checks. Any group they do
+# carry must be ref-scoped, and only PR runs may cancel superseded ones.
+PR_CHECK_WORKFLOWS = ("unit-tests.yml", "codeql.yml", "openapi-lint.yml", "version-guard.yml", "dependency-audit.yml")
+PULL_REQUEST_ONLY_CANCEL = "${{ github.event_name == 'pull_request' }}"
+
+# The shipped images' own environment: the HTTP origin guard and the bundled
+# renderer are image contract, not operator opt-in.
+IMAGE_ENV_REQUIRED = {
+    "FASTMCP_HTTP_HOST_ORIGIN_PROTECTION": "auto",
+    "PREFAB_BUNDLED_RENDERER": "1",
+}
+
+# Workflows with a contract pinned below; every one must exist.
+CONTRACT_WORKFLOWS = (
+    "docker-publish.yml",
+    "weekly-maintenance.yml",
+    "version-bumper.yml",
+    "auto-release.yml",
+    "version-guard.yml",
+    "e2e-container.yml",
+)
+REQUIRED_WORKFLOWS = tuple(sorted(set(CONTRACT_WORKFLOWS) | set(GATE_PRODUCERS)))
+
+# The weekly gate's jq programs read the declared required names through this
+# exact argument shape; a refactor that drops it silently changes the gate.
+JQ_MARKER = '{name}=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" \''
+
+# A required check that concluded without success must not fast-fail while a
+# queued or in-progress replacement for the same name is still live.
+LIVE_REPLACEMENT_GUARD = 'select(.name == $name and .status != "completed")'
+
+# A scheduled job runs without a checkout, so a bare gh call has no remote to
+# resolve: gh needs --repo (or GH_REPO). ``gh api`` names the repo in its
+# endpoint path and is exempt.
+GH_CALL_RE = re.compile(r"\bgh (pr|issue|release|workflow|run)\b")
+
+# The gate's required names are declared as a bash array of quoted strings.
+REQUIRED_BLOCK_RE = re.compile(r"REQUIRED_CHECKS=\(\n(.*?)\n\s*\)", re.DOTALL)
+REQUIRED_NAME_RE = re.compile(r'^[ \t]*"([^"]+)"[ \t]*$', re.MULTILINE)
+
+# #964: the write leg applies only the bumper's own patch, re-asserts the
+# allowlist, and regenerates from the trusted baseline — it runs no PR code.
+WRITE_LEG_REQUIRED = (
+    "git apply",
+    "EXPECTED_HEAD_SHA",
+    "STAGED=$(git diff --cached --no-renames --name-only)",
+    'for file in "${BUMP_FILES[@]}"; do ALLOW_ARGS+=(-e "$file"); done',
+    'git checkout HEAD -- "${VERSION_FILES[@]}"',
+    "python3 -I -S main-ref/scripts/version_sync.py bump",
+    "MODE_CHANGES=$(git diff --cached --summary)",
+    'git show :pyproject.toml > "$RUNNER_TEMP/staged-pyproject.toml"',
+    'git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"',
+    'cat > "$RUNNER_TEMP/lockcheck.py"',
+    'python3 -I -S "$RUNNER_TEMP/lockcheck.py"',
+    "tomllib.load(handle)",
+    "expected exactly one",
+    're.sub(r"[-_.]+", "-", str(name).lower())',
+    "http.https://github.com/.extraheader",
+)
+WRITE_LEG_FORBIDDEN = (
+    "uv ",
+    "pip ",
+    "python3 scripts/",
+    "python3 - ",
+    "|| true",
+    "STAGED_VERSION=",
+)
+PYTHON3_CALL_RE = re.compile(r"python3\s+(\S+(?: -S)?\s*\S*)")
+BAD_TYPES_PREFIX = 'BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}"'
+
+# The merge job dispatches both post-merge gates on the immutable merge ref.
+POST_MERGE_DISPATCH_REQUIRED = (
+    'gh pr view "$PR_NUMBER" --repo "$REPO"',
+    'VALIDATE_REF="post-merge-validate/${MERGE_SHA}"',
+    'gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true',
+    'gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"',
+)
+POST_MERGE_DISPATCH_FORBIDDEN = "--ref main"
+MERGE_REQUIRED = (
+    '--match-head-commit "$HEAD_SHA"',
+    'if [ -z "$HEAD_SHA" ]',
+    'gh pr merge "$PR_NUMBER" --repo "$REPO"',
+    'gh pr view "$PR_NUMBER" --repo "$REPO" --json state',
+)
+
+# The version guard's label policy is read from the baseline main checkout.
+BASELINE_CHECKOUT_STEP = "Checkout main (baseline) for the label policy"
+LABEL_POLICY_REQUIRED = (
+    'SCRIPT="main/scripts/release_policy.py"',
+    'evaluate --labels-json "$LABELS"',
+    'index("no_release_with_bump")',
+)
+
+# Auto Release: the first step is the release gate; cleanup tolerates only the
+# not-found case; creation stays idempotent and targets the tested head.
+RELEASE_GATE_REQUIRED = ("refusing to release", "compare/${HEAD_SHA}...main")
+
+# The version-bump allowlist lives in scripts/version_sync.py next to this
+# script; load it by path so the check works however the script is invoked.
+_VERSION_SYNC_SPEC = importlib.util.spec_from_file_location("version_sync", Path(__file__).with_name("version_sync.py"))
+assert _VERSION_SYNC_SPEC is not None and _VERSION_SYNC_SPEC.loader is not None, (
+    "version_sync.py must ship next to check_workflows.py"
+)
+version_sync = importlib.util.module_from_spec(_VERSION_SYNC_SPEC)
+_VERSION_SYNC_SPEC.loader.exec_module(version_sync)
 
 
 def _as_map(node: yaml.Node | None) -> dict[str, yaml.Node]:
@@ -104,9 +259,744 @@ def _check_docker_publish(path: Path, top: dict[str, yaml.Node], errors: list[st
         )
 
 
+# --- semantic helpers -------------------------------------------------------
+
+
+def _load_workflow(path: Path) -> dict[Any, Any]:
+    """Parse one workflow file into a mapping; a missing or empty file yields {}."""
+    if not path.is_file():
+        return {}
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return doc if isinstance(doc, dict) else {}
+
+
+def _read_text(path: Path) -> str:
+    """Read a repo-root file; a missing file reads as empty so checks fail closed."""
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    return ""
+
+
+def _steps(job: dict[Any, Any]) -> list[dict[Any, Any]]:
+    """The job's step mappings, skipping anything that is not a mapping."""
+    return [step for step in (job.get("steps") or []) if isinstance(step, dict)]
+
+
+def _checkout_steps(job: dict[Any, Any]) -> list[dict[Any, Any]]:
+    return [step for step in _steps(job) if str(step.get("uses", "")).startswith("actions/checkout")]
+
+
+def _step_scripts(job: dict[Any, Any]) -> list[str]:
+    """The job's run scripts, in order."""
+    return [str(step["run"]) for step in _steps(job) if isinstance(step.get("run"), str)]
+
+
+def _job(doc: dict[Any, Any], name: str, path: Path, errors: list[str]) -> dict[Any, Any]:
+    """One job mapping; report and return {} when the workflow does not define it."""
+    job = (doc.get("jobs") or {}).get(name)
+    if not isinstance(job, dict):
+        errors.append(f"{path}:1: {name} job is missing or is not a mapping")
+        return {}
+    return job
+
+
+def _triggers(doc: dict[Any, Any]) -> dict[Any, Any]:
+    """The ``on:`` mapping; YAML 1.1 parses a bare ``on`` key as ``True``."""
+    for key in ("on", True):
+        value = doc.get(key)
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _logical_lines(script: str) -> list[str]:
+    """Join backslash continuations so a wrapped gh call is checked as one line."""
+    out: list[str] = []
+    buf = ""
+    for line in script.splitlines():
+        buf = f"{buf} {line.strip()}" if buf else line.strip()
+        if not buf.endswith("\\"):
+            out.append(buf)
+            buf = ""
+    if buf:
+        out.append(buf)
+    return out
+
+
+# --- fleet rules -------------------------------------------------------------
+
+
+def _check_required_workflows(workflows_dir: Path, errors: list[str]) -> None:
+    """Every workflow with a pinned contract (or producing a gated check-run) must exist."""
+    missing = [name for name in REQUIRED_WORKFLOWS if not (workflows_dir / name).is_file()]
+    if missing:
+        errors.append(f"{workflows_dir}: missing contract workflows: {missing}")
+
+
+def _check_checkout_credentials(workflows_dir: Path, errors: list[str]) -> None:
+    """Every checkout in a non-pushing job drops its credential (WORK-476).
+
+    The E2E container build consumes the checked-out tree with Docker, so its
+    checkouts drop the credential unconditionally, and the fleet must contain
+    at least one checkout for the rule to mean anything.
+    """
+    total = 0
+    e2e_checkouts = 0
+    for path in sorted(workflows_dir.glob("*.yml")):
+        doc = _load_workflow(path)
+        for name, job in (doc.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            pushing = any(
+                PUSH_RE.search(str(step.get("run", ""))) or PUSH_RE.search(str(step.get("uses", "")))
+                for step in _steps(job)
+            )
+            for step in _checkout_steps(job):
+                total += 1
+                if path.stem == "e2e-container":
+                    e2e_checkouts += 1
+                persist = (step.get("with") or {}).get("persist-credentials")
+                if (path.stem == "e2e-container" or not pushing) and persist is not False:
+                    errors.append(f"{path}: job {name!r}: checkout must set persist-credentials: false")
+    if total == 0:
+        errors.append(f"{workflows_dir}: no workflow checks out the repository; the credential rule is untested")
+    if e2e_checkouts == 0:
+        errors.append(f"{workflows_dir / 'e2e-container.yml'}: the E2E workflow lost its container-build checkout")
+
+
+def _produced_check_run_names(workflows_dir: Path) -> set[str]:
+    """Check-run names the producer workflows report for a pull request head.
+
+    Job display names are templates; matrix values are expanded so a rename in
+    any defining workflow (or a new job) surfaces here instead of silently
+    timing out the weekly gate's 90-minute poll.
+    """
+    names: set[str] = set()
+    for filename in GATE_PRODUCERS:
+        doc = _load_workflow(workflows_dir / filename)
+        for job_id, job in (doc.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            template = str(job.get("name") or job_id)
+            matrix = job.get("strategy", {}).get("matrix", {})
+            combos: list[dict[Any, Any]] = [{}]
+            for axis, values in matrix.items():
+                if axis == "include":
+                    combos = values
+                    continue
+                combos = [{**combo, axis: value} for combo in combos for value in values]
+            for combo in combos:
+                rendered = template
+                for key, value in combo.items():
+                    rendered = rendered.replace(f"${{{{ matrix.{key} }}}}", str(value))
+                if "${{" not in rendered:  # could not expand the template; not a check-run name
+                    names.add(rendered)
+    return names
+
+
+def _declared_required_checks(poll: str, path: Path, errors: list[str]) -> set[str]:
+    """The names the gate's REQUIRED_CHECKS array declares."""
+    match = REQUIRED_BLOCK_RE.search(poll)
+    if match is None:
+        errors.append(f"{path}: wait-checks must declare the REQUIRED_CHECKS array")
+        return set()
+    return set(REQUIRED_NAME_RE.findall(match.group(1)))
+
+
+def _check_gate_coverage(weekly_path: Path, wait: dict[Any, Any], workflows_dir: Path, errors: list[str]) -> None:
+    """REQUIRED_CHECKS must cover every check-run the producers make, and name
+    nothing no workflow produces (except the CodeQL results check-run)."""
+    declared = _declared_required_checks("\n".join(_step_scripts(wait)), weekly_path, errors)
+    produced = _produced_check_run_names(workflows_dir)
+    missing = produced - declared
+    if missing:
+        errors.append(f"{weekly_path}: required gate misses produced checks: {sorted(missing)}")
+    stray = declared - produced - RESULTS_CHECK_RUNS
+    if stray:
+        errors.append(f"{weekly_path}: required gate names checks no workflow produces: {sorted(stray)}")
+
+
+def _check_gh_repo_context(doc: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """A job with no checkout has no repo context: every logical gh call there
+    must carry --repo (gh api names the repo in its endpoint path)."""
+    for name, job in (doc.get("jobs") or {}).items():
+        if not isinstance(job, dict):
+            continue
+        steps = _steps(job)
+        if any("actions/checkout" in str(step.get("uses", "")) for step in steps):
+            continue
+        for step in steps:
+            errors.extend(
+                f"{path}: job {name!r} calls gh without --repo and has no checkout"
+                for command in _logical_lines(str(step.get("run", "")))
+                if GH_CALL_RE.search(command) and "--repo" not in command and "GH_REPO" not in command
+            )
+
+
+def _check_gh_pr_queries(job: dict[Any, Any], path: Path, errors: list[str], label: str) -> None:
+    """Scheduled jobs run without a checkout, so a bare gh pr call has no
+    remote to resolve: the job must query the PR and name the repository."""
+    scripts = [script for script in _step_scripts(job) if "gh pr " in script]
+    if not scripts:
+        errors.append(f"{path}: {label} must query the pull request (gh pr)")
+    for script in scripts:
+        errors.extend(
+            f"{path}: {label} calls gh pr without repository context: {line.strip()}"
+            for line in script.splitlines()
+            if "gh pr " in line and not line.lstrip().startswith("#") and "--repo" not in line and "GH_REPO" not in line
+        )
+
+
+# --- weekly-maintenance.yml --------------------------------------------------
+
+
+def _dependency_audit_reference(workflows_dir: Path) -> str:
+    """The joined run scripts of dependency-audit.yml's pip-audit job."""
+    doc = _load_workflow(workflows_dir / "dependency-audit.yml")
+    job = (doc.get("jobs") or {}).get("pip-audit")
+    if not isinstance(job, dict):
+        return ""
+    return "\n".join(_step_scripts(job))
+
+
+def _check_weekly_prepare(job: dict[Any, Any], path: Path, errors: list[str], reference: str) -> None:
+    """The prepare gate audits the upgraded lock with dependency-audit's own
+    pinned scanner and export flags, so the two scans describe one graph."""
+    scripts = _step_scripts(job)
+    if not any("uv lock --upgrade" in script for script in scripts):
+        errors.append(f"{path}: prepare must still upgrade dependencies (uv lock --upgrade)")
+    audit_steps = [script for script in scripts if "pip-audit" in script]
+    if not audit_steps:
+        errors.append(f"{path}: prepare must run pip-audit against the upgraded lock")
+        return
+    script = "\n".join(audit_steps)
+    if "uv export" not in script:
+        errors.append(f"{path}: the prepare audit must read the locked graph (uv export)")
+    pins = [token.strip("'\"") for token in reference.split() if "pip-audit==" in token]
+    if not pins:
+        errors.append(f"{path}: dependency-audit.yml no longer pins pip-audit; the prepare pin cannot be matched")
+    elif pins[0] not in script:
+        errors.append(f"{path}: the prepare scanner pin must match dependency-audit.yml")
+    for flag in ("--frozen", "--all-extras", "--no-emit-project", "--no-hashes"):
+        if flag not in reference:
+            errors.append(f"dependency-audit.yml changed its export flags; update {flag}")
+        if flag not in script:
+            errors.append(f"{path}: the exported requirement set must match dependency-audit.yml on {flag}")
+
+
+WAIT_POLL_REQUIRED = (
+    'echo "head_sha=$HEAD_SHA"',
+    "No check runs for $HEAD_SHA yet",
+    "if CHECK_RUN_PAGES=$(gh api --paginate",
+    'CHECKS_JSON="[]"',
+    LIVE_REPLACEMENT_GUARD,
+)
+WAIT_POLL_FORBIDDEN = ("EMPTY_POLLS", '|| echo "[]"')
+
+
+def _check_wait_checks(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The weekly gate names every check it waits on, exports the verified
+    head, and keeps its jq programs on the declared-names argument shape."""
+    poll = "\n".join(_step_scripts(job))
+    outputs = job.get("outputs") or {}
+    if outputs.get("head_sha") != "${{ steps.poll.outputs.head_sha }}":
+        errors.append(f"{path}: wait-checks must export the verified head as outputs.head_sha")
+    errors.extend(
+        f"{path}: the {name} jq program is missing from the poll"
+        for name in ("MISSING", "NON_SUCCESS")
+        if JQ_MARKER.format(name=name) not in poll
+    )
+    errors.extend(
+        f"{path}: wait-checks poll is missing {fragment!r}" for fragment in WAIT_POLL_REQUIRED if fragment not in poll
+    )
+    errors.extend(
+        f"{path}: wait-checks poll must not contain {fragment!r}"
+        for fragment in WAIT_POLL_FORBIDDEN
+        if fragment in poll
+    )
+
+
+def _check_wait_check_deadlines(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """Every non-pass outcome must red the job: a timed-out or failed check
+    set cannot end the poll quietly."""
+    poll = "\n".join(_step_scripts(job))
+    timeout_tail = poll.split("Timed out after")[-1]
+    if "exit 1" not in timeout_tail:
+        errors.append(f"{path}: a timed-out required-check gate must fail the job, not exit 0")
+    if "check(s) failed:" in poll:
+        failed_branch = poll.split("check(s) failed:", 1)[1].split("fi", 1)[0]
+        if "exit 1" not in failed_branch:
+            errors.append(f"{path}: a failed check set must red the job like the other non-pass paths")
+
+
+def _check_merge(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The merge binds to the verified head and dispatches both post-merge
+    gates on the immutable merge ref, never on the moving main tip."""
+    permissions = job.get("permissions") or {}
+    if permissions.get("actions") != "write":
+        errors.append(f"{path}: merge must hold actions: write to dispatch the post-merge gates")
+    steps = _steps(job)
+    merge_index = next((i for i, step in enumerate(steps) if "gh pr merge" in str(step.get("run", ""))), None)
+    if merge_index is None:
+        errors.append(f"{path}: merge must merge the pull request (gh pr merge)")
+        return
+    merge_step = steps[merge_index]
+    script = str(merge_step.get("run", ""))
+    env = merge_step.get("env") or {}
+    if env.get("HEAD_SHA") != "${{ needs.wait-checks.outputs.head_sha }}":
+        errors.append(f"{path}: merge must bind HEAD_SHA to the verified head output")
+    if env.get("REPO") != "${{ github.repository }}":
+        errors.append(f"{path}: merge must set REPO from github.repository")
+    errors.extend(f"{path}: merge must keep {fragment!r}" for fragment in MERGE_REQUIRED if fragment not in script)
+    dispatch = "\n".join(str(step.get("run", "")) for step in steps[merge_index + 1 :])
+    errors.extend(
+        f"{path}: merge must dispatch the post-merge gates: {fragment!r}"
+        for fragment in POST_MERGE_DISPATCH_REQUIRED
+        if fragment not in dispatch
+    )
+    if POST_MERGE_DISPATCH_FORBIDDEN in dispatch:
+        errors.append(f"{path}: post-merge dispatch must not target --ref main")
+
+
+def _check_weekly_maintenance(path: Path, workflows_dir: Path, errors: list[str]) -> None:
+    """The weekly gate's contracts: audit the upgrade, wait on named checks,
+    bind the merge to the verified head, and dispatch the post-merge gates.
+    Auto Release owns release creation; this workflow must not bypass it."""
+    doc = _load_workflow(path)
+    jobs = doc.get("jobs") or {}
+    if "release" in jobs:
+        errors.append(f"{path}: Auto Release owns release creation; weekly maintenance must not add a release job")
+    for name, job in jobs.items():
+        if isinstance(job, dict):
+            errors.extend(
+                f"{path}: job {name!r} must not create releases (gh release create)"
+                for step in _steps(job)
+                if "gh release create" in str(step.get("run", ""))
+            )
+    prepare = _job(doc, "prepare", path, errors)
+    _check_weekly_prepare(prepare, path, errors, _dependency_audit_reference(workflows_dir))
+    wait = _job(doc, "wait-checks", path, errors)
+    _check_wait_checks(wait, path, errors)
+    _check_wait_check_deadlines(wait, path, errors)
+    _check_gh_pr_queries(wait, path, errors, "wait-checks")
+    merge = _job(doc, "merge", path, errors)
+    _check_merge(merge, path, errors)
+    _check_gh_pr_queries(merge, path, errors, "merge")
+    _check_gate_coverage(path, wait, workflows_dir, errors)
+    _check_gh_repo_context(doc, path, errors)
+
+
+# --- version-bumper.yml ------------------------------------------------------
+
+
+def _check_pr_code_leg(job: dict[Any, Any], name: str, path: Path, errors: list[str]) -> None:
+    """The leg that resolves PR metadata holds no write permission and no
+    persisted credential: a PR-supplied build backend must find nothing usable."""
+    if (job.get("permissions") or {}).get("contents") != "read":
+        errors.append(f"{path}: job {name!r} runs PR-controlled metadata resolution and must not hold contents: write")
+    if not job.get("timeout-minutes"):
+        errors.append(f"{path}: job {name!r} must bound a hung dependency index or runner")
+    checkouts = _checkout_steps(job)
+    if not checkouts:
+        errors.append(f"{path}: job {name!r} lost its checkout")
+    errors.extend(
+        f"{path}: job {name!r} must not leave a Git authorization where PR build backends run"
+        for step in checkouts
+        if (step.get("with") or {}).get("persist-credentials") is not False
+    )
+
+
+def _check_interpreter_isolation(runs: str, path: Path, errors: list[str]) -> None:
+    """Every interpreter in the write leg runs isolated, on a trusted path."""
+    for call in PYTHON3_CALL_RE.findall(runs):
+        if not call.startswith("-I -S "):
+            errors.append(f"{path}: the write leg must run every interpreter in isolated mode ({call!r})")
+        elif not ("main-ref/scripts/version_sync.py" in call or "$RUNNER_TEMP/lockcheck.py" in call):
+            errors.append(f"{path}: the write leg may only run trusted scripts ({call!r})")
+
+
+def _check_push_isolation(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The write token lives in exactly one step: the push."""
+    push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
+    if len(push_steps) != 1:
+        errors.append(f"{path}: the write leg must isolate the push in its own step")
+        return
+    push_step = push_steps[0]
+    if "GH_TOKEN" not in (push_step.get("env") or {}):
+        errors.append(f"{path}: the push step must hold the token")
+    errors.extend(
+        f"{path}: no step besides the push may expose the write token"
+        for step in _steps(job)
+        if step is not push_step and "GH_TOKEN" in (step.get("env") or {})
+    )
+
+
+def _check_write_leg(job: dict[Any, Any], name: str, path: Path, errors: list[str]) -> None:
+    """The pushing leg is separate, trusted, and applies only the bumper's own
+    files: it runs no PR code and regenerates from the trusted baseline."""
+    if not job.get("timeout-minutes"):
+        errors.append(f"{path}: job {name!r} must bound credential exposure on a hung runner")
+    errors.extend(
+        f"{path}: job {name!r} must not persist the write token into .git/config"
+        for step in _checkout_steps(job)
+        if (step.get("with") or {}).get("persist-credentials") is not False
+    )
+    runs = "\n".join(_step_scripts(job))
+    errors.extend(f"{path}: the write leg must {fragment!r}" for fragment in WRITE_LEG_REQUIRED if fragment not in runs)
+    errors.extend(
+        f"{path}: the write leg must not run {fragment!r}" for fragment in WRITE_LEG_FORBIDDEN if fragment in runs
+    )
+    _check_interpreter_isolation(runs, path, errors)
+    if runs.count(BAD_TYPES_PREFIX) != 2:
+        errors.append(f"{path}: the write leg must require regular staged bump files before and after staging")
+    _check_push_isolation(job, path, errors)
+
+
+def _check_bump_inputs(doc: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """VERSION_BUMP_FILES is the single source for staging and validation, and
+    stays in sync with version_sync's own file list."""
+    declared = str((doc.get("env") or {}).get("VERSION_BUMP_FILES", "")).split()
+    expected = [version_file.path for version_file in version_sync.VERSION_FILES] + ["uv.lock"]
+    if declared != expected:
+        errors.append(f"{path}: VERSION_BUMP_FILES must equal version_sync.VERSION_FILES plus uv.lock (got {declared})")
+    compute = _job(doc, "compute-bump", path, errors)
+    if not any('git add -- "${BUMP_FILES[@]}"' in script for script in _step_scripts(compute)):
+        errors.append(f"{path}: compute-bump must stage from VERSION_BUMP_FILES")
+
+
+def _check_bump_concurrency(doc: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """Bump runs serialise per PR and are never cancelled mid-push."""
+    concurrency = doc.get("concurrency") or {}
+    if concurrency.get("group") != "version-bumper-${{ github.event.pull_request.number }}":
+        errors.append(f"{path}: bump runs must serialise per pull request")
+    if concurrency.get("cancel-in-progress") is not False:
+        errors.append(f"{path}: do not cancel a run in the middle of its push")
+
+
+def _check_version_bumper(path: Path, errors: list[str]) -> None:
+    """PR-controlled lock resolution stays read-only; exactly one trusted leg
+    holds the write token, applies only the bumper's own patch, and runs no
+    PR code (#964)."""
+    doc = _load_workflow(path)
+    if (doc.get("permissions") or {}).get("contents") != "read":
+        errors.append(f"{path}: workflow-level permissions must stay contents: read")
+    jobs = doc.get("jobs") or {}
+    pr_code_legs = [
+        name
+        for name, job in jobs.items()
+        if isinstance(job, dict) and any("uv lock" in str(step.get("run", "")) for step in _steps(job))
+    ]
+    if not pr_code_legs:
+        errors.append(f"{path}: the version bumper lost the leg that re-locks after a version bump")
+    for name in pr_code_legs:
+        _check_pr_code_leg(jobs[name], name, path, errors)
+    write_legs = [
+        name
+        for name, job in jobs.items()
+        if isinstance(job, dict) and (job.get("permissions") or {}).get("contents") == "write"
+    ]
+    if len(write_legs) != 1:
+        errors.append(f"{path}: exactly one leg may hold contents: write (found {len(write_legs)})")
+    else:
+        _check_write_leg(jobs[write_legs[0]], write_legs[0], path, errors)
+    _check_bump_inputs(doc, path, errors)
+    _check_bump_concurrency(doc, path, errors)
+
+
+# --- auto-release.yml --------------------------------------------------------
+
+
+def _check_auto_release_triggers(doc: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """Main releases stay gated on push runs; validation refs release through
+    the post-merge gate, so both branch shapes must be watched."""
+    workflow_run = _triggers(doc).get("workflow_run")
+    if not isinstance(workflow_run, dict):
+        errors.append(f"{path}: auto-release must trigger on workflow_run")
+        return
+    branches = workflow_run.get("branches") or []
+    if "main" not in branches or "post-merge-validate/*" not in branches:
+        errors.append(f"{path}: auto-release must watch main and post-merge-validate/* branches")
+
+
+def _check_release_condition(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The main clause stays push-only; workflow_dispatch is only for
+    post-merge validation refs."""
+    condition = str(job.get("if", ""))
+    main_clause, _, validation_clause = condition.partition("||")
+    if "github.event.workflow_run.event == 'push'" not in main_clause:
+        errors.append(f"{path}: the main release clause must stay push-gated")
+    if "workflow_dispatch" in main_clause:
+        errors.append(f"{path}: the main release clause must not admit workflow_dispatch")
+    if "github.event.workflow_run.event == 'workflow_dispatch'" not in validation_clause:
+        errors.append(f"{path}: the validation clause must require workflow_dispatch")
+    if "startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')" not in validation_clause:
+        errors.append(f"{path}: the validation clause must stay scoped to post-merge-validate refs")
+
+
+def _check_ref_cleanup(steps: list[dict[Any, Any]], path: Path, errors: list[str]) -> None:
+    """Cleanup runs even when the job failed and tolerates only the
+    not-found case; a genuine delete failure must be logged."""
+    cleanup = next((step for step in steps if step.get("name") == "Delete post-merge validation ref"), None)
+    if cleanup is None:
+        errors.append(f"{path}: auto-release must clean up the post-merge validation ref")
+        return
+    if "always()" not in str(cleanup.get("if", "")):
+        errors.append(f"{path}: ref cleanup must run even when the job failed")
+    cleanup_run = str(cleanup.get("run", ""))
+    if "Reference does not exist" not in cleanup_run or "Not Found" not in cleanup_run:
+        errors.append(f"{path}: ref cleanup must tolerate only the not-found case")
+    if "|| true" in cleanup_run:
+        errors.append(f"{path}: ref cleanup must log a genuine delete failure, not swallow it")
+
+
+def _check_release_creation(steps: list[dict[Any, Any]], path: Path, errors: list[str]) -> None:
+    """Release creation lives in exactly this workflow, stays idempotent, and
+    targets the tested head SHA, never floating main."""
+    create = next((step for step in steps if step.get("name") == "Generate Release Notes and Create Release"), None)
+    if create is None:
+        errors.append(f"{path}: auto-release must create the release")
+        return
+    script = str((create.get("with") or {}).get("script", ""))
+    if "getReleaseByTag" not in script:
+        errors.append(f"{path}: release creation must stay idempotent (getReleaseByTag)")
+    if "target_commitish: headSha" not in script:
+        errors.append(f"{path}: the release must target the tested head, never floating main")
+    if "target_commitish: 'main'" in script:
+        errors.append(f"{path}: the release must not target floating main")
+
+
+def _check_auto_release(path: Path, errors: list[str]) -> None:
+    """Guards for single, post-merge-gated release ownership (#986)."""
+    doc = _load_workflow(path)
+    _check_auto_release_triggers(doc, path, errors)
+    job = _job(doc, "release", path, errors)
+    _check_release_condition(job, path, errors)
+    steps = _steps(job)
+    if not steps:
+        errors.append(f"{path}: the release job must gate before it releases")
+        return
+    gate_script = str(steps[0].get("run", ""))
+    errors.extend(
+        f"{path}: the release gate must {fragment!r}"
+        for fragment in RELEASE_GATE_REQUIRED
+        if fragment not in gate_script
+    )
+    _check_ref_cleanup(steps, path, errors)
+    _check_release_creation(steps, path, errors)
+
+
+# --- version-guard.yml -------------------------------------------------------
+
+
+def _check_baseline_checkout(
+    baseline: dict[Any, Any], steps: list[dict[Any, Any]], path: Path, errors: list[str]
+) -> None:
+    """The baseline checkout pins main into main/, narrows to the scripts
+    tree, never follows the event ref, and runs before Validate Labels."""
+    if not str(baseline.get("uses", "")).startswith("actions/checkout@"):
+        errors.append(f"{path}: the baseline checkout must use actions/checkout")
+    checkout_with = baseline.get("with") or {}
+    if checkout_with.get("ref") != "main" or checkout_with.get("path") != "main":
+        errors.append(f"{path}: the baseline checkout must pin main into main/")
+    if checkout_with.get("sparse-checkout") != "scripts":
+        errors.append(f"{path}: the baseline checkout must narrow to the scripts tree")
+    if "${{ github.ref" in yaml.safe_dump(baseline):
+        errors.append(f"{path}: the baseline checkout must not follow the event ref")
+    names = [str(step.get("name", "")) for step in steps]
+    if names.index(BASELINE_CHECKOUT_STEP) >= names.index("Validate Labels"):
+        errors.append(f"{path}: the baseline checkout must run before Validate Labels")
+
+
+def _check_version_guard(path: Path, errors: list[str]) -> None:
+    """The label policy is read from the baseline main checkout, never the PR
+    tree, under strict shell options (#1059)."""
+    doc = _load_workflow(path)
+    job = _job(doc, "check-labels", path, errors)
+    if (job.get("permissions") or {}) != {"contents": "read", "pull-requests": "read"}:
+        errors.append(f"{path}: check-labels must hold exactly contents: read and pull-requests: read")
+    steps = _steps(job)
+    baseline = next((step for step in steps if step.get("name") == BASELINE_CHECKOUT_STEP), None)
+    validate = next((step for step in steps if step.get("name") == "Validate Labels"), None)
+    if baseline is None or validate is None:
+        errors.append(f"{path}: check-labels must check out the baseline before Validate Labels")
+        return
+    _check_baseline_checkout(baseline, steps, path, errors)
+    body = str(validate.get("run", ""))
+    lines = body.splitlines()
+    if not lines or lines[0].strip() != "set -euo pipefail":
+        errors.append(f"{path}: Validate Labels must run under set -euo pipefail")
+    errors.extend(
+        f"{path}: Validate Labels must {fragment!r}" for fragment in LABEL_POLICY_REQUIRED if fragment not in body
+    )
+
+
+# --- e2e-container.yml concurrency ------------------------------------------
+
+
+def _check_e2e_queue(doc: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The live suite serializes repo-wide on one queue: queued, never
+    cancelled, because cancellation can leak profiles and gate main's run."""
+    concurrency = doc.get("concurrency") or {}
+    if concurrency.get("group") != LIVE_API_GROUP:
+        errors.append(f"{path}: the E2E workflow must hold the {LIVE_API_GROUP} concurrency group")
+    if concurrency.get("queue") != "max":
+        errors.append(f"{path}: the E2E queue must be max so pending runs queue instead of being superseded")
+    if concurrency.get("cancel-in-progress") is not False:
+        errors.append(f"{path}: the E2E workflow must never cancel a suite in progress")
+
+
+def _check_e2e_job(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """The matrix job relies on the workflow queue: no lease, no environment
+    reviewer, no step timeouts, no write permission, bounded at 120 minutes."""
+    if "concurrency" in job:
+        errors.append(f"{path}: the E2E job must rely on the workflow-level queue")
+    if (job.get("strategy") or {}).get("max-parallel") != 1:
+        errors.append(f"{path}: the E2E matrix must serialize the image variants")
+    if "environment" in job:
+        errors.append(f"{path}: the E2E job must not gate on an environment reviewer")
+    if job.get("timeout-minutes") != 120:
+        errors.append(f"{path}: the E2E job must bound a hung suite at 120 minutes")
+    for step in _steps(job):
+        if "timeout-minutes" in step:
+            errors.append(f"{path}: a step timeout would SIGTERM the suite past its profile teardown")
+        if "live_api_lock" in str(step.get("run", "")):
+            errors.append(f"{path}: the live suite runs under the queue without a lease")
+    if (job.get("permissions") or {}).get("contents") == "write":
+        errors.append(f"{path}: the E2E job must not hold contents: write")
+
+
+def _check_e2e_concurrency(workflows_dir: Path, errors: list[str]) -> None:
+    """Only the E2E workflow holds the live-API concurrency group: a borrowed
+    group would couple two suites' queues."""
+    path = workflows_dir / "e2e-container.yml"
+    doc = _load_workflow(path)
+    _check_e2e_queue(doc, path, errors)
+    _check_e2e_job(_job(doc, "e2e", path, errors), path, errors)
+    for other in sorted(workflows_dir.glob("*.yml")):
+        if other == path:
+            continue
+        other_doc = _load_workflow(other)
+        if (other_doc.get("concurrency") or {}).get("group") == LIVE_API_GROUP:
+            errors.append(f"{other}: must not share the E2E concurrency group")
+        for name, job in (other_doc.get("jobs") or {}).items():
+            if isinstance(job, dict) and (job.get("concurrency") or {}).get("group") == LIVE_API_GROUP:
+                errors.append(f"{other}: job {name!r} must not share the E2E concurrency group")
+
+
+def _check_pr_check_concurrency(workflows_dir: Path, errors: list[str]) -> None:
+    """PR-check workflows must never hold a repo-wide lock: any group is
+    ref-scoped, only PR runs cancel superseded ones, and no job locks."""
+    allowed_cancel = {name: PULL_REQUEST_ONLY_CANCEL for name in PR_CHECK_WORKFLOWS if name != "version-guard.yml"}
+    for name in PR_CHECK_WORKFLOWS:
+        path = workflows_dir / name
+        doc = _load_workflow(path)
+        concurrency = doc.get("concurrency")
+        if concurrency is not None and isinstance(concurrency, dict):
+            if "github.ref" not in str(concurrency.get("group", "")):
+                errors.append(f"{path}: concurrency must be scoped to the branch or PR ref")
+            cancel = concurrency.get("cancel-in-progress")
+            if cancel is not True and cancel != allowed_cancel.get(name):
+                errors.append(f"{path}: concurrency must cancel superseded PR runs without cancelling non-PR evidence")
+        for job_name, job in (doc.get("jobs") or {}).items():
+            if isinstance(job, dict) and "concurrency" in job:
+                errors.append(f"{path}: job {job_name!r} should run concurrently")
+
+
+# --- repo root ---------------------------------------------------------------
+
+
+def _image_environment(dockerfile: Path) -> dict[str, str]:
+    """Return the ``KEY=VALUE`` environment a built image inherits from its ``ENV`` blocks."""
+    pairs: dict[str, str] = {}
+    lines = dockerfile.read_text(encoding="utf-8").splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("ENV "):
+            entries = [line[len("ENV ") :].strip()]
+            while entries[-1].endswith("\\"):
+                entries[-1] = entries[-1][:-1].strip()
+                index += 1
+                entries.append(lines[index].strip())
+            for entry in " ".join(entries).split():
+                key, _, value = entry.partition("=")
+                pairs[key] = value
+        index += 1
+    return pairs
+
+
+def _check_image_environment(repo_root: Path, errors: list[str]) -> None:
+    """The shipped images' own environment must turn the origin guard on and
+    bundle the renderer — image contract, not operator opt-in."""
+    for name in ("Dockerfile", "Dockerfile.alpine"):
+        path = repo_root / name
+        if not path.is_file():
+            errors.append(f"{path}:1: the shipped image definition is missing")
+            continue
+        environment = _image_environment(path)
+        for key, expected in IMAGE_ENV_REQUIRED.items():
+            if environment.get(key) != expected:
+                errors.append(f"{path}: {key} must be {expected!r} in the image environment")
+
+
+def _check_ignore_hygiene(repo_root: Path, errors: list[str]) -> None:
+    """#416/.worktrees, #594/artifacts, and #1023/base-record stay out of git
+    and the image build context; a ``!artifacts/`` negation below an excluded
+    directory is inert config, so the rule declares none."""
+    gitignore = _read_text(repo_root / ".gitignore").splitlines()
+    errors.extend(
+        f"{repo_root / '.gitignore'}: must ignore {entry}"
+        for entry in (".worktrees/", "base-record/", "artifacts/")
+        if entry not in gitignore
+    )
+    errors.extend(
+        f"{repo_root / '.gitignore'}: must not re-include artifacts/ (a negation below an excluded directory is inert)"
+        for line in gitignore
+        if line.startswith("!artifacts/")
+    )
+    dockerignore = _read_text(repo_root / ".dockerignore").splitlines()
+    errors.extend(
+        f"{repo_root / '.dockerignore'}: must ignore {entry}"
+        for entry in (".worktrees/", "base-record/")
+        if entry not in dockerignore
+    )
+
+
+def _check_ruff_excludes(repo_root: Path, errors: list[str]) -> None:
+    """Worktrees stay out of ruff's view so a stale tree cannot mask lint."""
+    path = repo_root / "pyproject.toml"
+    if not path.is_file():
+        errors.append(f"{path}:1: pyproject.toml is missing")
+        return
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    ruff = (data.get("tool") or {}).get("ruff") or {}
+    if ".worktrees" not in (ruff.get("extend-exclude") or []):
+        errors.append(f"{path}: tool.ruff.extend-exclude must contain .worktrees")
+
+
+def _check_env_example(repo_root: Path, errors: list[str]) -> None:
+    """The documented API base stays discoverable from the example env file."""
+    if "# NEXTDNS_API_BASE=https://api.nextdns.io" not in _read_text(repo_root / ".env.example"):
+        errors.append(f"{repo_root / '.env.example'}: must document # NEXTDNS_API_BASE=https://api.nextdns.io")
+
+
+def check_repo(repo_root: Path) -> list[str]:
+    """Return invariant violations in the repository root's shipped files."""
+    errors: list[str] = []
+    _check_image_environment(repo_root, errors)
+    _check_ignore_hygiene(repo_root, errors)
+    _check_ruff_excludes(repo_root, errors)
+    _check_env_example(repo_root, errors)
+    return errors
+
+
+# --- entry points ------------------------------------------------------------
+
+
 def check_workflows(root: Path) -> list[str]:
     """Return a list of security invariant violations under ``root`` (``.github``)."""
     errors: list[str] = []
+    workflows_dir = root / "workflows"
     docker_publish_seen = False
 
     for path in sorted((*root.rglob("*.yml"), *root.rglob("*.yaml"))):
@@ -114,7 +1004,7 @@ def check_workflows(root: Path) -> list[str]:
         if node is None:
             continue
         _walk_yaml(node, path, errors)
-        if path.parent != root / "workflows":
+        if path.parent != workflows_dir:
             continue
         top = _as_map(node)
         if "permissions" not in top:
@@ -125,9 +1015,18 @@ def check_workflows(root: Path) -> list[str]:
 
     if not docker_publish_seen:
         errors.append(
-            f"{root / 'workflows' / 'docker-publish.{yml,yaml}'}:1: "
+            f"{workflows_dir / 'docker-publish.{yml,yaml}'}:1: "
             "docker-publish workflow is missing; fork-gate invariant cannot be verified"
         )
+
+    _check_required_workflows(workflows_dir, errors)
+    _check_checkout_credentials(workflows_dir, errors)
+    _check_weekly_maintenance(workflows_dir / "weekly-maintenance.yml", workflows_dir, errors)
+    _check_version_bumper(workflows_dir / "version-bumper.yml", errors)
+    _check_auto_release(workflows_dir / "auto-release.yml", errors)
+    _check_version_guard(workflows_dir / "version-guard.yml", errors)
+    _check_e2e_concurrency(workflows_dir, errors)
+    _check_pr_check_concurrency(workflows_dir, errors)
     return errors
 
 
@@ -140,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to the .github directory (default: .github)",
     )
     args = parser.parse_args(argv)
-    errors = check_workflows(args.root)
+    errors = check_workflows(args.root) + check_repo(args.root.parent)
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

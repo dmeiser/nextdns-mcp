@@ -31,6 +31,5 @@ def main() -> None:
     run_server()
 
 
-if __name__ == "__main__":  # pragma: no cover
-    # This guard runs only as a module entrypoint; main() itself is covered directly.
+if __name__ == "__main__":
     main()

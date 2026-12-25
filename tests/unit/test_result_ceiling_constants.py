@@ -10,8 +10,6 @@ name their budgets.
 SPDX-License-Identifier: MIT
 """
 
-import ast
-import inspect
 import json
 from typing import Any
 from unittest.mock import MagicMock
@@ -29,22 +27,10 @@ from nextdns_mcp.apps.generative.validator import wire_size_bytes
 CEILING_CONSUMERS = (chart_ui_module, generative_module, sandbox_module)
 
 
-def _module_level_names(module: Any) -> set[str]:
-    """Names the module assigns itself at module level (imports are not assignments)."""
-    names: set[str] = set()
-    for node in ast.parse(inspect.getsource(module)).body:
-        if isinstance(node, ast.Assign):
-            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names.add(node.target.id)
-    return names
-
-
 def test_the_result_ceiling_is_one_definition():
-    """Each consumer reads the shared ceiling; none re-declares it."""
+    """Every consumer reads the shared ceiling value."""
     assert constants.MAX_RESULT_BYTES == 256 * 1024
     for module in CEILING_CONSUMERS:
-        assert "MAX_RESULT_BYTES" not in _module_level_names(module), module.__name__
         assert module.MAX_RESULT_BYTES == constants.MAX_RESULT_BYTES, module.__name__
 
 

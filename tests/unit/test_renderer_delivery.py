@@ -153,8 +153,3 @@ def test_bundled_resources_read_over_streamable_http() -> None:
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait(timeout=10)
-
-
-@pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.alpine"))
-def test_both_images_default_to_the_bundled_renderer(dockerfile: str) -> None:
-    assert "PREFAB_BUNDLED_RENDERER=1" in (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")

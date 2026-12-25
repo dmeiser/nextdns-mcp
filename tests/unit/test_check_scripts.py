@@ -169,6 +169,911 @@ def test_check_coverage_rejects_bad_meta_and_branch_arcs(
 
 # --- check_workflows ------------------------------------------------------
 
+# The 40-hex SHA every fixture checkout pins; PINNED_USES accepts it.
+PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+
+DOCKER_PUBLISH_YAML = """\
+name: Build and Push Docker Image
+
+on:
+  workflow_run:
+    workflows: ["E2E Container"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-publish-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Determine release status
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: |
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    steps:
+      - name: Determine
+        run: echo "gate"
+
+  docker-publish:
+    name: Build and Push Docker Image (${{ matrix.variant }})
+    needs: [quality, gate]
+    if: >-
+      always() && needs.variants.result == 'success' &&
+      needs.variants.outputs.publish == 'true' &&
+      !contains(github.event.workflow_run.head_commit.message || '', '[skip-docker]') &&
+      ((github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main' &&
+      needs.gate.outputs.is_release == 'true') ||
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+      needs.quality.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        variant: [slim, alpine]
+    steps:
+      - name: Checkout code
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: docker build -t nextdns-mcp .
+"""
+
+WEEKLY_MAINTENANCE_YAML = """\
+name: Weekly Maintenance
+
+on:
+  schedule:
+    - cron: '0 7 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: weekly-maintenance
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check for Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      current_version: ${{ steps.detect.outputs.current_version }}
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Detect changes
+        id: detect
+        run: |
+          set -euo pipefail
+          echo "current_version=$(python3 scripts/version_sync.py get)" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: Prepare maintenance PR
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.open_pr.outputs.pr_number }}
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Upgrade dependencies
+        run: uv lock --upgrade
+      - name: Audit the upgraded lock
+        run: |
+          uv export --frozen --all-extras --no-emit-project --no-hashes \\
+            --output-file "$RUNNER_TEMP/requirements-audit.txt"
+          uvx --from 'pip-audit==2.10.1' pip-audit \\
+            --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
+      - name: Push release branch
+        env:
+          BRANCH_NAME: release/v0.0.0
+        run: |
+          set -euo pipefail
+          git push origin "$BRANCH_NAME"
+      - name: Open pull request
+        id: open_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH_NAME: release/v0.0.0
+        run: |
+          set -euo pipefail
+          PR_URL=$(gh pr create --head "$BRANCH_NAME" --base main --title "chore: weekly maintenance")
+          echo "pr_number=${PR_URL##* }" >> "$GITHUB_OUTPUT"
+
+  wait-checks:
+    name: Wait for PR Checks
+    needs: [check, prepare]
+    if: needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      pull-requests: read
+      checks: read
+    outputs:
+      checks_passed: ${{ steps.poll.outputs.checks_passed }}
+      head_sha: ${{ steps.poll.outputs.head_sha }}
+    steps:
+      - name: Poll checks
+        id: poll
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          POLL_TIMEOUT_SECONDS=5400
+          ATTEMPT=0
+          HEAD_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq '.headRefOid')
+          if [ -z "$HEAD_SHA" ]; then
+            echo "No check runs for $HEAD_SHA yet"
+            exit 1
+          fi
+          REQUIRED_CHECKS=(
+            "quality"
+            "unit-tests"
+            "pip-audit (uv.lock)"
+            "Analyze (actions)"
+            "Analyze (python)"
+            "Container build (arm64 slim)"
+            "Container build (arm64 alpine)"
+            "E2E Container (slim)"
+            "E2E Container (alpine)"
+            "CodeQL"
+            "Verify Release Labels"
+            "Verify Version Sync"
+            "openapi-lint"
+          )
+          REQUIRED_CHECKS_JSON=$(printf '%s\\n' "${REQUIRED_CHECKS[@]}" | jq -R -s -c 'split("\\n")')
+          while true; do
+            ATTEMPT=$((ATTEMPT + 1))
+            if CHECK_RUN_PAGES=$(gh api --paginate \\
+              "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100" 2>/dev/null); then
+              CHECKS_JSON=$(printf '%s\\n' "$CHECK_RUN_PAGES" | jq -s '[.[].check_runs[] | {name, status}]')
+            else
+              CHECKS_JSON="[]"
+            fi
+            MISSING=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" '
+              [$required[] | . as $name
+                | select((map(select(.name == $name and .status != "completed")) | length) == 0)
+                | .name] | join(" ")')
+            NON_SUCCESS=$(echo "$CHECKS_JSON" | jq -r --argjson required "$REQUIRED_CHECKS_JSON" '
+              [$required[] | . as $name
+                | select((map(select(.name == $name and .status == "completed"
+                  and .conclusion != "success")) | length) > 0)
+                | .name] | join(" ")')
+            if [ -n "$MISSING$NON_SUCCESS" ]; then
+              echo "Required check(s) still outstanding at $HEAD_SHA: $MISSING $NON_SUCCESS"
+            fi
+            if [ "$ATTEMPT" -ge 90 ]; then
+              echo "Timed out after ${POLL_TIMEOUT_SECONDS}s waiting for required checks at $HEAD_SHA"
+              echo "checks_passed=false" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+            sleep 60
+          done
+          echo "All required checks passed at $HEAD_SHA"
+          echo "checks_passed=true" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+  merge:
+    name: Merge PR
+    needs: [prepare, wait-checks]
+    if: needs.wait-checks.outputs.checks_passed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable auto-merge and wait for completion
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.wait-checks.outputs.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HEAD_SHA" ]; then
+            echo "No verified head SHA; refusing to merge." >&2
+            exit 1
+          fi
+          gh pr merge "$PR_NUMBER" --repo "$REPO" --merge --match-head-commit "$HEAD_SHA"
+          STATE=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state --jq '.state')
+          echo "merge state: $STATE"
+      - name: Dispatch post-merge checks on the merge commit
+        env:
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          MERGE_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeCommit --jq '.mergeCommit.oid')
+          VALIDATE_REF="post-merge-validate/${MERGE_SHA}"
+          gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true
+          gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"
+          echo "Dispatched post-merge gates on ${VALIDATE_REF}"
+
+  legacy: retired
+"""
+VERSION_BUMPER_YAML = """\
+name: Version Bumper (Auto-Sync)
+
+on:
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: version-bumper-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION_BUMP_FILES: __BUMP_FILES__
+
+jobs:
+  compute-bump:
+    name: Compute the bump patch
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      head_sha: ${{ steps.make_patch.outputs.head_sha }}
+      has_changes: ${{ steps.make_patch.outputs.has_changes }}
+      next_version: ${{ steps.update_version.outputs.next_version }}
+    steps:
+      - name: Checkout PR Branch
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          persist-credentials: false
+      - name: Checkout Main (Baseline)
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: main
+          path: main-ref
+          persist-credentials: false
+      - name: Calculate and Update Version
+        id: update_version
+        run: |
+          set -euo pipefail
+          NEXT_V=$(python3 main-ref/scripts/version_sync.py bump --root . --baseline main-ref)
+          echo "next_version=$NEXT_V" >> "$GITHUB_OUTPUT"
+      - name: Refresh Lockfile
+        run: uv lock
+      - name: Build Bump Patch
+        id: make_patch
+        run: |
+          set -euo pipefail
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          read -r -a BUMP_FILES <<< "$VERSION_BUMP_FILES"
+          git add -- "${BUMP_FILES[@]}"
+          git diff --cached --binary > "$RUNNER_TEMP/version-bump.patch"
+          echo "has_changes=true" >> "$GITHUB_OUTPUT"
+
+  apply-bump:
+    name: Apply the bump and push
+    needs: compute-bump
+    if: needs.compute-bump.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout PR Branch
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+          persist-credentials: false
+      - name: Checkout Main (Baseline)
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: main
+          path: main-ref
+          persist-credentials: false
+      - name: Apply Patch
+        env:
+          EXPECTED_HEAD_SHA: ${{ needs.compute-bump.outputs.head_sha }}
+          NEXT_VERSION: ${{ needs.compute-bump.outputs.next_version }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [[ ! "$EXPECTED_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing malformed head_sha output." >&2
+            exit 1
+          fi
+          if [ "$HEAD_SHA" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "PR head moved since the patch was generated." >&2
+            exit 1
+          fi
+          git apply --index --binary "$RUNNER_TEMP/version-bump.patch"
+          read -r -a BUMP_FILES <<< "$VERSION_BUMP_FILES"
+          ALLOW_ARGS=()
+          for file in "${BUMP_FILES[@]}"; do ALLOW_ARGS+=(-e "$file"); done
+          STAGED=$(git diff --cached --no-renames --name-only)
+          STATUS=0
+          UNEXPECTED=$(printf '%s\\n' "$STAGED" | grep -vxF "${ALLOW_ARGS[@]}" | grep -v '^$') || STATUS=$?
+          if [ "$STATUS" -gt 1 ]; then
+            echo "Allowlist check could not run." >&2
+            exit 1
+          fi
+          if [ -n "$UNEXPECTED" ]; then
+            echo "Patch touches files outside the version-bump allowlist." >&2
+            exit 1
+          fi
+          MODE_CHANGES=$(git diff --cached --summary)
+          if [ -n "$MODE_CHANGES" ]; then
+            echo "Patch contains file mode changes." >&2
+            exit 1
+          fi
+          BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}" | awk '$1 != "100644" { print $1, $4 }')
+          if [ -n "$BAD_TYPES" ]; then
+            echo "Staged bump files must be regular files." >&2
+            exit 1
+          fi
+          VERSION_FILES=("${BUMP_FILES[@]:0:${#BUMP_FILES[@]}-1}")
+          git checkout HEAD -- "${VERSION_FILES[@]}"
+          python3 -I -S main-ref/scripts/version_sync.py bump --root . --baseline main-ref
+          git add -- "${VERSION_FILES[@]}"
+          BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}" | awk '$1 != "100644" { print $1, $4 }')
+          if [ -n "$BAD_TYPES" ]; then
+            echo "Staged bump files must be regular files." >&2
+            exit 1
+          fi
+          git show :pyproject.toml > "$RUNNER_TEMP/staged-pyproject.toml"
+          git show :uv.lock > "$RUNNER_TEMP/staged-uv.lock"
+          cat > "$RUNNER_TEMP/lockcheck.py" <<'LOCKCHECK'
+          import re, sys, tomllib
+
+          def canonical(name):
+              return re.sub(r"[-_.]+", "-", str(name).lower())
+
+          with open(sys.argv[2], "rb") as handle:
+              doc = tomllib.load(handle)
+
+          entries = [e for e in doc["package"] if canonical(e["name"]) == "nextdns-mcp"]
+          if len(entries) != 1:
+              sys.exit("expected exactly one nextdns-mcp entry in the staged lockfile")
+          LOCKCHECK
+          python3 -I -S "$RUNNER_TEMP/lockcheck.py" "$RUNNER_TEMP/staged-pyproject.toml" "$RUNNER_TEMP/staged-uv.lock"
+      - name: Commit Bump
+        run: |
+          set -euo pipefail
+          git commit -m "chore: bump version"
+      - name: Push Bump
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)
+          GIT_CONFIG_COUNT=1 \\
+          GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \\
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_HEADER" \\
+          git push origin "$HEAD_REF"
+"""
+
+AUTO_RELEASE_YAML = """\
+name: Auto Release
+
+on:
+  workflow_run:
+    workflows: ["E2E Container"]
+    types: [completed]
+    branches: [main, "post-merge-validate/*"]
+
+concurrency:
+  group: auto-release-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+  actions: read
+
+jobs:
+  release:
+    name: Create release
+    if: >-
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'push') ||
+      (github.event.workflow_run.event == 'workflow_dispatch' &&
+      startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify the release gate
+        run: |
+          set -euo pipefail
+          echo "refusing to release unless the gate passes"
+          git diff --quiet "compare/${HEAD_SHA}...main" || echo "gate ok"
+      - name: Generate Release Notes and Create Release
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const existing = await github.rest.repos.getReleaseByTag({ tag });
+            if (existing) {
+              core.info("release already exists");
+            } else {
+              await github.rest.repos.createRelease({
+                tag,
+                target_commitish: headSha,
+              });
+            }
+      - name: Delete post-merge validation ref
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VALIDATE_REF: post-merge-validate/${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if ! out=$(gh api --method DELETE "repos/${REPO}/git/refs/heads/${VALIDATE_REF}" 2>&1); then
+            case "$out" in
+              *"Reference does not exist"*|*"Not Found"*) : ;;
+              *) echo "::warning::Failed to delete ${VALIDATE_REF}: ${out}" ;;
+            esac
+          fi
+"""
+
+VERSION_GUARD_YAML = """\
+name: Version Guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  merge_group:
+
+concurrency:
+  group: version-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  check-labels:
+    name: Verify Release Labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Pass through in merge queue
+        if: github.event_name == 'merge_group'
+        run: echo "labels were validated on the PR before queueing"
+      - name: Checkout main (baseline) for the label policy
+        uses: __PIN__ # v7.0.1
+        with:
+          ref: main
+          path: main
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Validate Labels
+        if: github.event_name != 'merge_group'
+        env:
+          PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          LABELS="$PR_LABELS"
+          SCRIPT="main/scripts/release_policy.py"
+          policy=$(python3 "$SCRIPT" evaluate --labels-json "$LABELS" 2>&1) || policy_status=$?
+          if [ "${policy_status:-0}" -ne 0 ]; then
+            echo "::error::release_policy.py failed" >&2
+            exit 1
+          fi
+          if printf '%s' "$policy" | jq -e '(.errors | index("no_release_with_bump")) != null' > /dev/null; then
+            echo "::error::no-release label cannot ship with a bump label" >&2
+            exit 1
+          fi
+          echo "label policy accepted"
+
+  check-sync:
+    name: Verify Version Sync
+    needs: check-labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify version sync
+        run: python3 scripts/version_sync.py check
+"""
+E2E_CONTAINER_YAML = """\
+name: E2E Container
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_live_writes:
+        description: 'Run the live-write suite'
+        type: boolean
+        default: 'false'
+
+concurrency:
+  group: nextdns-live-api
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: E2E Container (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        variant: [slim, alpine]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -t nextdns-mcp:e2e .
+      - name: Run the live suite
+        if: inputs.allow_live_writes == 'true'
+        env:
+          NEXTDNS_API_KEY: ${{ secrets.NEXTDNS_API_KEY }}
+        run: |
+          echo "running the live suite under the repo-wide queue"
+"""
+
+UNIT_TESTS_YAML = """\
+name: Unit Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: unit-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint
+        run: uv run ruff check src tests scripts
+
+  unit-tests:
+    name: unit-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        run: uv run pytest tests/unit
+
+  legacy: retired
+"""
+
+CODEQL_YAML = """\
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: python
+            build-mode: none
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Analyze
+        run: echo "analyzing ${{ matrix.language }}"
+"""
+
+PREMERGE_CONTAINER_BUILD_YAML = """\
+name: Pre-merge Container Build
+
+on:
+  pull_request:
+
+concurrency:
+  group: premerge-container-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  container-build:
+    name: Container build (${{ matrix.arch }} ${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64]
+        variant: [slim, alpine]
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test the image
+        run: docker build -t nextdns-mcp:premerge .
+"""
+
+OPENAPI_LINT_YAML = """\
+name: OpenAPI Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  openapi-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint OpenAPI spec
+        run: npm run lint:openapi
+"""
+
+DEPENDENCY_AUDIT_YAML = """\
+name: Dependency Audit
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
+
+concurrency:
+  group: dependency-audit-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    name: pip-audit (uv.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: __PIN__ # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Export locked dependencies
+        run: |
+          uv export --frozen --all-extras --no-emit-project --no-hashes \\
+            --output-file "$RUNNER_TEMP/requirements-audit.txt"
+      - name: Run pip-audit
+        run: |
+          uvx --from 'pip-audit==2.10.1' pip-audit \\
+            --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
+"""
+
+DOCKERFILE_SLIM = """\
+FROM python:3.15-slim
+ENV PYTHONPATH=/install:/app/src \\
+    PATH=/usr/local/bin:$PATH \\
+    FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\
+    PREFAB_BUNDLED_RENDERER=1
+LABEL org.opencontainers.image.version="0.0.0"
+"""
+
+DOCKERFILE_ALPINE = """\
+FROM python:3.15-alpine
+ENV PYTHONPATH=/install:/app/src \\
+    PATH=/usr/local/bin:$PATH \\
+    FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\
+    PREFAB_BUNDLED_RENDERER=1
+LABEL org.opencontainers.image.version="0.0.0"
+"""
+
+GITIGNORE = """\
+.env
+artifacts/
+base-record/
+.worktrees/
+!.npmrc
+"""
+
+DOCKERIGNORE = """\
+.worktrees/
+base-record/
+__pycache__/
+"""
+
+PYPROJECT_TOML = """\
+[project]
+name = "nextdns-mcp"
+version = "0.0.0"
+
+[tool.ruff]
+line-length = 120
+extend-exclude = [".worktrees"]
+"""
+
+ENV_EXAMPLE = """\
+# NextDNS MCP Server Configuration
+# NEXTDNS_API_KEY=your-api-key-here
+# Optional: REST base URL
+# NEXTDNS_API_BASE=https://api.nextdns.io
+"""
+
+
+def _write_workflow_repo(root: Path) -> Path:
+    """Write the full synthetic repository the workflow checker validates.
+
+    Every workflow, ignore file, image definition, and the example env are
+    built here from plain strings, so no test ever reads the live repository.
+    The pinned condition fragments are hardcoded literals: drift in the
+    checker's constants must fail this fixture, not ride along with it.
+    """
+    workflows = root / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    bump_files = " ".join([vf.path for vf in check_workflows.version_sync.VERSION_FILES] + ["uv.lock"])
+    texts = {
+        "docker-publish.yml": DOCKER_PUBLISH_YAML,
+        "weekly-maintenance.yml": WEEKLY_MAINTENANCE_YAML,
+        "version-bumper.yml": VERSION_BUMPER_YAML.replace("__BUMP_FILES__", bump_files),
+        "auto-release.yml": AUTO_RELEASE_YAML,
+        "version-guard.yml": VERSION_GUARD_YAML,
+        "e2e-container.yml": E2E_CONTAINER_YAML,
+        "unit-tests.yml": UNIT_TESTS_YAML,
+        "codeql.yml": CODEQL_YAML,
+        "premerge-container-build.yml": PREMERGE_CONTAINER_BUILD_YAML,
+        "openapi-lint.yml": OPENAPI_LINT_YAML,
+        "dependency-audit.yml": DEPENDENCY_AUDIT_YAML,
+    }
+    for name, text in texts.items():
+        (workflows / name).write_text(text.replace("__PIN__", PIN), encoding="utf-8")
+    # Workflow-less .github files: an empty document and a scalar document
+    # each exercise a different fail-closed path of the scanner.
+    (root / ".github" / "empty.yaml").write_text("", encoding="utf-8")
+    (root / ".github" / "scalar.yaml").write_text("just a scalar note\n", encoding="utf-8")
+    (root / "Dockerfile").write_text(DOCKERFILE_SLIM, encoding="utf-8")
+    (root / "Dockerfile.alpine").write_text(DOCKERFILE_ALPINE, encoding="utf-8")
+    (root / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
+    (root / ".dockerignore").write_text(DOCKERIGNORE, encoding="utf-8")
+    (root / "pyproject.toml").write_text(PYPROJECT_TOML, encoding="utf-8")
+    (root / ".env.example").write_text(ENV_EXAMPLE, encoding="utf-8")
+    return root
+
+
+def _all_errors(root: Path) -> list[str]:
+    """Both scans of the fixture repository, exactly as main() runs them."""
+    return check_workflows.check_workflows(root / ".github") + check_workflows.check_repo(root)
+
+
+def _run_mutations(repo: Path, mutations: tuple[tuple[str, str, str, str], ...]) -> None:
+    """For each ``(path, old, new, expected_fragment)``: apply the edit, require
+    the checker to report the fragment, and restore the pristine file.
+
+    Each mutation is judged on its own against the pristine fixture, so one
+    mutation cannot hide behind another mutation's errors.
+    """
+    for rel, old, new, fragment in mutations:
+        path = repo / rel
+        original = path.read_text(encoding="utf-8")
+        assert old in original, f"mutation anchor {old!r} is missing from {rel}"
+        path.write_text(original.replace(old, new, 1), encoding="utf-8")
+        try:
+            errors = _all_errors(repo)
+            matching = [err for err in errors if fragment in err]
+            assert matching, f"mutation {rel!r} did not report {fragment!r}: {errors!r}"
+        finally:
+            path.write_text(original, encoding="utf-8")
+
+
+WF = ".github/workflows/"
+
+# The weekly prepare audit step, verbatim, so a mutation can delete it whole.
+AUDIT_STEP = """\
+      - name: Audit the upgraded lock
+        run: |
+          uv export --frozen --all-extras --no-emit-project --no-hashes \\
+            --output-file "$RUNNER_TEMP/requirements-audit.txt"
+          uvx --from 'pip-audit==2.10.1' pip-audit \\
+            --requirement "$RUNNER_TEMP/requirements-audit.txt" --progress-spinner off
+"""
+
+
+def test_check_workflows_passes_on_valid_fixture(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The full synthetic repository passes both scans and main() says so."""
+    root = _write_workflow_repo(tmp_path)
+    assert check_workflows.main(["--root", str(root / ".github")]) == 0
+    assert "Workflow security invariants passed." in capsys.readouterr().out
+
+
+def test_check_workflows_main_reports_failures(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A violated invariant reddens main() and lands on stderr, not stdout."""
+    root = _write_workflow_repo(tmp_path)
+    (root / ".github" / "workflows" / "unit-tests.yml").write_text(
+        "jobs:\n  build:\n    permissions: write-all\n    steps:\n      - uses: actions/checkout@v4\n",
+        encoding="utf-8",
+    )
+    assert check_workflows.main(["--root", str(root / ".github")]) == 1
+    err = capsys.readouterr().err
+    assert "unpinned uses" in err
+    assert "write-all permissions" in err
+
 
 def _valid_docker_publish_yaml() -> str:
     return (
@@ -185,16 +1090,6 @@ def _valid_docker_publish_yaml() -> str:
         "    steps:\n"
         "      - uses: ./local-action\n"
     )
-
-
-def test_check_workflows_passes_on_valid_fixture(tmp_path: Path) -> None:
-    root = tmp_path / ".github"
-    wf = root / "workflows"
-    wf.mkdir(parents=True)
-    (wf / "docker-publish.yml").write_text(_valid_docker_publish_yaml(), encoding="utf-8")
-    (wf / "empty.yml").write_text("", encoding="utf-8")
-    (root / "action.yml").write_text("name: helper\nruns:\n  steps:\n    - uses: ./sub\n", encoding="utf-8")
-    assert check_workflows.main(["--root", str(root)]) == 0
 
 
 def test_check_workflows_catches_all_security_violations(tmp_path: Path) -> None:
@@ -224,15 +1119,6 @@ def test_check_workflows_catches_all_security_violations(tmp_path: Path) -> None
     assert any("gate if changed" in err for err in errors)
     assert any("job needs must include quality and gate" in err for err in errors)
     assert any("job if changed" in err for err in errors)
-
-
-def test_check_workflows_helper_branches() -> None:
-    assert check_workflows._as_map(None) == {}
-    assert check_workflows._extract_needs(None) == (set(), "missing needs")
-    seq = yaml.compose("[a, b]")
-    assert check_workflows._extract_needs(seq) == ({"a", "b"}, "a, b")
-    mapping = yaml.compose("{a: 1}")
-    assert check_workflows._extract_needs(mapping)[0] == set()
 
 
 def test_check_workflows_gate_publish_and_needs_variants(tmp_path: Path) -> None:
@@ -268,6 +1154,904 @@ def test_check_workflows_gate_publish_and_needs_variants(tmp_path: Path) -> None
     assert not any("job needs must include" in err for err in mixed_needs)
 
 
+def test_check_workflows_weekly_prepare_mutations(tmp_path: Path) -> None:
+    """The prepare gate's upgrade, audit pin, and export-flag contracts."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (WF + "weekly-maintenance.yml", "uv lock --upgrade", "uv lock", "prepare must still upgrade dependencies"),
+            (WF + "weekly-maintenance.yml", AUDIT_STEP, "", "prepare must run pip-audit against the upgraded lock"),
+            (
+                WF + "weekly-maintenance.yml",
+                "uv export --frozen",
+                "uv sync --frozen",
+                "must read the locked graph (uv export)",
+            ),
+            (WF + "dependency-audit.yml", "'pip-audit==2.10.1'", "'pip-audit'", "no longer pins pip-audit"),
+            (
+                WF + "weekly-maintenance.yml",
+                "'pip-audit==2.10.1'",
+                "'pip-audit==9.9.9'",
+                "scanner pin must match dependency-audit.yml",
+            ),
+            (WF + "dependency-audit.yml", " --no-hashes", "", "changed its export flags; update --no-hashes"),
+            (WF + "weekly-maintenance.yml", " --frozen", "", "must match dependency-audit.yml on --frozen"),
+        ),
+    )
+
+
+def test_check_workflows_weekly_gate_and_merge_mutations(tmp_path: Path) -> None:
+    """The weekly gate's head export, jq shape, poll fragments, and merge binding."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "weekly-maintenance.yml",
+                "head_sha: ${{ steps.poll.outputs.head_sha }}",
+                "head_sha: ${{ steps.poll.outputs.other }}",
+                "must export the verified head as outputs.head_sha",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "MISSING=$(echo",
+                "OUTSTANDING=$(echo",
+                "the MISSING jq program is missing",
+            ),
+            (WF + "weekly-maintenance.yml", 'CHECKS_JSON="[]"', 'CHECKS_JSON=""', "wait-checks poll is missing"),
+            (
+                WF + "weekly-maintenance.yml",
+                "          sleep 60",
+                '          false || echo "[]"\n          sleep 60',
+                "must not contain",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "HEAD_SHA: ${{ needs.wait-checks.outputs.head_sha }}",
+                "HEAD_SHA: ${{ github.sha }}",
+                "merge must bind HEAD_SHA",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "HEAD_SHA: ${{ needs.wait-checks.outputs.head_sha }}\n          REPO: ${{ github.repository }}",
+                "HEAD_SHA: ${{ needs.wait-checks.outputs.head_sha }}\n          REPO: ${{ github.repository_owner }}",
+                "merge must set REPO",
+            ),
+            (WF + "weekly-maintenance.yml", ' --match-head-commit "$HEAD_SHA"', "", "merge must keep"),
+            (
+                WF + "weekly-maintenance.yml",
+                'gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true',
+                'gh workflow run e2e-container.yml --repo "$REPO" --ref main',
+                "must not target --ref main",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "  merge:\n    name: Merge PR",
+                "  merged:\n    name: Merge PR",
+                "merge job is missing or is not a mapping",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "  legacy: retired",
+                "  legacy: retired\n  release:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - name: publish\n        run: gh release create v1",
+                "must not add a release job",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "  legacy: retired",
+                "  legacy: retired\n  stray:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - name: poke\n        run: gh release view v1",
+                "calls gh without --repo and has no checkout",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                'HEAD_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq \'.headRefOid\')',
+                'HEAD_SHA="deadbeef"',
+                "wait-checks must query the pull request",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                'gh pr merge "$PR_NUMBER" --repo "$REPO" --merge',
+                'gh pr merge "$PR_NUMBER" --merge',
+                "merge calls gh pr without repository context",
+            ),
+            (WF + "weekly-maintenance.yml", '            "openapi-lint"\n', "", "required gate misses produced checks"),
+            (
+                WF + "weekly-maintenance.yml",
+                '            "CodeQL"\n',
+                '            "CodeQL"\n            "ghost-check"\n',
+                "required gate names checks no workflow produces",
+            ),
+            (
+                WF + "weekly-maintenance.yml",
+                "REQUIRED_CHECKS=(",
+                "REQUIRED_NAMES=(",
+                "must declare the REQUIRED_CHECKS array",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_version_bumper_mutations(tmp_path: Path) -> None:
+    """The bumper's allowlist source, re-lock leg, and single write leg."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "version-bumper.yml",
+                "Dockerfile.alpine uv.lock",
+                "Dockerfile.alpine",
+                "VERSION_BUMP_FILES must equal",
+            ),
+            (
+                WF + "version-bumper.yml",
+                'git add -- "${BUMP_FILES[@]}"',
+                "git add .",
+                "compute-bump must stage from VERSION_BUMP_FILES",
+            ),
+            (
+                WF + "version-bumper.yml",
+                "permissions:\n  contents: read\n\nenv:",
+                "permissions:\n  contents: write\n\nenv:",
+                "workflow-level permissions must stay contents: read",
+            ),
+            (WF + "version-bumper.yml", "run: uv lock", "run: uv sync", "lost the leg that re-locks"),
+            (
+                WF + "version-bumper.yml",
+                "    permissions:\n      contents: write",
+                "    permissions:\n      contents: read",
+                "exactly one leg may hold contents: write (found 0)",
+            ),
+            (
+                WF + "version-bumper.yml",
+                "    outputs:\n      head_sha:",
+                "    permissions:\n      contents: write\n    outputs:\n      head_sha:",
+                "exactly one leg may hold contents: write (found 2)",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_auto_release_mutations(tmp_path: Path) -> None:
+    """The trigger branches, the release clause, the gate, and the ref cleanup."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "auto-release.yml",
+                'branches: [main, "post-merge-validate/*"]',
+                "branches: [main]",
+                "must watch main and post-merge-validate/* branches",
+            ),
+            (WF + "auto-release.yml", "  workflow_run:\n", "  workflow_dispatch:\n", "must trigger on workflow_run"),
+            (
+                WF + "auto-release.yml",
+                "github.event.workflow_run.event == 'push') ||",
+                "github.event.workflow_run.event == 'pull_request') ||",
+                "main release clause must stay push-gated",
+            ),
+            (
+                WF + "auto-release.yml",
+                "github.event.workflow_run.event == 'push') ||",
+                "github.event.workflow_run.event == 'push' && "
+                "github.event.workflow_run.event == 'workflow_dispatch') ||",
+                "must not admit workflow_dispatch",
+            ),
+            (
+                WF + "auto-release.yml",
+                "github.event.workflow_run.event == 'workflow_dispatch' &&",
+                "github.event.workflow_run.event == 'schedule' &&",
+                "validation clause must require workflow_dispatch",
+            ),
+            (
+                WF + "auto-release.yml",
+                "startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')",
+                "startsWith(github.event.workflow_run.head_branch, 'refs/heads/')",
+                "must stay scoped to post-merge-validate refs",
+            ),
+            (
+                WF + "auto-release.yml",
+                "      - name: Verify the release gate\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          echo "refusing to release unless the gate passes"\n'
+                '          git diff --quiet "compare/${HEAD_SHA}...main" || echo "gate ok"\n',
+                "      - name: Verify the release gate\n",
+                "the release gate must",
+            ),
+            (
+                WF + "auto-release.yml",
+                "Delete post-merge validation ref",
+                "Delete stale ref",
+                "must clean up the post-merge validation ref",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_e2e_queue_mutations(tmp_path: Path) -> None:
+    """The E2E queue, job shape, and the no-borrowed-group rule."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "e2e-container.yml",
+                "group: nextdns-live-api",
+                "group: e2e-queue-renamed",
+                "must hold the nextdns-live-api concurrency group",
+            ),
+            (WF + "e2e-container.yml", "  queue: max\n", "", "queue must be max"),
+            (
+                WF + "e2e-container.yml",
+                "cancel-in-progress: false",
+                "cancel-in-progress: true",
+                "must never cancel a suite in progress",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "  e2e:\n    name: E2E Container (${{ matrix.variant }})\n",
+                "  e2e:\n    name: E2E Container (${{ matrix.variant }})\n"
+                "    concurrency:\n      group: e2e-job-lock\n",
+                "must rely on the workflow-level queue",
+            ),
+            (WF + "e2e-container.yml", "max-parallel: 1", "max-parallel: 2", "must serialize the image variants"),
+            (
+                WF + "e2e-container.yml",
+                "  e2e:\n    name: E2E Container (${{ matrix.variant }})\n",
+                "  e2e:\n    name: E2E Container (${{ matrix.variant }})\n    environment: production\n",
+                "must not gate on an environment reviewer",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "timeout-minutes: 120",
+                "timeout-minutes: 60",
+                "must bound a hung suite at 120 minutes",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "      - name: Build the image\n        run:",
+                "      - name: Build the image\n        timeout-minutes: 5\n        run:",
+                "a step timeout would SIGTERM",
+            ),
+            (
+                WF + "e2e-container.yml",
+                'echo "running the live suite under the repo-wide queue"',
+                'echo "acquiring live_api_lock"; echo "running the live suite"',
+                "runs under the queue without a lease",
+            ),
+            (
+                WF + "e2e-container.yml",
+                "    permissions:\n      contents: read",
+                "    permissions:\n      contents: write",
+                "must not hold contents: write",
+            ),
+            (
+                WF + "unit-tests.yml",
+                "group: unit-tests-${{ github.workflow }}-${{ github.ref }}",
+                "group: nextdns-live-api",
+                "must not share the E2E concurrency group",
+            ),
+            (
+                WF + "unit-tests.yml",
+                "  quality:\n    name: quality\n",
+                "  quality:\n    name: quality\n    concurrency:\n      group: nextdns-live-api\n",
+                "job 'quality' must not share the E2E concurrency group",
+            ),
+            (
+                WF + "unit-tests.yml",
+                "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+                "cancel-in-progress: false",
+                "must cancel superseded PR runs",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_checkout_and_publish_mutations(tmp_path: Path) -> None:
+    """The credential rule fires per checkout, and needs must name quality and gate."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "unit-tests.yml",
+                "        with:\n          persist-credentials: false\n      - name: Lint",
+                "        with: {}\n      - name: Lint",
+                "checkout must set persist-credentials: false",
+            ),
+            (
+                WF + "e2e-container.yml",
+                f"uses: {PIN}",
+                "uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069",
+                "the E2E workflow lost its container-build checkout",
+            ),
+            (
+                WF + "docker-publish.yml",
+                "    needs: [quality, gate]\n",
+                "",
+                "job needs must include quality and gate: 'missing needs'",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_reports_missing_workflows(tmp_path: Path) -> None:
+    """A contract workflow that vanishes is reported, not silently skipped."""
+    root = _write_workflow_repo(tmp_path)
+    (root / ".github" / "workflows" / "weekly-maintenance.yml").unlink()
+    errors = check_workflows.check_workflows(root / ".github")
+    assert any("missing contract workflows" in err and "weekly-maintenance.yml" in err for err in errors)
+    (root / ".github" / "workflows" / "docker-publish.yml").unlink()
+    errors = check_workflows.check_workflows(root / ".github")
+    assert any("docker-publish workflow is missing" in err for err in errors)
+
+
+def test_check_repo_root_mutations(tmp_path: Path) -> None:
+    """The image ENV contract, ignore hygiene, ruff excludes, and the env example."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                "Dockerfile",
+                "FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto",
+                "FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=false",
+                "FASTMCP_HTTP_HOST_ORIGIN_PROTECTION must be 'auto'",
+            ),
+            (
+                "Dockerfile.alpine",
+                "PREFAB_BUNDLED_RENDERER=1",
+                "PREFAB_BUNDLED_RENDERER=0",
+                "PREFAB_BUNDLED_RENDERER must be '1'",
+            ),
+            (".gitignore", "artifacts/\n", "", "must ignore artifacts/"),
+            (".gitignore", "!.npmrc\n", "!artifacts/\n", "must not re-include artifacts/"),
+            (".dockerignore", ".worktrees/\n", "", "must ignore .worktrees/"),
+            (
+                "pyproject.toml",
+                'extend-exclude = [".worktrees"]',
+                'extend-exclude = [".venv"]',
+                "extend-exclude must contain .worktrees",
+            ),
+            (
+                ".env.example",
+                "# NEXTDNS_API_BASE=https://api.nextdns.io\n",
+                "",
+                "must document # NEXTDNS_API_BASE=https://api.nextdns.io",
+            ),
+        ),
+    )
+
+
+def test_check_repo_missing_files_fail_closed(tmp_path: Path) -> None:
+    """A missing image definition or pyproject is an error, never a pass."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original_dockerfile = dockerfile.read_text(encoding="utf-8")
+    dockerfile.unlink()
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("the shipped image definition is missing" in err for err in errors)
+    finally:
+        dockerfile.write_text(original_dockerfile, encoding="utf-8")
+
+    pyproject = root / "pyproject.toml"
+    original_pyproject = pyproject.read_text(encoding="utf-8")
+    pyproject.unlink()
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("pyproject.toml is missing" in err for err in errors)
+    finally:
+        pyproject.write_text(original_pyproject, encoding="utf-8")
+
+
+def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
+    """The shape helpers, probed at the boundaries the fixtures never reach."""
+    mapping = yaml.compose("a: 1\n")
+    assert set(check_workflows._as_map(mapping)) == {"a"}
+    assert check_workflows._load_workflow(tmp_path / "missing.yml") == {}
+    scalar = tmp_path / "scalar.yml"
+    scalar.write_text("just a note\n", encoding="utf-8")
+    assert check_workflows._load_workflow(scalar) == {}
+    assert check_workflows._read_text(tmp_path / "missing.txt") == ""
+    assert check_workflows._steps({}) == []
+    job = {"steps": [{"run": "echo hi"}, "not-a-mapping", {"uses": "actions/checkout@abc"}]}
+    assert check_workflows._step_scripts(job) == ["echo hi"]
+    assert len(check_workflows._checkout_steps(job)) == 1
+
+    errors: list[str] = []
+    assert check_workflows._job({}, "merge", tmp_path / "w.yml", errors) == {}
+    assert any("merge job is missing" in err for err in errors)
+    errors = []
+    assert check_workflows._job({"jobs": {"merge": "retired"}}, "merge", tmp_path / "w.yml", errors) == {}
+    assert any("is not a mapping" in err for err in errors)
+
+    bare_on = yaml.safe_load("on:\n  schedule:\n    - cron: '0 7 * * 0'\n")
+    assert check_workflows._triggers(bare_on).get("schedule") is not None
+    assert check_workflows._triggers({"on": {"workflow_dispatch": None}}) == {"workflow_dispatch": None}
+    assert check_workflows._triggers({}) == {}
+    assert check_workflows._triggers({"on": "schedule"}) == {}
+
+    assert check_workflows._logical_lines("a \\\nb") == ["a \\ b"]
+    assert check_workflows._logical_lines("echo one \\\n") == ["echo one \\"]
+    assert check_workflows._logical_lines("") == []
+    assert check_workflows._dependency_audit_reference(tmp_path / "empty-wf") == ""
+
+    empty_wf = tmp_path / "empty-workflows"
+    empty_wf.mkdir()
+    errors = []
+    check_workflows._check_checkout_credentials(empty_wf, errors)
+    assert any("no workflow checks out the repository" in err for err in errors)
+    assert any("lost its container-build checkout" in err for err in errors)
+
+
+def test_produced_check_run_names_probe(tmp_path: Path) -> None:
+    """Nameless jobs fall back to the job id; unexpanded templates are not names."""
+    wf = tmp_path / "workflows"
+    wf.mkdir()
+    (wf / "openapi-lint.yml").write_text(
+        "jobs:\n"
+        "  plain:\n"
+        "    steps: []\n"
+        "  legacy: retired\n"
+        "  fancy:\n"
+        "    name: Fancy (${{ github.event_name }})\n"
+        "    steps: []\n"
+        "  axed:\n"
+        "    name: Axed (${{ matrix.arch }})\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        arch: [arm64]\n"
+        "    steps: []\n"
+        "  coded:\n"
+        "    name: Coded (${{ matrix.language }})\n"
+        "    strategy:\n"
+        "      matrix:\n"
+        "        include:\n"
+        "          - language: actions\n"
+        "    steps: []\n",
+        encoding="utf-8",
+    )
+    names = check_workflows._produced_check_run_names(wf)
+    assert names == {"plain", "Axed (arm64)", "Coded (actions)"}
+
+
+def test_wait_check_deadline_probes() -> None:
+    """Every non-pass outcome of the poll must red the job."""
+    path = Path("weekly.yml")
+    clean = {"steps": [{"run": "echo Timed out after 90s\nexit 1\necho 2 check(s) failed:\nexit 1\nfi\n"}]}
+    errors: list[str] = []
+    check_workflows._check_wait_check_deadlines(clean, path, errors)
+    assert errors == []
+
+    errors = []
+    check_workflows._check_wait_check_deadlines({"steps": [{"run": "echo Timed out after 90s"}]}, path, errors)
+    assert any("must fail the job" in err for err in errors)
+
+    errors = []
+    check_workflows._check_wait_check_deadlines(
+        {"steps": [{"run": "echo Timed out after 90s\nexit 1\necho 2 check(s) failed:\necho quiet\nfi\n"}]},
+        path,
+        errors,
+    )
+    assert any("failed check set must red the job" in err for err in errors)
+
+
+def test_merge_contract_probes() -> None:
+    """The merge binding and post-merge dispatch, probed job by job."""
+    path = Path("weekly.yml")
+    merge_run = (
+        'if [ -z "$HEAD_SHA" ]; then exit 1; fi\n'
+        'gh pr merge "$PR_NUMBER" --repo "$REPO" --merge --match-head-commit "$HEAD_SHA"\n'
+        'gh pr view "$PR_NUMBER" --repo "$REPO" --json state\n'
+    )
+    dispatch_run = (
+        'MERGE_SHA=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeCommit)\n'
+        'VALIDATE_REF="post-merge-validate/${MERGE_SHA}"\n'
+        'gh workflow run e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true\n'
+        'gh workflow run unit-tests.yml --repo "$REPO" --ref "$VALIDATE_REF"\n'
+    )
+    merge_env = {"HEAD_SHA": "${{ needs.wait-checks.outputs.head_sha }}", "REPO": "${{ github.repository }}"}
+    good = {
+        "permissions": {"actions": "write"},
+        "steps": [
+            {
+                "name": "merge",
+                "run": merge_run,
+                "env": merge_env,
+            },
+            {"name": "dispatch", "run": dispatch_run},
+        ],
+    }
+    errors: list[str] = []
+    check_workflows._check_merge(good, path, errors)
+    assert errors == []
+
+    errors = []
+    check_workflows._check_merge({**good, "permissions": {}}, path, errors)
+    assert any("actions: write" in err for err in errors)
+
+    errors = []
+    check_workflows._check_merge({"permissions": {"actions": "write"}, "steps": [{"run": dispatch_run}]}, path, errors)
+    assert any("must merge the pull request" in err for err in errors)
+
+    errors = []
+    bad_env = {
+        "permissions": {"actions": "write"},
+        "steps": [
+            {
+                "name": "merge",
+                "run": merge_run,
+                "env": {"HEAD_SHA": "${{ github.sha }}", "REPO": "${{ github.repository_owner }}"},
+            },
+            {"name": "dispatch", "run": dispatch_run},
+        ],
+    }
+    check_workflows._check_merge(bad_env, path, errors)
+    assert any("bind HEAD_SHA" in err for err in errors)
+    assert any("set REPO" in err for err in errors)
+
+    errors = []
+    no_fragment = {
+        "permissions": {"actions": "write"},
+        "steps": [
+            {
+                "name": "merge",
+                "run": merge_run.replace(' --match-head-commit "$HEAD_SHA"', ""),
+                "env": merge_env,
+            },
+            {"name": "dispatch", "run": dispatch_run},
+        ],
+    }
+    check_workflows._check_merge(no_fragment, path, errors)
+    assert any("merge must keep" in err for err in errors)
+
+    errors = []
+    bad_dispatch = {
+        "permissions": {"actions": "write"},
+        "steps": [
+            {"name": "merge", "run": merge_run, "env": merge_env},
+            {
+                "name": "dispatch",
+                "run": dispatch_run.replace(
+                    'e2e-container.yml --repo "$REPO" --ref "$VALIDATE_REF" -f allow_live_writes=true',
+                    'e2e-container.yml --repo "$REPO" --ref main',
+                ),
+            },
+        ],
+    }
+    check_workflows._check_merge(bad_dispatch, path, errors)
+    assert any("must dispatch the post-merge gates" in err for err in errors)
+    assert any("must not target --ref main" in err for err in errors)
+
+
+def test_baseline_checkout_probes() -> None:
+    """The baseline checkout pins main, narrows to scripts, and runs first."""
+    path = Path("version-guard.yml")
+    baseline = {
+        "name": check_workflows.BASELINE_CHECKOUT_STEP,
+        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "with": {"ref": "main", "path": "main", "sparse-checkout": "scripts"},
+    }
+    validate = {"name": "Validate Labels", "run": "set -euo pipefail"}
+
+    errors: list[str] = []
+    check_workflows._check_baseline_checkout(baseline, [validate, baseline], path, errors)
+    assert any("must run before Validate Labels" in err for err in errors)
+
+    errors = []
+    check_workflows._check_baseline_checkout(baseline, [baseline, validate], path, errors)
+    assert errors == []
+
+    errors = []
+    wrong_use = {"uses": "docker/setup-python@abc", "name": check_workflows.BASELINE_CHECKOUT_STEP}
+    check_workflows._check_baseline_checkout(wrong_use, [wrong_use, validate], path, errors)
+    assert any("must use actions/checkout" in err for err in errors)
+
+    errors = []
+    drifting = {
+        "name": check_workflows.BASELINE_CHECKOUT_STEP,
+        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "with": {"ref": "${{ github.ref }}", "path": "pr", "sparse-checkout": "src"},
+    }
+    check_workflows._check_baseline_checkout(drifting, [drifting, validate], path, errors)
+    assert any("pin main into main/" in err for err in errors)
+    assert any("narrow to the scripts tree" in err for err in errors)
+    assert any("must not follow the event ref" in err for err in errors)
+
+    errors = []
+    no_with = {
+        "name": check_workflows.BASELINE_CHECKOUT_STEP,
+        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    }
+    check_workflows._check_baseline_checkout(no_with, [no_with, validate], path, errors)
+    assert any("pin main into main/" in err for err in errors)
+    assert any("narrow to the scripts tree" in err for err in errors)
+
+
+def test_version_guard_validate_labels_probe(tmp_path: Path) -> None:
+    """Validate Labels must open with set -euo pipefail, whatever the body."""
+    wf = tmp_path / "workflows"
+    wf.mkdir()
+    path = wf / "version-guard.yml"
+    path.write_text(
+        "jobs:\n"
+        "  check-labels:\n"
+        "    permissions:\n"
+        "      contents: read\n"
+        "      pull-requests: read\n"
+        "    steps:\n"
+        f"      - name: {check_workflows.BASELINE_CHECKOUT_STEP}\n"
+        f"        uses: {PIN}\n"
+        "        with:\n"
+        "          ref: main\n"
+        "          path: main\n"
+        "          sparse-checkout: scripts\n"
+        "      - name: Validate Labels\n"
+        "        run: echo not the policy runner\n",
+        encoding="utf-8",
+    )
+    errors: list[str] = []
+    check_workflows._check_version_guard(path, errors)
+    assert any("must run under set -euo pipefail" in err for err in errors)
+
+
+def test_interpreter_and_push_isolation_probes() -> None:
+    """The write leg runs isolated interpreters on trusted paths and one push."""
+    path = Path("version-bumper.yml")
+
+    errors: list[str] = []
+    check_workflows._check_interpreter_isolation("python3 scripts/version_sync.py bump", path, errors)
+    assert any("isolated mode" in err for err in errors)
+
+    errors = []
+    check_workflows._check_interpreter_isolation("python3 -I -S pr-scripts/helper.py", path, errors)
+    assert any("trusted scripts" in err for err in errors)
+
+    errors = []
+    check_workflows._check_interpreter_isolation(
+        'python3 -I -S main-ref/scripts/version_sync.py bump\npython3 -I -S "$RUNNER_TEMP/lockcheck.py"', path, errors
+    )
+    assert errors == []
+
+    errors = []
+    check_workflows._check_push_isolation(
+        {
+            "steps": [
+                {"run": "git push origin one", "env": {"GH_TOKEN": "t"}},
+                {"run": "git push origin two", "env": {"GH_TOKEN": "t"}},
+            ]
+        },
+        path,
+        errors,
+    )
+    assert any("isolate the push in its own step" in err for err in errors)
+
+    errors = []
+    check_workflows._check_push_isolation({"steps": [{"run": "git commit -m x"}]}, path, errors)
+    assert any("isolate the push" in err for err in errors)
+
+    errors = []
+    check_workflows._check_push_isolation({"steps": [{"run": "git push origin x"}]}, path, errors)
+    assert any("push step must hold the token" in err for err in errors)
+
+    errors = []
+    check_workflows._check_push_isolation(
+        {
+            "steps": [
+                {"name": "push", "run": "git push origin x", "env": {"GH_TOKEN": "t"}},
+                {"name": "other", "run": "echo hi", "env": {"GH_TOKEN": "t"}},
+            ]
+        },
+        path,
+        errors,
+    )
+    assert any("no step besides the push" in err for err in errors)
+
+    errors = []
+    check_workflows._check_push_isolation(
+        {
+            "steps": [
+                {"name": "other", "run": "echo hi"},
+                {"name": "push", "run": "git push origin x", "env": {"GH_TOKEN": "t"}},
+            ]
+        },
+        path,
+        errors,
+    )
+    assert errors == []
+
+
+def test_write_leg_contract_probe() -> None:
+    """A deliberately broken write leg trips every rule at once."""
+    path = Path("version-bumper.yml")
+    broken = {
+        "steps": [
+            {"name": "checkout", "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "with": {}},
+            {"name": "apply", "run": "uv lock\npython3 helper.py\ngit apply\ngit commit"},
+            {"name": "push", "run": "git push origin x"},
+        ],
+    }
+    errors: list[str] = []
+    check_workflows._check_write_leg(broken, "apply-bump", path, errors)
+    assert any("must bound credential exposure" in err for err in errors)
+    assert any("must not persist the write token" in err for err in errors)
+    assert any("the write leg must" in err for err in errors)
+    assert any("must not run" in err for err in errors)
+    assert any("isolated mode" in err for err in errors)
+    assert any("regular staged bump files" in err for err in errors)
+    assert any("push step must hold the token" in err for err in errors)
+
+
+def test_pr_code_leg_probe() -> None:
+    """The PR-code leg stays read-only, bounded, and credential-free."""
+    path = Path("version-bumper.yml")
+    job = {
+        "permissions": {"contents": "write"},
+        "steps": [{"name": "co", "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "with": {}}],
+    }
+    errors: list[str] = []
+    check_workflows._check_pr_code_leg(job, "compute-bump", path, errors)
+    assert any("must not hold contents: write" in err for err in errors)
+    assert any("must bound a hung dependency index" in err for err in errors)
+    assert any("must not leave a Git authorization" in err for err in errors)
+
+    errors = []
+    check_workflows._check_pr_code_leg(
+        {"permissions": {"contents": "read"}, "timeout-minutes": 15, "steps": []}, "compute-bump", path, errors
+    )
+    assert any("lost its checkout" in err for err in errors)
+
+
+def test_bump_inputs_and_concurrency_probes() -> None:
+    """The allowlist source and the per-PR serialization, probed directly."""
+    path = Path("version-bumper.yml")
+    doc = {"env": {"VERSION_BUMP_FILES": "wrong files"}, "jobs": {"compute-bump": {"steps": []}}}
+    errors: list[str] = []
+    check_workflows._check_bump_inputs(doc, path, errors)
+    assert any("VERSION_BUMP_FILES must equal" in err for err in errors)
+    assert any("compute-bump must stage from VERSION_BUMP_FILES" in err for err in errors)
+
+    good_files = " ".join([vf.path for vf in check_workflows.version_sync.VERSION_FILES] + ["uv.lock"])
+    doc = {
+        "env": {"VERSION_BUMP_FILES": good_files},
+        "jobs": {"compute-bump": {"steps": [{"run": 'git add -- "${BUMP_FILES[@]}"'}]}},
+    }
+    errors = []
+    check_workflows._check_bump_inputs(doc, path, errors)
+    assert errors == []
+
+    errors = []
+    check_workflows._check_bump_concurrency(
+        {"concurrency": {"group": "wrong", "cancel-in-progress": True}}, path, errors
+    )
+    assert any("serialise per pull request" in err for err in errors)
+    assert any("do not cancel" in err for err in errors)
+
+    errors = []
+    check_workflows._check_bump_concurrency(
+        {
+            "concurrency": {
+                "group": "version-bumper-${{ github.event.pull_request.number }}",
+                "cancel-in-progress": False,
+            }
+        },
+        path,
+        errors,
+    )
+    assert errors == []
+
+
+def test_auto_release_step_probes() -> None:
+    """Ref cleanup and release creation, probed step by step."""
+    path = Path("auto-release.yml")
+
+    errors: list[str] = []
+    check_workflows._check_ref_cleanup([], path, errors)
+    assert any("must clean up the post-merge validation ref" in err for err in errors)
+
+    errors = []
+    check_workflows._check_ref_cleanup(
+        [{"name": "Delete post-merge validation ref", "if": "failure()", "run": "x"}], path, errors
+    )
+    assert any("must run even when the job failed" in err for err in errors)
+
+    errors = []
+    check_workflows._check_ref_cleanup(
+        [{"name": "Delete post-merge validation ref", "if": "always()", "run": "gh api --method DELETE x"}],
+        path,
+        errors,
+    )
+    assert any("tolerate only the not-found case" in err for err in errors)
+
+    errors = []
+    check_workflows._check_ref_cleanup(
+        [{"name": "Delete post-merge validation ref", "if": "always()", "run": "del || true"}], path, errors
+    )
+    assert any("log a genuine delete failure" in err for err in errors)
+
+    errors = []
+    check_workflows._check_ref_cleanup(
+        [
+            {
+                "name": "Delete post-merge validation ref",
+                "if": "always()",
+                "run": 'case "$out" in *"Reference does not exist"*|*"Not Found"*) : ;; esac',
+            }
+        ],
+        path,
+        errors,
+    )
+    assert errors == []
+
+    errors = []
+    check_workflows._check_release_creation([], path, errors)
+    assert any("must create the release" in err for err in errors)
+
+    errors = []
+    check_workflows._check_release_creation(
+        [{"name": "Generate Release Notes and Create Release", "with": {"script": "createRelease({tag})"}}],
+        path,
+        errors,
+    )
+    assert any("getReleaseByTag" in err for err in errors)
+    assert any("target the tested head" in err for err in errors)
+
+    errors = []
+    check_workflows._check_release_creation(
+        [
+            {
+                "name": "Generate Release Notes and Create Release",
+                "with": {"script": "getReleaseByTag\ntarget_commitish: 'main'"},
+            }
+        ],
+        path,
+        errors,
+    )
+    assert any("must target the tested head" in err for err in errors)
+    assert any("must not target floating main" in err for err in errors)
+
+    errors = []
+    check_workflows._check_release_creation(
+        [
+            {
+                "name": "Generate Release Notes and Create Release",
+                "with": {"script": "getReleaseByTag\ntarget_commitish: headSha"},
+            }
+        ],
+        path,
+        errors,
+    )
+    assert errors == []
+
+
+def test_auto_release_empty_steps_probe(tmp_path: Path) -> None:
+    """A release job without steps cannot gate before it releases."""
+    wf = tmp_path / "workflows"
+    wf.mkdir()
+    (wf / "auto-release.yml").write_text(
+        "on:\n"
+        "  workflow_run:\n"
+        '    workflows: ["E2E Container"]\n'
+        "    types: [completed]\n"
+        '    branches: [main, "post-merge-validate/*"]\n'
+        "permissions:\n"
+        "  contents: read\n"
+        "jobs:\n"
+        "  release:\n"
+        "    if: github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'\n"
+        "    runs-on: ubuntu-latest\n",
+        encoding="utf-8",
+    )
+    errors = check_workflows.check_workflows(tmp_path)
+    assert any("the release job must gate before it releases" in err for err in errors)
+
+
 # --- check_invariants -----------------------------------------------------
 
 
@@ -276,11 +2060,7 @@ def _write_valid_repo(root: Path) -> None:
     src.mkdir(parents=True)
     (src / "transport.py").write_text("async def f():\n    return await _api_request('GET', '/x')\n", encoding="utf-8")
     (src / "ok.py").write_text(
-        "def f() -> None:  # pragma: no cover  # justified\n"
-        "    return None\n"
-        "def g() -> None:  # pragma: no cover\n"
-        "    # justified on next line\n"
-        "    return None\n",
+        "def f() -> None:\n    return None\n\n\ndef g() -> None:\n    return None\n",
         encoding="utf-8",
     )
     (root / "AGENT.md").write_text("# AGENT\n\nConcise rules.\n", encoding="utf-8")
@@ -327,7 +2107,7 @@ def test_check_invariants_reports_all_violation_classes(tmp_path: Path) -> None:
     assert any("banned private upstream attribute" in err for err in errors)
     assert any("banned private import" in err for err in errors)
     assert any("forbidden __class__ reassignment" in err for err in errors)
-    assert any("missing adjacent reason comment" in err for err in errors)
+    assert any("coverage-suppression comment is banned" in err for err in errors)
     assert any("lines exceeds budget" in err for err in errors)
     assert any("bytes exceeds budget" in err for err in errors)
     assert any("ADR status lines must be exactly" in err for err in errors)
@@ -356,13 +2136,13 @@ def test_check_invariants_private_pyodide_import_forms_and_calls(tmp_path: Path)
         encoding="utf-8",
     )
     (src / "pragmas.py").write_text(
-        "a = 1  # pragma: no cover\nb = 2\nc = 3  # pragma: no cover #\n# reason on next line\n",
+        "a = 1  # pragma: no cover\nb = 2  # pragma: no branch\nc = 3  # pragma: no cover #\n",
         encoding="utf-8",
     )
     errors = check_invariants.check_invariants(tmp_path)
     import_errors = [err for err in errors if "banned private import" in err]
     assert len(import_errors) == 7
-    assert sum("missing adjacent reason comment" in err for err in errors) == 1
+    assert sum("coverage-suppression comment is banned" in err for err in errors) == 3
     assert not any("direct _api_request call" in err for err in errors)
 
 

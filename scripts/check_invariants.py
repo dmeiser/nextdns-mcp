@@ -4,10 +4,10 @@
 All rules are active: no ``assert`` in ``src/``, no ``_api_request`` outside
 ``transport.py``, no ``os.environ``/``os.getenv`` outside config,
 ``__main__``, and the default ACL resolver, no runtime ``jsonschema`` imports
-in ``src/nextdns_mcp/``, no banned private upstream hooks, no
-coverage-exclusion comments without an adjacent reason, no unredacted URL
-log arguments at INFO or above, at most 10 ticket references in ``src/``,
-and the ``AGENT.md`` and ADR prose budgets.
+in ``src/nextdns_mcp/``, no banned private upstream hooks, no coverage
+suppression comments of any kind, no unredacted URL log arguments at INFO or
+above, at most 10 ticket references in ``src/``, and the ``AGENT.md`` and ADR
+prose budgets.
 """
 
 from __future__ import annotations
@@ -46,6 +46,11 @@ ENV_ACCESS_ALLOWED_FILES = frozenset(
         "src/nextdns_mcp/profile_access.py",
     }
 )
+
+# ADR 0011 §2 / AGENT.md: coverage suppression is banned outright in
+# ``src/nextdns_mcp/`` - unreachable code is refactored or reached by a real
+# behavioral test, never excluded from the 100% statement/branch gate.
+COVERAGE_SUPPRESSION_RE = re.compile(r"#\s*pragma:\s*no\s+(?:cover|branch)\b")
 
 TICKET_REF_BUDGET = 10
 # A ticket reference lives in prose, not code: ``Issue #123``, ``PR #45``,
@@ -244,15 +249,6 @@ def _check_src_ast(rel: str, tree: ast.AST, errors: list[str]) -> None:
                 _check_target_assignment(rel, node.lineno, target, errors)
 
 
-def _has_reason_comment(lines: list[str], index: int) -> bool:
-    """True when ``# pragma: no cover`` carries a reason inline or on the next line."""
-    trailing = lines[index].split("pragma: no cover", 1)[1].strip()
-    if trailing.startswith("#") and len(trailing.lstrip("#").strip()) > 0:
-        return True
-    next_idx = index + 1
-    return next_idx < len(lines) and lines[next_idx].lstrip().startswith("#")
-
-
 def _ticket_reference_texts(text: str, tree: ast.AST) -> list[str]:
     """The comment tokens and docstring literals that may carry ticket references.
 
@@ -282,10 +278,11 @@ def _check_source_files(root: Path, errors: list[str]) -> None:
         tree = ast.parse(text, filename=rel)
         _check_src_ast(rel, tree, errors)
         ticket_refs += sum(len(TICKET_REF_RE.findall(chunk)) for chunk in _ticket_reference_texts(text, tree))
-        lines = text.splitlines()
-        for idx, line in enumerate(lines):
-            if "pragma: no cover" in line and not _has_reason_comment(lines, idx):
-                errors.append(f"{rel}:{idx + 1}: '# pragma: no cover' missing adjacent reason comment")
+        for idx, line in enumerate(text.splitlines()):
+            if COVERAGE_SUPPRESSION_RE.search(line):
+                errors.append(
+                    f"{rel}:{idx + 1}: coverage-suppression comment is banned in src/nextdns_mcp: {line.strip()!r}"
+                )
     if ticket_refs > TICKET_REF_BUDGET:
         errors.append(
             f"src/nextdns_mcp carries {ticket_refs} ticket references, over the budget of {TICKET_REF_BUDGET}"

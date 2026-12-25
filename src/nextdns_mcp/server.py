@@ -216,8 +216,9 @@ def run_server() -> None:
     configure().run(**get_mcp_run_options())
 
 
-def _reexec_through_package_entrypoint() -> None:  # pragma: no cover
-    # os.execvpe replaces the process, so this call cannot return under in-process coverage.
+def _reexec_through_package_entrypoint() -> None:
+    # os.execvpe replaces the process image and never returns; the entrypoint
+    # tests stub os.execvpe itself to model the hand-off.
     os.execvpe(sys.executable, [sys.executable, "-m", "nextdns_mcp", *sys.argv[1:]], dict(process_environ()))
 
 
@@ -242,6 +243,5 @@ def _run_module_entrypoint() -> None:
     run_server()
 
 
-if __name__ == "__main__":  # pragma: no cover
-    # This guard runs only as a module entrypoint; its body is covered through _run_module_entrypoint().
+if __name__ == "__main__":
     _run_module_entrypoint()
