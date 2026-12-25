@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -302,6 +303,129 @@ def _count_tmp_dirs(root: Path, prefix: str) -> int:
     return sum(1 for p in root.iterdir() if p.name.startswith(prefix) and p.is_dir())
 
 
+_NET_TABLES = ("tcp", "tcp6", "udp", "udp6")
+_SOCKET_FD_PREFIX = "socket:["
+
+
+def _socket_inodes(pid: int) -> set[int]:
+    """Return the socket inodes behind ``pid``'s open file descriptors.
+
+    An empty set means the process is gone or unreadable, which callers treat
+    as "stop watching" rather than an error.
+    """
+    fd_dir = Path(f"/proc/{pid}/fd")
+    inodes: set[int] = set()
+    try:
+        names = os.listdir(fd_dir)
+    except OSError:
+        return inodes
+    for name in names:
+        try:
+            target = os.readlink(fd_dir / name)
+        except OSError:
+            continue
+        if target.startswith(_SOCKET_FD_PREFIX):
+            try:
+                inodes.add(int(target[len(_SOCKET_FD_PREFIX) : -1]))
+            except ValueError:
+                continue
+    return inodes
+
+
+def _is_outbound_entry(fields: list[str], table: str) -> bool:
+    """Whether one net-table row is an outbound connection: remote endpoint set, not listening."""
+    if fields[2].replace(":", "").strip("0") == "":
+        return False
+    return not (table.startswith("tcp") and fields[3] == "0A")
+
+
+def _outbound_socket_inodes(inodes: set[int]) -> set[int]:
+    """Return the subset of ``inodes`` holding an outbound, non-listening connection.
+
+    Socket inodes are matched against the namespace ``tcp``/``tcp6``/``udp``/
+    ``udp6`` tables: an all-zero remote address (which covers every listening
+    TCP socket and every unconnected UDP socket) is not outbound, and any other
+    entry whose inode belongs to the watched process is an outbound connection
+    that process opened.
+    """
+    outbound: set[int] = set()
+    if not inodes:
+        return outbound
+    for table in _NET_TABLES:
+        try:
+            text = Path(f"/proc/self/net/{table}").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            fields = line.split()
+            if len(fields) < 10:
+                continue
+            try:
+                inode = int(fields[9])
+            except ValueError:
+                continue
+            if inode in inodes and _is_outbound_entry(fields, table):
+                outbound.add(inode)
+    return outbound
+
+
+class _ColdRenderNetProbe:
+    """Watches one cold-render round's Deno worker for network access.
+
+    ``DenoPyodideSandbox`` spawns each render worker through ``subprocess.Popen``
+    (off the event loop, in the default executor), so this probe wraps
+    ``subprocess.Popen`` for the duration of one measured round and inspects
+    every spawn: it counts ``--allow-net`` permission flags in the command (a
+    render against the sealed cache is granted ``--cached-only`` and no network
+    permission), and a watcher thread polls the worker's ``/proc/<pid>/fd``
+    socket descriptors against the namespace ``tcp``/``tcp6``/``udp``/``udp6``
+    tables, counting any outbound socket the worker opens at any point of its
+    lifetime. A worker that exits before a poll notices is not an error: the
+    watcher simply stops when ``/proc/<pid>`` disappears.
+    """
+
+    def __init__(self, interval_s: float = 0.005) -> None:
+        self._interval_s = interval_s
+        self.allow_net_flags = 0
+        self._outbound_inodes: set[int] = set()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    @contextlib.contextmanager
+    def install(self) -> Generator[None, None, None]:
+        real_popen = subprocess.Popen
+
+        def spy(*args: Any, **kwargs: Any) -> Any:
+            cmd = args[0] if args else kwargs.get("cmd")
+            if isinstance(cmd, (list, tuple)):
+                self.allow_net_flags += sum(1 for arg in cmd if isinstance(arg, str) and arg.startswith("--allow-net"))
+            process = real_popen(*args, **kwargs)
+            watcher = threading.Thread(target=self._watch, args=(process.pid,), daemon=True)
+            self._threads.append(watcher)
+            watcher.start()
+            return process
+
+        with mock.patch("subprocess.Popen", new=spy):
+            yield
+
+    def _watch(self, pid: int) -> None:
+        while not self._stop.is_set():
+            if not os.path.isdir(f"/proc/{pid}"):
+                break
+            inodes = _socket_inodes(pid)
+            if inodes:
+                self._outbound_inodes |= _outbound_socket_inodes(inodes)
+            self._stop.wait(self._interval_s)
+
+    def collect(self) -> tuple[int, int]:
+        """Stop every watcher thread and return ``(outbound_sockets, allow_net_flags)``."""
+        self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout=2.0)
+        self._threads.clear()
+        return len(self._outbound_inodes), self.allow_net_flags
+
+
 class _ProcessSampler:
     def __init__(self, interval_s: float = 0.005) -> None:
         self.interval_s = interval_s
@@ -402,12 +526,15 @@ async def _b1_cold_subscenario(
         return None, f"sandbox cache bootstrap/render unavailable: {type(exc).__name__}: {exc}"
 
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
-        worker = sandbox_cls()
-        t0 = time.perf_counter()
-        await worker.start()
-        t1 = time.perf_counter()
-        wire = await worker.run(full_code)
-        t2 = time.perf_counter()
+        probe = _ColdRenderNetProbe()
+        with probe.install():
+            worker = sandbox_cls()
+            t0 = time.perf_counter()
+            await worker.start()
+            t1 = time.perf_counter()
+            wire = await worker.run(full_code)
+            t2 = time.perf_counter()
+        outbound_sockets, allow_net_flags = probe.collect()
 
         def after() -> dict[str, Any]:
             size = len(json.dumps(wire, separators=(",", ":")).encode("utf-8"))
@@ -417,6 +544,8 @@ async def _b1_cold_subscenario(
             "extra": {
                 "worker_start_ms": (t1 - t0) * 1000.0,
                 "exec_and_reap_ms": (t2 - t1) * 1000.0,
+                "outbound_network_sockets": float(outbound_sockets),
+                "allow_net_flag_count": float(allow_net_flags),
             },
             "after": after,
         }
@@ -694,6 +823,7 @@ async def _b2_http_sub(
     encoding: str,
     identity_ref: list[bytes],
     mode: str,
+    renderer_uri_count: int | None = None,
 ) -> dict[str, Any]:
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
         status, ce, raw = await _rpc_read_raw(client, headers, uri, encoding)
@@ -701,10 +831,13 @@ async def _b2_http_sub(
             identity_ref.append(raw)
 
         def after() -> dict[str, Any]:
-            return {
-                "counters": {"payload_bytes": len(raw)},
-                "extra": {"wire_bytes": len(raw), "is_gzip_encoded": 1 if ce == "gzip" else 0},
+            extra: dict[str, float] = {
+                "wire_bytes": float(len(raw)),
+                "is_gzip_encoded": float(1 if ce == "gzip" else 0),
             }
+            if renderer_uri_count is not None:
+                extra["nextdns_renderer_uri_count"] = float(renderer_uri_count)
+            return {"counters": {"payload_bytes": len(raw)}, "extra": extra}
 
         def verify() -> None:
             _verify_renderer_response(mode, status, ce, raw, identity_ref)
@@ -777,10 +910,17 @@ async def run_b2(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
         nextdns_uris = [u for u in resource_uris if isinstance(u, str) and u.startswith("ui://nextdns/")]
 
         identity_ref: list[bytes] = []
+        renderer_uri_count = len(nextdns_uris)
         subs = {
-            "http_identity": await _b2_http_sub(measurer, client, headers, uri, "identity", identity_ref, "identity"),
-            "http_gzip": await _b2_http_sub(measurer, client, headers, uri, "gzip", identity_ref, "gzip"),
-            "http_gzip_q0": await _b2_http_sub(measurer, client, headers, uri, "gzip;q=0", identity_ref, "gzip_q0"),
+            "http_identity": await _b2_http_sub(
+                measurer, client, headers, uri, "identity", identity_ref, "identity", renderer_uri_count
+            ),
+            "http_gzip": await _b2_http_sub(
+                measurer, client, headers, uri, "gzip", identity_ref, "gzip", renderer_uri_count
+            ),
+            "http_gzip_q0": await _b2_http_sub(
+                measurer, client, headers, uri, "gzip;q=0", identity_ref, "gzip_q0", renderer_uri_count
+            ),
             "in_process_read_resource": await _in_process_resource_sub(measurer, server, uri),
         }
 
@@ -1547,8 +1687,12 @@ def _finish_b6_round(
         "peak_simultaneous_disk_files": peak_simul,
         "input_fixture_bytes": len(fixture_bytes),
     }
-    if isinstance(info, dict) and isinstance(info.get("row_count"), int | float):
-        extra["reported_row_count"] = float(info["row_count"])
+    reported = info.get("row_count") if isinstance(info, dict) else None
+    if isinstance(reported, int | float):
+        extra["reported_row_count"] = float(reported)
+    extra["exact_logical_row_count"] = (
+        1.0 if isinstance(reported, int | float) and reported == expected_rows and csv_rows == expected_rows else 0.0
+    )
     computed = {
         "counters": {"payload_bytes": size, "disk_files_created": seen_count},
         "extra": extra,
