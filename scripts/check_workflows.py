@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import re
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -147,7 +148,11 @@ WRITE_LEG_FORBIDDEN = (
     "|| true",
     "STAGED_VERSION=",
 )
-PYTHON3_CALL_RE = re.compile(r"python3\s+(\S+(?: -S)?\s*\S*)")
+# Any python/python3/python3.x invocation: the isolation probe splits the line
+# into shell tokens and judges the interpreter and its flags, never a substring.
+INTERPRETER_CALL_RE = re.compile(r"\bpython3?(?:\.\d+)?\b")
+# The only scripts the write leg's interpreters may run, by exact path.
+TRUSTED_SCRIPTS = ("main-ref/scripts/version_sync.py", "$RUNNER_TEMP/lockcheck.py")
 BAD_TYPES_PREFIX = 'BAD_TYPES=$(git ls-files -s -- "${BUMP_FILES[@]}"'
 
 # The merge job dispatches both post-merge gates on the immutable merge ref.
@@ -164,6 +169,28 @@ MERGE_REQUIRED = (
     'gh pr merge "$PR_NUMBER" --repo "$REPO"',
     'gh pr view "$PR_NUMBER" --repo "$REPO" --json state',
 )
+# The merge job is the third leg of the weekly chain: it may run only after the
+# Copilot review gate clears the same PR, and it merges on the verified head.
+MERGE_JOB_NEEDS = ("wait-checks", "review")
+MERGE_JOB_CONDITION = "needs.review.outputs.safe_to_merge == 'true'"
+
+# Auto Release owns release creation: weekly maintenance must not bypass it
+# through ``gh release create``, a POST to the releases API, or any
+# ``actions/github-script`` step (its script could call createRelease).
+GITHUB_SCRIPT_RE = re.compile(r"\bactions/github-script\b")
+RELEASE_CREATE_MARKERS = ("gh release create", "createRelease")
+# The timeout report and the failed-check report are each judged only between
+# their marker and the next control-flow close, so an ``exit 1`` belonging to
+# some other branch never stands in for this one's.
+TIMEOUT_BRANCH_END_RE = re.compile(r"\n[ \t]*(?:fi|done)\b")
+# The auto-release script's createRelease call and its target_commitish entry:
+# the release must target the tested head variable, never floating main.
+CREATE_RELEASE_CALL_RE = re.compile(r"createRelease\s*\((.*?)\)", re.DOTALL)
+CREATE_RELEASE_TARGET_RE = re.compile(r"target_commitish\s*:\s*([^\s,}\n]+)")
+
+# The version guard's label steps run for PR events only: a pinned ``if`` keeps
+# ``if: false`` (or a dropped condition) from silently disabling the guard.
+GUARD_STEP_CONDITION = "github.event_name != 'merge_group'"
 
 # The version guard's label policy is read from the baseline main checkout.
 BASELINE_CHECKOUT_STEP = "Checkout main (baseline) for the label policy"
@@ -184,6 +211,10 @@ assert _VERSION_SYNC_SPEC is not None and _VERSION_SYNC_SPEC.loader is not None,
     "version_sync.py must ship next to check_workflows.py"
 )
 version_sync = importlib.util.module_from_spec(_VERSION_SYNC_SPEC)
+# Python 3.14's dataclasses resolves ``cls.__module__`` through ``sys.modules``
+# while exec_module runs; an unregistered module crashes the dataclass machinery
+# with ``AttributeError: 'NoneType' object has no attribute '__dict__'``.
+sys.modules[_VERSION_SYNC_SPEC.name] = version_sync
 _VERSION_SYNC_SPEC.loader.exec_module(version_sync)
 
 
@@ -323,6 +354,43 @@ def _logical_lines(script: str) -> list[str]:
     return out
 
 
+def _workflow_files(workflows_dir: Path) -> list[Path]:
+    """Every workflow file in the directory: both ``.yml`` and ``.yaml`` ship
+    here, and a scan that sees only one extension can be evaded by renaming."""
+    return sorted({*workflows_dir.glob("*.yml"), *workflows_dir.glob("*.yaml")})
+
+
+def _concurrency_group(node: dict[Any, Any]) -> str:
+    """The concurrency group of a job or workflow, whatever YAML shape it has:
+    a mapping's ``group`` key, the bare string shorthand, or nothing."""
+    concurrency = node.get("concurrency")
+    if isinstance(concurrency, str):
+        return concurrency
+    if isinstance(concurrency, dict):
+        return str(concurrency.get("group", ""))
+    return ""
+
+
+def _needs_values(needs: Any) -> set[str]:
+    """The job's needs names, whatever YAML shape they arrive in."""
+    if isinstance(needs, str):
+        return {needs}
+    if isinstance(needs, list):
+        return {item for item in needs if isinstance(item, str)}
+    return set()
+
+
+def _job_pushes(job: dict[Any, Any]) -> bool:
+    """Whether any of the job's steps actually pushes. Shell comment lines are
+    dropped first: a ``# git push is not used`` note must not exempt the job's
+    checkouts from the credential rule (WORK-476)."""
+    for step in _steps(job):
+        code = "\n".join(line for line in str(step.get("run", "")).splitlines() if not line.lstrip().startswith("#"))
+        if PUSH_RE.search(code) or PUSH_RE.search(str(step.get("uses", ""))):
+            return True
+    return False
+
+
 # --- fleet rules -------------------------------------------------------------
 
 
@@ -342,15 +410,12 @@ def _check_checkout_credentials(workflows_dir: Path, errors: list[str]) -> None:
     """
     total = 0
     e2e_checkouts = 0
-    for path in sorted(workflows_dir.glob("*.yml")):
+    for path in _workflow_files(workflows_dir):
         doc = _load_workflow(path)
         for name, job in (doc.get("jobs") or {}).items():
             if not isinstance(job, dict):
                 continue
-            pushing = any(
-                PUSH_RE.search(str(step.get("run", ""))) or PUSH_RE.search(str(step.get("uses", "")))
-                for step in _steps(job)
-            )
+            pushing = _job_pushes(job)
             for step in _checkout_steps(job):
                 total += 1
                 if path.stem == "e2e-container":
@@ -364,12 +429,71 @@ def _check_checkout_credentials(workflows_dir: Path, errors: list[str]) -> None:
         errors.append(f"{workflows_dir / 'e2e-container.yml'}: the E2E workflow lost its container-build checkout")
 
 
+def _apply_includes(combos: list[dict[Any, Any]], values: Any) -> None:
+    """GitHub's ``include`` semantics: an entry merges into the first combo
+    whose shared axes already carry these values; otherwise it joins the
+    product as its own combo. Non-list values and non-dict entries are
+    ignored."""
+    if not isinstance(values, list):
+        return
+    for extra in values:
+        if not isinstance(extra, dict):
+            continue
+        target = next(
+            (
+                combo
+                for combo in combos
+                if any(k in combo for k in extra) and all(combo.get(k) == v for k, v in extra.items() if k in combo)
+            ),
+            None,
+        )
+        if target is None:
+            combos.append(dict(extra))
+        else:
+            target.update(extra)
+
+
+def _matrix_combos(matrix: dict[Any, Any]) -> list[dict[Any, Any]]:
+    """The expanded matrix product: every axis multiplies the combos, an
+    ``exclude`` list prunes the product, and an ``include`` list merges over
+    or joins it. A non-list axis value contributes nothing."""
+    combos: list[dict[Any, Any]] = [{}]
+    for axis, values in matrix.items():
+        if axis == "include":
+            _apply_includes(combos, values)
+            continue
+        if axis == "exclude":
+            if isinstance(values, list):
+                combos = [
+                    combo
+                    for combo in combos
+                    if not any(
+                        all(combo.get(k) == v for k, v in entry.items()) for entry in values if isinstance(entry, dict)
+                    )
+                ]
+            continue
+        if isinstance(values, list):
+            combos = [{**combo, axis: value} for combo in combos for value in values]
+    return combos
+
+
+def _expand_template(template: str, combo: dict[Any, Any]) -> str | None:
+    """The rendered check-run name, or None when the combo could not expand
+    every placeholder: a dynamic value is not a check-run name."""
+    rendered = template
+    for key, value in combo.items():
+        rendered = rendered.replace(f"${{{{ matrix.{key} }}}}", str(value))
+    return None if "${{" in rendered else rendered
+
+
 def _produced_check_run_names(workflows_dir: Path) -> set[str]:
     """Check-run names the producer workflows report for a pull request head.
 
     Job display names are templates; matrix values are expanded so a rename in
     any defining workflow (or a new job) surfaces here instead of silently
-    timing out the weekly gate's 90-minute poll.
+    timing out the weekly gate's 90-minute poll. The expansion mirrors GitHub's
+    matrix semantics; a non-mapping matrix (a dynamic ``${{ }}`` string)
+    expands to nothing.
     """
     names: set[str] = set()
     for filename in GATE_PRODUCERS:
@@ -378,18 +502,15 @@ def _produced_check_run_names(workflows_dir: Path) -> set[str]:
             if not isinstance(job, dict):
                 continue
             template = str(job.get("name") or job_id)
-            matrix = job.get("strategy", {}).get("matrix", {})
-            combos: list[dict[Any, Any]] = [{}]
-            for axis, values in matrix.items():
-                if axis == "include":
-                    combos = values
-                    continue
-                combos = [{**combo, axis: value} for combo in combos for value in values]
-            for combo in combos:
-                rendered = template
-                for key, value in combo.items():
-                    rendered = rendered.replace(f"${{{{ matrix.{key} }}}}", str(value))
-                if "${{" not in rendered:  # could not expand the template; not a check-run name
+            strategy = job.get("strategy")
+            if not isinstance(strategy, dict):
+                strategy = {}
+            matrix = strategy.get("matrix")
+            if not isinstance(matrix, dict):
+                matrix = {}
+            for combo in _matrix_combos(matrix):
+                rendered = _expand_template(template, combo)
+                if rendered is not None:
                     names.add(rendered)
     return names
 
@@ -403,10 +524,28 @@ def _declared_required_checks(poll: str, path: Path, errors: list[str]) -> set[s
     return set(REQUIRED_NAME_RE.findall(match.group(1)))
 
 
-def _check_gate_coverage(weekly_path: Path, wait: dict[Any, Any], workflows_dir: Path, errors: list[str]) -> None:
+def _poll_script(job: dict[Any, Any], path: Path, errors: list[str]) -> str:
+    """The run script of wait-checks' unique ``id: poll`` step.
+
+    A missing or duplicated poll step fails closed with an empty script, so
+    every fragment, deadline, and required-name check below reports the gap
+    instead of silently scanning some other step's run block.
+    """
+    polls = [step for step in _steps(job) if step.get("id") == "poll"]
+    if len(polls) != 1:
+        errors.append(f"{path}: wait-checks must define exactly one poll step (found {len(polls)})")
+        return ""
+    script = polls[0].get("run")
+    if not isinstance(script, str):
+        errors.append(f"{path}: the wait-checks poll step must run a script")
+        return ""
+    return str(script)
+
+
+def _check_gate_coverage(weekly_path: Path, poll: str, workflows_dir: Path, errors: list[str]) -> None:
     """REQUIRED_CHECKS must cover every check-run the producers make, and name
     nothing no workflow produces (except the CodeQL results check-run)."""
-    declared = _declared_required_checks("\n".join(_step_scripts(wait)), weekly_path, errors)
+    declared = _declared_required_checks(poll, weekly_path, errors)
     produced = _produced_check_run_names(workflows_dir)
     missing = produced - declared
     if missing:
@@ -435,14 +574,16 @@ def _check_gh_repo_context(doc: dict[Any, Any], path: Path, errors: list[str]) -
 
 def _check_gh_pr_queries(job: dict[Any, Any], path: Path, errors: list[str], label: str) -> None:
     """Scheduled jobs run without a checkout, so a bare gh pr call has no
-    remote to resolve: the job must query the PR and name the repository."""
+    remote to resolve: the job must query the PR and name the repository.
+    Logical lines, not raw ones: a wrapped gh call carries --repo on its
+    continuation, and only the joined line proves it."""
     scripts = [script for script in _step_scripts(job) if "gh pr " in script]
     if not scripts:
         errors.append(f"{path}: {label} must query the pull request (gh pr)")
     for script in scripts:
         errors.extend(
             f"{path}: {label} calls gh pr without repository context: {line.strip()}"
-            for line in script.splitlines()
+            for line in _logical_lines(script)
             if "gh pr " in line and not line.lstrip().startswith("#") and "--repo" not in line and "GH_REPO" not in line
         )
 
@@ -494,10 +635,11 @@ WAIT_POLL_REQUIRED = (
 WAIT_POLL_FORBIDDEN = ("EMPTY_POLLS", '|| echo "[]"')
 
 
-def _check_wait_checks(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+def _check_wait_checks(job: dict[Any, Any], path: Path, errors: list[str], poll: str) -> None:
     """The weekly gate names every check it waits on, exports the verified
-    head, and keeps its jq programs on the declared-names argument shape."""
-    poll = "\n".join(_step_scripts(job))
+    head, and keeps its jq programs on the declared-names argument shape.
+    Every fragment is judged against the unique poll step's own script, so a
+    second step cannot smuggle in (or mask) the gate's evidence."""
     outputs = job.get("outputs") or {}
     if outputs.get("head_sha") != "${{ steps.poll.outputs.head_sha }}":
         errors.append(f"{path}: wait-checks must export the verified head as outputs.head_sha")
@@ -516,25 +658,65 @@ def _check_wait_checks(job: dict[Any, Any], path: Path, errors: list[str]) -> No
     )
 
 
-def _check_wait_check_deadlines(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+def _check_wait_check_deadlines(poll: str, path: Path, errors: list[str]) -> None:
     """Every non-pass outcome must red the job: a timed-out or failed check
-    set cannot end the poll quietly."""
-    poll = "\n".join(_step_scripts(job))
-    timeout_tail = poll.split("Timed out after")[-1]
-    if "exit 1" not in timeout_tail:
-        errors.append(f"{path}: a timed-out required-check gate must fail the job, not exit 0")
+    set cannot end the poll quietly.
+
+    A missing timeout report fails closed, and each branch is judged only
+    between its marker and the next control-flow close, so an ``exit 1``
+    belonging to some other branch never stands in for this one's.
+    """
+    if "Timed out after" not in poll:
+        errors.append(f"{path}: the poll must report its timeout, so a quiet poll end cannot pass the gate")
+    else:
+        timeout_branch = TIMEOUT_BRANCH_END_RE.split(poll.split("Timed out after", 1)[1], 1)[0]
+        if "exit 1" not in timeout_branch:
+            errors.append(f"{path}: a timed-out required-check gate must fail the job, not exit 0")
     if "check(s) failed:" in poll:
         failed_branch = poll.split("check(s) failed:", 1)[1].split("fi", 1)[0]
         if "exit 1" not in failed_branch:
             errors.append(f"{path}: a failed check set must red the job like the other non-pass paths")
 
 
+def _creates_release(line: str) -> bool:
+    """Whether one logical shell line creates a release through gh: a direct
+    ``gh release create``, a POST to the releases API, or a createRelease call."""
+    return any(marker in line for marker in RELEASE_CREATE_MARKERS) or (
+        "gh api" in line and "releases" in line and "POST" in line
+    )
+
+
+def _check_weekly_release_free(jobs: dict[Any, Any], path: Path, errors: list[str]) -> None:
+    """Auto Release owns release creation: weekly maintenance must not bypass
+    it through ``gh release create``, a releases-API POST, or any
+    ``actions/github-script`` step (its script could call createRelease)."""
+    for name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for step in _steps(job):
+            if GITHUB_SCRIPT_RE.search(str(step.get("uses", ""))):
+                errors.append(f"{path}: job {name!r} must not run actions/github-script; Auto Release owns releases")
+            script = str((step.get("with") or {}).get("script", ""))
+            if "createRelease" in script or any(
+                _creates_release(line) for line in _logical_lines(str(step.get("run", "")))
+            ):
+                errors.append(f"{path}: job {name!r} must not create releases; Auto Release owns release creation")
+
+
 def _check_merge(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
     """The merge binds to the verified head and dispatches both post-merge
-    gates on the immutable merge ref, never on the moving main tip."""
+    gates on the immutable merge ref, never on the moving main tip. It also
+    waits on the review gate and merges only when that gate clears."""
     permissions = job.get("permissions") or {}
     if permissions.get("actions") != "write":
         errors.append(f"{path}: merge must hold actions: write to dispatch the post-merge gates")
+    needs_values = _needs_values(job.get("needs"))
+    if not set(MERGE_JOB_NEEDS) <= needs_values:
+        errors.append(f"{path}: merge must wait on wait-checks and review (needs {sorted(needs_values)!r})")
+    merge_if = job.get("if")
+    normalized = _normalize_condition(str(merge_if)) if merge_if is not None else ""
+    if normalized != MERGE_JOB_CONDITION:
+        errors.append(f"{path}: merge must run only when the review gate clears (got {normalized or 'missing if'!r})")
     steps = _steps(job)
     merge_index = next((i for i, step in enumerate(steps) if "gh pr merge" in str(step.get("run", ""))), None)
     if merge_index is None:
@@ -566,23 +748,18 @@ def _check_weekly_maintenance(path: Path, workflows_dir: Path, errors: list[str]
     jobs = doc.get("jobs") or {}
     if "release" in jobs:
         errors.append(f"{path}: Auto Release owns release creation; weekly maintenance must not add a release job")
-    for name, job in jobs.items():
-        if isinstance(job, dict):
-            errors.extend(
-                f"{path}: job {name!r} must not create releases (gh release create)"
-                for step in _steps(job)
-                if "gh release create" in str(step.get("run", ""))
-            )
+    _check_weekly_release_free(jobs, path, errors)
     prepare = _job(doc, "prepare", path, errors)
     _check_weekly_prepare(prepare, path, errors, _dependency_audit_reference(workflows_dir))
     wait = _job(doc, "wait-checks", path, errors)
-    _check_wait_checks(wait, path, errors)
-    _check_wait_check_deadlines(wait, path, errors)
+    poll = _poll_script(wait, path, errors)
+    _check_wait_checks(wait, path, errors, poll)
+    _check_wait_check_deadlines(poll, path, errors)
     _check_gh_pr_queries(wait, path, errors, "wait-checks")
     merge = _job(doc, "merge", path, errors)
     _check_merge(merge, path, errors)
     _check_gh_pr_queries(merge, path, errors, "merge")
-    _check_gate_coverage(path, wait, workflows_dir, errors)
+    _check_gate_coverage(path, poll, workflows_dir, errors)
     _check_gh_repo_context(doc, path, errors)
 
 
@@ -591,9 +768,15 @@ def _check_weekly_maintenance(path: Path, workflows_dir: Path, errors: list[str]
 
 def _check_pr_code_leg(job: dict[Any, Any], name: str, path: Path, errors: list[str]) -> None:
     """The leg that resolves PR metadata holds no write permission and no
-    persisted credential: a PR-supplied build backend must find nothing usable."""
-    if (job.get("permissions") or {}).get("contents") != "read":
-        errors.append(f"{path}: job {name!r} runs PR-controlled metadata resolution and must not hold contents: write")
+    persisted credential: a PR-supplied build backend must find nothing usable.
+    The permission shape is exact, so an id-token or pull-requests write cannot
+    ride along on the contents: read the rule once allowed."""
+    permissions = job.get("permissions") or {}
+    if permissions != {"contents": "read"}:
+        errors.append(
+            f"{path}: job {name!r} runs PR-controlled metadata resolution; "
+            f"permissions must be exactly contents: read (got {permissions!r})"
+        )
     if not job.get("timeout-minutes"):
         errors.append(f"{path}: job {name!r} must bound a hung dependency index or runner")
     checkouts = _checkout_steps(job)
@@ -607,16 +790,56 @@ def _check_pr_code_leg(job: dict[Any, Any], name: str, path: Path, errors: list[
 
 
 def _check_interpreter_isolation(runs: str, path: Path, errors: list[str]) -> None:
-    """Every interpreter in the write leg runs isolated, on a trusted path."""
-    for call in PYTHON3_CALL_RE.findall(runs):
-        if not call.startswith("-I -S "):
-            errors.append(f"{path}: the write leg must run every interpreter in isolated mode ({call!r})")
-        elif not ("main-ref/scripts/version_sync.py" in call or "$RUNNER_TEMP/lockcheck.py" in call):
-            errors.append(f"{path}: the write leg may only run trusted scripts ({call!r})")
+    """Every interpreter in the write leg runs isolated, on a trusted path.
+    Lines are split into shell tokens, so any python/python3/python3.x
+    invocation is judged on its own flags and script path — never on a
+    substring. Comment lines run nothing and are skipped before tokenizing;
+    an unparseable code line fails closed."""
+    for line in _logical_lines(runs):
+        if line.lstrip().startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            errors.append(f"{path}: the write leg must run parsable shell commands ({line.strip()!r})")
+            continue
+        for index, token in enumerate(tokens):
+            if not INTERPRETER_CALL_RE.fullmatch(token):
+                continue
+            flags = set(tokens[index + 1 : index + 3])
+            if flags != {"-I", "-S"}:
+                errors.append(f"{path}: the write leg must run every interpreter in isolated mode ({line.strip()!r})")
+                break
+            script = tokens[index + 3] if len(tokens) > index + 3 else ""
+            if script not in TRUSTED_SCRIPTS:
+                errors.append(f"{path}: the write leg may only run trusted scripts ({line.strip()!r})")
+                break
 
 
-def _check_push_isolation(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
-    """The write token lives in exactly one step: the push."""
+# The write token's spellings, matched case-insensitively as env keys or as
+# values: none may appear in any env mapping outside the single push step.
+WRITE_TOKEN_ENV_TOKENS = ("gh_token", "github_token", "secrets.github_token", "github.token")
+
+
+def _env_exposes_token(env: Any) -> bool:
+    """Whether an env mapping spells the write token in any of its known
+    forms — as a key (GH_TOKEN, GITHUB_TOKEN) or as a value
+    (secrets.GITHUB_TOKEN, github.token). A mapping that is not a mapping
+    fails closed: its meaning is unknowable, so it is treated as exposed."""
+    if not isinstance(env, dict):
+        return True
+    for key, value in env.items():
+        if str(key).casefold() in WRITE_TOKEN_ENV_TOKENS:
+            return True
+        if isinstance(value, str) and any(token in str(value).casefold() for token in WRITE_TOKEN_ENV_TOKENS):
+            return True
+    return False
+
+
+def _check_push_isolation(job: dict[Any, Any], path: Path, errors: list[str], workflow_env: Any) -> None:
+    """The write token lives in exactly one step: the push. No other step, the
+    job's env, or the workflow's env may spell the write token in any of its
+    known forms (GH_TOKEN, GITHUB_TOKEN, secrets.GITHUB_TOKEN, github.token)."""
     push_steps = [step for step in _steps(job) if "git push" in str(step.get("run", ""))]
     if len(push_steps) != 1:
         errors.append(f"{path}: the write leg must isolate the push in its own step")
@@ -627,11 +850,17 @@ def _check_push_isolation(job: dict[Any, Any], path: Path, errors: list[str]) ->
     errors.extend(
         f"{path}: no step besides the push may expose the write token"
         for step in _steps(job)
-        if step is not push_step and "GH_TOKEN" in (step.get("env") or {})
+        if step is not push_step and _env_exposes_token(step.get("env") or {})
     )
+    if _env_exposes_token(job.get("env") or {}):
+        errors.append(f"{path}: the job's env must not expose the write token outside the push step")
+    if _env_exposes_token(workflow_env):
+        errors.append(f"{path}: the workflow's env must not expose the write token")
 
 
-def _check_write_leg(job: dict[Any, Any], name: str, path: Path, errors: list[str]) -> None:
+def _check_write_leg(
+    job: dict[Any, Any], name: str, path: Path, errors: list[str], workflow_env: dict[Any, Any]
+) -> None:
     """The pushing leg is separate, trusted, and applies only the bumper's own
     files: it runs no PR code and regenerates from the trusted baseline."""
     if not job.get("timeout-minutes"):
@@ -649,7 +878,7 @@ def _check_write_leg(job: dict[Any, Any], name: str, path: Path, errors: list[st
     _check_interpreter_isolation(runs, path, errors)
     if runs.count(BAD_TYPES_PREFIX) != 2:
         errors.append(f"{path}: the write leg must require regular staged bump files before and after staging")
-    _check_push_isolation(job, path, errors)
+    _check_push_isolation(job, path, errors, workflow_env)
 
 
 def _check_bump_inputs(doc: dict[Any, Any], path: Path, errors: list[str]) -> None:
@@ -676,10 +905,14 @@ def _check_bump_concurrency(doc: dict[Any, Any], path: Path, errors: list[str]) 
 def _check_version_bumper(path: Path, errors: list[str]) -> None:
     """PR-controlled lock resolution stays read-only; exactly one trusted leg
     holds the write token, applies only the bumper's own patch, and runs no
-    PR code (#964)."""
+    PR code (#964). The workflow-level permissions are exact, so an id-token
+    or pull-requests write cannot leak in beside contents: read."""
     doc = _load_workflow(path)
-    if (doc.get("permissions") or {}).get("contents") != "read":
-        errors.append(f"{path}: workflow-level permissions must stay contents: read")
+    workflow_permissions = doc.get("permissions") or {}
+    if workflow_permissions != {"contents": "read"}:
+        errors.append(
+            f"{path}: workflow-level permissions must be exactly contents: read (got {workflow_permissions!r})"
+        )
     jobs = doc.get("jobs") or {}
     pr_code_legs = [
         name
@@ -698,7 +931,7 @@ def _check_version_bumper(path: Path, errors: list[str]) -> None:
     if len(write_legs) != 1:
         errors.append(f"{path}: exactly one leg may hold contents: write (found {len(write_legs)})")
     else:
-        _check_write_leg(jobs[write_legs[0]], write_legs[0], path, errors)
+        _check_write_leg(jobs[write_legs[0]], write_legs[0], path, errors, doc.get("env") or {})
     _check_bump_inputs(doc, path, errors)
     _check_bump_concurrency(doc, path, errors)
 
@@ -718,19 +951,29 @@ def _check_auto_release_triggers(doc: dict[Any, Any], path: Path, errors: list[s
         errors.append(f"{path}: auto-release must watch main and post-merge-validate/* branches")
 
 
+# The release job's whole condition, pinned: the main clause stays push-only
+# on the main branch, and workflow_dispatch is only for post-merge validation
+# refs. Comparing the normalized whole — not clause fragments — means no
+# reordering, extra clause, or weakened comparison can smuggle a third path in.
+EXPECTED_RELEASE_CONDITION = (
+    "(github.event.workflow_run.conclusion == 'success' && "
+    "github.event.workflow_run.head_branch == 'main' && "
+    "github.event.workflow_run.event == 'push') || "
+    "(github.event.workflow_run.event == 'workflow_dispatch' && "
+    "startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/'))"
+)
+
+
 def _check_release_condition(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
     """The main clause stays push-only; workflow_dispatch is only for
-    post-merge validation refs."""
-    condition = str(job.get("if", ""))
-    main_clause, _, validation_clause = condition.partition("||")
-    if "github.event.workflow_run.event == 'push'" not in main_clause:
-        errors.append(f"{path}: the main release clause must stay push-gated")
-    if "workflow_dispatch" in main_clause:
-        errors.append(f"{path}: the main release clause must not admit workflow_dispatch")
-    if "github.event.workflow_run.event == 'workflow_dispatch'" not in validation_clause:
-        errors.append(f"{path}: the validation clause must require workflow_dispatch")
-    if "startsWith(github.event.workflow_run.head_branch, 'post-merge-validate/')" not in validation_clause:
-        errors.append(f"{path}: the validation clause must stay scoped to post-merge-validate refs")
+    post-merge validation refs. The normalized whole condition is compared
+    against the pinned shape, so any edit fails closed."""
+    normalized = _normalize_condition(str(job.get("if", "")))
+    if normalized != EXPECTED_RELEASE_CONDITION:
+        errors.append(
+            f"{path}: the release condition must stay the pinned push/main and "
+            f"post-merge-validate dispatch shape (got {normalized or 'missing if'!r})"
+        )
 
 
 def _check_ref_cleanup(steps: list[dict[Any, Any]], path: Path, errors: list[str]) -> None:
@@ -751,7 +994,10 @@ def _check_ref_cleanup(steps: list[dict[Any, Any]], path: Path, errors: list[str
 
 def _check_release_creation(steps: list[dict[Any, Any]], path: Path, errors: list[str]) -> None:
     """Release creation lives in exactly this workflow, stays idempotent, and
-    targets the tested head SHA, never floating main."""
+    targets the tested head SHA, never floating main. The createRelease call's
+    own target_commitish argument is what is judged: a target_commitish
+    spelling elsewhere in the script does not stand in for it, and any value
+    that is not the tested-head variable fails closed."""
     create = next((step for step in steps if step.get("name") == "Generate Release Notes and Create Release"), None)
     if create is None:
         errors.append(f"{path}: auto-release must create the release")
@@ -759,10 +1005,11 @@ def _check_release_creation(steps: list[dict[Any, Any]], path: Path, errors: lis
     script = str((create.get("with") or {}).get("script", ""))
     if "getReleaseByTag" not in script:
         errors.append(f"{path}: release creation must stay idempotent (getReleaseByTag)")
-    if "target_commitish: headSha" not in script:
-        errors.append(f"{path}: the release must target the tested head, never floating main")
-    if "target_commitish: 'main'" in script:
-        errors.append(f"{path}: the release must not target floating main")
+    call = CREATE_RELEASE_CALL_RE.search(script)
+    target = CREATE_RELEASE_TARGET_RE.search(call.group(1)) if call is not None else None
+    if target is None or target.group(1) != "headSha":
+        got = target.group(1) if target is not None else "no target_commitish"
+        errors.append(f"{path}: the release must target the tested head, never floating main (got {got!r})")
 
 
 def _check_auto_release(path: Path, errors: list[str]) -> None:
@@ -809,7 +1056,10 @@ def _check_baseline_checkout(
 
 def _check_version_guard(path: Path, errors: list[str]) -> None:
     """The label policy is read from the baseline main checkout, never the PR
-    tree, under strict shell options (#1059)."""
+    tree, under strict shell options (#1059). Both the baseline checkout and
+    Validate Labels carry a pinned step-level ``if``: setting either to
+    ``false`` (or dropping it) would silently disable the guard, so the
+    condition is compared, not merely present."""
     doc = _load_workflow(path)
     job = _job(doc, "check-labels", path, errors)
     if (job.get("permissions") or {}) != {"contents": "read", "pull-requests": "read"}:
@@ -820,6 +1070,9 @@ def _check_version_guard(path: Path, errors: list[str]) -> None:
     if baseline is None or validate is None:
         errors.append(f"{path}: check-labels must check out the baseline before Validate Labels")
         return
+    for label, step in (("the baseline checkout", baseline), ("Validate Labels", validate)):
+        if _normalize_condition(str(step.get("if", ""))) != GUARD_STEP_CONDITION:
+            errors.append(f"{path}: {label} must run for PR events (if: {GUARD_STEP_CONDITION!r})")
     _check_baseline_checkout(baseline, steps, path, errors)
     body = str(validate.get("run", ""))
     lines = body.splitlines()
@@ -845,9 +1098,12 @@ def _check_e2e_queue(doc: dict[Any, Any], path: Path, errors: list[str]) -> None
         errors.append(f"{path}: the E2E workflow must never cancel a suite in progress")
 
 
-def _check_e2e_job(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
+def _check_e2e_job(job: dict[Any, Any], path: Path, errors: list[str], workflow_permissions: dict[Any, Any]) -> None:
     """The matrix job relies on the workflow queue: no lease, no environment
-    reviewer, no step timeouts, no write permission, bounded at 120 minutes."""
+    reviewer, no step timeouts, no write permission, bounded at 120 minutes.
+    A job without its own permissions mapping inherits the workflow-level
+    mapping, so the resolved shape is what gets judged — and any write scope
+    at all fails, not just contents: write."""
     if "concurrency" in job:
         errors.append(f"{path}: the E2E job must rely on the workflow-level queue")
     if (job.get("strategy") or {}).get("max-parallel") != 1:
@@ -861,42 +1117,70 @@ def _check_e2e_job(job: dict[Any, Any], path: Path, errors: list[str]) -> None:
             errors.append(f"{path}: a step timeout would SIGTERM the suite past its profile teardown")
         if "live_api_lock" in str(step.get("run", "")):
             errors.append(f"{path}: the live suite runs under the queue without a lease")
-    if (job.get("permissions") or {}).get("contents") == "write":
-        errors.append(f"{path}: the E2E job must not hold contents: write")
+    resolved = job.get("permissions") or workflow_permissions
+    write_scopes = sorted(scope for scope, value in resolved.items() if value != "read")
+    if write_scopes:
+        errors.append(f"{path}: the E2E job must not hold any write permission (found {write_scopes})")
 
 
 def _check_e2e_concurrency(workflows_dir: Path, errors: list[str]) -> None:
     """Only the E2E workflow holds the live-API concurrency group: a borrowed
-    group would couple two suites' queues."""
+    group would couple two suites' queues. The comparison is case-insensitive
+    and spans both workflow-file extensions, so a restyled or renamed borrow
+    cannot slip past."""
     path = workflows_dir / "e2e-container.yml"
     doc = _load_workflow(path)
+    workflow_permissions = doc.get("permissions")
+    if not isinstance(workflow_permissions, dict):
+        workflow_permissions = {}
     _check_e2e_queue(doc, path, errors)
-    _check_e2e_job(_job(doc, "e2e", path, errors), path, errors)
-    for other in sorted(workflows_dir.glob("*.yml")):
+    _check_e2e_job(_job(doc, "e2e", path, errors), path, errors, workflow_permissions)
+    wanted = LIVE_API_GROUP.casefold()
+    for other in _workflow_files(workflows_dir):
         if other == path:
             continue
         other_doc = _load_workflow(other)
-        if (other_doc.get("concurrency") or {}).get("group") == LIVE_API_GROUP:
+        if _concurrency_group(other_doc).casefold() == wanted:
             errors.append(f"{other}: must not share the E2E concurrency group")
         for name, job in (other_doc.get("jobs") or {}).items():
-            if isinstance(job, dict) and (job.get("concurrency") or {}).get("group") == LIVE_API_GROUP:
+            if isinstance(job, dict) and _concurrency_group(job).casefold() == wanted:
                 errors.append(f"{other}: job {name!r} must not share the E2E concurrency group")
+
+
+def _check_pr_concurrency_shape(concurrency: Any, path: Path, errors: list[str]) -> None:
+    """One PR-check workflow's concurrency shape: no key at all is fine, the
+    bare string shorthand carries no cancel policy and fails closed, a mapping
+    must be ref-scoped and cancel only superseded PR runs, and any other shape
+    is rejected."""
+    if concurrency is None:
+        return
+    if isinstance(concurrency, str):
+        errors.append(f"{path}: concurrency shorthand cannot cancel PR runs alone; use a mapping")
+        if "github.ref" not in concurrency:
+            errors.append(f"{path}: concurrency must be scoped to the branch or PR ref")
+        return
+    if isinstance(concurrency, dict):
+        if "github.ref" not in str(concurrency.get("group", "")):
+            errors.append(f"{path}: concurrency must be scoped to the branch or PR ref")
+        cancel = concurrency.get("cancel-in-progress")
+        if cancel is True:
+            errors.append(f"{path}: bare cancel-in-progress: true would cancel non-PR evidence runs too")
+        elif cancel != PULL_REQUEST_ONLY_CANCEL:
+            errors.append(f"{path}: concurrency must cancel superseded PR runs without cancelling non-PR evidence")
+        return
+    errors.append(f"{path}: concurrency must be a group string or a mapping")
 
 
 def _check_pr_check_concurrency(workflows_dir: Path, errors: list[str]) -> None:
     """PR-check workflows must never hold a repo-wide lock: any group is
-    ref-scoped, only PR runs cancel superseded ones, and no job locks."""
-    allowed_cancel = {name: PULL_REQUEST_ONLY_CANCEL for name in PR_CHECK_WORKFLOWS if name != "version-guard.yml"}
+    ref-scoped, only PR runs cancel superseded ones, and no job locks. The
+    cancel policy is uniform across the whole list — version-guard included —
+    and the bare string shorthand carries no cancel policy at all, so it is
+    rejected outright instead of being skipped."""
     for name in PR_CHECK_WORKFLOWS:
         path = workflows_dir / name
         doc = _load_workflow(path)
-        concurrency = doc.get("concurrency")
-        if concurrency is not None and isinstance(concurrency, dict):
-            if "github.ref" not in str(concurrency.get("group", "")):
-                errors.append(f"{path}: concurrency must be scoped to the branch or PR ref")
-            cancel = concurrency.get("cancel-in-progress")
-            if cancel is not True and cancel != allowed_cancel.get(name):
-                errors.append(f"{path}: concurrency must cancel superseded PR runs without cancelling non-PR evidence")
+        _check_pr_concurrency_shape(doc.get("concurrency"), path, errors)
         for job_name, job in (doc.get("jobs") or {}).items():
             if isinstance(job, dict) and "concurrency" in job:
                 errors.append(f"{path}: job {job_name!r} should run concurrently")
@@ -906,12 +1190,16 @@ def _check_pr_check_concurrency(workflows_dir: Path, errors: list[str]) -> None:
 
 
 def _image_environment(dockerfile: Path) -> dict[str, str]:
-    """Return the ``KEY=VALUE`` environment a built image inherits from its ``ENV`` blocks."""
+    """Return the ``KEY=VALUE`` environment the *final* runtime stage inherits:
+    every ``FROM`` resets the accumulated map, so a builder stage's ``ENV``
+    can never stand in for the runtime image's contract."""
     pairs: dict[str, str] = {}
     lines = dockerfile.read_text(encoding="utf-8").splitlines()
     index = 0
     while index < len(lines):
         line = lines[index]
+        if line.startswith("FROM"):
+            pairs.clear()
         if line.startswith("ENV "):
             entries = [line[len("ENV ") :].strip()]
             while entries[-1].endswith("\\"):

@@ -49,8 +49,10 @@ ENV_ACCESS_ALLOWED_FILES = frozenset(
 
 # ADR 0011 §2 / AGENT.md: coverage suppression is banned outright in
 # ``src/nextdns_mcp/`` - unreachable code is refactored or reached by a real
-# behavioral test, never excluded from the 100% statement/branch gate.
-COVERAGE_SUPPRESSION_RE = re.compile(r"#\s*pragma:\s*no\s+(?:cover|branch)\b")
+# behavioral test, never excluded from the 100% statement/branch gate. The
+# match is unconditional and case-insensitive: ``# pragma: nocover``,
+# ``# PRAGMA: NO COVER``, and every spacing variant are all rejected.
+COVERAGE_SUPPRESSION_RE = re.compile(r"#\s*pragma:\s*no\s*(?:cover|branch)\b", re.IGNORECASE)
 
 TICKET_REF_BUDGET = 10
 # A ticket reference lives in prose, not code: ``Issue #123``, ``PR #45``,
