@@ -22,8 +22,9 @@ def server_instructions(tool_search_mode: str, tool_names: Sequence[str] = ()) -
         "Each tool takes that endpoint's own arguments (`profile_id` plus documented",
         "path, query, and body fields); there is no operation to choose.",
         "",
-        "- `overviewDashboard` and `plotAnalytics` render interactive dashboards and",
-        "  analytics charts; `dohLookup` resolves a name via a profile's DNS-over-HTTPS resolver.",
+        "- `overviewDashboard` and `plotAnalytics` are visual UI tools ONLY: interactive",
+        "  dashboards, widgets, and charts — never raw analytics JSON or profile",
+        "  configuration. `dohLookup` resolves a name via a profile's DNS-over-HTTPS resolver.",
         "- Failed calls return typed error payloads with an error `code` and a `hint`",
         "  describing what to send instead.",
     ]
@@ -34,5 +35,9 @@ def server_instructions(tool_search_mode: str, tool_names: Sequence[str] = ()) -
             "- `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool` are listed directly.",
             "- `search_tools` returns exact tool names and `inputSchema` for the rest of the catalog.",
             "- Callers that already know an exact tool name may pass it to `call_tool` directly.",
+            "- For raw analytics queries, time-series JSON, or profile configuration reads/writes",
+            "  (including security settings), never call `overviewDashboard` or `plotAnalytics` — use",
+            "  `search_tools` to discover the exact `getAnalytics*`, `getAnalytics*Series`, or",
+            "  `get*Settings` endpoint and invoke it via `call_tool`.",
         ]
     return "\n".join(lines)

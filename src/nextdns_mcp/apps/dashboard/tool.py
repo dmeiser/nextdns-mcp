@@ -457,10 +457,16 @@ async def overviewDashboard(
 ) -> RenderedView | ToolResult:
     """Render interactive visual Prefab UI analytics dashboards and specialized widgets.
 
-    Displays visual cards, charts, progress indicators, and sortable tables for NextDNS analytics.
+    This tool is for visual dashboards and interactive UI widgets ONLY — cards, charts,
+    progress indicators, and sortable tables. It is NOT for raw analytics JSON: raw
+    aggregate or time-series analytics come from the getAnalytics* endpoints (find them
+    via search_tools). It is also NOT for reading or updating profile configuration
+    settings such as security, privacy, or parental settings — use search_tools to find
+    getSecuritySettings, getPrivacySettings, getSettings, etc., and call them via
+    call_tool.
+
     Use this tool whenever the user asks for a dashboard, visual overview, or interactive widget
     (e.g., 'show dashboard', 'visualize top domains', 'display device widget', 'show security cards').
-    For raw JSON query data without UI rendering, use the respective getAnalytics* API tools instead.
 
     Sections available via the `section` parameter:
     - "overview" (default): Full overview layout mirroring the NextDNS web UI
@@ -476,7 +482,10 @@ async def overviewDashboard(
     - "root_domains": Top aggregate root domains.
     - "countries": Traffic breakdown by country destination or origin.
     - "gafam": Traffic dominance share of Google, Apple, Facebook, Amazon, and Microsoft.
-    - "security": Encrypted DNS (DoH/DoT) and DNSSEC validation percentage cards.
+    - "security": Encrypted DNS (DoH/DoT) and DNSSEC query-analytics percentage cards ONLY —
+      NOT profile security configuration settings (to read or change security settings such
+      as threatIntelligenceFeeds or googleSafeBrowsing, use search_tools to find
+      getSecuritySettings / updateSecuritySettings).
 
     Fixed-layout sections: `section="ips"` always renders a table and ignores
     `view_type` (it still forwards `limit`); `section="kpi"` and

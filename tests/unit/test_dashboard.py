@@ -1028,6 +1028,13 @@ class TestDashboardToolsExecution:
         res = _wire(await dash_module.overviewDashboard(domain_view="line"))
         assert isinstance(res, dict)
         assert res["code"] == "invalid_argument"
+        # A direct Python caller bypasses the tool schema's ``ge=1, le=500``
+        # bound, so the body's own typed limit refusal has to answer it.
+        for bad_limit in (0, 501):
+            res = _wire(await dash_module.overviewDashboard(limit=bad_limit))
+            assert isinstance(res, dict)
+            assert res["code"] == "invalid_argument"
+            assert res["limit"] == bad_limit
 
     @pytest.mark.asyncio
     async def test_specialized_tools_error_paths(self, clean_env, monkeypatch):
@@ -1337,6 +1344,21 @@ class TestDashboardToolsExecution:
         assert "24 busiest entries" in dash_doc
         assert "25 series including" in dash_doc
         assert "at most 25 series" in plot_doc
+
+    def test_dashboard_description_routes_raw_data_and_settings_away(self):
+        """The published description says visual-only up front and reroutes raw data/settings.
+
+        Live E2E runs kept sending raw analytics JSON and security-settings reads to
+        ``overviewDashboard``; the opening paragraph and the ``security`` bullet now
+        name the ``search_tools`` route instead.
+        """
+        doc = " ".join((inspect.getdoc(dash_module.overviewDashboard) or "").split())
+        assert "visual dashboards and interactive UI widgets ONLY" in doc
+        assert "NOT for raw analytics JSON" in doc
+        assert "NOT for reading or updating profile configuration" in doc
+        assert "getSecuritySettings, getPrivacySettings, getSettings" in doc
+        assert "query-analytics percentage cards ONLY" in doc
+        assert "getSecuritySettings / updateSecuritySettings" in doc
 
 
 class TestQuerySeriesNumericHardening:

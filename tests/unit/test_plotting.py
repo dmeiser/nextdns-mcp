@@ -724,6 +724,20 @@ class TestPlotAnalyticsSeriesImpl:
         assert "drops them" not in doc
         assert "does not set the window" not in doc
 
+    def test_docstring_routes_raw_analytics_away_from_the_chart(self):
+        """The published description opens with the visual-only contract (Nemotron E2E).
+
+        Live runs kept sending raw analytics JSON queries to ``plotAnalytics``; the
+        first lines of the description now say in plain terms that this tool renders
+        charts and nothing else, and name the ``search_tools`` route to the raw
+        ``getAnalytics*``/``getAnalytics*Series`` endpoints.
+        """
+        doc = " ".join((plotAnalytics.__doc__ or "").split())
+        assert "Render an interactive visual time-series chart" in doc
+        assert "Use ONLY when the user asks to plot, chart, or visualize a time series" in doc
+        assert "NOT for raw analytics or time-series data queries" in doc
+        assert "search_tools to find getAnalytics* or getAnalytics*Series tools instead" in doc
+
     @pytest.mark.asyncio
     async def test_request_within_budget_forwarded_unchanged(self, clean_env, mock_api_client, monkeypatch):
         """A request that already fits the point budget is sent exactly as asked."""
@@ -933,6 +947,15 @@ class TestPlotAnalyticsSeriesImpl:
         assert mock_api_client.stream_calls[-1]["params"]["partials"] == "none"
 
     @pytest.mark.asyncio
+    async def test_unknown_partials_is_refused_by_name_before_any_request(self, clean_env):
+        """An unaccepted ``partials`` spelling names the values that work, not a raw 400."""
+        result = _wire(await plots_module.plotAnalytics("status", partials="sometimes"))
+        assert result["code"] == "invalid_argument"
+        assert "partials must be one of: none, all" in result["error"]
+        assert result["allowed"] == ["none", "all"]
+        assert result["partials"] == "sometimes"
+
+    @pytest.mark.asyncio
     async def test_uninterpretable_range_is_rejected(self, clean_env, mock_api_client, monkeypatch):
         """A range the tool cannot size is rejected, not forwarded unchecked.
 
@@ -1015,6 +1038,29 @@ class TestPlotAnalyticsSeriesImpl:
         result = _wire(await plots_module.plotAnalytics("status"))
         assert "error" in result
         assert "No time-series data available" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_no_data_payload_carries_a_routing_hint(self, clean_env, mock_api_client, monkeypatch):
+        """The zero-data payload routes raw-analytics callers onward, not to a retry.
+
+        Live E2E runs with a small model kept re-calling ``plotAnalytics`` for raw
+        analytics JSON on profiles with no traffic; the metric-aware ``no_data``
+        payload now carries a ``hint`` naming the exact ``search_tools`` queries
+        for the ``getAnalytics*Series`` and aggregate ``getAnalytics*`` tools of
+        the metric that was plotted.
+        """
+        metric = "status"
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        mock_api_client.stream_state["body"] = json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()
+        result = _wire(await plots_module.plotAnalytics(metric))
+        assert result["code"] == "no_data"
+        assert result["hint"] == (
+            f"plotAnalytics only renders visual charts when time-series data is present. "
+            f"For raw time-series JSON for '{metric}' (including empty profiles), call "
+            f"search_tools(query='analytics {metric} series') and invoke the matching "
+            f"getAnalytics*Series tool; for aggregate totals, call "
+            f"search_tools(query='analytics {metric}') and invoke the non-series getAnalytics* tool."
+        )
 
     @pytest.mark.parametrize(
         "payload",

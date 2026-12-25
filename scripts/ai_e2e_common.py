@@ -91,10 +91,14 @@ SETTINGS_CATEGORIES: dict[str, dict[str, Any]] = {
     },
     "security": {
         "path": "/security",
-        "set": {"threatIntelligenceFeeds": True, "googleSafeBrowsing": True},
-        "assert": {"threatIntelligenceFeeds": True, "googleSafeBrowsing": True},
-        "restore": {"threatIntelligenceFeeds": False, "googleSafeBrowsing": False},
-        "assert_restore": {"threatIntelligenceFeeds": False, "googleSafeBrowsing": False},
+        # ``cryptojacking`` rather than ``googleSafeBrowsing``: live NextDNS API
+        # diagnostics show PATCH /profiles/{pid}/security returns 204 while
+        # silently leaving ``googleSafeBrowsing`` as False on new profiles,
+        # whereas ``cryptojacking`` toggles False -> True -> False cleanly.
+        "set": {"threatIntelligenceFeeds": True, "cryptojacking": True},
+        "assert": {"threatIntelligenceFeeds": True, "cryptojacking": True},
+        "restore": {"threatIntelligenceFeeds": False, "cryptojacking": False},
+        "assert_restore": {"threatIntelligenceFeeds": False, "cryptojacking": False},
     },
     "parental": {
         "path": "/parentalControl",

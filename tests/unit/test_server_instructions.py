@@ -36,6 +36,14 @@ class TestInstructionsBaseContract:
     def test_catalog_threshold_constant_removed(self) -> None:
         assert not hasattr(usage, "ADVERTISE_CATALOG_MAX_TOOLS")
 
+    @pytest.mark.parametrize("mode", ["off", "bm25"])
+    def test_visual_tools_are_marked_ui_only(self, mode: str) -> None:
+        """Both modes say the two always-visible tools render UI, never raw data."""
+        text = server_instructions(mode)
+        assert "visual UI tools ONLY" in text
+        assert "never raw analytics JSON or profile" in text
+        assert "configuration" in text
+
 
 class TestInstructionsUnderBm25:
     @pytest.mark.parametrize("count", [0, 4, 81, 1000])
@@ -57,6 +65,22 @@ class TestInstructionsUnderBm25:
         assert "listed directly" in text
         assert "exact tool name" in text
         assert "pass it to `call_tool` directly" in text
+
+    def test_routes_raw_analytics_and_settings_away_from_the_visual_tools(self) -> None:
+        """Raw analytics JSON and settings reads/writes go through search_tools, not the UI tools.
+
+        Live E2E runs with Nemotron 3.5 Lightning kept calling the always-visible
+        ``plotAnalytics``/``overviewDashboard`` for raw analytics and
+        ``getSecuritySettings``; the instructions now name that route explicitly.
+        """
+        text = server_instructions("bm25")
+        assert "never call `overviewDashboard` or `plotAnalytics`" in text
+        assert "`search_tools` to discover the exact" in text
+        assert "`getAnalytics*`" in text
+        assert "`getAnalytics*Series`" in text
+        assert "`get*Settings`" in text
+        assert "invoke it via `call_tool`" in text
+        assert "security settings" in text
 
     @pytest.mark.asyncio
     async def test_real_server_initialize_carries_matching_instructions(self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -200,6 +200,13 @@ def _plot_rendered_series(metric: str, target_profile: str, payload: dict[str, A
                     "No time-series data available to plot",
                     metric=metric,
                     profile_id=target_profile,
+                    hint=(
+                        f"plotAnalytics only renders visual charts when time-series data is present. "
+                        f"For raw time-series JSON for '{metric}' (including empty profiles), call "
+                        f"search_tools(query='analytics {metric} series') and invoke the matching "
+                        f"getAnalytics*Series tool; for aggregate totals, call "
+                        f"search_tools(query='analytics {metric}') and invoke the non-series getAnalytics* tool."
+                    ),
                 )
             )
 
@@ -219,14 +226,14 @@ async def plotAnalytics(
     timezone: str = "GMT",
     partials: str | bool = "none",
 ) -> RenderedView | ToolResult:
-    """Generate an interactive area chart (plot/visualization) for a NextDNS analytics metric.
+    """Render an interactive visual time-series chart (Prefab UI) for a NextDNS analytics metric.
 
-    Use this to visualize query trends over time. The profile should have recent
-    query history; otherwise the tool returns an error explaining that no data is
-    available.
+    Use ONLY when the user asks to plot, chart, or visualize a time series — NOT for raw
+    analytics or time-series data queries (for raw JSON aggregate or time-series analytics,
+    use search_tools to find getAnalytics* or getAnalytics*Series tools instead).
 
-    This tool renders a chart; for the raw time-series data behind it, use the
-    getAnalytics*Series tools instead.
+    The profile should have recent query history; otherwise the tool returns a ``no_data``
+    error whose ``hint`` routes the caller to the matching raw analytics endpoint.
 
     This tool names its window parameters ``from_time``/``to_time`` in its
     published schema and also accepts ``from``/``to`` as window aliases for
