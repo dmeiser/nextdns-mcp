@@ -2535,6 +2535,80 @@ def test_check_repo_commented_markers_fail_closed(tmp_path: Path) -> None:
         dockerfile.write_text(original, encoding="utf-8")
 
 
+def test_check_repo_dockerfile_continued_markers_fail_closed(tmp_path: Path) -> None:
+    """Docker joins a backslash continuation into one logical instruction, so a
+    layer marker or a ``USER`` principal spelled out on a continued ``RUN`` line
+    is an argument of that RUN and never an instruction of its own. Every
+    contract that reads the image definition fails closed on such a smuggle: the
+    Deno layer, the src copy, and the unprivileged switch are all missing, and an
+    image that declares no environment at all misses both required keys."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    smuggled = (
+        "FROM python:3.15-slim\n"
+        "RUN echo \\\n"
+        "    COPY --from=builder /deno/deno\n"
+        "RUN echo \\\n"
+        "    COPY src/ /app/src/\n"
+        "RUN echo \\\n"
+        "    USER appuser\n"
+    )
+    assert smuggled != original
+    dockerfile.write_text(smuggled, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("the Deno layer must be installed before COPY src/" in err for err in errors), errors
+        assert any("the runtime stage must end as the unprivileged appuser user" in err for err in errors), errors
+        assert any("FASTMCP_HTTP_HOST_ORIGIN_PROTECTION must be 'auto'" in err for err in errors), errors
+        assert any("PREFAB_BUNDLED_RENDERER must be '1'" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
+def test_check_repo_dockerfile_env_comment_and_eof_continuation(tmp_path: Path) -> None:
+    """A comment inside an ``ENV`` continuation is documentation, never an
+    assignment: an image whose origin guard and bundled renderer exist only in a
+    commented-out continuation misses both. The same comment inside a real
+    continuation changes nothing — the assignments around it still land — and a
+    trailing continuation at end of file is an incomplete instruction that reads
+    as missing instead of raising."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    commented_out = (
+        "FROM python:3.15-slim\n"
+        "ENV PYTHONPATH=/install \\\n"
+        "    # FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto PREFAB_BUNDLED_RENDERER=1\n"
+    )
+    dockerfile.write_text(commented_out, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("FASTMCP_HTTP_HOST_ORIGIN_PROTECTION must be 'auto'" in err for err in errors), errors
+        assert any("PREFAB_BUNDLED_RENDERER must be '1'" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+    declared = (
+        "FROM python:3.15-slim\n"
+        "ENV PYTHONPATH=/install \\\n"
+        "    # the origin guard is image contract, not operator opt-in\n"
+        "    FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto \\\n"
+        "    PREFAB_BUNDLED_RENDERER=1\n"
+    )
+    dockerfile.write_text(declared, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert not any("in the image environment" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+    dockerfile.write_text("FROM python:3.15-slim\nENV PYTHONPATH=/install \\\n", encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("FASTMCP_HTTP_HOST_ORIGIN_PROTECTION must be 'auto'" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
 def test_check_workflows_commented_guard_terminators_fail_closed(tmp_path: Path) -> None:
     """A commented-out exit is not a termination: the fork short-circuit and the
     unreadable-decision branch must really exit inside their guards, so a guard
@@ -2554,6 +2628,33 @@ def test_check_workflows_commented_guard_terminators_fail_closed(tmp_path: Path)
                 "            exit 1\n          fi\n          proceed=",
                 "            # exit 1\n          fi\n          proceed=",
                 "the unreadable-decision branch must terminate with exit 1 inside its guard block",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_commented_guard_header_cannot_anchor(tmp_path: Path) -> None:
+    """A commented-out guard header is documentation, not the guard: the fork
+    short-circuit's termination is judged inside the block the *real* header
+    opens. Commenting the header out and parking an unrelated ``exit 0`` in some
+    other block must not satisfy the contract — the search anchors on code text,
+    where the commented header is blanked, so the guard is simply missing."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "auto-release.yml",
+                '          if [ "$head_repo" != "$REPO" ]; then\n'
+                "            echo \"Head repository '${head_repo:-unavailable}' is not $REPO; skipping release.\"\n"
+                '            echo "proceed=false" >> "$GITHUB_OUTPUT"\n'
+                "            exit 0\n"
+                "          fi\n",
+                '          # if [ "$head_repo" != "$REPO" ]; then\n'
+                "          if true; then\n"
+                "            exit 0\n"
+                "          fi\n",
+                "the fork short-circuit must terminate with exit 0 inside its guard block",
             ),
         ),
     )
@@ -2583,7 +2684,9 @@ def test_check_workflows_guard_terminator_tolerates_comments(tmp_path: Path) -> 
 def test_check_workflows_multiline_cli_secret_mutations(tmp_path: Path) -> None:
     """SEC-5: a credential wrapped across backslash continuations is still on
     the command line — the flag and the secret reference are one logical line —
-    while a commented-out flag neither leaks the secret nor satisfies the
+    and bash removes ``\\<newline>`` with no whitespace at all, so a flag wrapped
+    mid-word or a variable name wrapped between its prefix and its suffix is one
+    argument too. A commented-out flag neither leaks the secret nor satisfies the
     probe's fake-key requirement."""
     root = _write_workflow_repo(tmp_path)
     e2e = root / ".github" / "workflows" / "e2e-container.yml"
@@ -2596,6 +2699,14 @@ def test_check_workflows_multiline_cli_secret_mutations(tmp_path: Path) -> None:
         "          uv run python scripts/run_container_e2e.py \\\n"
         "            --api-key \\\n"
         '            "${{ secrets.NEXTDNS_API_KEY }}"',
+        # The wrap sits inside one word: bash splices ``--api-`` and ``key``
+        # back into a single argument, so the wrap is not a separator.
+        "          uv run python scripts/run_container_e2e.py \\\n"
+        "          --api-\\\n"
+        '          key "${NEXTDNS_API_KEY}"',
+        "          uv run python scripts/run_container_e2e.py \\\n"
+        '          --api-key "${NEXTDNS_\\\n'
+        '          API_KEY}"',
     ):
         mutated = original.replace(live_anchor, leaked, 1)
         assert mutated != original
@@ -2619,6 +2730,85 @@ def test_check_workflows_multiline_cli_secret_mutations(tmp_path: Path) -> None:
         assert any("the /health probe must run with its fake literal credential" in err for err in errors), errors
     finally:
         e2e.write_text(original, encoding="utf-8")
+
+
+def test_check_workflows_token_split_cli_secret_is_one_argument() -> None:
+    """SEC-5: bash removes ``\\<newline>`` with zero whitespace, inside a word or
+    a quote included, so ``--api-`` + newline + ``key`` and ``$NEXTDNS_`` +
+    newline + ``API_KEY`` are each one argument. A space-joined reading of the
+    same script sees two fragments and pairs neither, so the pairing is judged on
+    the splice as well as on the joined lines."""
+    assert check_workflows._passes_secret_on_cli('uv run x --api-\\\nkey "$NEXTDNS_API_KEY"')
+    assert check_workflows._passes_secret_on_cli('uv run x --api-key "$NEXTDNS_\\\nAPI_KEY"')
+    assert check_workflows._passes_secret_on_cli('uv run x --api-key "${{ secrets.NEXTDNS_\\\nAPI_KEY }}"')
+    # The same flag with no secret reference is not a leak, and a comment naming
+    # the pairing is not an argument.
+    assert not check_workflows._passes_secret_on_cli('uv run x --api-\\\nkey "$OTHER_KEY"')
+    assert not check_workflows._passes_secret_on_cli('# --api-\\\nkey "${NEXTDNS_API_KEY}"\necho hi')
+
+
+def test_check_workflows_health_probe_comment_is_not_an_argument(tmp_path: Path) -> None:
+    """The /health probe's fake literal credential is an argument or it is not:
+    shlex tokenizes the probe's line with comments dropped, so an inline
+    ``# --api-key "..."`` note is documentation and never the pairing, and a
+    flag with no value at all is not the probe's credential either. A probe that
+    carries the fake key only inside a comment reddens the contract."""
+    root = _write_workflow_repo(tmp_path)
+    _run_mutations(
+        root,
+        (
+            (
+                WF + "e2e-container.yml",
+                '            --api-key "e2e-invalid-key-not-a-real-credential"',
+                '            --expect-health not-ok # --api-key "e2e-invalid-key-not-a-real-credential"',
+                "the /health probe must run with its fake literal credential",
+            ),
+            (
+                WF + "e2e-container.yml",
+                '            --api-key "e2e-invalid-key-not-a-real-credential"',
+                '            --api-key "$OTHER_HEALTH_KEY" # not the literal',
+                "the /health probe must run with its fake literal credential",
+            ),
+        ),
+    )
+
+
+def test_check_workflows_comment_breaks_continuation_fail_closed(tmp_path: Path) -> None:
+    """A comment is not a continuation. Bash would not splice the next command
+    onto an open ``\\`` across a comment, and neither does the checker: the open
+    line is flushed as it stands and the next command is judged on its own.
+    Carrying the wrap across the comment instead handed the *next* command's text
+    to the open line, so an unisolated interpreter or a repo-less gh call could
+    ride in behind a comment and pass."""
+    path = Path("version-bumper.yml")
+
+    errors: list[str] = []
+    check_workflows._check_interpreter_isolation(
+        "python3 -I -S main-ref/scripts/version_sync.py bump \\\n# comment\npython3 /tmp/evil.py", path, errors
+    )
+    assert any("isolated mode" in err for err in errors), errors
+
+    errors = []
+    check_workflows._check_interpreter_isolation(
+        "python3 -I -S main-ref/scripts/version_sync.py bump \\\n# comment\npython3 -I -S /tmp/evil.py", path, errors
+    )
+    assert any("trusted scripts" in err for err in errors), errors
+
+    # A legitimately wrapped trusted call still passes: the flush only ends the
+    # line at a comment, it does not break a real continuation.
+    errors = []
+    check_workflows._check_interpreter_isolation(
+        "python3 -I -S main-ref/scripts/version_sync.py bump \\\n  --root .", path, errors
+    )
+    assert errors == []
+
+    # The same wrap hides a repo-less gh call behind a comment.
+    doc: dict[Any, Any] = {
+        "jobs": {"scheduled": {"steps": [{"run": "gh pr view 123 \\\n# comment\n--repo owner/repo"}]}}
+    }
+    errors = []
+    check_workflows._check_gh_repo_context(doc, tmp_path / "weekly-maintenance.yml", errors)
+    assert any("calls gh without --repo" in err for err in errors), errors
 
 
 def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
@@ -2652,7 +2842,13 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert check_workflows._logical_lines("echo one \\\n") == ["echo one \\"]
     assert check_workflows._logical_lines("") == []
     assert check_workflows._logical_lines("# drop me\necho hi") == ["echo hi"]
-    assert check_workflows._logical_lines("uv x \\\n# mid\nb") == ["uv x \\ b"]
+    # A comment is not a continuation: the open line is flushed as it stands and
+    # the next command is judged on its own, never spliced onto the wrapped one.
+    assert check_workflows._logical_lines("uv x \\\n# mid\nb") == ["uv x", "b"]
+
+    assert check_workflows._splice_continuations("uv x \\\n  --api-key k") == "uv x   --api-key k"
+    assert check_workflows._splice_continuations("uv x \\\r\n  b") == "uv x   b"
+    assert check_workflows._splice_continuations("echo hi") == "echo hi"
 
     empty_ext = tmp_path / "ext-dir"
     empty_ext.mkdir()
@@ -2719,18 +2915,29 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert any("no workflow checks out the repository" in err for err in errors)
     assert any("lost its container-build checkout" in err for err in errors)
 
-    assert check_workflows._runtime_stage_lines("RUN echo hi") == []
-    assert check_workflows._runtime_stage_lines("FROM x\nRUN echo hi") == ["RUN echo hi"]
-    assert check_workflows._runtime_stage_lines("FROM base\nRUN x\n# FROM other\nRUN y\n") == [
-        "RUN x",
-        "# FROM other",
-        "RUN y",
+    assert check_workflows._dockerfile_instructions("") == []
+    assert check_workflows._dockerfile_instructions("# only a comment\n\n   \nFROM x") == ["FROM x"]
+    assert check_workflows._dockerfile_instructions("FROM x\n  run echo \\\n\tUSER appuser\n") == [
+        "FROM x",
+        "run echo USER appuser",
     ]
-    assert check_workflows._runtime_stage_lines("  from base\nRUN x\n") == ["RUN x"]
-    assert check_workflows._runtime_stage_lines("# FROM base\nRUN x\n") == []
+    # A comment inside a continuation is documentation, never an argument, and a
+    # trailing continuation at end of file is an incomplete instruction, not a
+    # crash.
+    assert check_workflows._dockerfile_instructions("ENV A=1 \\\n    # not an assignment\n    B=2\n") == ["ENV A=1 B=2"]
+    assert check_workflows._dockerfile_instructions("FROM x\nENV A=1 \\\n") == ["FROM x", "ENV A=1"]
+
+    assert check_workflows._runtime_stage_instructions("RUN echo hi") == []
+    assert check_workflows._runtime_stage_instructions("FROM x\nRUN echo hi") == ["RUN echo hi"]
+    assert check_workflows._runtime_stage_instructions("FROM base\nRUN x\n# FROM other\nRUN y\n") == ["RUN x", "RUN y"]
+    assert check_workflows._runtime_stage_instructions("  from base\nRUN x\n") == ["RUN x"]
+    assert check_workflows._runtime_stage_instructions("# FROM base\nRUN x\n") == []
+    assert check_workflows._runtime_stage_instructions("FROM base\nRUN x \\\n  y\n") == ["RUN x y"]
     assert check_workflows._runtime_user_switch(["USER appuser", "USER root"]) == (1, "root")
     assert check_workflows._runtime_user_switch([]) is None
-    assert check_workflows._runtime_user_switch(["USER appuser", "  USER root"]) == (1, "root")
+    # The switch anchors at an instruction's own start: a USER spelled out inside
+    # a continued RUN is an argument, never a switch.
+    assert check_workflows._runtime_user_switch(["RUN echo USER root", "USER appuser"]) == (1, "appuser")
     assert check_workflows._runtime_user_switch(["USER\troot"]) == (0, "root")
     assert check_workflows._runtime_user_switch(["user root"]) == (0, "root")
     assert check_workflows._runtime_user_switch(["USER 0"]) == (0, "0")
@@ -2747,12 +2954,20 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     marker = check_workflows.SRC_COPY_MARKER
     assert check_workflows._marker_line(["# COPY src/ /app/src/", "COPY src/ /app/src/"], marker) == 1
     assert check_workflows._marker_line(["# COPY src/ /app/src/"], marker) is None
+    assert check_workflows._marker_line(["RUN echo COPY src/ /app/src/"], marker) is None
+    assert check_workflows._marker_line(["COPY src/ /app/src/ --chown=x"], marker) == 0
+    deno_marker = check_workflows.DENO_LAYER_MARKER["Dockerfile"]
+    assert check_workflows._marker_line(["COPY --from=builder /deno/deno /usr/local/bin/deno"], deno_marker) == 0
+    assert check_workflows._marker_line(["RUN echo hi", "COPY --from=builder /install /install"], deno_marker) is None
 
     assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\nfi\n", "if [ x ]") == "exit 0"
     assert check_workflows._guard_terminator("echo hi\n", "if [ x ]") is None
     assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\n", "if [ x ]") is None
     assert check_workflows._guard_terminator("if [ x ]; then\n  exit 0\n  # trailing\nfi\n", "if [ x ]") == "exit 0"
     assert check_workflows._guard_terminator("if [ x ]; then\n  # exit 0\nfi\n", "if [ x ]") == "if [ x ]; then"
+    # A commented-out header cannot anchor the search: an unrelated exit elsewhere
+    # never stands in for the guard's own termination.
+    assert check_workflows._guard_terminator("# if [ x ]; then\nif y; then\n  exit 0\nfi\n", "if [ x ]") is None
 
     assert check_workflows._checkout_targets({"steps": [{"uses": "actions/checkout@abc"}]}) == ["."]
     assert check_workflows._checkout_targets(
@@ -2779,11 +2994,25 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert check_workflows._passes_secret_on_cli('uv run x \\\n  --api-key \\\n  "${NEXTDNS_API_KEY}"')
     assert check_workflows._passes_secret_on_cli('uv run x \\\n  --api-key \\\n  "${{ secrets.NEXTDNS_API_KEY }}"')
     assert not check_workflows._passes_secret_on_cli('# --api-key \\\n  "${NEXTDNS_API_KEY}"\necho hi')
+    # Bash removes ``\<newline>`` with no whitespace at all, so a flag wrapped
+    # mid-word or a variable name wrapped between its prefix and its suffix is
+    # one argument: neither wrap hides the pairing.
+    assert check_workflows._passes_secret_on_cli('uv run x --api-\\\nkey "$NEXTDNS_API_KEY"')
+    assert check_workflows._passes_secret_on_cli('uv run x --api-key "$NEXTDNS_\\\nAPI_KEY"')
+    assert check_workflows._passes_secret_on_cli('uv run x --api-key "${{ secrets.NEXTDNS_\\\nAPI_KEY }}"')
+    assert not check_workflows._passes_secret_on_cli('uv run x --api-key "$OTHER_KEY"')
     assert check_workflows._references_secret("secrets.NEXTDNS_API_KEY")
     assert not check_workflows._references_secret("echo hi")
     assert check_workflows._health_env_leaks({"NEXTDNS_API_KEY": "literal"})
     assert check_workflows._health_env_leaks({"PROBE_KEY": "${{ secrets.NEXTDNS_API_KEY }}"})
     assert not check_workflows._health_env_leaks({"CI": "true"})
+    fake = check_workflows.HEALTH_FAKE_KEY
+    assert check_workflows._carries_health_fake_key(f'uv run x --api-key "{fake}"')
+    # An inline comment naming the pairing is documentation, never an argument.
+    assert not check_workflows._carries_health_fake_key(f'--expect-health not-ok # --api-key "{fake}"')
+    assert not check_workflows._carries_health_fake_key("--api-key")
+    assert not check_workflows._carries_health_fake_key(f'--api-key "not-the-fake-{fake}"')
+    assert not check_workflows._carries_health_fake_key("--api-key 'unbalanced")
 
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text(
@@ -2803,6 +3032,17 @@ def test_check_workflows_semantic_helper_probes(tmp_path: Path) -> None:
     assert check_workflows._image_environment(dockerfile) == {"KEEP": "1"}
     dockerfile.write_text("FROM base AS builder\nENV KEEP=1\n  from runtime\n", encoding="utf-8")
     assert check_workflows._image_environment(dockerfile) == {}
+    # A comment inside an ENV continuation is documentation, not an assignment,
+    # and the assignments around it still land in the runtime environment.
+    dockerfile.write_text(
+        "FROM base\nENV KEEP=1 \\\n    # FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=auto\n    PREFAB_BUNDLED_RENDERER=1\n",
+        encoding="utf-8",
+    )
+    assert check_workflows._image_environment(dockerfile) == {"KEEP": "1", "PREFAB_BUNDLED_RENDERER": "1"}
+    # A trailing continuation at end of file is an incomplete instruction, not a
+    # crash, and never invents an assignment.
+    dockerfile.write_text("FROM base\nENV KEEP=1 \\\n", encoding="utf-8")
+    assert check_workflows._image_environment(dockerfile) == {"KEEP": "1"}
 
     assert check_workflows._step_position([{"name": "a"}, {"name": "b"}], "b") == 1
     assert check_workflows._step_position([{"name": "a"}], "b") is None

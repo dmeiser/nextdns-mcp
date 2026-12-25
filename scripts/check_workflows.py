@@ -68,13 +68,17 @@ PUSH_RE = re.compile(
 
 # Dockerfile instruction parsing is whitespace-, case-, and comment-tolerant:
 # indentation, tabs, and lowercase spellings are the same instruction, a
-# ``USER`` argument's principal ends at any ``:group`` suffix, and a ``#``
-# line is documentation, never a directive. The same comment rule serves the
-# shell guards: a commented-out statement is not a statement.
+# ``USER`` argument's principal ends at any ``:group`` suffix, and a ``#`` line
+# is documentation, never a directive. A directive matches only at the start of
+# a *logical* instruction, because Docker joins backslash continuations before
+# it reads one: a continued ``RUN echo \`` is a RUN, and the ``COPY``, ``USER``,
+# or ``ENV`` it spells out is an argument, never an instruction. The same
+# comment rule serves the shell guards: a commented-out statement is not a
+# statement.
 COMMENT_LINE_RE = re.compile(r"^\s*#")
-FROM_DIRECTIVE_RE = re.compile(r"^\s*FROM\s+", re.IGNORECASE)
-ENV_DIRECTIVE_RE = re.compile(r"^\s*ENV\s+", re.IGNORECASE)
-USER_DIRECTIVE_RE = re.compile(r"^\s*USER\s+([^\s#]+)", re.IGNORECASE)
+FROM_DIRECTIVE_RE = re.compile(r"^FROM\s+", re.IGNORECASE)
+ENV_DIRECTIVE_RE = re.compile(r"^ENV\s+", re.IGNORECASE)
+USER_DIRECTIVE_RE = re.compile(r"^USER\s+([^\s#]+)", re.IGNORECASE)
 
 # The E2E suite serializes repo-wide on one queue (WORK-381): a constant group,
 # queued rather than cancelled, and no other workflow may borrow the group.
@@ -377,13 +381,18 @@ def _triggers(doc: dict[Any, Any]) -> dict[Any, Any]:
 
 def _logical_lines(script: str) -> list[str]:
     """Join backslash continuations so a wrapped gh call is checked as one line.
-    Comment lines are dropped before joining: a comment can neither carry a
-    real invocation nor mask one behind a wrapped literal, and a comment that
-    ends in a backslash cannot splice the next line into a fake one."""
+    A comment or blank line is not a continuation: bash would splice the next
+    command onto the open ``\\``, so the open line is flushed as it stands and
+    the comment is dropped. Carrying the ``\\`` across the comment instead would
+    hand the *next* command's text to the open line, which is how a comment
+    could smuggle a command past a check that judges whole lines."""
     out: list[str] = []
     buf = ""
     for line in script.splitlines():
         if COMMENT_LINE_RE.match(line):
+            if buf:
+                out.append(buf[:-1].rstrip())
+                buf = ""
             continue
         buf = f"{buf} {line.strip()}" if buf else line.strip()
         if not buf.endswith("\\"):
@@ -392,6 +401,22 @@ def _logical_lines(script: str) -> list[str]:
     if buf:
         out.append(buf)
     return out
+
+
+def _splice_continuations(script: str) -> str:
+    """The script as bash reads its command lines: every ``\\<newline>`` is
+    removed with *no* whitespace at all, even inside a word or a quote. A
+    continuation-joined line keeps the wrap's backslash, which shlex then reads
+    as an escaped space and glues to the next argument — so anything judged on
+    real shell tokens is judged on this splice instead."""
+    return re.sub(r"\\\r?\n", "", script)
+
+
+def _code_text(text: str) -> str:
+    """The text with comment lines blanked out line-for-line: a commented-out
+    statement is documentation, not code, and must not anchor a contract while
+    every code line keeps its position."""
+    return "\n".join("" if COMMENT_LINE_RE.match(line) else line for line in text.splitlines())
 
 
 def _workflow_files(workflows_dir: Path) -> list[Path]:
@@ -1138,22 +1163,24 @@ def _appears_before(body: str, first: str, second: str) -> bool:
 def _guard_terminator(body: str, header: str) -> str | None:
     """The last statement line of the ``if``-style block whose opening line
     contains ``header`` — the first ``fi`` line after the header closes the
-    block. Comment lines are not statements: a commented-out ``exit`` or
-    ``fi`` cannot stand in for the block's real terminator, and a comment
+    block. The header is located in the script's code text, where comment lines
+    are blanked: a commented-out header cannot anchor the search, so an
+    unrelated ``exit`` elsewhere in the script cannot stand in for this guard's
+    termination. Comments are not statements either: a commented-out ``exit``
+    or ``fi`` cannot stand in for the block's real terminator, and a comment
     trailing a real one cannot mask it. The header's own line always
     contributes one statement, so the list is never empty. None when the
     header or its ``fi`` is missing, so the termination contract fails
     closed."""
-    index = body.find(header)
+    code = _code_text(body)
+    index = code.find(header)
     if index < 0:
         return None
-    rest = body[index:]
+    rest = code[index:]
     close = re.search(r"^[ \t]*fi[ \t]*$", rest, re.MULTILINE)
     if close is None:
         return None
-    statements = [
-        line.strip() for line in rest[: close.start()].splitlines() if line.strip() and not COMMENT_LINE_RE.match(line)
-    ]
+    statements = [line.strip() for line in rest[: close.start()].splitlines() if line.strip()]
     return statements[-1]
 
 
@@ -1458,8 +1485,10 @@ E2E_LIVE_RUN_STEP = "Run E2E validation"
 E2E_HEALTH_RUN_STEP = "Validate /health"
 E2E_LIVE_START_STEP = "Start MCP Server Container"
 # The health probe's deliberately fake credential, verbatim: the probe must run
-# with this literal and nothing that references the real secret.
-HEALTH_FAKE_KEY_ARG = '--api-key "e2e-invalid-key-not-a-real-credential"'
+# with this literal as a real ``--api-key`` argument and nothing that references
+# the real secret. It is judged as shell tokens, so an inline comment spelling
+# the pairing out is documentation and never an argument.
+HEALTH_FAKE_KEY = "e2e-invalid-key-not-a-real-credential"
 PLOT_PROTECT_FRAGMENT = 'NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}"'
 PLOT_GUARD_FRAGMENT = 'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]'
 # The protected-env array the live container's start helper must forward: the
@@ -1556,11 +1585,15 @@ def _secret_reference(line: str) -> bool:
 def _passes_secret_on_cli(script: str) -> bool:
     """Whether the script passes the real credential on a command line: a
     --api-key flag line that references it. A secret in argv is readable by
-    anything that can see /proc/<pid>/cmdline, in any quoting or = form —
-    and a flag wrapped across backslash continuations is one logical line,
-    so the wrap cannot hide the pairing. Comment lines are dropped first:
-    a comment can neither leak nor fake the pairing."""
-    return any("--api-key" in line and _secret_reference(line) for line in _logical_lines(script))
+    anything that can see /proc/<pid>/cmdline, in any quoting or = form. Bash
+    removes ``\\<newline>`` with *no* whitespace at all — inside a word or a
+    quote included — so ``--api-`` + newline + ``key`` and ``$NEXTDNS_`` +
+    newline + ``API_KEY`` are one argument, and a space-joined reading of the
+    same script misses both. Both readings are judged, the continuation-joined
+    lines and the raw splice, so neither the wrap nor a comment can hide the
+    pairing; splicing only ever adds a candidate line, never removes one."""
+    views = (*_logical_lines(script), *_logical_lines(_splice_continuations(script)))
+    return any("--api-key" in line and _secret_reference(line) for line in views)
 
 
 def _references_secret(script: str) -> bool:
@@ -1577,15 +1610,34 @@ def _health_env_leaks(merged: dict[Any, Any]) -> bool:
     return any(key == "NEXTDNS_API_KEY" or "secrets." in str(value) for key, value in merged.items())
 
 
+def _carries_health_fake_key(line: str) -> bool:
+    """Whether one logical line really passes the probe's deliberately fake
+    credential on its command line: shlex tokenizes the line with comments
+    dropped, and only a real ``--api-key`` argument *immediately* followed by
+    the fake literal counts. An inline ``# --api-key "..."`` note is
+    documentation and never an argument, a flag with no value at all is not the
+    probe's credential, and a line bash cannot parse fails closed."""
+    try:
+        tokens = shlex.split(line, comments=True)
+    except ValueError:
+        return False
+    return any(
+        token == "--api-key" and index + 1 < len(tokens) and tokens[index + 1] == HEALTH_FAKE_KEY
+        for index, token in enumerate(tokens)
+    )
+
+
 def _check_health_probe(
     health: dict[Any, Any], job: dict[Any, Any], workflow_env: Any, path: Path, errors: list[str]
 ) -> None:
     """The /health probe stays credential-free: it runs with the fake literal
-    key on its command line, references neither the secret's variable nor a
-    secrets context in its script, and inherits no env mapping — workflow,
-    job, or step level — that could hand it the real credential."""
+    key as a real command-line argument, references neither the secret's
+    variable nor a secrets context in its script, and inherits no env mapping —
+    workflow, job, or step level — that could hand it the real credential. The
+    probe's command line is read as bash splices it, so the fake key is judged
+    on real argument tokens rather than on a substring of a wrapped line."""
     body = str(health.get("run", ""))
-    if not any(HEALTH_FAKE_KEY_ARG in line for line in _logical_lines(body)):
+    if not any(_carries_health_fake_key(line) for line in _logical_lines(_splice_continuations(body))):
         errors.append(f"{path}: the /health probe must run with its fake literal credential")
     if _references_secret(body):
         errors.append(f"{path}: the /health probe must not reference the real secret in its run body")
@@ -1722,34 +1774,47 @@ def _check_pr_check_concurrency(workflows_dir: Path, errors: list[str]) -> None:
 # --- repo root ---------------------------------------------------------------
 
 
+def _dockerfile_instructions(text: str) -> list[str]:
+    """The Dockerfile's logical instructions, read the way Docker's own parser
+    reads them. Full-line comments and blank lines are dropped *before*
+    backslash continuations are joined, so a ``#`` line inside a continued
+    instruction is documentation and never an argument, and a trailing ``\\`` at
+    end of file is an incomplete instruction instead of an ``IndexError``. Every
+    instruction is one string, so a directive matches only at its own start: a
+    continued ``RUN echo \\`` cannot smuggle in a ``COPY``, ``ENV``, or ``USER``
+    by spelling one out on its continuation."""
+    instructions: list[str] = []
+    buffer = ""
+    for line in text.splitlines():
+        if COMMENT_LINE_RE.match(line) or not line.strip():
+            continue
+        buffer = f"{buffer} {line.strip()}" if buffer else line.strip()
+        if buffer.endswith("\\"):
+            buffer = buffer[:-1].rstrip()
+            continue
+        instructions.append(buffer)
+        buffer = ""
+    if buffer:
+        instructions.append(buffer)
+    return instructions
+
+
 def _image_environment(dockerfile: Path) -> dict[str, str]:
     """Return the ``KEY=VALUE`` environment the *final* runtime stage inherits:
-    every ``FROM`` resets the accumulated map, so a builder stage's ``ENV``
-    can never stand in for the runtime image's contract. The directives are
-    matched tolerantly — indentation, tabs, and lowercase spellings are the
-    same instruction — and comment lines are documentation, never a reset or
-    an assignment."""
+    every ``FROM`` resets the accumulated map, so a builder stage's ``ENV`` can
+    never stand in for the runtime image's contract. The instructions are
+    Docker's own logical ones — indentation, tabs, and lowercase spellings are
+    the same instruction, a continuation joins into one, and a comment is
+    neither a reset nor an assignment."""
     pairs: dict[str, str] = {}
-    lines = dockerfile.read_text(encoding="utf-8").splitlines()
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if COMMENT_LINE_RE.match(line):
-            index += 1
-            continue
-        if FROM_DIRECTIVE_RE.match(line):
+    for instruction in _dockerfile_instructions(dockerfile.read_text(encoding="utf-8")):
+        if FROM_DIRECTIVE_RE.match(instruction):
             pairs.clear()
-        match = ENV_DIRECTIVE_RE.match(line)
+        match = ENV_DIRECTIVE_RE.match(instruction)
         if match is not None:
-            entries = [line[match.end() :].strip()]
-            while entries[-1].endswith("\\"):
-                entries[-1] = entries[-1][:-1].strip()
-                index += 1
-                entries.append(lines[index].strip())
-            for entry in " ".join(entries).split():
+            for entry in instruction[match.end() :].split():
                 key, _, value = entry.partition("=")
                 pairs[key] = value
-        index += 1
     return pairs
 
 
@@ -1767,94 +1832,82 @@ def _check_image_environment(repo_root: Path, errors: list[str]) -> None:
                 errors.append(f"{path}: {key} must be {expected!r} in the image environment")
 
 
-def _code_text(text: str) -> str:
-    """The text with comment lines blanked out line-for-line: a commented-out
-    marker is documentation, not a layer, and must not satisfy an ordering
-    contract while every code line keeps its position."""
-    return "\n".join("" if COMMENT_LINE_RE.match(line) else line for line in text.splitlines())
-
-
 def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
     """WORK-645: in both shipped images the Deno layer is installed before
     ``COPY src/`` — so src edits keep the Deno layer's cache — and both precede
-    the unprivileged ``USER`` switch. A missing marker fails closed — including
-    a marker that exists only as a comment — and a missing file is already
-    reported by the environment check above."""
+    the unprivileged ``USER`` switch. The markers are matched against logical
+    instructions at an instruction's own start, so a marker that exists only as
+    a comment, or only inside a continued ``RUN``, fails closed; a missing file
+    is already reported by the environment check above."""
     for name in ("Dockerfile", "Dockerfile.alpine"):
         path = repo_root / name
         if not path.is_file():
             continue
-        text = _code_text(path.read_text(encoding="utf-8"))
-        deno = text.find(DENO_LAYER_MARKER[name])
-        src = text.find(SRC_COPY_MARKER)
-        user = text.find(USER_SWITCH_MARKER[name])
-        if not (0 <= deno < src < user):
+        instructions = _dockerfile_instructions(path.read_text(encoding="utf-8"))
+        deno = _marker_line(instructions, DENO_LAYER_MARKER[name])
+        src = _marker_line(instructions, SRC_COPY_MARKER)
+        user = _marker_line(instructions, USER_SWITCH_MARKER[name])
+        if deno is None or src is None or user is None or not (deno < src < user):
             errors.append(f"{path}: the Deno layer must be installed before COPY src/ and both before the USER switch")
 
 
-def _runtime_stage_lines(text: str) -> list[str]:
-    """The runtime stage's own lines — everything after the final FROM
-    instruction — or [] when the definition has no FROM at all, so every
-    contract below fails closed. The boundary is matched tolerantly:
-    indentation, tabs, and lowercase spellings are the same instruction,
-    and a commented-out FROM neither starts a stage nor ends one."""
-    lines = text.splitlines()
-    last_from = max(
-        (
-            index
-            for index, line in enumerate(lines)
-            if not COMMENT_LINE_RE.match(line) and FROM_DIRECTIVE_RE.match(line)
-        ),
-        default=None,
-    )
-    if last_from is None:
+def _runtime_stage_instructions(text: str) -> list[str]:
+    """The runtime stage's own instructions — everything after the final ``FROM``
+    instruction — or [] when the definition has no ``FROM`` at all, so every
+    contract below fails closed. The boundary is Docker's own logical boundary:
+    indentation, tabs, and lowercase spellings are the same instruction, a
+    continuation joins into one, and a commented-out ``FROM`` neither starts a
+    stage nor ends one."""
+    instructions = _dockerfile_instructions(text)
+    starts = [index for index, instruction in enumerate(instructions) if FROM_DIRECTIVE_RE.match(instruction)]
+    if not starts:
         return []
-    return lines[last_from + 1 :]
+    return instructions[starts[-1] + 1 :]
 
 
-def _runtime_user_switch(lines: list[str]) -> tuple[int, str] | None:
-    """The runtime stage's effective USER switch — the line position and
-    principal of its last USER directive — or None when the stage declares no
-    USER directive at all, so the unprivileged-user contract fails closed.
-    The directive is matched tolerantly — indentation, tabs, lowercase, and
-    trailing comments are the same switch — and the principal is the argument
-    before any ``:group`` suffix, so ``USER root`` cannot ride in as an
-    annotation. Comment lines are documentation, never a switch."""
+def _runtime_user_switch(instructions: list[str]) -> tuple[int, str] | None:
+    """The runtime stage's effective ``USER`` switch — the position and principal
+    of its last ``USER`` instruction — or None when the stage declares none, so
+    the unprivileged-user contract fails closed. The instructions are already
+    logical, so the principal is what counts and not the spelling: a numeric
+    UID, a ``:group`` suffix, tabs, and lowercase are the same switch, and a
+    ``USER`` spelled out inside a continued ``RUN`` is an argument, never a
+    switch."""
     positions: list[tuple[int, str]] = []
-    for index, line in enumerate(lines):
-        if COMMENT_LINE_RE.match(line):
-            continue
-        match = USER_DIRECTIVE_RE.match(line)
+    for index, instruction in enumerate(instructions):
+        match = USER_DIRECTIVE_RE.match(instruction)
         if match is None:
             continue
         positions.append((index, match.group(1).split(":", 1)[0]))
     return positions[-1] if positions else None
 
 
-def _marker_line(lines: list[str], marker: str) -> int | None:
-    """The line position of ``marker``'s first occurrence in the stage, or
-    None when the stage does not contain it; comment lines are documentation
-    and never carry a marker."""
-    return next((index for index, line in enumerate(lines) if marker in line and not COMMENT_LINE_RE.match(line)), None)
+def _marker_line(instructions: list[str], marker: str) -> int | None:
+    """The position of the first instruction that *starts with* ``marker``, or
+    None when no instruction does. Anchoring at the instruction's own start is
+    what makes the marker a layer rather than a word: a continued ``RUN echo``
+    whose continuation spells out ``COPY src/ /app/src/`` is a ``RUN``, never a
+    ``COPY``."""
+    return next((index for index, instruction in enumerate(instructions) if instruction.startswith(marker)), None)
 
 
 def _check_runtime_user(repo_root: Path, errors: list[str]) -> None:
     """The runtime image must not run as root: the runtime stage (after the
-    final FROM) declares USER directives, and its effective final directive is
-    the unprivileged appuser — a later USER root or a dropped directive fails
+    final FROM) declares USER instructions, and its effective final one is the
+    unprivileged appuser — a later USER root or a dropped instruction fails
     closed — and that switch comes after the Deno layer and the src copy, so
     the build's root layers precede the unprivileged runtime."""
     for name in ("Dockerfile", "Dockerfile.alpine"):
         path = repo_root / name
         if not path.is_file():
             continue
-        lines = _runtime_stage_lines(path.read_text(encoding="utf-8"))
-        switch = _runtime_user_switch(lines)
+        instructions = _runtime_stage_instructions(path.read_text(encoding="utf-8"))
+        switch = _runtime_user_switch(instructions)
         if switch is None or switch[1] != RUNTIME_USER:
             errors.append(f"{path}: the runtime stage must end as the unprivileged {RUNTIME_USER} user")
             continue
-        deno = _marker_line(lines, DENO_LAYER_MARKER[name])
-        src = _marker_line(lines, SRC_COPY_MARKER)
+        deno = _marker_line(instructions, DENO_LAYER_MARKER[name])
+        src = _marker_line(instructions, SRC_COPY_MARKER)
         if deno is None or src is None or not (deno < src < switch[0]):
             errors.append(f"{path}: the {RUNTIME_USER} switch must come after the Deno layer and COPY src/")
 

@@ -375,13 +375,18 @@ class _ColdRenderNetProbe:
     ``DenoPyodideSandbox`` spawns each render worker through ``subprocess.Popen``
     (off the event loop, in the default executor), so this probe wraps
     ``subprocess.Popen`` for the duration of one measured round and inspects
-    every spawn: it counts ``--allow-net`` permission flags in the command (a
-    render against the sealed cache is granted ``--cached-only`` and no network
-    permission), and a watcher thread polls the worker's ``/proc/<pid>/fd``
-    socket descriptors against the namespace ``tcp``/``tcp6``/``udp``/``udp6``
-    tables, counting any outbound socket the worker opens at any point of its
-    lifetime. A worker that exits before a poll notices is not an error: the
-    watcher simply stops when ``/proc/<pid>`` disappears.
+    every spawn. The deterministic enforcement is the ``--allow-net`` flag
+    count: a render against the sealed cache is granted ``--cached-only`` and
+    no network permission, and Deno blocks every network syscall unless
+    ``--allow-net`` is granted, so verifying ``allow_net_flag_count == 0`` on
+    every spawned command proves hermetic network denial for the worker's
+    whole lifetime. The ``/proc`` watcher is only a supplement: it samples the
+    worker's ``/proc/<pid>/fd`` socket descriptors against the namespace
+    ``tcp``/``tcp6``/``udp``/``udp6`` tables every 5 ms while the render runs,
+    catching outbound sockets that are live at a sample instant; a socket
+    opened and closed between two samples can go unobserved. A worker that
+    exits before a poll notices is not an error: the watcher simply stops when
+    ``/proc/<pid>`` disappears.
     """
 
     def __init__(self, interval_s: float = 0.005) -> None:
@@ -396,7 +401,7 @@ class _ColdRenderNetProbe:
         real_popen = subprocess.Popen
 
         def spy(*args: Any, **kwargs: Any) -> Any:
-            cmd = args[0] if args else kwargs.get("cmd")
+            cmd = args[0] if args else kwargs.get("args")
             if isinstance(cmd, (list, tuple)):
                 self.allow_net_flags += sum(1 for arg in cmd if isinstance(arg, str) and arg.startswith("--allow-net"))
             process = real_popen(*args, **kwargs)
@@ -409,6 +414,9 @@ class _ColdRenderNetProbe:
             yield
 
     def _watch(self, pid: int) -> None:
+        # Best-effort sampling only (see class docstring): sockets opened and
+        # closed between two samples are invisible here; the deterministic
+        # hermetic-denial guarantee is allow_net_flag_count == 0 per spawn.
         while not self._stop.is_set():
             if not os.path.isdir(f"/proc/{pid}"):
                 break
@@ -527,14 +535,19 @@ async def _b1_cold_subscenario(
 
     async def run_once(_idx: int, _warm: bool) -> dict[str, Any]:
         probe = _ColdRenderNetProbe()
-        with probe.install():
-            worker = sandbox_cls()
-            t0 = time.perf_counter()
-            await worker.start()
-            t1 = time.perf_counter()
-            wire = await worker.run(full_code)
-            t2 = time.perf_counter()
-        outbound_sockets, allow_net_flags = probe.collect()
+        try:
+            with probe.install():
+                worker = sandbox_cls()
+                t0 = time.perf_counter()
+                await worker.start()
+                t1 = time.perf_counter()
+                wire = await worker.run(full_code)
+                t2 = time.perf_counter()
+        finally:
+            # collect() runs even when start()/run() raises or the round is
+            # cancelled, so self._stop is always set and every watcher thread
+            # is joined instead of leaking into later scenarios.
+            outbound_sockets, allow_net_flags = probe.collect()
 
         def after() -> dict[str, Any]:
             size = len(json.dumps(wire, separators=(",", ":")).encode("utf-8"))
@@ -910,7 +923,14 @@ async def run_b2(measurer: MeasurerProtocol, _csv_mb: float) -> dict[str, Any]:
         nextdns_uris = [u for u in resource_uris if isinstance(u, str) and u.startswith("ui://nextdns/")]
 
         identity_ref: list[bytes] = []
-        renderer_uri_count = len(nextdns_uris)
+        # Budget requires exactly one canonical renderer URI in resources/list:
+        # the count must be 1 iff ``uri`` appears exactly once AND no other
+        # ``ui://nextdns/`` URIs are listed. When the canonical uri appears
+        # exactly once, report the full nextdns count (extras or a duplicate
+        # then fail the budget); otherwise report the canonical uri's own count
+        # (0 when absent, >=2 when duplicated).
+        canonical_uri_count = resource_uris.count(uri)
+        renderer_uri_count = len(nextdns_uris) if canonical_uri_count == 1 else canonical_uri_count
         subs = {
             "http_identity": await _b2_http_sub(
                 measurer, client, headers, uri, "identity", identity_ref, "identity", renderer_uri_count
