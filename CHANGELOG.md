@@ -32,7 +32,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Served the bundled HTML renderer as a content-hashed
   `ui://nextdns/renderer-<hash>.html` resource, with a dual-layer
   no-`'unsafe-eval'` Content Security Policy: a `<meta>` tag plus an empty
-  `ResourceCSP`.
+  `ResourceCSP`. The document is packed as a deterministic self-extracting
+  gzip+base64 bundle (~2.46 MB, under Open WebUI's 5 MB MCP App limit)
+  unpacked client-side via `DecompressionStream("gzip")` under the same
+  dual-layer empty-origin CSP.
 - Overhauled the opt-in generative UI wire validator with closed per-component
   property allowlists, fixed allowed theme stylesheets, strict literal
   slice-chart (`PieChart`/`RadialChart`) data and label checks that close the

@@ -14,6 +14,8 @@ catalog: with the generative provider mounted there is still exactly one
 renderer document, so no host transfers the same bundle twice.
 """
 
+import base64
+import gzip
 from typing import Any
 
 import pytest
@@ -21,7 +23,13 @@ from fastmcp import Client
 from fastmcp.tools import Tool
 from fastmcp.utilities.mime import UI_MIME_TYPE
 
-from nextdns_mcp.apps.renderer import BUNDLED_RENDERER_CSP_META, canonical_renderer_uri
+from nextdns_mcp.apps.renderer import (
+    BUNDLED_RENDERER_CSP_META,
+    _extract_bundled_assets,
+    _find_bundled_html_path,
+    bundled_renderer_html,
+    canonical_renderer_uri,
+)
 from nextdns_mcp.server import build_mcp_server
 
 _RENDERER_URI = canonical_renderer_uri()
@@ -43,6 +51,14 @@ def _advertised_renderer_uris(tools: list[Tool]) -> set[str]:
         for tool in tools
         if tool.meta and "ui" in tool.meta and "resourceUri" in tool.meta["ui"]
     }
+
+
+def _payload_slot(document: str, element_id: str) -> str:
+    """The base64 body of one inert ``text/plain`` payload slot in the document."""
+    marker = f'<script type="text/plain" id="{element_id}">'
+    start = document.index(marker) + len(marker)
+    end = document.index("</script>", start)
+    return document[start:end]
 
 
 class TestCompositeRendererResource:
@@ -146,3 +162,21 @@ async def test_catalog_publishes_one_renderer_document(mock_api_key, monkeypatch
     assert read_bytes == len(distinct_documents.pop().encode("utf-8")) > 1024 * 1024, (
         "one read of the bundled renderer, and it is the bundle"
     )
+
+
+def test_renderer_payloads_round_trip_to_the_exact_upstream_assets() -> None:
+    """The packed payloads unpack to byte-identical upstream script and style bodies.
+
+    The hosted app is only as trustworthy as the packing that ships it: if the
+    base64/gzip round trip lost or altered even one byte of the upstream
+    bundle, the renderer would run code the content-hash URI does not certify.
+    This decodes both inert ``text/plain`` payload slots and compares them
+    against the exact bodies extracted from ``prefab_ui/renderer/app.html``.
+    """
+    raw = _find_bundled_html_path().read_text(encoding="utf-8")
+    expected_js, expected_css = _extract_bundled_assets(raw)
+    document = bundled_renderer_html()
+    css_b64 = _payload_slot(document, "prefab-css")
+    js_b64 = _payload_slot(document, "prefab-js")
+    assert gzip.decompress(base64.b64decode(css_b64)).decode("utf-8") == expected_css
+    assert gzip.decompress(base64.b64decode(js_b64)).decode("utf-8") == expected_js

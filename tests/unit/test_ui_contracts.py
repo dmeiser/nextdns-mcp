@@ -26,6 +26,8 @@ from nextdns_mcp.apps.dashboard import components as dash_components
 from nextdns_mcp.apps.dashboard.formatters import MAX_SUMMARY_BYTES, cap_summary_markdown
 from nextdns_mcp.apps.renderer import (
     BUNDLED_RENDERER_CSP_META,
+    MAX_RENDERER_HTML_BYTES,
+    _extract_bundled_assets,
     _find_bundled_html_path,
     bundled_renderer_html,
     canonical_renderer_uri,
@@ -171,6 +173,50 @@ class TestCanonicalRendererAndCSP:
         assert BUNDLED_RENDERER_CSP_META in html
         expected_digest = hashlib.sha256(html.encode("utf-8")).hexdigest()[:12]
         assert canonical_renderer_uri() == f"ui://nextdns/renderer-{expected_digest}.html"
+
+    def test_bundled_renderer_stays_under_the_host_record_ceiling(self) -> None:
+        """The packed document must fit the decimal 5 MB MCP Apps record ceiling.
+
+        Open WebUI refuses UI resources at or above 5 MB, so a document that
+        grows back toward the upstream ~6.7 MB would silently stop rendering
+        there; the gzip+base64 packing keeps this one strictly under
+        ``MAX_RENDERER_HTML_BYTES``.
+        """
+        assert len(bundled_renderer_html().encode("utf-8")) < MAX_RENDERER_HTML_BYTES
+
+    def test_bundled_renderer_html_and_uri_are_deterministic(self) -> None:
+        """Re-packing from scratch must reproduce byte-identical HTML and URI.
+
+        ``gzip`` stamps an mtime header unless it is pinned to zero, which
+        would drift the content-hash URI between processes and break host
+        resource caches keyed by the URI; the determinism test proves the
+        packing survives a full cache eviction.
+        """
+        first_html = bundled_renderer_html()
+        first_uri = canonical_renderer_uri()
+        bundled_renderer_html.cache_clear()
+        canonical_renderer_uri.cache_clear()
+        assert bundled_renderer_html() == first_html
+        assert canonical_renderer_uri() == first_uri
+
+    def test_extract_bundled_assets_fails_closed(self) -> None:
+        """A bundle missing any of the four structural markers fails the resource.
+
+        The packed document is only as trustworthy as the extraction feeding
+        it: a mis-parsed upstream bundle must raise rather than serve a
+        renderer with half its code missing, so both a document without the
+        module-script marker and one without the stylesheet marker fail
+        closed while the real bundle extracts both bodies.
+        """
+        raw = _find_bundled_html_path().read_text(encoding="utf-8")
+        js_source, css_source = _extract_bundled_assets(raw)
+        assert js_source and css_source
+        without_script = raw.replace('<script type="module" crossorigin>', "", 1)
+        with pytest.raises(RuntimeError, match="unexpected structure"):
+            _extract_bundled_assets(without_script)
+        without_style = raw.replace('<style rel="stylesheet" crossorigin>', "", 1)
+        with pytest.raises(RuntimeError, match="unexpected structure"):
+            _extract_bundled_assets(without_style)
 
     @pytest.mark.asyncio
     async def test_mcp_client_lists_single_renderer_with_explicit_empty_csp(self) -> None:

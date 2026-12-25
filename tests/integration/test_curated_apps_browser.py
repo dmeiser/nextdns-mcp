@@ -14,6 +14,12 @@ real rendered apps:
 * serves the EXACT ``bundled_renderer_html()`` bytes at ``/renderer.html``
   and an MCP Apps host page (iframe + inline bridge) at ``/`` from a
   loopback ``ThreadingHTTPServer``;
+* boots the packed renderer inside an Open WebUI-style
+  ``<iframe sandbox="allow-scripts" srcdoc=...>`` - an opaque ``null`` origin
+  with no ``allow-same-origin`` - and verifies the guest completes the real
+  ``ui/initialize`` -> ``ui/notifications/tool-result`` handshake with
+  ``0`` uncaught exceptions, ``0`` console errors, and ``0`` external
+  network requests;
 * delivers the real ``structured_content`` wires produced by
   ``build_mcp_server(...)`` through a fixture transport whose upstream call
   count is snapshotted at delivery and re-checked after every interaction;
@@ -38,10 +44,13 @@ bundle module init (before ``ui/initialize``), Chrome blocks it
 back to its non-JIT path, and the app renders fine. The tests snapshot
 this ledger right after ``await_render`` (before any interaction), require
 it to hold at most that single known, caught startup artifact (pinned by
-``blockedURI`` ``"eval"`` plus the ``/renderer.html`` source file), and
-require the final audit ledger to be byte-identical to the snapshot:
-``0`` new post-render CSP violations of any kind across every view toggle,
-table filter, and plot toggle, and ``0`` external/resource CSP violations.
+``blockedURI`` ``"eval"`` plus the source file - ``""`` for the module
+script the self-extracting bootstrap injects dynamically, because Chrome
+reports no source file for dynamically injected inline scripts, or the
+``/renderer.html`` path for the served document), and require the final
+audit ledger to be byte-identical to the snapshot: ``0`` new post-render
+CSP violations of any kind across every view toggle, table filter, and
+plot toggle, and ``0`` external/resource CSP violations.
 
 These tests run LIVE and must pass whenever a Chrome binary is on PATH;
 they skip only when ``google-chrome``/``chromium``/``chromium-browser``
@@ -52,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import json
 import re
 import select
@@ -186,11 +196,16 @@ def _is_known_csp_artifact(violation: dict[str, Any]) -> bool:
     Chrome 159 headless reports ``SecurityPolicyViolationEvent.directive`` as
     ``undefined`` for this violation (the event's only own key is
     ``isTrusted``), so the artifact is pinned instead by ``blockedURI`` - only
-    eval/new-Function blocking ever reports ``"eval"`` - plus the renderer
-    source file. Resource-blocking violations (connect/img/style/frame) always
-    carry the blocked URL, never ``"eval"``, so they fail this check.
+    eval/new-Function blocking ever reports ``"eval"`` - plus the source file.
+    The self-extracting bootstrap injects the module script dynamically, and
+    Chrome reports ``sourceFile`` as ``""`` for dynamically injected inline
+    scripts, so the empty source is expected alongside the served document's
+    ``/renderer.html`` path. Resource-blocking violations (connect/img/style/
+    frame) always carry the blocked URL, never ``"eval"``, so they fail this
+    check.
     """
-    return violation.get("blockedURI") == "eval" and str(violation.get("sourceFile", "")).endswith("/renderer.html")
+    source_file = str(violation.get("sourceFile", ""))
+    return violation.get("blockedURI") == "eval" and (source_file == "" or source_file.endswith("/renderer.html"))
 
 
 _BRIDGE_JS = r"""
@@ -441,6 +456,88 @@ window.__plotToggleOnce = () =>
   });
 """
 
+# The sandboxed-srcdoc bridge: the opaque guest exposes no DOM to the host, so
+# the MCP Apps handshake itself is the boot oracle. Every guest message is
+# recorded, ``ui/initialize`` is answered, the wire is delivered exactly once
+# the app finished initializing, and any ``tools/call`` is recorded and
+# blocked - the curated app must never need one.
+_SANDBOX_BRIDGE_JS = r"""
+window.__receivedMethods = [];
+window.__bridgeCalls = [];
+const iframe = document.getElementById("app");
+window.addEventListener("message", (event) => {
+  if (event.source !== iframe.contentWindow) return;
+  const msg = event.data;
+  if (typeof msg !== "object" || msg === null) return;
+  window.__receivedMethods.push(msg.method);
+  if (msg.method === "ui/initialize") {
+    iframe.contentWindow.postMessage(
+      {
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: "2026-01-26",
+          hostInfo: { name: "nextdns-tier2-harness", version: "1.0.0" },
+          hostCapabilities: {},
+          hostContext: {},
+        },
+      },
+      "*"
+    );
+  } else if (msg.method === "ui/notifications/initialized") {
+    // Deliver the wire exactly once the app finished its handshake.
+    iframe.contentWindow.postMessage(
+      {
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: { content: [{ type: "text", text: "curated view" }], structuredContent: window.__structuredContent },
+      },
+      "*"
+    );
+  } else if (msg.method === "tools/call") {
+    // Record every tool the curated app tries to reach through the bridge.
+    window.__bridgeCalls.push({ name: (msg.params || {}).name, id: msg.id });
+    iframe.contentWindow.postMessage(
+      { jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "blocked" }], isError: true } },
+      "*"
+    );
+  }
+});
+"""
+
+_SANDBOX_HOST_PAGE = """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+</head>
+<body>
+<iframe id="app" sandbox="allow-scripts" srcdoc="__SRCDOC__" style="width:1280px;height:900px;border:0"></iframe>
+<script>
+window.__structuredContent = __WIRE__;
+__BRIDGE_JS__
+</script>
+</body>
+</html>
+"""
+
+
+def _sandbox_host_page(wire: dict[str, Any]) -> str:
+    """An Open WebUI-style opaque-origin host: the renderer arrives as a srcdoc attribute.
+
+    ``sandbox="allow-scripts"`` without ``allow-same-origin`` gives the guest a
+    ``null`` origin - exactly how MCP Apps hosts embed untrusted UI records -
+    so the host page can neither read the guest DOM nor reach into its window
+    beyond ``postMessage``, and the renderer document is never fetched over
+    the network at all.
+    """
+    return (
+        _SANDBOX_HOST_PAGE.replace("__WIRE__", json.dumps(wire).replace("</", "<\\/"))
+        .replace("__BRIDGE_JS__", _SANDBOX_BRIDGE_JS)
+        .replace("__SRCDOC__", html.escape(bundled_renderer_html(), quote=True))
+    )
+
+
 # Runs in EVERY new document (host page and iframe) before any page script,
 # so the iframe's CSP violations are recorded from the first byte of the bundle.
 _CSP_INJECT = r"""
@@ -562,8 +659,10 @@ class _CDP:
 class _LiveSession:
     """One Chrome + loopback origin + CDP connection for a single curated app."""
 
-    def __init__(self, wire: dict[str, Any]) -> None:
-        self._wire = wire
+    def __init__(self, wire: dict[str, Any], *, page: str | None = None) -> None:
+        # ``page`` overrides the default same-origin host page; the sandboxed
+        # srcdoc test builds its own opaque-origin variant.
+        self._page = page if page is not None else _host_page(wire)
         self._harness: _Harness | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._profile_dir: str | None = None
@@ -574,7 +673,7 @@ class _LiveSession:
     async def __aenter__(self) -> Self:
         assert _CHROME is not None, "the requires_chrome skipif must have skipped"
         try:
-            self._harness = _Harness(_host_page(self._wire))
+            self._harness = _Harness(self._page)
             self._harness.start()
             self._profile_dir = tempfile.mkdtemp(prefix="nextdns-tier2-")
             port = self._launch_chrome()
@@ -691,6 +790,26 @@ class _LiveSession:
             await asyncio.sleep(0.25)
         raise RuntimeError(f"app never rendered {marker!r} within {_RENDER_TIMEOUT_S}s")
 
+    async def await_sandbox_boot(self) -> None:
+        """Wait for the opaque-origin guest to complete the MCP Apps handshake.
+
+        A ``sandbox="allow-scripts"`` srcdoc guest exposes no reachable DOM,
+        so the handshake is the boot oracle: ``ui/initialize`` proves the
+        self-extracting bootstrap gunzipped both payloads through
+        ``DecompressionStream`` and mounted the module script, and
+        ``ui/notifications/initialized`` proves the mounted app answered.
+        """
+        deadline = time.monotonic() + _RENDER_TIMEOUT_S
+        while time.monotonic() < deadline:
+            ready = await self.evaluate(
+                "(() => { const seen = window.__receivedMethods || [];"
+                " return seen.includes('ui/initialize') && seen.includes('ui/notifications/initialized'); })()"
+            )
+            if ready:
+                return
+            await asyncio.sleep(0.25)
+        raise RuntimeError(f"sandboxed guest never completed the handshake within {_RENDER_TIMEOUT_S}s")
+
     async def card_rows(self, title: str) -> list[str] | None:
         return await self.evaluate(f"window.__cardRows({json.dumps(title)})")
 
@@ -707,9 +826,19 @@ class _LiveSession:
         return await self.evaluate("window.__plotToggleOnce()", await_promise=True)
 
     async def csp_violations(self) -> list[dict[str, Any]]:
-        """Read the iframe CSP ledger; reading never clears or disturbs audit state."""
+        """Read the iframe CSP ledger; reading never clears or disturbs audit state.
+
+        A sandboxed ``srcdoc`` guest has an opaque origin, and Chrome throws
+        ``SecurityError`` when the host reads a named property off a
+        cross-origin ``Window``, so the read degrades to an empty ledger
+        there; ``await_sandbox_boot``'s handshake is that test's boot oracle
+        instead of the ledger.
+        """
         assert self._cdp is not None
-        return await self.evaluate("document.getElementById('app').contentWindow.__cspViolations || []")
+        return await self.evaluate(
+            "(() => { try { return document.getElementById('app').contentWindow.__cspViolations || []; }"
+            " catch (e) { return []; } })()"
+        )
 
     def _network_urls(self) -> list[str]:
         assert self._cdp is not None
@@ -941,3 +1070,56 @@ async def test_plot_stacked_toggle_is_client_side_and_preserves_the_chart() -> N
                 }
             ),
         )
+
+
+@requires_chrome
+@pytest.mark.asyncio
+async def test_renderer_boots_inside_sandboxed_srcdoc_iframe() -> None:
+    """The packed renderer unpacks and boots under Open WebUI-style sandboxing.
+
+    The guest runs in ``<iframe sandbox="allow-scripts" srcdoc=...>`` - a
+    ``null`` opaque origin with no ``allow-same-origin``, exactly how MCP
+    Apps hosts such as Open WebUI embed UI records - so the host page can
+    neither read the guest DOM nor reach into its window beyond
+    ``postMessage``, and the renderer document is never fetched over the
+    network. The boot contract is therefore the MCP Apps handshake itself:
+    the self-extracting bootstrap must gunzip both payloads through
+    ``DecompressionStream("gzip")``, inject the stylesheet and the module
+    script, and mount the app, which then sends ``ui/initialize`` and
+    ``ui/notifications/initialized``; the bridge answers ``ui/initialize``
+    and delivers the real ``overviewDashboard`` wire as
+    ``ui/notifications/tool-result``. Zero uncaught exceptions, zero console
+    errors, zero external network requests, and zero bridge ``tools/call``
+    attempts prove the air-gapped unpacking under the empty-origin CSP.
+    """
+    mock_fetch = AsyncMock(side_effect=_fixture_dispatch)
+    server = build_mcp_server(_config())
+    with patch("nextdns_mcp.transport._api_request", mock_fetch):
+        res = await server.call_tool("overviewDashboard", {"profile_id": PROFILE, "section": "overview"})
+        assert not res.is_error
+        wire = res.structured_content
+        assert isinstance(wire, dict)
+        upstream_at_delivery = mock_fetch.await_count
+        assert upstream_at_delivery >= 3  # status + series + domains really fetched
+
+        async with _LiveSession(wire, page=_sandbox_host_page(wire)) as session:
+            await session.await_sandbox_boot()
+            # The opaque guest exposes no DOM to poll, so let the delivered
+            # tool-result render settle before auditing: this bounds "booted"
+            # to "booted and rendered without any error surfacing".
+            await asyncio.sleep(2.0)
+            report = await session.audit()
+            assert report["bridge_calls"] == [], report
+            assert report["external_urls"] == [], report
+            assert report["console_errors"] == 0, report
+            assert report["exceptions"] == 0, report
+            assert report["log_errors"] == 0, report
+            methods = await session.evaluate("window.__receivedMethods")
+            assert isinstance(methods, list)
+            assert "ui/initialize" in methods, methods
+            assert "ui/notifications/initialized" in methods, methods
+            print(
+                "TIER2-MEASUREMENTS sandboxed-srcdoc:",
+                json.dumps({"received_methods": methods, "audit": report}),
+            )
+        assert mock_fetch.await_count == upstream_at_delivery, "interaction reached upstream HTTP"

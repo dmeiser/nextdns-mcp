@@ -1,7 +1,7 @@
 """HTTP transport compression for the bundled renderer (WORK-492, Oracle B).
 
 FastMCP 4.x ships no compression middleware, so a streamable-HTTP read of the
-bundled renderer transferred its ~7 MB document uncompressed. The server's
+bundled renderer transferred its ~2.5 MB packed document uncompressed. The server's
 HTTP app now negotiates gzip when the client advertises ``Accept-Encoding:
 gzip``; SSE streams and small responses are left uncompressed by Starlette's
 default content-type and size rules.
@@ -12,15 +12,15 @@ from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.testclient import TestClient
 
-from nextdns_mcp.apps.renderer import canonical_renderer_uri
+from nextdns_mcp.apps.renderer import bundled_renderer_html, canonical_renderer_uri
 from nextdns_mcp.server import build_mcp_server
 
 _RENDERER_URI = canonical_renderer_uri()
-_RENDERER_BYTES = 6_989_123
+_RENDERER_BYTES = len(bundled_renderer_html().encode("utf-8"))
 
 
 @pytest.mark.asyncio
-async def test_http_app_compresses_renderer_read():
+async def test_http_app_compresses_renderer_read() -> None:
     """A ``resources/read`` with ``Accept-Encoding: gzip`` returns gzip and a small body.
 
     Against ``build_mcp_server().http_app()`` the renderer read is gzip-encoded
@@ -65,7 +65,9 @@ async def test_http_app_compresses_renderer_read():
             raw = b"".join(response.iter_raw())
             assert response.status_code == 200
             assert response.headers.get("content-encoding") == "gzip"
-            assert len(raw) < _RENDERER_BYTES // 2, "the read is materially smaller than the bundle"
+            # Base64-over-gzip: HTTP gzip pulls the packed document's 6-bit
+            # alphabet back down to ~75% of identity (~1.86 MiB).
+            assert len(raw) < int(_RENDERER_BYTES * 0.85), "the read is materially smaller than the bundle"
 
 
 def test_http_app_includes_gzip_middleware_by_default():
@@ -196,7 +198,7 @@ def test_http_app_rejects_misbound_arguments():
         ("*", None),
     ],
 )
-def test_http_app_honors_gzip_quality_values(accept_encoding, expected_encoding):
+def test_http_app_honors_gzip_quality_values(accept_encoding: str, expected_encoding: str | None) -> None:
     """A client that refuses gzip with ``q=0`` is served the document uncompressed.
 
     Starlette 1.10.0 selects its gzip responder with ``"gzip" in accept_encoding``,
@@ -246,7 +248,8 @@ def test_http_app_honors_gzip_quality_values(accept_encoding, expected_encoding)
             if expected_encoding is None:
                 assert len(raw) > _RENDERER_BYTES, "a refused read keeps the full document"
             else:
-                assert len(raw) < _RENDERER_BYTES // 2, accept_encoding
+                # The same ~75% gzip-of-base64 bound as the compresses-renderer test.
+                assert len(raw) < int(_RENDERER_BYTES * 0.85), accept_encoding
 
 
 @pytest.mark.parametrize(
