@@ -172,6 +172,85 @@ def test_deno_binary_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
         sb._deno_binary()
 
 
+def test_prune_nonportable_cache_entries_strips_build_host_artifacts(tmp_path: Path) -> None:
+    """The pre-bake seal ships only the architecture-portable cache trees: the
+    build CPU's V8 bytecode (with its SQLite WAL/SHM frames), the dependency/
+    node analysis caches, and host-local ``latest.txt`` are dropped, while
+    ``npm/``, ``remote/``, ``gen/``, the content-addressed prefab bundle, and
+    symlinks survive untouched — including the symlink's target."""
+    cache = tmp_path / "staging"
+    cache.mkdir()
+    (cache / "npm").mkdir()
+    (cache / "npm" / "pkg.js").write_text("x", encoding="utf-8")
+    (cache / "remote").mkdir()
+    (cache / "gen").mkdir()
+    bundle = cache / f"prefab_ui-{sb.prefab_source_digest()}.zip"
+    bundle.write_bytes(b"PK\x03\x04")
+    for name in (
+        "v8_code_cache_v2",
+        "v8_code_cache_v2-wal",
+        "v8_code_cache_v2-shm",
+        "dep_analysis_cache_v2",
+        "node_analysis_cache_v2",
+        "latest.txt",
+    ):
+        (cache / name).write_bytes(b"sqlite-ish")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    # A symlink wearing a non-portable name: the walk lstat()s it and skips it,
+    # so neither the link nor its target is touched.
+    (cache / "v8_code_cache_v2_link").symlink_to(victim)
+
+    sb._prune_nonportable_cache_entries(cache)
+
+    for name in (
+        "v8_code_cache_v2",
+        "v8_code_cache_v2-wal",
+        "v8_code_cache_v2-shm",
+        "dep_analysis_cache_v2",
+        "node_analysis_cache_v2",
+        "latest.txt",
+    ):
+        assert not (cache / name).exists(), name
+    assert (cache / "npm").is_dir() and (cache / "npm" / "pkg.js").is_file()
+    assert (cache / "remote").is_dir() and (cache / "gen").is_dir()
+    assert bundle.is_file()
+    assert (cache / "v8_code_cache_v2_link").is_symlink()
+    assert victim.read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.asyncio
+async def test_prebake_seals_arch_portable_cache_while_host_keeps_native(tmp_path: Path) -> None:
+    """The container pre-bake (``world_readable_cache=True``) strips the
+    build-CPU-keyed V8 bytecode and SQLite analysis entries before sealing, so
+    one cache ships to every architecture without cross-arch bytecode crashes;
+    a host bootstrap keeps its native entries because its cache never leaves
+    the machine that built it."""
+
+    def bootstrap_writes_native(cache_dir: Path, scratch_dir: Path, cache_writable: bool) -> MagicMock:
+        if cache_writable:
+            for name in ("v8_code_cache_v2", "v8_code_cache_v2-wal", "dep_analysis_cache_v2", "latest.txt"):
+                (cache_dir / name).write_bytes(b"native")
+        return _fake_popen()
+
+    baked_root = tmp_path / "baked"
+    with patch.object(sb, "_spawn_worker", side_effect=bootstrap_writes_native):
+        baked = await sb.prebake_cache(baked_root)
+    assert not (baked / "v8_code_cache_v2").exists()
+    assert not (baked / "v8_code_cache_v2-wal").exists()
+    assert not (baked / "dep_analysis_cache_v2").exists()
+    assert not (baked / "latest.txt").exists()
+    assert sb._prefab_bundle_path(baked).is_file()
+    assert sb._sandbox_cache_is_populated(baked)
+
+    host_root = tmp_path / "host"
+    with patch.object(sb, "_spawn_worker", side_effect=bootstrap_writes_native):
+        await sb.DenoPyodideSandbox(cache_root=host_root).start()
+    host_cache = sb.sandbox_cache_dir(host_root)
+    assert (host_cache / "v8_code_cache_v2").is_file()
+    assert (host_cache / "latest.txt").is_file()
+
+
 def test_cache_seal_unseal_and_symlink_safety(tmp_path: Path) -> None:
     victim = tmp_path / "victim"
     victim.mkdir(mode=0o755)
@@ -454,6 +533,27 @@ def test_pipe_readers_stdout_stderr_and_decode() -> None:
     deep = "[" * 120 + "1" + "]" * 120
     with pytest.raises(sb._WorkerGone, match="Invalid"):
         sb._decode_response(f'{{"id":"r1","result":{deep}}}'.encode(), "r1")
+
+
+@pytest.mark.asyncio
+async def test_startup_failure_surfaces_the_worker_exit_code() -> None:
+    """A worker that dies before Pyodide boots — a QEMU-emulated V8 SIGSEGV
+    (``-11``) or SIGILL (``-4``) most often writes no stderr at all — must
+    surface its exit code, because the bare header would leave that crash
+    indistinguishable from a hang. A worker still running at EOF (``poll()``
+    None) keeps the bare header."""
+    assert str(sb._startup_error(["boom"], returncode=-4)) == "Pyodide sandbox failed to start (exit code -4):\nboom"
+    assert str(sb._startup_error(["boom"])) == "Pyodide sandbox failed to start:\nboom"
+
+    crash = _fake_popen(stderr_bytes=b"")
+    crash.poll.return_value = -11
+    with pytest.raises(sb.SandboxFailure, match=r"\(exit code -11\)"):
+        await sb._await_ready(crash)
+
+    running = _fake_popen(stderr_bytes=b"")
+    running.poll.return_value = None
+    with pytest.raises(sb.SandboxFailure, match=r"^Pyodide sandbox failed to start:$"):
+        await sb._await_ready(running)
 
 
 def test_reap_process_and_close_pipe() -> None:

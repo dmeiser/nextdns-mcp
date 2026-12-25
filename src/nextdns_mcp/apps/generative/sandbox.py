@@ -77,6 +77,13 @@ _SANDBOX_ENV_PREFIXES = ("LC_",)
 _SANDBOX_DENO_DIR_PREFIX = "nextdns-mcp-sandbox-"
 _SANDBOX_SCRATCH_PREFIX = "nextdns-mcp-sandbox-scratch-"
 _SANDBOX_CACHE_READY_MARKER = ".populated"
+# Deno's V8 bytecode cache (with its SQLite -wal/-shm pair) and the dependency/
+# node analysis caches are keyed to the build CPU and the sealing kernel's page
+# size: shipped across architectures they crash the emulated worker during V8/
+# WASM startup and corrupt on 16K/64K-page hosts. Only the npm/, remote/, gen/
+# trees and the content-addressed prefab bundle survive an architecture change.
+_NONPORTABLE_CACHE_PREFIXES = ("v8_code_cache", "dep_analysis_cache", "node_analysis_cache")
+_NONPORTABLE_CACHE_FILES = frozenset({"latest.txt"})
 _IS_POSIX = os.name == "posix"
 _RLIMIT_LAUNCHER = (
     "import os, resource, sys; "
@@ -157,6 +164,26 @@ def _cache_lock_path(cache_dir: Path) -> Path:
 
 def _cache_staging_path(cache_dir: Path) -> Path:
     return cache_dir.parent / f".{cache_dir.name}.staging"
+
+
+def _prune_nonportable_cache_entries(cache_dir: Path) -> None:
+    """Drop the build-host-specific entries from a staged cache before sealing.
+
+    The world-readable pre-baked cache ships to every architecture, so the seal
+    removes the entries keyed to the build CPU: Deno's V8 bytecode cache
+    (``v8_code_cache_v2`` plus its SQLite ``-wal``/``-shm`` pair) crashes an
+    emulated worker on load, the dependency/node analysis SQLite caches corrupt
+    across kernel page sizes, and ``latest.txt`` is host-local bookkeeping.
+    Only regular files matching those names go; symlinks and directories (the
+    ``npm/``, ``remote/``, ``gen/`` trees) are never touched.
+    """
+    for entry in cache_dir.iterdir():
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            continue
+        name = entry.name
+        if name in _NONPORTABLE_CACHE_FILES or name.startswith(_NONPORTABLE_CACHE_PREFIXES):
+            entry.unlink()
 
 
 def _sandbox_env() -> dict[str, str]:
@@ -493,12 +520,20 @@ async def _reap_cancelled_startup(starting: asyncio.Future[subprocess.Popen[byte
     await _reap_process_off_loop(starting.result())
 
 
-def _startup_error(stderr_lines: list[str]) -> SandboxFailure:
+def _startup_error(stderr_lines: list[str], *, returncode: int | None = None) -> SandboxFailure:
+    """The worker's stderr tail, headed by its exit code when one is known.
+
+    A worker that dies on a signal — ``-11`` (SIGSEGV) or ``-4`` (SIGILL) from
+    a QEMU-emulated V8 startup, say — often writes no stderr at all, and the
+    bare header would leave that crash indistinguishable from a hang.
+    """
     err = "\n".join(stderr_lines)
     if len(err) > MAX_STARTUP_ERROR_CHARS:
         edge = STARTUP_ERROR_EDGE_CHARS
         err = f"{err[:edge]}\n...\n{err[-edge:]}"
-    return SandboxFailure(f"Pyodide sandbox failed to start:\n{err}")
+    if returncode is None:
+        return SandboxFailure(f"Pyodide sandbox failed to start:\n{err}")
+    return SandboxFailure(f"Pyodide sandbox failed to start (exit code {returncode}):\n{err}")
 
 
 def _diagnostic_lines(tail: bytes) -> list[str]:
@@ -590,11 +625,17 @@ class _BoundedStderr:
         return b"" if eof else _DISCARDED_STDERR_LINE
 
 
-async def _read_startup_line(proc_stderr: Any) -> str:
+async def _read_startup_line(proc_stderr: Any, process: subprocess.Popen[bytes]) -> str:
+    """One startup line from the worker's bounded stderr, or the boot failure.
+
+    The process rides along because an EOF without the ready signal means the
+    worker died before Pyodide booted, and ``poll()`` is where a signal death
+    (``-11``/``-4`` under QEMU emulation) becomes visible as an exit code.
+    """
     loop = asyncio.get_running_loop()
     line = await loop.run_in_executor(None, proc_stderr.readline)
     if not line:
-        raise _startup_error(_diagnostic_lines(getattr(proc_stderr, "diagnostics", b"")))
+        raise _startup_error(_diagnostic_lines(getattr(proc_stderr, "diagnostics", b"")), returncode=process.poll())
     return str(line.decode(errors="replace").rstrip())
 
 
@@ -603,7 +644,7 @@ async def _await_ready(proc: subprocess.Popen[bytes]) -> None:
         raise SandboxFailure("Pyodide sandbox worker has no stderr pipe")
     bounded_stderr = _BoundedStderr(proc.stderr)
     while True:
-        decoded = await _read_startup_line(bounded_stderr)
+        decoded = await _read_startup_line(bounded_stderr, proc)
         if bounded_stderr.ready or _READY_SIGNAL_TEXT in decoded:
             break
 
@@ -868,6 +909,14 @@ class DenoPyodideSandbox:
             await asyncio.to_thread(_write_prefab_bundle, staging_dir)
             bootstrap = await self._spawn_and_ready(staging_dir, scratch_dir, cache_writable=True)
             await self._settle_bootstrap_teardown(bootstrap)
+            if self._world_readable_cache:
+                # The pre-baked image ships one cache to every architecture, so
+                # the seal drops the build-CPU-keyed V8 bytecode and SQLite
+                # WAL/SHM frames here: a $BUILDPLATFORM pre-bake then boots
+                # cleanly inside a QEMU-emulated image instead of crashing on
+                # cross-arch bytecode or mismatched page sizes. Host caches
+                # keep their native entries — they never leave this machine.
+                await asyncio.to_thread(_prune_nonportable_cache_entries, staging_dir)
             seal_task = asyncio.create_task(
                 asyncio.to_thread(_seal_sandbox_cache, staging_dir, world_readable=self._world_readable_cache)
             )

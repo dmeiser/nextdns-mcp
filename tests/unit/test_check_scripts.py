@@ -2557,6 +2557,45 @@ def test_check_repo_commented_markers_fail_closed(tmp_path: Path) -> None:
         dockerfile.write_text(original, encoding="utf-8")
 
 
+def test_check_repo_layer_order_reads_the_runtime_stage_only(tmp_path: Path) -> None:
+    """The layer-order contract reads the runtime stage's own instructions — the
+    same boundary ``_check_runtime_user`` uses — because a builder or pre-bake
+    stage's ``COPY src/ /app/src/`` is a build step: it can neither stand in for
+    the runtime's copy nor mask its absence. An earlier pre-bake stage that
+    copies src/ passes as long as the runtime stage itself keeps
+    deno < src < user, and a runtime stage that drops its own ``COPY src/``
+    fails closed even though the pre-bake stage still carries one."""
+    root = _write_workflow_repo(tmp_path)
+    dockerfile = root / "Dockerfile"
+    original = dockerfile.read_text(encoding="utf-8")
+    prebaked = original.replace(
+        "FROM python:3.15-slim\n",
+        "FROM python:3.15-slim AS prebake\nCOPY src/ /app/src/\nFROM python:3.15-slim\n",
+        1,
+    )
+    assert prebaked != original
+    dockerfile.write_text(prebaked, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert not any("the Deno layer must be installed before COPY src/" in err for err in errors), errors
+        assert not any("the appuser switch must come after the Deno layer and COPY src/" in err for err in errors), (
+            errors
+        )
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+    # The runtime stage drops its own COPY src/: the pre-bake stage's copy cannot
+    # stand in for it, so the contract fails closed.
+    dropped = prebaked.replace("COPY src/ /app/src/\nRUN useradd", "RUN useradd", 1)
+    assert dropped != prebaked
+    assert "COPY src/ /app/src/" in dropped  # the pre-bake stage still carries one
+    dockerfile.write_text(dropped, encoding="utf-8")
+    try:
+        errors = check_workflows.check_repo(root)
+        assert any("the Deno layer must be installed before COPY src/" in err for err in errors), errors
+    finally:
+        dockerfile.write_text(original, encoding="utf-8")
+
+
 def test_check_repo_dockerfile_continued_markers_fail_closed(tmp_path: Path) -> None:
     """Docker joins a backslash continuation into one logical instruction, so a
     layer marker or a ``USER`` principal spelled out on a continued ``RUN`` line

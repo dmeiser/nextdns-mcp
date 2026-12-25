@@ -1861,17 +1861,21 @@ def _check_image_environment(repo_root: Path, errors: list[str]) -> None:
 
 
 def _check_dockerfile_layer_order(repo_root: Path, errors: list[str]) -> None:
-    """WORK-645: in both shipped images the Deno layer is installed before
-    ``COPY src/`` — so src edits keep the Deno layer's cache — and both precede
-    the unprivileged ``USER`` switch. The markers are matched against logical
-    instructions at an instruction's own start, so a marker that exists only as
-    a comment, or only inside a continued ``RUN``, fails closed; a missing file
-    is already reported by the environment check above."""
+    """WORK-645: the runtime stage's own layer order — the Deno layer, then
+    ``COPY src/``, then the unprivileged ``USER`` switch — keeps src edits from
+    invalidating the Deno layer's cache and keeps the root build steps ahead of
+    the unprivileged runtime. The scan reads only the final stage, the same
+    boundary ``_check_runtime_user`` uses: a builder or pre-bake stage's
+    ``COPY src/`` is a build step, so it can neither stand in for the runtime's
+    nor mask its absence. The markers are matched against logical instructions
+    at an instruction's own start, so a marker that exists only as a comment,
+    or only inside a continued ``RUN``, fails closed; a missing file is already
+    reported by the environment check above."""
     for name in ("Dockerfile", "Dockerfile.alpine"):
         path = repo_root / name
         if not path.is_file():
             continue
-        instructions, _ = _dockerfile_instructions(path.read_text(encoding="utf-8"))
+        instructions = _runtime_stage_instructions(path.read_text(encoding="utf-8"))
         deno = _marker_line(instructions, DENO_LAYER_MARKER[name])
         src = _marker_line(instructions, SRC_COPY_MARKER)
         user = _marker_line(instructions, USER_SWITCH_MARKER[name])
