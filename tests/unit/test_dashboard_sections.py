@@ -9,6 +9,7 @@ execution half lives in ``test_dashboard.py``.
 import asyncio
 import inspect
 from collections.abc import Mapping
+from pathlib import Path
 from typing import get_args, get_type_hints
 from unittest.mock import AsyncMock
 
@@ -445,11 +446,10 @@ class TestWidgetDispatchTypingContract:
                 f"Handler for section '{section}' does not match expected parameters {expected_params}"
             )
 
-    def test_widget_dispatch_ty_catches_signature_and_arity_mismatches(self, tmp_path):
+    def test_widget_dispatch_ty_catches_signature_and_arity_mismatches(self, tmp_path: Path) -> None:
         """Verify ty enforces the _WidgetHandler call site and dispatch table type checks."""
         import subprocess
         import sys
-        from pathlib import Path
 
         repo_root = Path(__file__).resolve().parents[2]
 

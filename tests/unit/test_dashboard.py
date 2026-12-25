@@ -1018,7 +1018,7 @@ class TestDashboardToolsExecution:
         assert isinstance(_wire(await dash_module.overviewDashboard(view_type="bar")), ToolResult)
 
     @pytest.mark.asyncio
-    async def test_overview_dashboard_invalid_args(self):
+    async def test_overview_dashboard_invalid_args(self) -> None:
         res = _wire(await dash_module.overviewDashboard(section="domain"))
         assert isinstance(res, dict)
         assert res["code"] == "invalid_argument"
@@ -1345,7 +1345,7 @@ class TestDashboardToolsExecution:
         assert "25 series including" in dash_doc
         assert "at most 25 series" in plot_doc
 
-    def test_dashboard_description_routes_raw_data_and_settings_away(self):
+    def test_dashboard_description_routes_raw_data_and_settings_away(self) -> None:
         """The published description says visual-only up front and reroutes raw data/settings.
 
         Live E2E runs kept sending raw analytics JSON and security-settings reads to
@@ -1364,7 +1364,7 @@ class TestDashboardToolsExecution:
         assert "call them directly when listed" in doc
         assert "tool search is enabled" in doc
 
-    def test_overview_dashboard_domains_bullet_names_the_raw_endpoint(self):
+    def test_overview_dashboard_domains_bullet_names_the_raw_endpoint(self) -> None:
         """The domains bullet mirrors the security bullet: visual card only, raw data rerouted.
 
         The one failure in the 99/100 Lightning run: a prompt asking for aggregate

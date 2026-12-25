@@ -724,7 +724,7 @@ class TestPlotAnalyticsSeriesImpl:
         assert "drops them" not in doc
         assert "does not set the window" not in doc
 
-    def test_docstring_routes_raw_analytics_away_from_the_chart(self):
+    def test_docstring_routes_raw_analytics_away_from_the_chart(self) -> None:
         """The published description opens with the visual-only contract (Nemotron E2E).
 
         Live runs kept sending raw analytics JSON queries to ``plotAnalytics``; the
@@ -949,7 +949,7 @@ class TestPlotAnalyticsSeriesImpl:
         assert mock_api_client.stream_calls[-1]["params"]["partials"] == "none"
 
     @pytest.mark.asyncio
-    async def test_unknown_partials_is_refused_by_name_before_any_request(self, clean_env):
+    async def test_unknown_partials_is_refused_by_name_before_any_request(self, clean_env: None) -> None:
         """An unaccepted ``partials`` spelling names the values that work, not a raw 400."""
         result = _wire(await plots_module.plotAnalytics("status", partials="sometimes"))
         assert result["code"] == "invalid_argument"
@@ -1042,7 +1042,9 @@ class TestPlotAnalyticsSeriesImpl:
         assert "No time-series data available" in result["error"]
 
     @pytest.mark.asyncio
-    async def test_no_data_payload_carries_a_routing_hint(self, clean_env, mock_api_client, monkeypatch):
+    async def test_no_data_payload_carries_a_routing_hint(
+        self, clean_env: None, mock_api_client: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The zero-data payload routes raw-analytics callers onward, not to a retry.
 
         Live E2E runs with a small model kept re-calling ``plotAnalytics`` for raw
@@ -1064,7 +1066,7 @@ class TestPlotAnalyticsSeriesImpl:
             f"for aggregate totals, call {agg_op} directly (or via call_tool/search_tools)."
         )
 
-    def test_metric_operations_name_exact_published_tools(self):
+    def test_metric_operations_name_exact_published_tools(self) -> None:
         """The hint's operation table is exact: one pair per metric, all published.
 
         Every ``PLOT_METRICS`` key maps to the real OpenAPI ``operationId`` pair
