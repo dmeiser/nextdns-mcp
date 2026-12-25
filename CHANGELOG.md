@@ -4,20 +4,138 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.0.0]
+
+### Breaking Changes
+
+- Replaced the custom `NEXTDNS_SANDBOX_CACHE_DIR` override with the standard
+  `XDG_CACHE_HOME` cache path. The sandbox cache now lives at
+  `$XDG_CACHE_HOME/nextdns-mcp/sandbox-<hash>`, pre-baked in the container
+  images.
+- Retired `ErrorCode.MISSING_PROFILE_ID`: every tool now reports the uniform
+  `missing_required_argument` code for a missing required argument.
+- `NEXTDNS_DEFAULT_PROFILE` now applies uniformly to every tool whose schema
+  accepts `profile_id`, and profile-ID and path safety is re-validated after
+  the substitution.
+- Pinned `fastmcp==4.2.9` and `prefab-ui==0.21.1` explicitly, and moved
+  `jsonschema` to dev-only dependencies.
+- Migrated static type checking from `mypy` to Astral's `ty` (`ty>=1.5,<2`),
+  paired with Ruff `ANN`/`PYI` rules on `src/`, `scripts/`, and `benchmarks/`.
+
+### Security
+
+- Rewrote the opt-in `downloadLogs` CSV escaping as a single-pass streaming
+  processor (`_CsvStreamProcessor`) that writes one `0600` file with no
+  `.escaped` staging copy. It neutralizes formula triggers even after leading
+  empty quotes (for example `""=cmd`) and reports the exact RFC-4180 logical
+  `row_count`.
+- Served the bundled HTML renderer as a content-hashed
+  `ui://nextdns/renderer-<hash>.html` resource, with a dual-layer
+  no-`'unsafe-eval'` Content Security Policy: a `<meta>` tag plus an empty
+  `ResourceCSP`.
+- Overhauled the opt-in generative UI wire validator with closed per-component
+  property allowlists, fixed allowed theme stylesheets, strict literal
+  slice-chart (`PieChart`/`RadialChart`) data and label checks that close the
+  CSS injection bypass, HTTPS-only links and Markdown, and local-state-only
+  actions. It sanitizes untrusted strings and errors, `Video.poster`, and
+  dotted or padded `$` state keys. The Deno/Pyodide workers are single-use
+  with no `--allow-net` access, the sandbox cache publishes atomically under a
+  file lock, and temp-directory cleanup is symlink-safe and PID-checked.
+- Bounded the Prefab component search limit.
+- Replaced the private `httpx` SSL pool access in the log download guard with
+  `ssl.create_default_context()`.
+- Hardened workflow and Dockerfile security verification in the standalone
+  `scripts/check_workflows.py`, made `.dockerignore` match `.env*` files
+  recursively, and required an exact Copilot bot filter in CI.
+
+### Added
+
+- Offline benchmark harness (`benchmarks/`) with 46 per-round extrema budget
+  checks.
+- Tier-2 integration suites: live Deno/Pyodide sandbox runs and headless
+  Chrome browser tests.
+- Consolidated CI `quality` job.
+- Standalone `scripts/check_invariants.py`, `scripts/check_coverage.py`,
+  `scripts/check_workflows.py`, and `scripts/dev_apps_server.py`.
+- Curated `FastMCPApp("analytics")` dashboard with read-only app-only
+  callbacks (`refreshDashboardSection`, `domainLookup`,
+  `visibility=["app"]`), logged under canonical names.
+
+### Changed
+
+- Each server now owns its `ServerResources` explicitly through its lifespan,
+  replacing the `ContextVar` global singletons. `ServerConfig` is validated
+  eagerly, with dynamic-CLI and frozen-embedded ACL snapshots.
+- Consolidated the `src/nextdns_mcp/spec/` package and unified the `from`/`to`
+  time aliases.
+- Replaced about 1,900 lines of custom search code with the stock FastMCP
+  `BM25SearchTransform` (`max_results=6`; `overviewDashboard` and
+  `plotAnalytics` always visible; 408-byte zero-hit guidance). Routing
+  instructions are mode-agnostic, and `plotAnalytics` `no_data` answers name
+  the exact `getAnalytics*`/`getAnalytics*Series` operations.
+- Centralized the Prefab predicate and decoupled the generative UI from the
+  transport layer.
+
+### Performance
+
+- Compiled the `pydantic_core` schema validator, replacing the runtime
+  `jsonschema` import, and encode large bulk payloads with chunked single-pass
+  JSON (`content=body_bytes`) off the event loop. A 50,000-item denylist now
+  validates and encodes in under 25 ms with about 1 ms of event-loop lag.
+- Added a warm HTTP client acquisition fast path with zero
+  `asyncio.create_task` calls and a generation-safe `aclose()`, and coalesce
+  in-flight `GET` requests (singleflight), with no post-completion TTL cache.
+- Compressed bundled renderer delivery with HTTP gzip (`compresslevel=5`,
+  with `gzip;q=0` identity support), kept `prefab_ui` unloaded during default
+  server startup, and moved dashboard view toggles, table search and
+  pagination, and `plotAnalytics` stacking to client-side `Rx` state with zero
+  MCP/HTTP round-trips.
+- `CallLogMiddleware` now appends through one persistent `0600` file handle.
+- Skipped deep-equality checks and context copies on unchanged tool arguments,
+  capped the table-only upstream dashboard limit, and reordered the Dockerfile
+  layers so source edits keep the Deno cache.
+
+### Fixed
+
+- Fixed DoH blank-domain and encoding handling, the empty key-file fallback,
+  nullable list coercion, tab-attached chart detection, boolean and malformed
+  row rejection in the dashboard shapers, unintervalled `;series` offset
+  validation, `now` offset case-sensitivity, log preview oversized-record
+  handling, and cancelled download reclamation.
+- Bounded the allowlist cache, classified a missing API key by its error type,
+  and gave the composite tools proper titles.
+- Tracked cold-starting and asynchronously reaped Deno subprocesses in
+  `stop()`, converted parser overflow and non-serializable data to
+  `ValueError`, and enforced a valid transport `status_code` and error code in
+  structured error payloads.
+- Fixed the `ai_e2e_run.py` strftime typo (`%Y%client%d` → `%Y%m%d`) and
+  switched the live AI E2E security toggle from the upstream-noop
+  `googleSafeBrowsing` to `cryptojacking`.
+
+### Docs
+
+- Rewrote `docs/architecture/0001`–`0011` as concise directive specifications
+  and trimmed `AGENT.md` to at most 40 lines.
+- Updated the user-facing guides (`README.md`, `docs/*.md`) to match the
+  5.0.0 architecture.
+
 ## [4.4.1]
 
 ### Changed
 
-- Weekly maintenance release: dependency updates and refreshed pinned Python
-  base images, with no feature or behavioural changes.
+- Weekly maintenance release: refreshed the pinned Python base images in
+  `Dockerfile` and `Dockerfile.alpine` and re-locked dependencies with
+  `uv lock --upgrade` (`fastmcp` 4.2.7 → 4.2.9, `cyclopts` 5.7.3 → 5.7.5,
+  `idna` 3.21 → 3.22, `sse-starlette` 3.7.1 → 3.7.2, `ruff` 0.17.6 → 0.17.7),
+  with no feature or behavioural changes.
 
 ## [4.4.0]
 
 ### Security
 
 - Added the opt-in spreadsheet-safe `downloadLogs` CSV export
-  (`NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS`): formula-leading cells are escaped inline
-  during the single streaming pass into the one `0600` file.
+  (`NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS`): the download is streamed first, then a
+  separate pass escapes formula-leading cells into the `0600` file.
 - Required HTTPS for non-loopback client destinations, bounded REST/DoH response
   reads and gzip decompression, closed the profile ACL bypass through
   dot-segment paths, and failed closed on unrecognized runtime boolean tokens.
