@@ -8,7 +8,7 @@ SPDX-License-Identifier: MIT
 """
 
 from collections.abc import Callable
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from prefab_ui.actions import CallTool, SetState, ShowToast
 from prefab_ui.app import PrefabApp
@@ -252,9 +252,7 @@ def build_domains_card(
 def _reasons_table(items: list[tuple[str, int]]) -> DataTable:
     total = sum(queries for _, queries in items)
     raw_rows = reason_rows(items[:MAX_TABLE_ROWS], total)
-    rows: _TableRows = cast(
-        _TableRows, [{**row, "name": sanitize_curated_label(row.get("name") or "")} for row in raw_rows]
-    )
+    rows: _TableRows = [{**row, "name": sanitize_curated_label(row.get("name") or "")} for row in raw_rows]
     return _data_table(
         [
             DataTableColumn(key="name", header="Reason / Filter", sortable=True),
@@ -285,17 +283,14 @@ def build_reasons_card(items: list[tuple[str, int]], view_type: str = "auto") ->
 def _devices_table(data: list[dict[str, Any]], items: list[tuple[str, int]]) -> DataTable:
     total = sum(queries for _, queries in items)
     raw_rows = device_rows(data[:MAX_TABLE_ROWS], items[:MAX_TABLE_ROWS], total)
-    rows: _TableRows = cast(
-        _TableRows,
-        [
-            {
-                **row,
-                "device": sanitize_curated_label(row.get("device") or ""),
-                "model": sanitize_curated_label(row.get("model") or "-"),
-            }
-            for row in raw_rows
-        ],
-    )
+    rows: _TableRows = [
+        {
+            **row,
+            "device": sanitize_curated_label(row.get("device") or ""),
+            "model": sanitize_curated_label(row.get("model") or "-"),
+        }
+        for row in raw_rows
+    ]
     return _data_table(
         [
             DataTableColumn(key="device", header="Device", sortable=True),

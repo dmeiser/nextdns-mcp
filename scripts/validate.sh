@@ -8,7 +8,7 @@ uv lock --check
 uv run python scripts/uv_release_sync.py --check
 uv run ruff check src/ tests/ scripts/ benchmarks/
 uv run ruff format --check src/ tests/ scripts/ benchmarks/
-uv run mypy src scripts tests
+uv run ty check
 uv run lint-imports
 uv run python scripts/check_invariants.py
 uv run python scripts/check_workflows.py

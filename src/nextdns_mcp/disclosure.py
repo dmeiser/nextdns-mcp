@@ -101,7 +101,7 @@ def _is_ready_call(inner: Any, wrapper: Mapping[str, Any]) -> bool:
 def _wrapper_name(supplied: Any) -> str:
     if not isinstance(supplied, str):
         return ""
-    name = supplied.strip()
+    name: str = supplied.strip()
     if not name or name in SYNTHETIC_TOOL_NAMES:
         return ""
     return name

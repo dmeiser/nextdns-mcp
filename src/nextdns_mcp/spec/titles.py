@@ -13,7 +13,7 @@ _SIGNAL_WORD = re.compile(r"^[A-Z]{2,}s?$")
 
 def title_of(operation_id: str) -> str:
     """Turn a camelCase ``operationId`` into a title while keeping acronyms whole."""
-    words = _WORD_RE.findall(str(operation_id))
+    words: list[str] = _WORD_RE.findall(str(operation_id))
     if not words:
         return str(operation_id)
     kept = [word if _SIGNAL_WORD.match(word) else word.lower() for word in words]

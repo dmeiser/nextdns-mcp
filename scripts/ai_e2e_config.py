@@ -31,7 +31,7 @@ import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from nextdns_mcp.config import get_api_base, get_api_key, is_generative_ui_enabled, is_read_only
 from nextdns_mcp.constants import SYNTHETIC_TOOL_NAMES
@@ -561,7 +561,7 @@ def _as_argv(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(v) for v in value]
     if isinstance(value, str) and value.strip():
-        return value.split()
+        return cast(list[str], value.split())
     return list(DEFAULT_HARNESS_COMMAND)
 
 

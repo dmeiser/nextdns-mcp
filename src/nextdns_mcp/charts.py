@@ -22,7 +22,7 @@ import re
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from .constants import BLOCKED_BAR_COLOR as BLOCKED_BAR_COLOR
 from .constants import DEFAULT_BAR_COLOR as DEFAULT_BAR_COLOR
@@ -167,7 +167,7 @@ def build_chart_data(
     return [_build_chart_point(t, idx, query_lists, series_keys) for idx, t in enumerate(times)]
 
 
-def _bounded_total(total: Any) -> int | float:
+def _bounded_total(total: float) -> int | float:
     """Apply the JSON exact-integer bound to a final numeric aggregate."""
     return _bounded_int_count(total) if isinstance(total, int) else total
 
@@ -246,7 +246,7 @@ def downsample_chart_series(
 
 def _chart_row_queries(row: dict[str, Any]) -> int:
     """The query count a rendered chart row carries; a missing or null value prices at zero."""
-    return row.get("queries") or 0
+    return cast(int, row.get("queries") or 0)
 
 
 def cap_chart_categories(

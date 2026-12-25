@@ -22,7 +22,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_actor import run_actor
@@ -257,7 +257,7 @@ _LOGS_DOWNLOAD_STEP = "logs.download"
 
 def _targets_plot_profile(step: Any) -> bool:
     """Whether this step reads the plot profile instead of the test profile."""
-    return step.section in _PLOT_SECTIONS or step.id == _LOGS_DOWNLOAD_STEP
+    return step.section in _PLOT_SECTIONS or bool(step.id == _LOGS_DOWNLOAD_STEP)
 
 
 async def _resolve_plot_profile(state: _RunState, client: Any) -> None:
@@ -306,10 +306,11 @@ async def _heal_profile(state: _RunState, client: Any) -> None:
 
 def _render_step_prompt(state: _RunState, step: Any) -> tuple[str, str]:
     """The step's prompt with the profile id it should act on rendered in."""
-    prompt_pid = state.pid
+    prompt_pid: str = state.pid
     if _targets_plot_profile(step) and state.plot_profile:
-        prompt_pid = state.plot_profile
-    return step.prompt.replace("{profile_id}", prompt_pid), prompt_pid
+        prompt_pid = cast(str, state.plot_profile)
+    rendered: str = step.prompt.replace("{profile_id}", prompt_pid)
+    return rendered, prompt_pid
 
 
 def _call_log_offset(state: _RunState) -> int:
@@ -592,7 +593,7 @@ def _needs_profile_id(step: Any) -> bool:
     # cannot run without one: it used to launch the actor on a prompt with the
     # placeholder rendered empty, and the deletion verifier then false-passed
     # on the empty id.
-    return step.section != "profiles" or "{profile_id}" in step.prompt
+    return bool(step.section != "profiles") or "{profile_id}" in step.prompt
 
 
 def _skip_step(state: _RunState, step: Any) -> bool:

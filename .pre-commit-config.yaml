@@ -15,9 +15,9 @@ repos:
         types: [python]
         pass_filenames: false
 
-      - id: mypy
-        name: mypy
-        entry: uv run mypy src scripts tests
+      - id: ty
+        name: ty
+        entry: uv run ty check
         language: system
         types: [python]
         pass_filenames: false

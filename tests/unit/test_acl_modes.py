@@ -219,7 +219,7 @@ class _FakeDohStreamCM:
             request=httpx.Request("GET", "https://dns.nextdns.io/dns-query"),
         )
 
-    async def __aexit__(self, *exc: Any) -> None:
+    async def __aexit__(self, *exc: object) -> None:
         return None
 
 

@@ -74,7 +74,8 @@ def _load_pyproject(path: Path) -> dict[str, object]:
     """Parse ``path`` as TOML, raising ``VersionError`` on failure."""
     try:
         with path.open("rb") as handle:
-            return tomllib.load(handle)
+            loaded: dict[str, object] = tomllib.load(handle)
+            return loaded
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise VersionError(f"invalid TOML in {path}: {exc}") from exc
 
@@ -89,7 +90,8 @@ def _extract_project_version(data: object, path: Path) -> str:
     version = project.get("version")
     if not isinstance(version, str) or not version.strip():
         raise VersionError("'project.version' is empty or not a string")
-    return version.strip()
+    stripped: str = version.strip()
+    return stripped
 
 
 def read_pyproject_version(root: Path) -> str:
@@ -104,7 +106,8 @@ def read_pyproject_version(root: Path) -> str:
 def read_file_version(root: Path, version_file: VersionFile) -> str | None:
     """The version currently recorded in one tracked file, or None when absent."""
     match = version_file.pattern.search((root / version_file.path).read_text())
-    return match.group(1) if match else None
+    found: str | None = match.group(1) if match else None
+    return found
 
 
 def _parse_semver(current: str) -> tuple[int, int, int]:

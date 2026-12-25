@@ -292,7 +292,7 @@ def _walk_yaml(current: yaml.Node, path: Path, errors: list[str]) -> None:
 
 def _extract_needs(publish_needs: yaml.Node | None) -> tuple[set[str], str]:
     if isinstance(publish_needs, yaml.SequenceNode):
-        values = {n.value for n in publish_needs.value if isinstance(n, yaml.ScalarNode)}
+        values: set[str] = {n.value for n in publish_needs.value if isinstance(n, yaml.ScalarNode)}
         return values, ", ".join(sorted(values)) or "empty needs"
     if isinstance(publish_needs, yaml.ScalarNode):
         return {publish_needs.value}, str(publish_needs.value)

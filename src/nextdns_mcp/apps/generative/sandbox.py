@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 from ...config import get_sandbox_cache_root, process_environ
@@ -514,7 +514,7 @@ class _ChunkedPipeReader:
             chunk, self._pending = self._pending, b""
         else:
             read1 = getattr(self._raw, "read1", None)
-            chunk = self._raw.read(_READ_CHUNK_SIZE) if read1 is None else read1(_READ_CHUNK_SIZE)
+            chunk = cast(bytes, self._raw.read(_READ_CHUNK_SIZE) if read1 is None else read1(_READ_CHUNK_SIZE))
         if not chunk:
             return b"", True, True
         newline = chunk.find(b"\n")
@@ -979,7 +979,7 @@ class DenoPyodideSandbox:
 def _frame_answers(response: Any, request_id: str) -> bool:
     return (
         isinstance(response, dict)
-        and response.get("id") == request_id
+        and bool(response.get("id") == request_id)
         and (isinstance(response.get("result"), dict) or isinstance(response.get("error"), str))
     )
 

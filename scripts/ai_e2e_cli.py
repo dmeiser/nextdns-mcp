@@ -153,7 +153,7 @@ _ARG_OVERRIDES = (
 
 def _overrides_config(value: Any, kind: str | None) -> bool:
     """Omitted flags and empty string flags keep the config's values; numbers allow 0."""
-    return value is not None and (kind == "number" or value != "")
+    return value is not None and (kind == "number" or bool(value != ""))
 
 
 def _apply_cli_overrides(config: Any, args: Any) -> None:

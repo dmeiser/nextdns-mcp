@@ -15,7 +15,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_common import Report
@@ -93,7 +93,7 @@ def _headline_lines(report: Report) -> list[str]:
 
 def _step_feedback(result: Any) -> list[str] | None:
     fb = (result.mcp_response or {}).get("feedback") if isinstance(result.mcp_response, dict) else None
-    return fb or None
+    return cast(list[str] | None, fb) or None
 
 
 def _result_lines(report: Report) -> list[str]:

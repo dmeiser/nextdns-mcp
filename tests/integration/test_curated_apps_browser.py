@@ -63,7 +63,8 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BufferedReader
-from typing import Any, cast
+from types import TracebackType
+from typing import Any, Self, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -570,7 +571,7 @@ class _LiveSession:
         self._cdp: _CDP | None = None
         self._drain: threading.Thread | None = None
 
-    async def __aenter__(self) -> _LiveSession:
+    async def __aenter__(self) -> Self:
         assert _CHROME is not None, "the requires_chrome skipif must have skipped"
         try:
             self._harness = _Harness(_host_page(self._wire))
@@ -597,7 +598,7 @@ class _LiveSession:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_tb: TracebackType | None,
     ) -> None:
         await self._teardown()
 

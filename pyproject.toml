@@ -75,10 +75,17 @@ select = [
     "RUF",
     "LOG",
     "G",
+    "ANN",
+    "PYI",
     "complex-structure",
     "private-member-access",
     "import-private-name",
 ]
+# ``Any`` is deliberate at the JSON-boundary and wire seams (json_bounds,
+# payload, tools), where the value's shape is decided at runtime; ty delegates
+# the untyped-definition rules to Ruff, so ANN401 (``any-type``) stays off
+# while every other ANN/PYI annotation rule stays on.
+ignore = ["any-type"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
@@ -100,6 +107,8 @@ max-complexity = 10
 "scripts/container_e2e_validation.py" = ["private-member-access", "async-function-with-timeout"]
 "scripts/run_container_e2e.py" = ["module-import-not-at-top-of-file", "private-member-access"]
 # Tests exercise internal helpers, async stubs, tmp_path fixtures, and exact literal checks.
+# The ANN group stays off here: legacy untyped test doubles and fixtures are
+# intentional, and ty checks unannotated bodies unconditionally anyway.
 "tests/**" = [
     "private-member-access",
     "import-private-name",
@@ -114,30 +123,54 @@ max-complexity = 10
     "complex-structure",
     "class-as-data-structure",
     "mutable-class-default",
+    "ANN",
 ]
 
-[tool.mypy]
-python_version = "3.12"
-files = ["src", "scripts", "tests"]
-mypy_path = "src"
-# Global-only strict flag; per-module strict overrides below avoid mypy's
-# quirk where `strict = true` in an override leaks globally into tests/.
-warn_redundant_casts = true
+[tool.ty.environment]
+# Matches the repo's floor (requires-python >= 3.12) and the CI runner's
+# analysis target; keeps stdlib stub resolution stable across runners.
+python-version = "3.12"
 
-[[tool.mypy.overrides]]
-module = ["nextdns_mcp.*", "scripts.*"]
-disallow_any_generics = true
-disallow_subclassing_any = true
-disallow_untyped_calls = true
-disallow_untyped_defs = true
-disallow_incomplete_defs = true
-check_untyped_defs = true
-disallow_untyped_decorators = true
-warn_unused_ignores = true
-warn_return_any = true
-no_implicit_reexport = true
-strict_equality = true
-extra_checks = true
+[tool.ty.src]
+# One check covers every gate directory: the package, the CI/ops scripts, the
+# benchmark harness, and the test suite (relaxed per-file below).
+include = ["src", "scripts", "benchmarks", "tests"]
+
+[tool.ty.rules]
+# Astral's strict recommendation (docs.astral.sh/ty/coming-from-mypy-or-pyright):
+# enable ty's opt-in rules that mypy's strict mode covered, at error severity,
+# so src/, scripts/, and benchmarks/ keep full strictness with zero warnings.
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+unsound-return = "error"
+redundant-cast = "error"
+unused-type-ignore-comment = "error"
+blanket-ignore-comment = "error"
+possibly-unresolved-reference = "error"
+
+# ty checks the bodies of unannotated functions unconditionally (there is no
+# check_untyped_defs equivalent), so the legacy untyped test doubles in
+# tests/ trip the same rules strict production code trips. Relax exactly the
+# test-double rules that fire there — and nothing else — while src/, scripts/,
+# and benchmarks/ keep every rule at full strictness.
+[[tool.ty.overrides]]
+include = ["tests/**"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+missing-attribute = "ignore"
+not-subscriptable = "ignore"
+missing-union-attribute = "ignore"
+invalid-assignment = "ignore"
+no-matching-overload = "ignore"
+incompatible-method-override = "ignore"
+parameter-already-assigned = "ignore"
+not-iterable = "ignore"
+lost-keyword-for-regular-parameter = "ignore"
+invalid-type-form = "ignore"
+unsupported-operator = "ignore"
+unsound-return = "ignore"
+missing-type-argument = "ignore"
 
 [tool.importlinter]
 root_package = "nextdns_mcp"
@@ -358,6 +391,6 @@ dev = [
     "pytest-benchmark>=5.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.10",
-    "mypy>=2.4,<3",
+    "ty>=1.5,<2",
     "types-pyyaml>=6.0.12.20250915",
 ]

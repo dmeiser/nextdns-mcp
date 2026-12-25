@@ -176,6 +176,16 @@ async def _finish_abandoned_download(
     return unlinked, absorbed
 
 
+def _download_temp_dir() -> str:
+    """One temp directory for this download's CSV; ``mkdtemp``'s str overload, pinned.
+
+    A separate function because ``asyncio.to_thread`` cannot infer the result
+    type through ``mkdtemp``'s str/bytes overloads, and the download path is
+    always the str flavor.
+    """
+    return tempfile.mkdtemp(prefix=LOG_TEMP_DIR_PREFIX)
+
+
 async def _create_download_path() -> str:
     """Create this download's temp directory on the worker pool and return the CSV path.
 
@@ -188,7 +198,7 @@ async def _create_download_path() -> str:
     leak the cancellation contract forbids. The shield lets the creation land,
     reclaims what it made, and re-raises the cancellation.
     """
-    creating = asyncio.ensure_future(asyncio.to_thread(tempfile.mkdtemp, prefix=LOG_TEMP_DIR_PREFIX))
+    creating = asyncio.ensure_future(asyncio.to_thread(_download_temp_dir))
     try:
         temp_dir = await asyncio.shield(creating)
     except asyncio.CancelledError:

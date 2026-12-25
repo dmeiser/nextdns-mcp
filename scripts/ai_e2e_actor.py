@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from nextdns_mcp.private_fs import open_private_file
 from scripts.ai_e2e_common import _content_texts
@@ -126,7 +126,7 @@ def _tool_name_in_code(code: str) -> str:
     for pattern in _WRAPPER_CODE_PATTERNS:
         match = pattern.search(code)
         if match:
-            return match.group(1)
+            return cast(str, match.group(1))
     return ""
 
 
@@ -276,7 +276,7 @@ class _EventParser:
 
     def __init__(self) -> None:
         self.tool_calls: list[ToolCall] = []
-        self.final_text = ""
+        self.final_text: str = ""
         self.error_events: list[str] = []
         self.calls_truncated = False
         self._call_chars = 0

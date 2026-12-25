@@ -23,7 +23,7 @@ from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
 from httpx import URL, InvalidURL
 
@@ -609,7 +609,7 @@ def request_resources() -> Any | None:
 def current_server_config() -> ServerConfig | None:
     """The ``ServerConfig`` of the serving server, or ``None`` outside a served call."""
     resources = request_resources()
-    return resources.config if resources is not None else None
+    return cast(ServerConfig, resources.config) if resources is not None else None
 
 
 def current_access_control() -> ProfileAccessControl:

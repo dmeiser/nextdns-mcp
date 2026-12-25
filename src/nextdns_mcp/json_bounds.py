@@ -77,7 +77,7 @@ class _Budget:
             self.remaining -= 1
 
 
-def _bound_number(value: int | float, spec: BoundSpec) -> tuple[Any, bool]:
+def _bound_number(value: float, spec: BoundSpec) -> tuple[Any, bool]:
     """Cap a JSON number wider than ``spec.max_number_chars`` to a marked string."""
     if spec.max_number_chars is None:
         return value, False

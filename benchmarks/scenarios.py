@@ -796,7 +796,8 @@ async def _rpc_read_raw(
     req_headers = {**headers, "Accept-Encoding": encoding}
     async with client.stream("POST", "/mcp", json=payload, headers=req_headers) as resp:
         chunks = [chunk async for chunk in resp.aiter_raw()]
-        return resp.status_code, resp.headers.get("content-encoding"), b"".join(chunks)
+        encoding_header: str | None = resp.headers.get("content-encoding")
+        return resp.status_code, encoding_header, b"".join(chunks)
 
 
 async def _mcp_session_headers(client: httpx.AsyncClient) -> dict[str, str]:
@@ -817,7 +818,7 @@ async def _mcp_session_headers(client: httpx.AsyncClient) -> dict[str, str]:
     if init.status_code != 200:
         raise RuntimeError(f"MCP initialize failed with HTTP {init.status_code}: {init.text[:200]}")
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
-    session_id = init.headers.get("mcp-session-id")
+    session_id: str | None = init.headers.get("mcp-session-id")
     if session_id:
         headers["mcp-session-id"] = session_id
     note = await client.post(

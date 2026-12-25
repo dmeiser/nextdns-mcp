@@ -26,4 +26,5 @@ def load_release_object(release_file: Path, label: str) -> dict[str, object]:
         raise SystemExit(f"cannot read {label} release metadata {release_file}: {error}") from error
     if not isinstance(metadata, dict):
         raise SystemExit(f"invalid {label} release metadata in {release_file}: expected a JSON object")
-    return metadata
+    loaded: dict[str, object] = metadata
+    return loaded

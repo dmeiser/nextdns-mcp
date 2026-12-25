@@ -28,7 +28,7 @@ Follow these rules on every change. Gate settings live in `pyproject.toml` and C
 ```bash
 uv run ruff check src/ tests/ scripts/
 uv run ruff format --check src/ tests/ scripts/
-uv run mypy src scripts tests
+uv run ty check
 uv run lint-imports
 uv run python scripts/check_invariants.py
 uv run pytest tests/unit

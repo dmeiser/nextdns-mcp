@@ -30,7 +30,7 @@ permissions:
 
 jobs:
   # One shared environment for every static gate (ADR 0011 §2): a single
-  # checkout, lockfile check, and dependency sync feeds ruff, mypy,
+  # checkout, lockfile check, and dependency sync feeds ruff, ty,
   # lint-imports, and the repository/workflow invariant scripts.
   quality:
     runs-on: ubuntu-latest
@@ -60,8 +60,8 @@ jobs:
       - name: Run ruff format check
         run: uv run ruff format --check src tests scripts benchmarks
 
-      - name: Run mypy
-        run: uv run mypy src scripts tests
+      - name: Run ty
+        run: uv run ty check
 
       - name: Check import-linter boundaries
         run: uv run lint-imports

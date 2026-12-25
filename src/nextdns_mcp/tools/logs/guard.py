@@ -34,7 +34,7 @@ import ipaddress
 import socket
 import ssl
 from collections.abc import Coroutine, Iterable
-from typing import Any
+from typing import Any, cast
 
 import httpcore
 import httpx
@@ -177,7 +177,12 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """
 
     def __init__(self, delegate: httpcore.AsyncNetworkBackend | None = None) -> None:
-        self._delegate = httpcore.AnyIOBackend() if delegate is None else delegate
+        # ty unions httpcore's conditional AnyIOBackend export with its anyio-less
+        # fallback stub; anyio is a locked runtime dependency, so the cast pins the
+        # real backend the base-class interface describes.
+        self._delegate: httpcore.AsyncNetworkBackend = cast(
+            httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend() if delegate is None else delegate
+        )
 
     async def connect_tcp(
         self,

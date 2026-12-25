@@ -361,7 +361,8 @@ def _plot_profile_id(client: Any, pid: str) -> str:
     environment is not a fallback, or a config that deliberately clears the
     plot profile gets silently overridden by the ambient value.
     """
-    return getattr(client, "plot_profile", "") or pid
+    target: str = getattr(client, "plot_profile", "")
+    return target or pid
 
 
 async def _verify_plot_step(

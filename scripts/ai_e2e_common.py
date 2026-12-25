@@ -305,7 +305,7 @@ _SELECTION_INLINE_MAX = 12
 def _selection_ids_text(chosen: list[tuple[int, Any]]) -> str:
     """How a targeted selection is named on a progress line: ids, or first .. last."""
     if len(chosen) <= _SELECTION_INLINE_MAX:
-        return ", ".join(step.id for _, step in chosen)
+        return ", ".join(str(step.id) for _, step in chosen)
     return f"{chosen[0][1].id} .. {chosen[-1][1].id}"
 
 
@@ -540,7 +540,7 @@ def _structured_unsupported(res: Any) -> bool:
 def _payload_unsupported(res: Any) -> bool:
     if not isinstance(res, dict) or not res.get("is_error"):
         return False
-    text = res.get("text", "")
+    text: str = res.get("text", "")
     return isinstance(text, str) and text.lower().startswith("unsupported")
 
 
@@ -657,7 +657,7 @@ def _field_matches(body: dict[str, Any], key: str, want: Any) -> bool:
     if key in body and body[key] == want:
         return True
     inner = body.get("data")
-    return isinstance(inner, dict) and key in inner and inner[key] == want
+    return isinstance(inner, dict) and key in inner and bool(inner[key] == want)
 
 
 def _verify_settings_assert(rest_resp: Any, expected: dict[str, Any]) -> bool:
@@ -751,7 +751,7 @@ def _readable_rows(rest_resp: Any) -> list[Any] | None:
 
 def _confirmed_gone(rest_resp: Any) -> bool:
     """A 404 on the collection's own path: the strongest absence the API offers."""
-    return isinstance(rest_resp, dict) and rest_resp.get("status") == 404
+    return isinstance(rest_resp, dict) and bool(rest_resp.get("status") == 404)
 
 
 def _present_keys(rows: list[Any], key: str) -> set[str]:

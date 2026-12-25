@@ -332,7 +332,7 @@ def _is_text_content(block: Any) -> bool:
     objects, and the field of an admitted block is read by the shared
     implementation rather than by a second copy here.
     """
-    return isinstance(block, TextContent) or getattr(block, "type", "") == "text"
+    return isinstance(block, TextContent) or bool(getattr(block, "type", "") == "text")
 
 
 @dataclass(frozen=True)
@@ -505,7 +505,7 @@ def _input_schema(tool: Any) -> dict[str, Any]:
 
 def _skips_schema_validation(spec: dict[str, Any], parsed_json: Any) -> bool:
     """Nothing to validate: no spec loaded, no payload, or an empty-success answer."""
-    return not spec or parsed_json is None or parsed_json == {"success": True}
+    return not spec or parsed_json is None or bool(parsed_json == {"success": True})
 
 
 def validate_against_schema(spec: dict[str, Any], tool_name: str, parsed_json: Any) -> tuple[str, str]:
@@ -563,4 +563,6 @@ def is_rate_limited(payload: Any) -> bool:
     """
     if not isinstance(payload, dict):
         return False
-    return payload.get("status_code") == RATE_LIMIT_STATUS or payload.get("upstream_code") == RATE_LIMIT_UPSTREAM_CODE
+    return bool(payload.get("status_code") == RATE_LIMIT_STATUS) or bool(
+        payload.get("upstream_code") == RATE_LIMIT_UPSTREAM_CODE
+    )

@@ -188,7 +188,7 @@ def _extract_profile_id_from_path(path: str | None) -> str | None:
 
     match = _PROFILE_PREFIX.match(path)
     if match:
-        profile_id = match.group(1)
+        profile_id: str = match.group(1)
         if SAFE_PROFILE_ID_PATTERN.match(profile_id):
             return profile_id
     return None

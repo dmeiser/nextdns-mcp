@@ -206,12 +206,13 @@ def read_response_body_prefix(response: Any) -> tuple[str | None, bool]:
     need it.
     """
     try:
-        raw = getattr(response, "content", None)
+        raw: bytes | None = getattr(response, "content", None)
     except RuntimeError:
         return None, False
     if raw is None:
         try:
-            return getattr(response, "text", None), False
+            text: str | None = getattr(response, "text", None)
+            return text, False
         except RuntimeError:
             return None, False
     return raw[:BODY_SLICE_BYTES].decode("utf-8", errors="ignore"), len(raw) > BODY_SLICE_BYTES
@@ -241,7 +242,8 @@ def cap_with_marker(text: str, limit: int, marker: str) -> tuple[str, bool]:
     root: a name that crosses a module boundary is that module's API, and
     ``utils.sanitize_label`` must reach the one cap without naming a private.
     """
-    return bound_json(text, BoundSpec(max_string_chars=limit, string_marker=marker))
+    bounded: tuple[str, bool] = bound_json(text, BoundSpec(max_string_chars=limit, string_marker=marker))
+    return bounded
 
 
 def _payload_size(payload: dict[str, Any]) -> int:

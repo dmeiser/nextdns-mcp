@@ -345,10 +345,10 @@ def _with_absolute_refs(node: Any) -> Any:
     return rewrite(node)
 
 
-_spec_registry_memo: tuple[dict[str, Any], Registry[Any]] | None = None
+_spec_registry_memo: tuple[dict[str, Any], Registry] | None = None
 
 
-def _registry_for_spec(spec: dict[str, Any]) -> Registry[Any]:
+def _registry_for_spec(spec: dict[str, Any]) -> Registry:
     """The validator registry holding the spec document as its only resource.
 
     One registry per spec object: callers pass whatever dict they hold — the
@@ -358,8 +358,8 @@ def _registry_for_spec(spec: dict[str, Any]) -> Registry[Any]:
     global _spec_registry_memo
     if _spec_registry_memo is not None and _spec_registry_memo[0] is spec:
         return _spec_registry_memo[1]
-    resource: Resource[Any] = DRAFT202012.create_resource(contents=spec)
-    registry: Registry[Any] = Registry().with_resource(_DOC_URI, resource)
+    resource: Resource = DRAFT202012.create_resource(contents=spec)
+    registry: Registry = Registry().with_resource(_DOC_URI, resource)
     _spec_registry_memo = (spec, registry)
     return registry
 

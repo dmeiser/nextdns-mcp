@@ -75,7 +75,8 @@ def _parse_labels(raw: str) -> list[str]:
     parsed: Any = json.loads(raw)
     if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
         raise ValueError("expected a JSON array of label strings")
-    return parsed
+    loaded: list[str] = parsed
+    return loaded
 
 
 def main(argv: list[str] | None = None) -> int:

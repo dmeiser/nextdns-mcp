@@ -39,7 +39,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from types import TracebackType
+from typing import Any, NamedTuple, Self, cast
 from unittest import mock
 
 from . import scenarios as scen
@@ -112,7 +113,7 @@ class CounterScope:
         )
         self._stack = ExitStack()
 
-    def __enter__(self) -> CounterScope:
+    def __enter__(self) -> Self:
         self._stack.__enter__()
         self._install("asyncio.create_task", "create_task_count")
         self._install("json.dumps", "json_dumps_count")
@@ -122,8 +123,13 @@ class CounterScope:
             self._install("pydantic_core.to_json", "pydantic_to_json_count")
         return self
 
-    def __exit__(self, *exc: Any) -> None:
-        self._stack.__exit__(*exc)
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self._stack.__exit__(exc_type, exc_val, exc_tb)
 
     def _install(self, target: str, key: str) -> None:
         real = _resolve_target(target)
@@ -166,12 +172,12 @@ class LoopProbe:
             if tick % self.rss_stride == 0:
                 self.rss_samples_kb.append(_rss_kb())
 
-    async def __aenter__(self) -> LoopProbe:
+    async def __aenter__(self) -> Self:
         self._task = asyncio.create_task(self._run())
         await asyncio.sleep(0)
         return self
 
-    async def __aexit__(self, *exc: Any) -> None:
+    async def __aexit__(self, *exc: object) -> None:
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -330,7 +336,8 @@ async def _one_timed_round(
         raw = await _invoke_round(run_once, idx, False)
         wall_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
     counters, extra = _unpack_round(raw, scope.counts)
-    return wall_ms, counters, extra, raw.get("timing_samples_ms")
+    samples: list[float] | None = raw.get("timing_samples_ms")
+    return wall_ms, counters, extra, samples
 
 
 def _accumulate(store: dict[str, list[float]], values: dict[str, float]) -> None:
@@ -519,7 +526,7 @@ async def _run_selected(selected: Sequence[str], measurer: RoundMeasurer, csv_mb
         try:
             # RoundMeasurer.measure takes the protocol's positional profile plus
             # keyword-only options; the protocol's ``**kwargs: Any`` is looser
-            # than those options, so mypy's variance rejects the substitution.
+            # than those options, so ty's variance rejects the substitution.
             result = await runners[sid](cast(scen.MeasurerProtocol, measurer), csv_mb)
         except Exception as exc:
             result = scen.failed_scenario(sid, f"{type(exc).__name__}: {exc}")
@@ -1044,7 +1051,7 @@ def _top20(pr: cProfile.Profile, sort_key: str) -> list[dict[str, Any]]:
     stats = pstats.Stats(pr)
     rows = []
     # typeshed omits ``Stats.stats``, the documented per-function stats dict.
-    for (filename, line, funcname), (_cc, nc, tt, ct, _callers) in stats.stats.items():  # type: ignore[attr-defined]
+    for (filename, line, funcname), (_cc, nc, tt, ct, _callers) in stats.stats.items():  # ty: ignore[missing-attribute]
         short_file = filename.replace("\\", "/").split("/")[-1]
         calls = max(1, nc)
         rows.append(

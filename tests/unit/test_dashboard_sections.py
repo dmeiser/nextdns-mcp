@@ -418,7 +418,7 @@ class TestFailClosedNoneGuards:
 
 
 class TestWidgetDispatchTypingContract:
-    """Regression tests verifying _WIDGET_DISPATCH is typed and mypy guards handler calls."""
+    """Regression tests verifying _WIDGET_DISPATCH is typed and ty guards handler calls."""
 
     def test_section_tables_have_key_parity(self):
         """Every section but the two page sections has a widget handler, and vice versa."""
@@ -445,9 +445,26 @@ class TestWidgetDispatchTypingContract:
                 f"Handler for section '{section}' does not match expected parameters {expected_params}"
             )
 
-    def test_widget_dispatch_mypy_catches_signature_and_arity_mismatches(self, tmp_path):
-        """Verify mypy enforces _WidgetHandler call site and dispatch table type checks."""
-        import mypy.api
+    def test_widget_dispatch_ty_catches_signature_and_arity_mismatches(self, tmp_path):
+        """Verify ty enforces the _WidgetHandler call site and dispatch table type checks."""
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[2]
+
+        def run_ty(source: str, name: str) -> tuple[int, str]:
+            """Type-check one snippet with the repo's ty; return (exit code, output)."""
+            path = tmp_path / f"{name}.py"
+            path.write_text(source)
+            result = subprocess.run(
+                [sys.executable, "-m", "ty", "check", "--output-format", "concise", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=repo_root,
+            )
+            return result.returncode, result.stdout + result.stderr
 
         valid_code = """
 from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
@@ -455,10 +472,8 @@ from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
 async def call_valid() -> None:
     await _WIDGET_DISPATCH["kpi"]("p123", "-7d", "now", 5, "auto")
 """
-        valid_file = tmp_path / "valid.py"
-        valid_file.write_text(valid_code)
-        stdout, stderr, exit_status = mypy.api.run(["--config-file", "", str(valid_file)])
-        assert exit_status == 0, f"Valid call failed mypy:\n{stdout}\n{stderr}"
+        exit_status, output = run_ty(valid_code, "valid")
+        assert exit_status == 0, f"Valid call failed ty:\n{output}"
 
         extra_arg_code = """
 from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
@@ -466,11 +481,9 @@ from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
 async def call_extra() -> None:
     await _WIDGET_DISPATCH["kpi"]("p123", "-7d", "now", 5, "auto", "extra_6th_arg")
 """
-        extra_arg_file = tmp_path / "extra_arg.py"
-        extra_arg_file.write_text(extra_arg_code)
-        stdout, stderr, exit_status = mypy.api.run(["--config-file", "", str(extra_arg_file)])
-        assert exit_status != 0, "mypy unexpectedly passed call with 6 positional arguments"
-        assert 'Too many arguments for "__call__" of "_WidgetHandler"' in stdout
+        exit_status, output = run_ty(extra_arg_code, "extra_arg")
+        assert exit_status != 0, "ty unexpectedly passed call with 6 positional arguments"
+        assert "too-many-positional-arguments" in output and "_WidgetHandler" in output
 
         bad_param_code = """
 from typing import Any, Literal
@@ -490,11 +503,9 @@ table: dict[str, _WidgetHandler] = {
     "kpi": bad_param_handler,
 }
 """
-        bad_param_file = tmp_path / "bad_param.py"
-        bad_param_file.write_text(bad_param_code)
-        stdout, stderr, exit_status = mypy.api.run(["--config-file", "", str(bad_param_file)])
-        assert exit_status != 0, "mypy unexpectedly accepted handler with renamed parameter"
-        assert "expected" in stdout and "_WidgetHandler" in stdout
+        exit_status, output = run_ty(bad_param_code, "bad_param")
+        assert exit_status != 0, "ty unexpectedly accepted handler with renamed parameter"
+        assert "invalid-assignment" in output and "_WidgetHandler" in output
 
         bad_ret_code = """
 from typing import Literal
@@ -513,11 +524,9 @@ table: dict[str, _WidgetHandler] = {
     "security": bad_return_handler,
 }
 """
-        bad_ret_file = tmp_path / "bad_ret.py"
-        bad_ret_file.write_text(bad_ret_code)
-        stdout, stderr, exit_status = mypy.api.run(["--config-file", "", str(bad_ret_file)])
-        assert exit_status != 0, "mypy unexpectedly accepted handler returning int"
-        assert "expected" in stdout and "_WidgetHandler" in stdout
+        exit_status, output = run_ty(bad_ret_code, "bad_ret")
+        assert exit_status != 0, "ty unexpectedly accepted handler returning int"
+        assert "invalid-assignment" in output and "_WidgetHandler" in output
 
 
 class TestDashboardParamForwarding:

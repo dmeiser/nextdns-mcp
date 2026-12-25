@@ -334,10 +334,10 @@ class TestServerLifespan:
 
         monkeypatch.setattr(resources.probe_client, "aclose", boom)
 
+        api_client = resources.api_client.get()
+        doh_client = resources.doh_client.get()
         with pytest.raises(RuntimeError, match="injected probe close failure"):
             async with server._lifespan_manager():
-                api_client = resources.api_client.get()
-                doh_client = resources.doh_client.get()
                 resources.redirect_client._get_transport()
 
         assert api_client.is_closed, "the close before the failure must still have run"

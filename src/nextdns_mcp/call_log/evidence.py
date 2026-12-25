@@ -29,9 +29,10 @@ def _identity_entry(node: Any) -> tuple[str, dict[str, str]] | None:
     identifier = node.get("id")
     if not isinstance(identifier, str) or not identifier:
         return None
-    entry = {"id": identifier[:EVIDENCE_MAX_ID_CHARS]}
-    if isinstance(node.get("name"), str):
-        entry["name"] = node["name"][:EVIDENCE_MAX_ID_CHARS]
+    entry: dict[str, str] = {"id": identifier[:EVIDENCE_MAX_ID_CHARS]}
+    name = node.get("name")
+    if isinstance(name, str):
+        entry["name"] = name[:EVIDENCE_MAX_ID_CHARS]
     return identifier, entry
 
 
