@@ -3,7 +3,8 @@
 SPDX-License-Identifier: MIT
 
 This module validates and normalizes values - profile ids, time ranges,
-``partials`` spellings, query-param shapes. It imports no network layer: the
+``partials`` spellings, query-param shapes - and renders structured validator
+violations as bounded, wrapper-free text. It imports no network layer: the
 request path lives in ``transport``, the access control in ``client``, and the
 names those layers share (the profile-id shape, the hint its failures repeat)
 live in ``constants`` so no module here has to import a transport to describe
@@ -11,19 +12,71 @@ an id. The private-file open lives in dependency-free ``private_fs`` so the
 call log does not inherit this module's server state.
 """
 
+import asyncio
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, get_default_profile
+from .config import BOOL_FALSE_TOKENS, BOOL_TRUE_TOKENS, current_server_config, get_default_profile
 from .constants import PROFILE_ID_HINT, SAFE_PROFILE_ID_PATTERN, sanitize_template_text
 from .errors import ErrorCode, cap_with_marker, error_payload
-from .state import current_server_config
+
+
+async def await_uninterruptibly(task: asyncio.Future[Any]) -> bool:
+    """Wait for ``task`` to finish even if the caller is cancelled repeatedly.
+
+    Returns ``True`` when a cancellation reached the caller while waiting, so
+    the caller can finish its teardown and re-raise cancellation afterwards.
+    Task failures are retrieved (and never raised here) so ``task.exception()``
+    can never warn after teardown.
+    """
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                break
+            cancelled = True
+        except Exception:
+            break
+    if not task.cancelled():
+        task.exception()
+    return cancelled
+
+
+def _record_absorbed_cancellation(absorbed_sink: list[bool] | None) -> None:
+    """Keep the flag even when the awaited worker's own failure is re-raised."""
+    if absorbed_sink is not None:
+        absorbed_sink.append(True)
+
+
+async def settle_task(task: "asyncio.Future[Any]", absorbed_sink: list[bool] | None = None) -> tuple[Any, bool]:
+    """Wait out cancellation and return ``(result, absorbed_cancellation)``.
+
+    A thread started by ``asyncio.to_thread`` cannot be cancelled: when the
+    awaiting task is cancelled, the worker keeps running and its result still
+    exists. Each absorbed cancellation is cleared before waiting again; the
+    boolean lets the caller re-raise only after its own cleanup is complete.
+    """
+    absorbed = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            absorbed = True
+            _record_absorbed_cancellation(absorbed_sink)
+            current = asyncio.current_task()
+            if current is None:
+                raise RuntimeError("settle_task lost the calling task while waiting out a worker") from exc
+            current.uncancel()
+    return (None if task.cancelled() else task.result(), absorbed)
 
 
 def is_safe_profile_id(value: str | int) -> bool:
-    """Return True if value is a valid NextDNS profile ID."""
+    """The one shape check every profile id passes through, defined in
+    ``constants`` so no caller restates — and cannot drift from — it."""
     return bool(SAFE_PROFILE_ID_PATTERN.match(str(value)))
 
 
@@ -54,9 +107,14 @@ def is_float_shaped(value: str) -> bool:
 
 
 def _missing_profile_payload() -> dict[str, Any]:
-    """The payload for a call that named no profile id at all."""
+    """The payload for a call that named no profile id at all.
+
+    An absent ``profile_id`` is an absent required argument like any other, so
+    it reports the one uniform ``missing_required_argument`` code (ADR 0010
+    §3) instead of a profile-id-specific code no other surface emits.
+    """
     return error_payload(
-        ErrorCode.MISSING_PROFILE_ID,
+        ErrorCode.MISSING_REQUIRED_ARGUMENT,
         "No profile_id provided and NEXTDNS_DEFAULT_PROFILE not set",
         hint="Provide profile_id parameter or set NEXTDNS_DEFAULT_PROFILE environment variable",
     )
@@ -88,9 +146,8 @@ def _defaulted_profile(profile_id: str | int | None) -> str | int | None:
 def _invalid_profile_id_payload(profile_id: str | int) -> dict[str, Any]:
     """The typed error for a profile id that fails the API-shape check.
 
-    Both resolution paths report a bad format through this one payload (issue
-    #804) so the message and hint cannot drift between the defaulted and the
-    required path.
+    Both resolution paths report a bad format through this one payload so the
+    message and hint cannot drift between the defaulted and the required path.
     """
     return error_payload(
         ErrorCode.INVALID_PROFILE_ID,
@@ -104,20 +161,10 @@ def resolve_profile_id(
     *,
     allow_default: bool = True,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Resolve and validate a NextDNS profile ID with optional default fallback.
-
-    Args:
-        profile_id: The profile ID to resolve and validate, or None.
-        allow_default: If True (default), fall back to the configured default
-            profile when profile_id is None or empty. If False, profile_id is
-            mandatory.
-
-    Returns:
-        A tuple of ``(resolved_profile_id, error_payload)``. On success, the
-        first element is the validated profile ID string and the second is
-        None. On failure, the first element is None and the second
-        is a standardized error payload dict.
-    """
+    """Returns ``(resolved_id, None)`` or ``(None, payload)`` — never both,
+    never neither — so every caller branches on one shape.
+    ``allow_default=False`` refuses to consult ``NEXTDNS_DEFAULT_PROFILE``,
+    for operations that must name their own target."""
     if allow_default:
         target_profile: str | int | None = _defaulted_profile(profile_id)
         if target_profile is None or _profile_id_missing(target_profile):
@@ -131,11 +178,11 @@ def resolve_profile_id(
 
 def _resolve_required_profile_id(profile_id: str | int | None) -> tuple[str | None, dict[str, Any] | None]:
     """Resolve a mandatory profile_id: no NEXTDNS_DEFAULT_PROFILE fallback."""
-    # Keep the explicit None check: _profile_id_missing returns bool, so mypy
+    # Keep the explicit None check: _profile_id_missing returns bool, so ty
     # only narrows profile_id to str | int through `is None` (as at line 122).
     if profile_id is None or _profile_id_missing(profile_id):
         return None, error_payload(
-            ErrorCode.MISSING_PROFILE_ID,
+            ErrorCode.MISSING_REQUIRED_ARGUMENT,
             "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation",
         )
     if not is_safe_profile_id(profile_id):
@@ -146,11 +193,11 @@ def _resolve_required_profile_id(profile_id: str | int | None) -> tuple[str | No
 def resolve_default_profile(profile_id: str | int | None = None) -> tuple[str, None] | tuple[None, dict[str, Any]]:
     """Resolve a profile id with the ``NEXTDNS_DEFAULT_PROFILE`` fallback, or the payload that stopped it.
 
-    The three composite tools resolve with the fallback and each used to carry
-    its own guard against a resolver that answers with neither an id nor an
-    error. That guard belongs here: a per-tool ``assert`` is stripped by
-    ``python -O`` and the tool then builds a ``/profiles/None/...`` URL, and
-    three copies of the same ``internal_error`` drift apart one tool at a time.
+    The three composite tools resolve with the fallback, and the guard against
+    a resolver that answers with neither an id nor an error belongs here: a
+    per-tool ``assert`` is stripped by ``python -O`` and the tool then builds
+    a ``/profiles/None/...`` URL, and three copies of the same
+    ``internal_error`` drift apart one tool at a time.
     """
     target, error = resolve_profile_id(profile_id, allow_default=True)
     if error is not None:
@@ -158,6 +205,47 @@ def resolve_default_profile(profile_id: str | int | None = None) -> tuple[str, N
     if target is None:
         return None, error_payload(ErrorCode.INTERNAL_ERROR, "Profile resolution failed")
     return target, None
+
+
+VALIDATION_DETAIL_LIMIT = 5
+VALIDATION_DETAIL_MSG_CHARS = 300
+
+
+def _format_error_location(loc: Sequence[Any], prefix: str = "") -> str:
+    """Render one violation location as a dotted path (``<arguments>`` when root-level)."""
+    parts = [str(part) for part in loc]
+    if prefix:
+        parts = [prefix, *parts]
+    return ".".join(parts) if parts else "<arguments>"
+
+
+def format_validation_entries(
+    entries: Sequence[Mapping[str, Any]], *, prefix: str = "", total_count: int | None = None
+) -> str:
+    """Render structured validator violations as bounded text the caller can branch on.
+
+    One reading of the bounded-violation contract shared by the generated-tool
+    schema layer and the hand-written tool bases (ADR 0001 §7, ADR 0010 §3):
+    at most ``VALIDATION_DETAIL_LIMIT`` violations are named, each message capped
+    at ``VALIDATION_DETAIL_MSG_CHARS`` characters, and the rest are counted -
+    never the raw exception text, which carries internal call-shape wrappers
+    (``call[toolName]``) and validator documentation URLs.
+
+    ``total_count`` is the exact number of violations behind ``entries`` for
+    callers that keep only a bounded prefix in memory (the chunked body
+    validator retains at most ``VALIDATION_DETAIL_LIMIT`` shifted entries and
+    counts the rest): the ``and N more`` tail then stays exact without the
+    caller ever materializing a million error dicts to count them. Without it,
+    the count is read from ``len(entries)``.
+    """
+    rendered = [
+        f"{_format_error_location(err.get('loc', ()), prefix)}: {str(err.get('msg', ''))[:VALIDATION_DETAIL_MSG_CHARS]}"
+        for err in entries[:VALIDATION_DETAIL_LIMIT]
+    ]
+    extra = (total_count if total_count is not None else len(entries)) - VALIDATION_DETAIL_LIMIT
+    if extra > 0:
+        rendered.append(f"and {extra} more")
+    return "; ".join(rendered)
 
 
 def truncate_at_boundary(text: str, limit: int, *, sentence: bool = False) -> str:
@@ -201,7 +289,7 @@ def is_usable_integer(value: Any) -> bool:
     being named, and a fractional float sits inside every integer band, so
     ``1.5`` is answered as a request for one and a half of something. A
     direct Python caller reaches these validators without the tool schema
-    in front of it (issue #759).
+    in front of it.
     """
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -239,7 +327,7 @@ def build_series_params(
     The ``/analytics/{metric};series`` endpoints (``getAnalyticsStatusSeries``
     and its metric-specific peers) are read by both ``plotAnalytics`` and the
     dashboard code, so they build the same parameter set through this one
-    helper and cannot drift (issue #267). The ``;series`` endpoints take no
+    helper and cannot drift. The ``;series`` endpoints take no
     ``limit``, so a caller that exposes one (the dashboard) keeps it out of
     this set and validates it on its own.
     """
@@ -317,7 +405,7 @@ def _normalize_time_text(value: Any) -> Any:
     if match:
         # ``NOW_OFFSET_RE`` matches any whitespace between amount and unit, so
         # the rewrite strips all of it - an ASCII-space-only replace left
-        # "now - 1\td" as the "-1\td" the API refuses (issue #979).
+        # "now - 1\td" as the "-1\td" the API refuses.
         return "now" if match.group(1) is None else f"-{re.sub(r'\s+', '', match.group(1))}"
     if BARE_NEGATIVE_RE.match(text):
         return f"{text}s"
@@ -327,8 +415,8 @@ def _normalize_time_text(value: Any) -> Any:
 PARTIALS_VALUES = ("none", "all")
 # Empty string is not a partials value; unlike environment flags, it must not become "none".
 _PARTIALS_ALIASES = {
-    **{token: "none" for token in sorted(BOOL_FALSE_TOKENS - {""})},
-    **{token: "all" for token in sorted(BOOL_TRUE_TOKENS)},
+    **dict.fromkeys(sorted(BOOL_FALSE_TOKENS - {""}), "none"),
+    **dict.fromkeys(sorted(BOOL_TRUE_TOKENS), "all"),
 }
 
 
@@ -353,7 +441,8 @@ def _query_bool(value: Any) -> Any:
 
 
 def build_query_params(**kwargs: Any) -> dict[str, Any]:
-    """Build a query-param dict, dropping None values and normalizing booleans."""
+    """``None`` means the argument was not sent and is dropped rather than
+    sent as a null; booleans are rendered the way the API reads them."""
     return {k: _query_bool(v) for k, v in kwargs.items() if v is not None}
 
 

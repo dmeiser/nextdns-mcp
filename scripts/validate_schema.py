@@ -43,7 +43,8 @@ from nextdns_mcp.server import (
     generative_ui_data_tool_names,
     published_tool_names,
 )
-from nextdns_mcp.spec_tools import SPEC_PATH, WITHHELD_OPERATIONS, load_spec, spec_tool_names
+from nextdns_mcp.spec.loader import SPEC_PATH, load_spec, spec_tool_names
+from nextdns_mcp.spec.loader import WITHHELD_OPERATIONS as WITHHELD_OPERATIONS
 
 
 def local_tool_names() -> frozenset[str]:
@@ -123,7 +124,7 @@ def _success_response_schema(operation: dict[str, Any]) -> dict[str, Any] | None
         content = responses.get(success_code, {}).get("content", {})
         for media_type in ("application/json", "text/csv"):
             schema = content.get(media_type, {}).get("schema")
-            if schema:
+            if isinstance(schema, dict):
                 return schema
     return None
 
@@ -344,10 +345,10 @@ def _with_absolute_refs(node: Any) -> Any:
     return rewrite(node)
 
 
-_spec_registry_memo: tuple[dict[str, Any], Registry[Any]] | None = None
+_spec_registry_memo: tuple[dict[str, Any], Registry] | None = None
 
 
-def _registry_for_spec(spec: dict[str, Any]) -> Registry[Any]:
+def _registry_for_spec(spec: dict[str, Any]) -> Registry:
     """The validator registry holding the spec document as its only resource.
 
     One registry per spec object: callers pass whatever dict they hold — the
@@ -357,8 +358,8 @@ def _registry_for_spec(spec: dict[str, Any]) -> Registry[Any]:
     global _spec_registry_memo
     if _spec_registry_memo is not None and _spec_registry_memo[0] is spec:
         return _spec_registry_memo[1]
-    resource: Resource[Any] = DRAFT202012.create_resource(contents=spec)
-    registry: Registry[Any] = Registry().with_resource(_DOC_URI, resource)
+    resource: Resource = DRAFT202012.create_resource(contents=spec)
+    registry: Registry = Registry().with_resource(_DOC_URI, resource)
     _spec_registry_memo = (spec, registry)
     return registry
 
@@ -484,7 +485,7 @@ def _non_consuming_ref_cycle(spec: dict[str, Any], schema: Any, chain: tuple[Any
     """
     if not isinstance(schema, dict) or _visited(chain, schema):
         return None
-    chain = chain + (schema,)
+    chain = (*chain, schema)
     ref = _ref_name(schema)
     if ref is not None:
         return _ref_cycle(spec, ref, chain)
@@ -556,8 +557,7 @@ def _validation_report(
         if not errors:
             return "VALID", []
         all_errors.append(f"{op_id}:")
-        for error in errors:
-            all_errors.append(f"  - {error}")
+        all_errors.extend(f"  - {error}" for error in errors)
     return "INVALID", all_errors
 
 
@@ -618,7 +618,6 @@ def _report_verdict(tool_name: str, status: str, errors: list[str]) -> None:
 
 
 def main() -> None:
-    """Main entry point for schema validation."""
     if len(sys.argv) < 3:
         _print_usage_and_exit()
 

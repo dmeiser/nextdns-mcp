@@ -34,7 +34,6 @@ from scripts.ai_e2e_task import TaskTargets
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The harness's full argument parser."""
     parser = argparse.ArgumentParser(description="MCP-native, API-verified E2E harness for the NextDNS MCP server.")
     parser.add_argument(
         "--config",
@@ -134,7 +133,8 @@ def _print_steps_or_select(args: Any, cli_steps: list[Any]) -> int | None:
 
 
 def _load_dotenv_file(args: Any) -> None:
-    """Load the .env file if present (or the one given explicitly)."""
+    """The explicit --env-file overrides (override=True); the auto-discovered
+    .env files must never clobber a real environment variable (override=False)."""
     for candidate in (_REPO_ROOT / ".env", Path.cwd() / ".env"):
         if candidate.exists():
             load_dotenv(candidate, override=False)
@@ -153,11 +153,10 @@ _ARG_OVERRIDES = (
 
 def _overrides_config(value: Any, kind: str | None) -> bool:
     """Omitted flags and empty string flags keep the config's values; numbers allow 0."""
-    return value is not None and (kind == "number" or value != "")
+    return value is not None and (kind == "number" or bool(value != ""))
 
 
 def _apply_cli_overrides(config: Any, args: Any) -> None:
-    """Apply the CLI arguments that override a field of the loaded config."""
     for arg_name, config_attr, kind in _ARG_OVERRIDES:
         value = getattr(args, arg_name)
         if _overrides_config(value, kind):
@@ -187,7 +186,6 @@ def _config_from_args(args: Any) -> tuple[Any, int | None]:
 
 
 def _finalize(args: Any, report: Any) -> int:
-    """Write the report, print it, and return the exit code."""
     write_report(report, args.report, args.actor_log)
     _print_report_path(args)
     _print_text_report(args, report)
@@ -223,7 +221,6 @@ def _verdict_exit_code(report: Any) -> int:
 
 
 def _early_exit(args: Any) -> int | None:
-    """The stages that answer before any live run: report summarization."""
     if args.summarize:
         print(summarize_reports(list(args.summarize)))
         return 0
@@ -265,7 +262,6 @@ def _run_and_finalize(args: Any, cli_steps: list[Any], api_key: str, config: Any
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Turn argv into a report: parse, resolve, load, run, report."""
     args = build_parser().parse_args(argv)
 
     early = _early_exit(args)

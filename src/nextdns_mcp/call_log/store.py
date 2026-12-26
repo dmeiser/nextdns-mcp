@@ -13,8 +13,9 @@ import logging
 import os
 import threading
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TextIO
 
+from ..config import process_environ
 from ..private_fs import open_private_file, open_private_reader
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,7 @@ _write_lock = threading.Lock()
 
 def call_log_path(environ: Mapping[str, str] | None = None) -> str:
     """The log path in ``environ`` (the process environment by default), or "" when call logging is off."""
-    env = os.environ if environ is None else environ
+    env = process_environ() if environ is None else environ
     return env.get(CALL_LOG_ENV, "").strip()
 
 
@@ -90,13 +91,50 @@ def append_row(path: str, row: dict[str, Any]) -> None:
         logger.warning("call log write failed: %s", exc)
 
 
+class CallLogWriter:
+    """Owns one persistent ``0600`` ``O_APPEND | O_CREAT`` handle for a middleware's lifetime."""
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._fh: TextIO | None = None
+
+    def write_row(self, row: dict[str, Any]) -> None:
+        """Append one JSONL row using the persistent handle, reopening only when closed."""
+        line = json.dumps(row, sort_keys=True) + "\n"
+        try:
+            with self._lock:
+                if self._fh is None or self._fh.closed:
+                    self._fh = _open_log_file(self._path)
+                try:
+                    self._fh.write(line)
+                    self._fh.flush()
+                except OSError:
+                    self._close_locked()
+                    raise
+        except OSError as exc:
+            logger.warning("call log write failed: %s", exc)
+
+    def _close_locked(self) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is not None and not fh.closed:
+            fh.close()
+
+    def close(self) -> None:
+        """Serialized by the write lock, so a close racing an in-flight write
+        cannot half-close the handle out from under it."""
+        with self._lock:
+            self._close_locked()
+
+
 def _open_log_file(path: str) -> Any:
     """Open the log for append, creating it ``0600`` and refusing less.
 
     The rows carry profile ids, entry names and bounded result content -
     account data - so the file must not be group- or world-readable from the
     moment it exists. The fail-closed open itself is the shared
-    ``private_fs.open_private_file`` (issue #804) - including the symlink/FIFO and
+    ``private_fs.open_private_file`` - including the symlink/FIFO and
     regular-file guard - ; this name stays because tests patch it here.
     A failure to enforce the mode propagates to
     ``append_row``'s except path, which drops the row and warns - the

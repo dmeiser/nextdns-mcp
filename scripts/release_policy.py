@@ -50,18 +50,13 @@ def _bump_error(bump_count: int, no_release: bool) -> str | None:
 def _policy_errors(bump_count: int, no_release: bool) -> tuple[str, ...]:
     """Return every violated rule, in the guard's reporting priority order."""
     bump_error = _bump_error(bump_count, no_release)
-    errors: tuple[str, ...]
-    if no_release and bump_count > 0:
-        errors = (ERROR_NO_RELEASE_WITH_BUMP,)
-    else:
-        errors = ()
+    errors: tuple[str, ...] = (ERROR_NO_RELEASE_WITH_BUMP,) if no_release and bump_count > 0 else ()
     if bump_error is not None:
         errors += (bump_error,)
     return errors
 
 
 def evaluate(labels: list[str]) -> PolicyDecision:
-    """Evaluate the release-label policy against a PR's label names."""
     names = set(labels)
     bumps = sorted(BUMP_LABELS[name] for name in names & BUMP_LABELS.keys())
     no_release = NO_RELEASE_LABEL in names
@@ -79,7 +74,8 @@ def _parse_labels(raw: str) -> list[str]:
     parsed: Any = json.loads(raw)
     if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
         raise ValueError("expected a JSON array of label strings")
-    return parsed
+    loaded: list[str] = parsed
+    return loaded
 
 
 def main(argv: list[str] | None = None) -> int:

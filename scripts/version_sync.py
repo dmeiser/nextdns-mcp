@@ -14,6 +14,13 @@ Subcommands:
     get    print the project version from pyproject.toml
     bump   compute the next version from a baseline and rewrite the four files
     check  verify the four files agree and are ahead of a baseline checkout
+
+The ``check`` subcommand deliberately does not guard ``CHANGELOG.md``: the
+automated release PRs (``version-bumper.yml``, ``weekly-maintenance.yml``)
+bump only the four version files and ``uv.lock``, so a heading requirement
+there would block every one of them forever. The standalone ``--check`` flag
+verifies the other release-facing artifact: that ``CHANGELOG.md`` carries a
+``## [<version>]`` heading for the current ``pyproject.toml`` version.
 """
 
 from __future__ import annotations
@@ -67,13 +74,13 @@ def _load_pyproject(path: Path) -> dict[str, object]:
     """Parse ``path`` as TOML, raising ``VersionError`` on failure."""
     try:
         with path.open("rb") as handle:
-            return tomllib.load(handle)
+            loaded: dict[str, object] = tomllib.load(handle)
+            return loaded
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise VersionError(f"invalid TOML in {path}: {exc}") from exc
 
 
 def _extract_project_version(data: object, path: Path) -> str:
-    """Pull ``project.version`` out of a parsed pyproject dict."""
     if not isinstance(data, dict):
         raise VersionError(f"'project.version' not found in {path}")
     project = data.get("project")
@@ -82,7 +89,8 @@ def _extract_project_version(data: object, path: Path) -> str:
     version = project.get("version")
     if not isinstance(version, str) or not version.strip():
         raise VersionError("'project.version' is empty or not a string")
-    return version.strip()
+    stripped: str = version.strip()
+    return stripped
 
 
 def read_pyproject_version(root: Path) -> str:
@@ -97,7 +105,8 @@ def read_pyproject_version(root: Path) -> str:
 def read_file_version(root: Path, version_file: VersionFile) -> str | None:
     """The version currently recorded in one tracked file, or None when absent."""
     match = version_file.pattern.search((root / version_file.path).read_text())
-    return match.group(1) if match else None
+    found: str | None = match.group(1) if match else None
+    return found
 
 
 def _parse_semver(current: str) -> tuple[int, int, int]:
@@ -133,7 +142,8 @@ def apply_version(root: Path, version: str) -> None:
             raise VersionError(f"{version_file.path} carries no version matching {version_file.pattern.pattern!r}")
         if len(matches) != 1:
             raise VersionError(
-                f"{version_file.path} carries {len(matches)} versions matching {version_file.pattern.pattern!r}, expected exactly one"
+                f"{version_file.path} carries {len(matches)} versions matching "
+                f"{version_file.pattern.pattern!r}, expected exactly one"
             )
         replacement = version_file.template.format(version=version)
         new = version_file.pattern.sub(replacement, old, count=1)
@@ -152,6 +162,15 @@ def normalize_version(version: str) -> tuple[int, int, int] | None:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
+def changelog_has_version_heading(root: Path, version: str) -> bool:
+    """True when ``root/CHANGELOG.md`` carries a ``## [<version>]`` release heading."""
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        return False
+    heading = re.compile(r"^##\s*\[\s*" + re.escape(version) + r"\s*\]", re.MULTILINE)
+    return heading.search(path.read_text(encoding="utf-8")) is not None
+
+
 def is_greater(v1: str, v2: str) -> bool:
     """True when ``v1`` is a newer version than ``v2`` (string fallback when unparsable)."""
     t1, t2 = normalize_version(v1), normalize_version(v2)
@@ -167,7 +186,6 @@ def cmd_get(args: argparse.Namespace) -> int:
 
 
 def cmd_bump(args: argparse.Namespace) -> int:
-    """Bump from the baseline version and rewrite the tracked files."""
     root = Path(args.root)
     baseline = Path(args.baseline) if args.baseline else root
     current = read_pyproject_version(baseline)
@@ -179,7 +197,12 @@ def cmd_bump(args: argparse.Namespace) -> int:
 
 
 def _collect_version_errors(project_version: str, baseline_version: str, versions: dict[str, str | None]) -> list[str]:
-    """The list of guard failures for the given versions (empty when clean)."""
+    """The list of guard failures for the given versions (empty when clean).
+
+    ``CHANGELOG.md`` is deliberately not one of them: the automated release
+    PRs bump the four version files without touching the changelog, and the
+    standalone ``--check`` path owns the heading guard instead.
+    """
     errors: list[str] = []
     if not is_greater(project_version, baseline_version):
         errors.append(f"Version in pyproject.toml ({project_version}) must be greater than main ({baseline_version}).")
@@ -202,7 +225,6 @@ def _extract_check_versions(root: Path, baseline: Path) -> tuple[str, str, dict[
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Verify the tracked files agree with each other and exceed the baseline."""
     root = Path(args.root)
     baseline = Path(args.baseline)
     try:
@@ -229,12 +251,26 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_check_changelog(root: Path) -> int:
+    version = read_pyproject_version(root)
+    if not changelog_has_version_heading(root, version):
+        print(f"❌ CHANGELOG.md has no ## [{version}] heading for version {version}.")
+        return 1
+    print(f"✅ CHANGELOG.md carries a ## [{version}] heading.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="version_sync.py",
         description="Shared version get/bump/check CLI for the release workflows.",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="verify CHANGELOG.md carries a heading for the pyproject.toml version in the current directory",
+    )
+    sub = parser.add_subparsers(dest="command")
 
     get = sub.add_parser("get", help="print the project version from pyproject.toml")
     get.add_argument("--root", default=".", help="checkout root to read (default: current directory)")
@@ -255,6 +291,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.check:
+            if args.command is not None:
+                parser.error("--check runs standalone; do not combine it with a subcommand")
+            return cmd_check_changelog(Path("."))
+        if args.command is None:
+            parser.error("the following arguments are required: command")
         return int(args.func(args))
     except (OSError, VersionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

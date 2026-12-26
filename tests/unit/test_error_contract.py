@@ -1,4 +1,4 @@
-"""Regression tests for the standardized structured error contract (issue #148).
+"""Regression tests for the standardized structured error contract.
 
 Every tool failure must surface as a dict of the form ``{"error": <str>, "code":
 <str>, ...}`` - a stable, machine-readable shape LLM callers can predict and
@@ -23,9 +23,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from fastmcp.tools.base import ToolResult
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp import server, spec_tools
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import errors as errors_package
+from nextdns_mcp import server
+from nextdns_mcp.apps import tool_base as tool_base_module
+from nextdns_mcp.apps.dashboard import callbacks as callbacks_mod
+from nextdns_mcp.apps.plots import plotAnalytics
+from nextdns_mcp.apps.tool_base import TypedArgumentTool
 from nextdns_mcp.errors import (
     MAX_RESPONSE_BODY_CHARS,
     TRUNCATION_MARKER,
@@ -35,19 +41,29 @@ from nextdns_mcp.errors import (
     upstream_error_codes,
 )
 from nextdns_mcp.errors.body import MAX_BODY_DEPTH, MAX_BODY_ITEMS, MAX_BODY_KEYS
+from nextdns_mcp.resources import ServerResources
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.plots import _plot_analytics_series_impl
+from nextdns_mcp.tools.doh import dohLookup
 from nextdns_mcp.transport import is_error_payload
+from tests.unit._serving import serving
+
+
+async def _unused_doh_lookup(**kwargs: Any) -> dict[str, Any]:
+    """Stand-in DoH lookup for building the domainLookup tool; never called here."""
+    return {}
 
 
 @pytest.fixture
-def mock_api_client(monkeypatch, request):
-    """Replace the module-level api_client with a mock."""
+def mock_api_client(monkeypatch):
+    """Install a mock client as the serving owner's lazy build.
+
+    The autouse ``owned_server_resources`` fixture binds an owner that builds
+    lazily, so patching the build factory here is enough: the first resolve
+    in the test body builds this mock, and the test asserts against it.
+    """
     client = AsyncMock()
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
     return client
 
 
@@ -79,27 +95,19 @@ def spec_call() -> Callable[..., Any]:
 
 
 @pytest.fixture(autouse=True)
-def owned_api_client() -> Iterator[None]:
-    """Publish an API-client owner: the client state is owner-scoped now (issue #642).
+def owned_server_resources() -> Iterator[None]:
+    """Bind serving resources: an API-client owner and a download registry.
 
-    Most tests here install the mock client owner via ``mock_api_client``;
-    the ACL-denial tests drive the transport directly and build a real (never
-    served) client from the test environment, since denials fire before any
-    network request.
+    The client state and the download registry are owned on the serving
+    server's ``ServerResources`` now (issue #642), so every test here needs
+    them bound. Most tests install the mock client owner via
+    ``mock_api_client``; the ACL-denial tests drive the transport directly
+    and build a real (never served) client from the test environment, since
+    denials fire before any network request. A download with no owning
+    registry is refused before it streams, so the tool-level download
+    contract test needs one bound to reach its failure mode.
     """
-    with client_module.api_client_owned(client_module.ApiClientOwner()):
-        yield
-
-
-@pytest.fixture(autouse=True)
-def owned_download_registry():
-    """Publish a download registry, as a server lifespan would.
-
-    A download with no owner is refused before it streams, so a tool-level
-    download contract test needs one to reach its failure mode. Publishing a
-    fresh registry per test also keeps a download from leaking into another.
-    """
-    with logs_module.downloads_owned():
+    with serving(ServerResources(api_client=client_module.ApiClientOwner(), downloads=logs_module.DownloadRegistry())):
         yield
 
 
@@ -113,6 +121,9 @@ def open_profile_access(monkeypatch):
 
 def _assert_error_contract(result: Any) -> None:
     """Assert a failure has the standardized structured shape."""
+    if isinstance(result, ToolResult):
+        assert result.is_error
+        result = result.structured_content
     assert isinstance(result, dict)
     assert "error" in result
     assert isinstance(result["error"], str) and result["error"]
@@ -495,6 +506,116 @@ class TestValidationErrorContract:
         mock_api_client.stream.assert_not_called()
 
 
+class TestUniformMissingArgumentCode:
+    """An omitted required argument gets one code on every tool surface (ADR 0010 §3).
+
+    The hand-written tool bases validate a call against the function signature
+    before any request is built, so an empty call refuses as
+    ``missing_required_argument`` - the same code the generated surface emits
+    for an absent profile id - with a bounded message naming the missing
+    argument. The message is rendered from the structured violations, never
+    from the exception text, so pydantic's internal call-shape wrapper
+    (``call[toolName]``) and its documentation URL never reach a caller.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fn", "name"),
+        [
+            (dohLookup, "dohLookup"),
+            (plotAnalytics, "plotAnalytics"),
+            (callbacks_mod.make_domain_lookup(_unused_doh_lookup), "domainLookup"),
+        ],
+        ids=["dohLookup", "plotAnalytics", "domainLookup"],
+    )
+    async def test_an_empty_call_refuses_with_the_uniform_code(self, fn, name):
+        tool = TypedArgumentTool.from_function(fn, name=name)
+        result = await tool.run({})
+        assert result.is_error is True
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        assert name in payload["error"]
+        assert "call[" not in payload["error"]
+        assert "pydantic.dev" not in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_seven_missing_violations_name_five_and_count_the_rest(self):
+        """The bounded-violation contract holds on the tool-base surface too."""
+
+        def needs_seven(a: int, b: int, c: int, d: int, e: int, f: int, g: int) -> dict[str, Any]:
+            return {}
+
+        tool = TypedArgumentTool.from_function(needs_seven, name="needsSeven")
+        result = await tool.run({})
+        assert result.is_error is True
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        assert "and 2 more" in payload["error"]
+        assert "call[" not in payload["error"]
+        assert "pydantic.dev" not in payload["error"]
+
+    @pytest.mark.asyncio
+    async def test_a_wrong_typed_argument_refuses_as_invalid_argument(self):
+        """A present-but-unusable argument is invalid, not missing."""
+
+        def needs_int(count: int) -> dict[str, Any]:
+            return {}
+
+        tool = TypedArgumentTool.from_function(needs_int, name="needsInt")
+        result = await tool.run({"count": "not-an-int"})
+        assert result.is_error is True
+        payload = result.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.INVALID_ARGUMENT
+        assert "call[" not in payload["error"]
+        assert "pydantic.dev" not in payload["error"]
+
+
+class TestValidationRefusalInternals:
+    """The refusal helpers degrade safely when the exception chain is unreadable.
+
+    The real FastMCP failure chains a pydantic error behind its wrapper, but the
+    helpers must not assume that shape: an exception with no structured
+    violations anywhere reports no entries (so no wrapper text can leak), an
+    ``errors`` method that predates the keyword arguments still renders, and an
+    empty entry list falls back to the bare refusal sentence.
+    """
+
+    def test_an_exception_with_no_readable_violations_reports_no_entries(self):
+        assert tool_base_module._pydantic_validation_entries(ValueError("boom")) == []
+
+    def test_a_violation_reader_is_used_directly_when_the_exception_has_one(self):
+        class _Readable(Exception):
+            def errors(self, *, include_input: bool = False, include_url: bool = False):
+                return [{"type": "missing_argument", "loc": ("domain",), "msg": "Missing required argument"}]
+
+        entries = tool_base_module._pydantic_validation_entries(_Readable("x"))
+        assert entries == [{"type": "missing_argument", "loc": ("domain",), "msg": "Missing required argument"}]
+
+    def test_an_errors_method_without_keyword_arguments_still_renders(self):
+        class _Legacy(Exception):
+            def errors(self):
+                return [{"type": "missing_argument", "loc": ("count",), "msg": "Missing required argument"}]
+
+        entries = tool_base_module._pydantic_validation_entries(_Legacy("x"))
+        refusal = tool_base_module._validation_refusal("needsInt", entries)
+        assert refusal.is_error is True
+        payload = refusal.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
+        assert "count: Missing required argument" in payload["error"]
+
+    def test_an_empty_entry_list_falls_back_to_the_bare_refusal(self):
+        refusal = tool_base_module._validation_refusal("demo", [])
+        assert refusal.is_error is True
+        payload = refusal.structured_content
+        assert payload is not None
+        assert payload["code"] == ErrorCode.INVALID_ARGUMENT
+        assert payload["error"] == "demo arguments failed validation"
+
+
 class TestAccessControlErrorContract:
     """ACL denials carry a typed code and preserve the denial reason."""
 
@@ -512,11 +633,12 @@ class TestAccessControlErrorContract:
     async def test_plot_read_denial_is_typed_with_reason(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "xyz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
-        result = await server.plotAnalytics("status", "abc123")
+        result = await plotAnalytics("status", "abc123")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.READ_ACCESS_DENIED
-        assert result["status_code"] == 403
-        assert "Read access denied for profile: abc123" in result["error"]
+        payload = result.structured_content
+        assert payload["code"] == ErrorCode.READ_ACCESS_DENIED
+        assert payload["status_code"] == 403
+        assert "Read access denied for profile: abc123" in payload["error"]
 
     @pytest.mark.asyncio
     async def test_write_denial_is_typed_with_reason(self, monkeypatch, spec_call):
@@ -626,41 +748,41 @@ class TestPlotAndDohErrorContract:
     @pytest.mark.asyncio
     async def test_plot_unsupported_metric(self, monkeypatch):
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
-        result = await _plot_analytics_series_impl("domains")
+        result = await plotAnalytics("domains")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.UNSUPPORTED_METRIC
+        assert result.structured_content["code"] == ErrorCode.UNSUPPORTED_METRIC
 
     @pytest.mark.asyncio
     async def test_plot_invalid_interval(self, monkeypatch):
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
-        result = await _plot_analytics_series_impl("status", interval=30)
+        result = await plotAnalytics("status", interval=30)
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.INVALID_ARGUMENT
+        assert result.structured_content["code"] == ErrorCode.INVALID_ARGUMENT
 
     @pytest.mark.asyncio
     async def test_plot_no_data(self, mock_api_client, monkeypatch):
-        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
+        # The profile is named explicitly: the binding's config snapshot was
+        # taken before this test ran, so the env default would not be seen.
         wrapped = AsyncMock(return_value={"meta": {"series": {"times": []}}, "data": []})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await _plot_analytics_series_impl("status")
+        result = await plotAnalytics("status", profile_id="abc123")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.NO_DATA
+        assert result.structured_content["code"] == ErrorCode.NO_DATA
 
     @pytest.mark.asyncio
     async def test_plot_http_error(self, mock_api_client, monkeypatch):
-        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         wrapped = AsyncMock(return_value={"error": "boom", "code": ErrorCode.HTTP_ERROR, "status_code": 500})
         monkeypatch.setattr("nextdns_mcp.transport.api_request_payload", wrapped)
-        result = await server.plotAnalytics("status")
+        result = await plotAnalytics("status", profile_id="abc123")
         _assert_error_contract(result)
-        assert result["code"] == ErrorCode.HTTP_ERROR
-        assert result["status_code"] == 500
+        assert result.structured_content["code"] == ErrorCode.HTTP_ERROR
+        assert result.structured_content["status_code"] == 500
 
     @pytest.mark.asyncio
     async def test_doh_unsupported_metric_style_codes(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "zzz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "zzz999")
-        result = await server.dohLookup("example.com", "abc123", "A")
+        result = await dohLookup("example.com", "abc123", "A")
         _assert_error_contract(result)
         assert result["code"] == ErrorCode.READ_ACCESS_DENIED
 
@@ -1291,3 +1413,56 @@ class TestStructuredErrorBoundingIsPure:
         assert truncated is False
         assert bounded == original
         assert bounded is not original
+
+
+PUBLISHED_SURFACE = (
+    "BODY_SLICE_BYTES",
+    "ErrorCode",
+    "MAX_RESPONSE_BODY_CHARS",
+    "NextDNSAuthError",
+    "NextDNSError",
+    "NextDNSRateLimitError",
+    "NextDNSResponseTooLargeError",
+    "NextDNSServerError",
+    "TRUNCATION_MARKER",
+    "cap_with_marker",
+    "error_payload",
+    "http_error_payload",
+    "response_body_text",
+    "upstream_error_codes",
+    "upstream_error_details",
+)
+
+MODULE_INTERNAL_HELPERS = (
+    "_BODY_BOUNDS",
+    "_add_upstream_diagnosis",
+    "_attach_error_body",
+    "_attach_rate_limit_headers",
+    "_attach_x_ratelimit_metadata",
+    "_bound_structured_fields",
+    "_bound_value",
+    "_cap_with_marker",
+    "_parse_http_date_delay",
+    "_parse_retry_after",
+    "_read_response_body_prefix",
+    "_structured_error_payload",
+    "_upstream_error_items",
+    "_upstream_error_summary",
+)
+
+
+def test_errors_package_publishes_its_whole_surface() -> None:
+    """Callers import these names from the package root, and the root publishes every one."""
+    for name in PUBLISHED_SURFACE:
+        assert hasattr(errors_package, name), f"{name} is no longer reachable from nextdns_mcp.errors"
+        assert name in errors_package.__all__, f"{name} is not in the package root's __all__"
+
+
+def test_errors_package_root_hides_module_internals() -> None:
+    """Each parser's ``_``-prefixed helpers are named in the module that owns them.
+
+    The root resolves only the published surface; a helper surfacing there
+    again is a private name crossing a module boundary.
+    """
+    for name in MODULE_INTERNAL_HELPERS:
+        assert not hasattr(errors_package, name), f"{name} is reachable from the package root again"

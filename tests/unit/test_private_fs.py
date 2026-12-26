@@ -151,7 +151,7 @@ def test_post_transfer_stream_failure_closes_the_descriptor_exactly_once(
     opened = _track_opened_fds(monkeypatch)
     closed = _track_closed_fds(monkeypatch)
 
-    def failing_stream_open(target: Path, mode: str, **kwargs: Any) -> object:
+    def failing_stream_open(target: Path, mode: str = "r", **kwargs: Any) -> object:
         # Match io.open: once the opener hands over the descriptor, a stream
         # construction failure closes it before propagating the error.
         fd = kwargs["opener"](target, open_flags)
@@ -175,7 +175,7 @@ def test_real_stream_construction_failure_preserves_the_error_and_does_not_reclo
     closed = _track_closed_fds(monkeypatch)
     real_open = open
 
-    def unknown_codec_open(target: Path, mode: str, **kwargs: Any) -> object:
+    def unknown_codec_open(target: Path, mode: str = "r", **kwargs: Any) -> object:
         kwargs["encoding"] = "no-such-codec"
         return real_open(target, mode, **kwargs)
 

@@ -65,7 +65,6 @@ def _actor_read_the_instrument(run: ActorRun, call_log: str | os.PathLike[str]) 
 
 
 def _summarize_calls(run: ActorRun) -> list[dict[str, Any]]:
-    """Compact record of each tool call the actor made."""
     return [{"tool": c.name, "args": c.args, "ok": c.ok, "result": (c.result_text or "")[:300]} for c in run.tool_calls]
 
 
@@ -213,7 +212,7 @@ def _provider_outage(run: ActorRun) -> bool:
     # actor's event stream, not in stderr.
     if run.tool_calls:
         return False
-    blob = " ".join(_extract_error_events(run) + [run.stderr or "", run.final_text or ""]).lower()
+    blob = " ".join([*_extract_error_events(run), run.stderr or "", run.final_text or ""]).lower()
     return any(marker in blob for marker in _PROVIDER_OUTAGE_MARKERS)
 
 

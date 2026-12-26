@@ -14,6 +14,8 @@ catalog: with the generative provider mounted there is still exactly one
 renderer document, so no host transfers the same bundle twice.
 """
 
+import base64
+import gzip
 from typing import Any
 
 import pytest
@@ -21,10 +23,16 @@ from fastmcp import Client
 from fastmcp.tools import Tool
 from fastmcp.utilities.mime import UI_MIME_TYPE
 
-from nextdns_mcp.constants import RENDERER_RESOURCE_URI
+from nextdns_mcp.apps.renderer import (
+    BUNDLED_RENDERER_CSP_META,
+    _extract_bundled_assets,
+    _find_bundled_html_path,
+    bundled_renderer_html,
+    canonical_renderer_uri,
+)
 from nextdns_mcp.server import build_mcp_server
 
-_RENDERER_URI = "ui://nextdns/renderer.html"
+_RENDERER_URI = canonical_renderer_uri()
 
 
 def _renderer_uris(uris: list[str]) -> list[str]:
@@ -38,7 +46,19 @@ def _all_renderer_uris(resources: list[Any]) -> list[str]:
 
 def _advertised_renderer_uris(tools: list[Tool]) -> set[str]:
     """Every renderer URI a published tool points a host at."""
-    return {str(tool.meta["ui"]["resourceUri"]) for tool in tools if tool.meta and "ui" in tool.meta}
+    return {
+        str(tool.meta["ui"]["resourceUri"])
+        for tool in tools
+        if tool.meta and "ui" in tool.meta and "resourceUri" in tool.meta["ui"]
+    }
+
+
+def _payload_slot(document: str, element_id: str) -> str:
+    """The base64 body of one inert ``text/plain`` payload slot in the document."""
+    marker = f'<script type="text/plain" id="{element_id}">'
+    start = document.index(marker) + len(marker)
+    end = document.index("</script>", start)
+    return document[start:end]
 
 
 class TestCompositeRendererResource:
@@ -69,6 +89,7 @@ class TestCompositeRendererResource:
 
         assert content[0].mime_type == UI_MIME_TYPE
         assert "<html" in content[0].text.lower()
+        assert BUNDLED_RENDERER_CSP_META in content[0].text
 
     @pytest.mark.asyncio
     async def test_disclosed_tool_catalog_is_preserved(self, mock_api_key, monkeypatch):
@@ -80,7 +101,12 @@ class TestCompositeRendererResource:
         async with Client(server) as client:
             tools = await client.list_tools()
 
-        assert {tool.name for tool in tools} == {"search_tools", "call_tool"}
+        assert {tool.name for tool in tools} == {
+            "overviewDashboard",
+            "plotAnalytics",
+            "search_tools",
+            "call_tool",
+        }
 
     @pytest.mark.asyncio
     async def test_registered_uri_matches_the_advertised_one(self, mock_api_key, monkeypatch):
@@ -127,12 +153,30 @@ async def test_catalog_publishes_one_renderer_document(mock_api_key, monkeypatch
         listed = _all_renderer_uris(await client.list_resources())
         payloads = [(await client.read_resource(uri))[0].text for uri in sorted(advertised)]
 
-    assert advertised == {RENDERER_RESOURCE_URI}, f"tools advertise {sorted(advertised)}"
+    assert advertised == {_RENDERER_URI}, f"tools advertise {sorted(advertised)}"
     assert listed == [_RENDERER_URI], f"resources/list publishes {sorted(listed)}"
 
     read_bytes = sum(len(payload.encode("utf-8")) for payload in payloads)
-    distinct_documents = {payload for payload in payloads}
+    distinct_documents = set(payloads)
     assert len(distinct_documents) == 1, "every advertised renderer URI resolves to the same bytes"
     assert read_bytes == len(distinct_documents.pop().encode("utf-8")) > 1024 * 1024, (
         "one read of the bundled renderer, and it is the bundle"
     )
+
+
+def test_renderer_payloads_round_trip_to_the_exact_upstream_assets() -> None:
+    """The packed payloads unpack to byte-identical upstream script and style bodies.
+
+    The hosted app is only as trustworthy as the packing that ships it: if the
+    base64/gzip round trip lost or altered even one byte of the upstream
+    bundle, the renderer would run code the content-hash URI does not certify.
+    This decodes both inert ``text/plain`` payload slots and compares them
+    against the exact bodies extracted from ``prefab_ui/renderer/app.html``.
+    """
+    raw = _find_bundled_html_path().read_text(encoding="utf-8")
+    expected_js, expected_css = _extract_bundled_assets(raw)
+    document = bundled_renderer_html()
+    css_b64 = _payload_slot(document, "prefab-css")
+    js_b64 = _payload_slot(document, "prefab-js")
+    assert gzip.decompress(base64.b64decode(css_b64)).decode("utf-8") == expected_css
+    assert gzip.decompress(base64.b64decode(js_b64)).decode("utf-8") == expected_js

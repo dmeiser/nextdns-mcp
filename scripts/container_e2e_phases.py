@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Any
 
 from mcp import ClientSession
 
+from nextdns_mcp.apps.dashboard import DASHBOARD_SECTIONS
+from nextdns_mcp.catalog import analytics_app_only_tool_names
 from nextdns_mcp.private_fs import open_private_file
-from nextdns_mcp.tools.dashboard import DASHBOARD_SECTIONS
 from scripts import ai_e2e_common, validate_schema
 from scripts.container_e2e_config import (
     DEFAULT_MAX_RETRIES,
@@ -78,22 +79,41 @@ SECURITY_TOGGLE_KEYS = [
 ]
 
 
+def _app_only_catalog_issues(tools: list[Any]) -> list[str]:
+    """Flag app-only callbacks whose raw ``tools/list`` metadata breaks the app-only contract."""
+    app_only = set(analytics_app_only_tool_names())
+    issues: list[str] = []
+    for tool in tools:
+        if tool.name not in app_only:
+            continue
+        visibility = ((tool.meta or {}).get("ui") or {}).get("visibility")
+        if visibility != ["app"]:
+            issues.append(f"App-only tool {tool.name} has visibility {visibility!r}, expected ['app']")
+        if tool.annotations is None or tool.annotations.read_only_hint is not True:
+            issues.append(f"App-only tool {tool.name} must carry readOnlyHint=True")
+    return issues
+
+
 async def preflight(runner: ContainerE2ERunner, session: ClientSession) -> bool:
     """Enumerate the served tools and require them to be exactly the expected catalog.
 
-    An extra tool is as much drift as a missing one: the container is either
-    advertising something the shipped document does not describe, or holding back
-    something it does. The schemas the same answer carries are what the read sweep
-    below builds its arguments from, which is why they are kept.
+    ``NEXTDNS_TOOL_SEARCH=off`` returns raw ``tools/list`` including the app-only
+    callbacks alongside ``published_tool_names()``, so the expected catalog is
+    ``runner.expected_tools`` plus ``analytics_app_only_tool_names()`` and each
+    app-only callback must be marked ``visibility=['app']`` and read-only. An extra
+    tool is as much drift as a missing one. The schemas the same answer carries are
+    what the read sweep below builds its arguments from, which is why they are kept.
     """
     log_info("Performing preflight checks...")
     tools_result = await session.list_tools()
     served = {tool.name for tool in tools_result.tools}
     runner.tool_schemas = {tool.name: _input_schema(tool) for tool in tools_result.tools}
 
-    drift = _catalog_drift(served, runner.expected_tools)
-    if drift:
-        for message in drift:
+    expected = sorted(set(runner.expected_tools) | set(analytics_app_only_tool_names()))
+    drift = _catalog_drift(served, expected)
+    issues = _app_only_catalog_issues(tools_result.tools)
+    if drift or issues:
+        for message in (*drift, *issues):
             log_error(message)
         return False
 
@@ -245,7 +265,6 @@ async def run_plot_sweep(runner: ContainerE2ERunner, session: ClientSession, plo
 
 
 async def run_dashboard_sweep(runner: ContainerE2ERunner, session: ClientSession, plot_profile_id: str) -> None:
-    """Exercise overviewDashboard across all section options."""
     dashboard_sections = DASHBOARD_SECTIONS
     profile = plot_profile_id or runner.plot_profile
     if profile:
@@ -286,7 +305,8 @@ def substitute(template: dict[str, Any], profile_id: str, ts: int) -> dict[str, 
     ``e2e-{ts}-replace.example.com`` upstream, and the API answered ``invalid``
     for the braces (proven live by the first run that carried nested bodies).
     """
-    return fill(template, profile_id, ts)
+    filled: dict[str, Any] = fill(template, profile_id, ts)
+    return filled
 
 
 async def _add_and_delete_rewrite(runner: ContainerE2ERunner, session: ClientSession, profile_id: str, ts: int) -> None:

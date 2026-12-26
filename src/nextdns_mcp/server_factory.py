@@ -22,11 +22,12 @@ from .call_log import CallLogMiddleware
 from .compat import register_compat_routes
 from .compression import GzipNegotiationMiddleware
 from .config import ServerConfig
+from .disclosure import CallToolShapeMiddleware, build_search_transform
 from .health import register_health_route
-from .lifespan import ServerResources, register_server_resources, server_lifespan
-from .relaxation import StripExtraFieldsMiddleware
-from .spec_tools import endpoints_for_routes
-from .tool_search import CallToolShapeMiddleware, build_search_transform
+from .resources import ServerResources, register_server_resources, server_lifespan
+from .spec.loader import endpoints_for_routes
+from .tools.doh import DohClientOwner
+from .tools.logs import DownloadRegistry, RedirectClientOwner
 from .usage import server_instructions
 
 logger = logging.getLogger(__name__)
@@ -48,35 +49,35 @@ def create_mcp_server(
     instance, so every server owns its state explicitly and embedded servers
     never share it.
 
-        Args:
-        tool_names: The names of the tools registered after this call, so the
-            initialize instructions can describe a small catalog directly.
-        endpoints: ``tool name -> (method, path template)`` for the call log,
-            built once from the parsed routes by the server, so the log and the
-            tool surface are two views of one parse. ``None`` falls back to the
-            shipped document's own parse; a caller registering tools from a
-            modified document must pass the parse it registered from.
-        config: The immutable configuration snapshot this server owns. A
-            caller building a full server may take one snapshot and pass it
-            here so the catalog and the resources agree; ``None`` snapshots
-            the environment at creation.
-
-    Returns:
-        FastMCP: Configured MCP server instance
+    ``tool_names`` is accepted for caller compatibility and passed to
+    ``server_instructions``; initialize never enumerates the catalog.
+    ``endpoints`` (``tool name -> (method, path template)``) is built once from
+    the parsed routes by the server, so the call log and the tool surface are
+    two views of one parse; ``None`` falls back to the shipped document's own
+    parse, but a caller registering tools from a modified document must pass
+    the parse it registered from. ``config`` is the immutable snapshot this
+    server owns: a caller building a full server may take one snapshot and pass
+    it here so the catalog and the resources agree, and ``None`` snapshots the
+    environment at creation.
     """
     logger.info("Creating NextDNS MCP server...")
     snapshot = config if config is not None else ServerConfig.from_env()
     mcp, endpoints = _build_fastmcp_instance(tool_names, endpoints, snapshot)
 
-    mcp.add_middleware(StripExtraFieldsMiddleware(tool_names=tool_names))
-
-    _add_call_log_middleware(mcp, endpoints, snapshot)
+    call_log_mw = _add_call_log_middleware(mcp, endpoints, snapshot)
 
     logger.info("MCP server created successfully")
-    register_server_resources(mcp, ServerResources(config=snapshot))
+    resources = ServerResources(
+        config=snapshot,
+        doh_client_owner=DohClientOwner(config=snapshot),
+        downloads=DownloadRegistry(),
+        redirect_client_owner=RedirectClientOwner(config=snapshot),
+    )
+    resources.call_log_middleware = call_log_mw
+    register_server_resources(mcp, resources)
     default_profile = snapshot.default_profile
     if default_profile:
-        logger.info(f"Default profile: {default_profile}")
+        logger.info("Default profile: %s", default_profile)
 
     register_health_route(mcp)
     register_compat_routes(mcp)
@@ -116,7 +117,7 @@ def _with_compression(values: dict[str, Any]) -> dict[str, Any]:
     """
     combined = list(values.get("middleware") or [])
     if not _has_middleware(combined, GZipMiddleware):
-        combined.append(Middleware(GZipMiddleware, minimum_size=1024))
+        combined.append(Middleware(GZipMiddleware, minimum_size=1024, compresslevel=5))
     values["middleware"] = _negotiation_first(combined)
     if values.get("json_response") is None:
         values["json_response"] = True
@@ -130,7 +131,7 @@ def _has_middleware(middleware: list[Middleware], cls: type[Any]) -> bool:
 
 def _is_negotiation(item: Middleware) -> bool:
     """Tell whether a middleware entry is the Accept-Encoding negotiation step."""
-    return item.cls is GzipNegotiationMiddleware
+    return getattr(item, "cls", None) is GzipNegotiationMiddleware
 
 
 def _negotiation_first(middleware: list[Middleware]) -> list[Middleware]:
@@ -180,24 +181,19 @@ def _build_fastmcp_instance(
 ) -> tuple[FastMCP, Mapping[str, tuple[str, str]]]:
     """Build the ``FastMCP`` instance with progressive disclosure wired.
 
-    Constructing the instance and the shape middleware stay one step because
-    the middleware must exist on the instance before any tool call is served.
-    The resolved endpoint map is returned beside the instance so the caller can
-    add the strip and call-log middlewares between/after the shape middleware
-    without re-deriving the map (or deriving one that disagrees with it).
+    Under ``bm25`` the stock BM25 transform is mounted and
+    ``CallToolShapeMiddleware`` is added before the call log so the shape
+    middleware is outermost and the call log innermost. Under ``off`` neither
+    the search transform nor the shape middleware is mounted.
     """
     if endpoints is None:
         endpoints = endpoints_for_routes()
 
     transforms: list[Any] = []
     tool_search_mode = config.tool_search_mode
-    search_transform = build_search_transform(tool_search_mode, endpoints=endpoints)
-    if search_transform is not None:
-        transforms.append(search_transform)
-        logger.info(
-            "Tool search enabled (%s): tools/list exposes search_tools + call_tool instead of the full catalog",
-            tool_search_mode,
-        )
+    if tool_search_mode == "bm25":
+        transforms.append(build_search_transform())
+        logger.info("Tool search enabled (bm25): tools/list exposes pinned tools plus search_tools and call_tool")
     mcp = NextDNSMCP(
         name="NextDNS MCP Server",
         instructions=server_instructions(tool_search_mode, tool_names),
@@ -205,19 +201,15 @@ def _build_fastmcp_instance(
         transforms=transforms,
     )
 
-    if search_transform is not None:
-        mcp.add_middleware(
-            CallToolShapeMiddleware(
-                transform=search_transform,
-                endpoints=endpoints,
-                tool_names=tool_names,
-            )
-        )
+    if tool_search_mode == "bm25":
+        mcp.add_middleware(CallToolShapeMiddleware())
 
     return mcp, endpoints
 
 
-def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, str]], config: ServerConfig) -> None:
+def _add_call_log_middleware(
+    mcp: FastMCP, endpoints: Mapping[str, tuple[str, str]], config: ServerConfig
+) -> CallLogMiddleware | None:
     """Attach the call log when the snapshot configures a path (see ``nextdns_mcp.call_log``).
 
     Record what this server actually executed. A read leaves no trace in the
@@ -232,7 +224,8 @@ def _add_call_log_middleware(mcp: FastMCP, endpoints: Mapping[str, tuple[str, st
     """
     log_path = config.call_log_path
     if log_path:
-        mcp.add_middleware(
-            CallLogMiddleware(path=log_path, endpoints=endpoints, default_profile=config.default_profile)
-        )
+        middleware = CallLogMiddleware(path=log_path, endpoints=endpoints, default_profile=config.default_profile)
+        mcp.add_middleware(middleware)
         logger.info("Call log enabled: %s", log_path)
+        return middleware
+    return None

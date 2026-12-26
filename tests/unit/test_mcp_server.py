@@ -1,6 +1,9 @@
-"""Unit tests for MCP server creation (server_factory.py create_mcp_server)."""
+"""Pin the composition contract of ``create_mcp_server``: the middleware
+chain and its order, the disclosure and call-log machinery, and lazily
+owned clients - with an empty catalog until ``build_mcp_server`` registers
+the generated tools. As the composition root, any drift here changes what
+every MCP caller sees."""
 
-import importlib
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,20 +11,16 @@ import httpx
 import pytest
 from fastmcp import Client, FastMCP
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp import state
-from nextdns_mcp.lifespan import server_lifespan
-from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
+from nextdns_mcp import clients as client_module
+from nextdns_mcp.resources import ServerResources, server_lifespan
 from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
+from tests.unit._serving import serving
 
 
 class TestCreateMcpServer:
-    """Tests for the create_mcp_server() function."""
-
     def test_returns_named_fastmcp_instance(self, mock_api_key, monkeypatch):
-        """create_mcp_server returns a configured FastMCP instance."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         result = create_mcp_server()
@@ -29,14 +28,19 @@ class TestCreateMcpServer:
         assert isinstance(result, FastMCP)
         assert result.name == "NextDNS MCP Server"
 
-    def test_registers_strip_extra_fields_middleware(self, mock_api_key, monkeypatch):
-        """create_mcp_server installs the StripExtraFieldsMiddleware."""
+    def test_registers_two_middleware_chain_without_strip_extra_fields(self, mock_api_key, monkeypatch):
+        from nextdns_mcp.call_log import CallLogMiddleware
+        from nextdns_mcp.disclosure import CallToolShapeMiddleware
+
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
+        monkeypatch.setenv("NEXTDNS_CALL_LOG", "/tmp/test-call-log.jsonl")
 
         result = create_mcp_server()
 
         middlewares = getattr(result, "middleware", None) or []
-        assert any(isinstance(m, StripExtraFieldsMiddleware) for m in middlewares)
+        app_middlewares = [type(m) for m in middlewares if type(m).__module__.startswith("nextdns_mcp.")]
+        assert app_middlewares == [CallToolShapeMiddleware, CallLogMiddleware]
 
     @pytest.mark.asyncio
     async def test_no_tools_until_registered_by_server(self, mock_api_key, monkeypatch):
@@ -56,7 +60,6 @@ class TestCreateMcpServer:
         assert tools == []
 
     def test_logs_default_profile_when_set(self, mock_api_key, monkeypatch, caplog):
-        """create_mcp_server logs the default profile when one is configured."""
         caplog.set_level(logging.INFO)
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
@@ -66,7 +69,6 @@ class TestCreateMcpServer:
         assert "Default profile: abc123" in caplog.text
 
     def test_no_default_profile_log(self, mock_api_key, monkeypatch, caplog):
-        """create_mcp_server does not log a default profile when none is set."""
         caplog.set_level(logging.INFO)
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
@@ -98,15 +100,17 @@ class TestProductionServerTools:
 
     @pytest.mark.asyncio
     async def test_the_catalog_is_what_the_server_says_it_is(self):
-        """``published_tool_names()`` is the catalog, not a description of it.
+        """Model-visible tools match ``published_tool_names()``; app-only callbacks are annotated ``['app']``."""
+        from nextdns_mcp.apps.analytics import analytics_app_only_tool_names
+        from nextdns_mcp.server import build_mcp_server, published_tool_names
 
-        The ``initialize`` instructions are written from that list before the tools
-        exist, so a catalog that drifts from it would have the server describing
-        tools it never registered.
-        """
-        from nextdns_mcp.server import published_tool_names
-
-        assert await self._published_names() == set(published_tool_names())
+        tools = await build_mcp_server().list_tools()
+        model_visible = {
+            tool.name for tool in tools if ((tool.meta or {}).get("ui") or {}).get("visibility") != ["app"]
+        }
+        app_only = {tool.name for tool in tools if ((tool.meta or {}).get("ui") or {}).get("visibility") == ["app"]}
+        assert model_visible == set(published_tool_names())
+        assert app_only == set(analytics_app_only_tool_names())
         assert len(published_tool_names()) == len(set(published_tool_names()))
 
     def test_build_logs_configuring_not_creating_http_client(self, mock_api_key, monkeypatch, caplog):
@@ -120,48 +124,21 @@ class TestProductionServerTools:
         assert "Creating HTTP client" not in caplog.text
 
     def test_composite_registration_drift_is_refused(self, mock_api_key, monkeypatch):
-        """A catalog that disagrees with the registered functions fails loudly.
-
-        The names in ``catalog`` drive the initialize instructions and the
-        validation scripts; a silent drift would describe tools that are not
-        registered. The guard in ``build_mcp_server`` is the one place that
-        compares the two, so exercise its failing branch directly.
-        """
-        from nextdns_mcp import server as server_module
+        """Analytics declarations drive both ``composite_tool_names()`` and provider registration."""
+        from nextdns_mcp import catalog
+        from nextdns_mcp.apps.analytics import analytics_model_tool_names
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-        monkeypatch.setattr(server_module, "composite_tool_names", lambda: ("plotAnalytics",))
-        with pytest.raises(RuntimeError, match="Composite tool registration drifted from the catalog"):
-            server_module.build_mcp_server()
+        assert set(analytics_model_tool_names()) <= set(catalog.composite_tool_names())
 
-    def test_stale_composite_attribute_raises_attribute_error(self, monkeypatch):
-        """A catalogued name with no matching function is still an absent module attribute.
-
-        The lazy attribute surface must honour the module-level ``AttributeError``
-        contract even if the imported function's ``__name__`` drifts from the
-        catalog, so ``hasattr`` and ``getattr(..., default)`` stay usable.
-        """
+    def test_composite_module_attributes_are_not_shims(self):
         from nextdns_mcp import server as server_module
+        from nextdns_mcp.apps.plots import plotAnalytics
 
-        monkeypatch.setattr(server_module, "_composite_tools", lambda: ())
-        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'"):
-            _ = server_module.plotAnalytics
+        assert not hasattr(server_module, "__getattr__")
         assert not hasattr(server_module, "plotAnalytics")
         assert getattr(server_module, "plotAnalytics", None) is None
-
-    def test_unimportable_composite_attribute_raises_attribute_error(self, monkeypatch):
-        """An ImportError from the lazy tool layer is an absent module attribute too."""
-        from nextdns_mcp import server as server_module
-
-        def _unimportable():
-            raise ImportError("tool layer unavailable")
-
-        monkeypatch.setattr(server_module, "_composite_tools", _unimportable)
-        with pytest.raises(AttributeError, match="has no attribute 'plotAnalytics'") as excinfo:
-            _ = server_module.plotAnalytics
-        assert isinstance(excinfo.value.__cause__, ImportError)
-        assert not hasattr(server_module, "plotAnalytics")
-        assert getattr(server_module, "plotAnalytics", None) is None
+        assert plotAnalytics.__name__ == "plotAnalytics"
 
     def test_reading_the_catalog_imports_no_prefab_ui(self):
         """``published_tool_names()`` is metadata: reading it renders nothing (issue #780).
@@ -307,18 +284,14 @@ class TestServerLifespan:
 
     @pytest.mark.asyncio
     async def test_server_lifespan_closes_http_clients(self, mock_api_key, monkeypatch):
-        """Server lifespan exit must close every long-lived client owned by the server."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
 
-        with (
-            client_module.api_client_owned(resources.api_client),
-            doh_module.doh_client_owned(resources.doh_client),
-        ):
+        with serving(ServerResources(api_client=resources.api_client, doh_client_owner=resources.doh_client)):
             async with server._lifespan_manager():
                 api_client = client_module.get_api_client()
                 probe_client = resources.probe_client.get()
@@ -343,11 +316,11 @@ class TestServerLifespan:
         The teardown runs through ``ServerResources.aclose()``'s
         ``AsyncExitStack``: every close is attempted, the first failure is
         re-raised only after the last close has run, and the lifespan's
-        ``finally`` still resets the ambient context var.
+        ``finally`` releases every owned client.
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
@@ -357,26 +330,15 @@ class TestServerLifespan:
 
         monkeypatch.setattr(resources.probe_client, "aclose", boom)
 
-        ambient_redirect_owner = logs_module._redirect_client_owner.get()
+        api_client = resources.api_client.get()
+        doh_client = resources.doh_client.get()
         with pytest.raises(RuntimeError, match="injected probe close failure"):
             async with server._lifespan_manager():
-                api_client = resources.api_client.get()
-                doh_client = resources.doh_client.get()
                 resources.redirect_client._get_transport()
-                assert state.ambient_resources.get() is resources
-                assert client_module.api_client_owner.get() is None
-                assert doh_module.doh_client_owner.get() is None
-                assert logs_module._download_registry.get() is None
-                assert logs_module._redirect_client_owner.get() is ambient_redirect_owner
 
         assert api_client.is_closed, "the close before the failure must still have run"
         assert doh_client.is_closed, "a failed probe close skipped the DoH client close"
         assert resources.redirect_client._transport is None, "a failed probe close skipped the redirect pool close"
-        assert state.ambient_resources.get() is None
-        assert client_module.api_client_owner.get() is None
-        assert doh_module.doh_client_owner.get() is None
-        assert logs_module._download_registry.get() is None
-        assert logs_module._redirect_client_owner.get() is ambient_redirect_owner
 
     @pytest.mark.asyncio
     async def test_real_client_session_closes_http_clients_on_disconnect(self, mock_api_key, monkeypatch):
@@ -388,7 +350,7 @@ class TestServerLifespan:
         """
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server = create_mcp_server()
         resources = lifespan_module.server_resources(server)
@@ -410,10 +372,9 @@ class TestServerLifespan:
 
     @pytest.mark.asyncio
     async def test_a_sibling_servers_shutdown_leaves_this_servers_clients_open(self, mock_api_key, monkeypatch):
-        """One embedded server's shutdown must not close another live server's clients."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         server_a = create_mcp_server()
         server_b = create_mcp_server()
@@ -543,8 +504,8 @@ class TestCompositeErrorResultsAreFlagged:
         assert structured["ignored_arguments"] == ["extra"]
 
     @pytest.mark.asyncio
-    async def test_call_tool_alias_keeps_the_typed_error_and_resolved_from(self, mock_api_key, monkeypatch):
-        """An alias resolved by call_tool keeps resolved_from on the typed refusal (issue #778)."""
+    async def test_call_tool_inexact_name_is_refused_without_retargeting(self, mock_api_key, monkeypatch):
+        """call_tool never re-targets an inexact name onto a composite or write tool."""
         from nextdns_mcp.server import build_mcp_server
 
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
@@ -561,9 +522,9 @@ class TestCompositeErrorResultsAreFlagged:
         assert result.is_error is True
         structured = result.structured_content or {}
         assert structured["code"] == "invalid_argument"
-        assert structured["ignored_arguments"] == ["extra"]
-        assert structured["resolved_from"] == "plot analytics"
-        assert structured["resolved_name"] == "plotAnalytics"
+        assert "hint" in structured
+        assert "resolved_from" not in structured
+        assert "resolved_name" not in structured
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -674,20 +635,28 @@ class TestDownloadOwnershipIsPerServer:
         server_a = create_mcp_server()
         server_b = create_mcp_server()
 
+        from fastmcp.server.dependencies import fastmcp_request_ctx
+
+        from nextdns_mcp.resources import RESOURCES_LIFESPAN_KEY, server_resources
+
+        class _Bound:
+            def __init__(self, res):
+                self.lifespan_context = {RESOURCES_LIFESPAN_KEY: res}
+
         async with server_lifespan(server_a):
-            logs_module._note_successful_download(str(server_a_csv), True)
-            async with server_lifespan(server_b):
-                logs_module._note_successful_download(str(server_b_csv), True)
-            assert not server_b_csv.exists()
-            assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
+            res_a = server_resources(server_a)
+            token_a = fastmcp_request_ctx.set(_Bound(res_a))  # type: ignore[arg-type]
+            try:
+                logs_module.note_successful_download(str(server_a_csv), True)
+                async with server_lifespan(server_b):
+                    token_b = fastmcp_request_ctx.set(_Bound(server_resources(server_b)))  # type: ignore[arg-type]
+                    try:
+                        logs_module.note_successful_download(str(server_b_csv), True)
+                    finally:
+                        fastmcp_request_ctx.reset(token_b)
+                assert not server_b_csv.exists()
+                assert server_a_csv.exists(), "a sibling server's shutdown deleted this server's tracked CSV"
+            finally:
+                fastmcp_request_ctx.reset(token_a)
 
         assert not server_a_csv.exists()
-
-
-class TestLegacyOpenApiImportPath:
-    """`nextdns_mcp.openapi.create_mcp_server` keeps resolving (WORK-518)."""
-
-    def test_legacy_import_re_exports_the_current_builder(self):
-        legacy = importlib.import_module("nextdns_mcp.openapi")
-        assert legacy.create_mcp_server is create_mcp_server
-        assert create_mcp_server.__module__ == "nextdns_mcp.server_factory"

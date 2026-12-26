@@ -1,17 +1,14 @@
-"""Unit tests for HTTP client creation."""
-
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp.config import ConfigurationError
+from nextdns_mcp.resources import ServerResources
+from tests.unit._serving import serving
 
 
 class TestCreateNextdnsClient:
-    """Test the create_nextdns_client() function."""
-
     def test_create_client_returns_async_client(self, monkeypatch, mock_api_key):
-        """Test that create_nextdns_client returns an AsyncClient."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         import sys
@@ -19,17 +16,16 @@ class TestCreateNextdnsClient:
         if "nextdns_mcp.server" in sys.modules:
             del sys.modules["nextdns_mcp.server"]
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
         assert not isinstance(client, httpx.AsyncClient)  # composition, not inheritance (issue #639)
 
     def test_create_client_has_correct_base_url(self, monkeypatch, mock_api_key):
-        """Test that client has correct base URL."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
@@ -39,7 +35,7 @@ class TestCreateNextdnsClient:
         """A long-lived process picks up a NEXTDNS_API_BASE change when it creates a client."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://first.example.invalid/")
         first = create_nextdns_client()
@@ -54,10 +50,10 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://first.example.invalid")
 
-        import nextdns_mcp.client as client_module
+        import nextdns_mcp.clients as client_module
 
         try:
-            with client_module.api_client_owned(client_module.ApiClientOwner()):
+            with serving(ServerResources(api_client=client_module.ApiClientOwner())):
                 assert str(client_module.get_api_client().base_url) == "https://first.example.invalid"
 
                 monkeypatch.setenv("NEXTDNS_API_BASE", "https://second.example.invalid")
@@ -66,7 +62,7 @@ class TestCreateNextdnsClient:
                 await client_module.close_api_client()
                 assert str(client_module.get_api_client().base_url) == "https://second.example.invalid"
         finally:
-            with client_module.api_client_owned(client_module.ApiClientOwner()):
+            with serving(ServerResources(api_client=client_module.ApiClientOwner())):
                 await client_module.close_api_client()
 
     def test_create_client_rejects_non_https_api_base(self, monkeypatch, mock_api_key):
@@ -74,13 +70,12 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_API_BASE", "http://api.nextdns.io")
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError, match="NEXTDNS_API_BASE must use https://"):
             create_nextdns_client()
 
     def test_create_client_has_api_key_header(self, monkeypatch, mock_api_key):
-        """Test that X-Api-Key header is set as a static header during client creation."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         import sys
@@ -90,7 +85,7 @@ class TestCreateNextdnsClient:
         if "nextdns_mcp.config" in sys.modules:
             del sys.modules["nextdns_mcp.config"]
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
@@ -99,7 +94,6 @@ class TestCreateNextdnsClient:
         assert not isinstance(client, httpx.AsyncClient)
 
     def test_create_client_has_correct_headers(self, monkeypatch, mock_api_key):
-        """Test that client has all required headers including the API key set during client creation."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
         import sys
@@ -109,7 +103,7 @@ class TestCreateNextdnsClient:
         if "nextdns_mcp.config" in sys.modules:
             del sys.modules["nextdns_mcp.config"]
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
@@ -118,7 +112,6 @@ class TestCreateNextdnsClient:
         assert client.headers["Content-Type"] == "application/json"
 
     def test_create_client_has_timeout(self, monkeypatch, mock_api_key):
-        """Test that client has timeout configured."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "45")
 
@@ -127,7 +120,7 @@ class TestCreateNextdnsClient:
         if "nextdns_mcp.server" in sys.modules:
             del sys.modules["nextdns_mcp.server"]
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
@@ -142,14 +135,13 @@ class TestCreateNextdnsClient:
         if "nextdns_mcp.server" in sys.modules:
             del sys.modules["nextdns_mcp.server"]
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
         assert client.follow_redirects is False
 
     def test_create_client_uses_custom_timeout(self, monkeypatch, mock_api_key):
-        """Test that client uses custom timeout from environment."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "120")
 
@@ -158,7 +150,7 @@ class TestCreateNextdnsClient:
         if "nextdns_mcp.server" in sys.modules:
             del sys.modules["nextdns_mcp.server"]
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
@@ -169,7 +161,7 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "not-a-number")
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -186,7 +178,7 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "")
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -202,7 +194,7 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "0")
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -215,7 +207,7 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "-5")
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -228,10 +220,10 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
         monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "bad-timeout")
 
-        import nextdns_mcp.client as client_module
+        import nextdns_mcp.clients as client_module
 
         with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
+            serving(ServerResources(api_client=client_module.ApiClientOwner())),
             pytest.raises(ConfigurationError) as exc_info,
         ):
             client_module.get_api_client()
@@ -244,7 +236,7 @@ class TestCreateNextdnsClient:
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -257,7 +249,7 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", "")
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -269,7 +261,7 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", "   ")
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         with pytest.raises(ConfigurationError) as exc_info:
             create_nextdns_client()
@@ -280,7 +272,7 @@ class TestCreateNextdnsClient:
         """Regression test for #185: create_nextdns_client constructs normally when key is valid."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
 
-        from nextdns_mcp.client import create_nextdns_client
+        from nextdns_mcp.clients import create_nextdns_client
 
         client = create_nextdns_client()
 
@@ -292,10 +284,10 @@ class TestCreateNextdnsClient:
         monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
-        import nextdns_mcp.client as client_module
+        import nextdns_mcp.clients as client_module
 
         with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
+            serving(ServerResources(api_client=client_module.ApiClientOwner())),
             pytest.raises(ConfigurationError) as exc_info,
         ):
             client_module.get_api_client()
@@ -307,41 +299,29 @@ class TestCreateNextdnsClient:
         monkeypatch.setenv("NEXTDNS_API_KEY", "")
         monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
 
-        import nextdns_mcp.client as client_module
+        import nextdns_mcp.clients as client_module
 
         with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
+            serving(ServerResources(api_client=client_module.ApiClientOwner())),
             pytest.raises(ConfigurationError) as exc_info,
         ):
             client_module.get_api_client()
 
         assert "NEXTDNS_API_KEY is required" in str(exc_info.value)
 
-    def test_module_getattr_api_client_raises_configuration_error_on_absent_api_key(self, monkeypatch):
-        """Regression test for #185: client.api_client attribute raises ConfigurationError when key is absent."""
-        monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
-        monkeypatch.delenv("NEXTDNS_API_KEY_FILE", raising=False)
+    def test_api_client_module_attribute_shim_is_removed(self):
+        """client_module no longer exposes an ``api_client`` module attribute shim."""
+        import nextdns_mcp.clients as client_module
 
-        import nextdns_mcp.client as client_module
-
-        client_module.__dict__.pop("api_client", None)
-
-        with (
-            client_module.api_client_owned(client_module.ApiClientOwner()),
-            pytest.raises(ConfigurationError) as exc_info,
-        ):
-            _ = client_module.api_client
-
-        assert "NEXTDNS_API_KEY is required" in str(exc_info.value)
+        assert not hasattr(client_module, "api_client")
 
     @pytest.mark.asyncio
     async def test_close_api_client_closes_and_resets(self, monkeypatch, mock_api_key):
-        """close_api_client closes the published owner's client and resets it."""
         monkeypatch.setenv("NEXTDNS_API_KEY", mock_api_key)
-        import nextdns_mcp.client as client_module
+        import nextdns_mcp.clients as client_module
 
         owner = client_module.ApiClientOwner()
-        with client_module.api_client_owned(owner):
+        with serving(ServerResources(api_client=owner)):
             client = client_module.get_api_client()
             assert not client.is_closed
             assert owner._client is client
@@ -352,11 +332,10 @@ class TestCreateNextdnsClient:
 
     @pytest.mark.asyncio
     async def test_close_api_client_noop_when_none(self, monkeypatch):
-        """close_api_client is a safe no-op when no client was created."""
-        import nextdns_mcp.client as client_module
+        import nextdns_mcp.clients as client_module
 
         owner = client_module.ApiClientOwner()
-        with client_module.api_client_owned(owner):
+        with serving(ServerResources(api_client=owner)):
             await client_module.close_api_client()
         assert owner._client is None
 

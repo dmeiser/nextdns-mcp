@@ -6,18 +6,19 @@ import os
 import socket
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Self, cast
 
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp.errors import ErrorCode
-from nextdns_mcp.lifespan import ServerResources
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
-from nextdns_mcp.tools.logs import redirects, retention, tool
+from nextdns_mcp.tools.logs import redirects, retention
+from tests.unit._serving import serving
 
 API_URL = "https://api.nextdns.io/profiles/abc123/logs/download"
 SIGNED_URL = "https://storage.example/file.csv?Signature=deadbeef"
@@ -44,7 +45,7 @@ class _Tracker:
         self.peak = 0
 
     @asynccontextmanager
-    async def stream(self) -> AsyncIterator[None]:
+    async def stream(self) -> AsyncGenerator[None, None]:
         self.active += 1
         self.peak = max(self.peak, self.active)
         try:
@@ -157,13 +158,15 @@ def install_owners(monkeypatch: pytest.MonkeyPatch) -> Any:
         registry: retention.DownloadRegistry,
         api_responses: list[_Response],
         redirect_responses: list[_Response] | None = None,
-    ) -> Iterator[_FakeClient]:
+    ) -> Generator[_FakeClient, None, None]:
         redirect_client = _FakeClient(redirect_responses or [])
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: redirect_client)
-        with (
-            logs_module.downloads_owned(registry),
-            client_module.api_client_owned(client_module.ApiClientOwner()),
-            redirects.redirect_client_owned(redirects.RedirectClientOwner()),
+        with serving(
+            ServerResources(
+                api_client=client_module.ApiClientOwner(),
+                downloads=registry,
+                redirect_client_owner=redirects.RedirectClientOwner(),
+            )
         ):
             api_client = _FakeClient(api_responses)
             api_owner = client_module.current_api_client_owner()
@@ -183,14 +186,13 @@ async def test_direct_downloads_are_bounded_by_the_per_server_semaphore(install_
     paths_before = set(os.listdir(tempfile.gettempdir()))
 
     with install_owners(registry, responses):
-        tasks = [asyncio.create_task(logs_module._download_logs_to_tempfile("abc123")) for _ in gates]
+        tasks = [asyncio.create_task(logs_module.download_logs_to_tempfile("abc123")) for _ in gates]
         while tracker.active < 2:
             await asyncio.sleep(0)
         await asyncio.sleep(0.02)
         assert tracker.active == 2
         assert sum(gate.entered.is_set() for gate in gates) == 2
 
-        # Finishing one active download admits exactly the next queued download.
         next(gate for gate in gates if gate.entered.is_set()).release.set()
         while sum(gate.entered.is_set() for gate in gates) < 3:
             await asyncio.sleep(0)
@@ -222,11 +224,10 @@ async def test_redirected_download_waits_for_a_slot_before_calling_upstream(inst
         ],
         [_Response(SIGNED_URL, chunks=[b"host,reason\nb.com,blocked\n"])],
     ):
-        first = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        first = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(direct_gate.entered.wait(), 1.0)
-        second = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        second = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.sleep(0.02)
-        # The queued download has not even sent its authenticated API request yet.
         api_client = cast(_FakeClient, client_module.current_api_client_owner()._client)
         assert len(api_client.calls) == 1
 
@@ -251,7 +252,7 @@ async def test_aggregate_in_flight_byte_budget_bounds_concurrent_streams(
         created.append(made)
         return made
 
-    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+    monkeypatch.setattr("nextdns_mcp.tools.logs.tool.tempfile.mkdtemp", watch_mkdtemp)
     with install_owners(
         registry,
         [
@@ -260,18 +261,18 @@ async def test_aggregate_in_flight_byte_budget_bounds_concurrent_streams(
             _Response(API_URL, chunks=[b"d" * 50]),
         ],
     ):
-        held = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        held = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(mid_gate.entered.wait(), 1.0)
         assert registry._reserved_total == 50
 
         # 50 + 60 > 100: rejected before the over-budget chunk is written, and cleaned up.
-        rejected = await logs_module._download_logs_to_tempfile("abc123")
+        rejected = await logs_module.download_logs_to_tempfile("abc123")
         assert rejected["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
         assert "100-byte aggregate in-flight disk budget" in rejected["error"]
         assert registry._reserved_total == 50
 
         # 50 + 50 == 100: fits alongside the in-flight download.
-        fitting = await logs_module._download_logs_to_tempfile("abc123")
+        fitting = await logs_module.download_logs_to_tempfile("abc123")
         assert fitting["size"] == 50
 
         mid_gate.release.set()
@@ -289,7 +290,7 @@ async def test_aggregate_in_flight_byte_budget_bounds_concurrent_streams(
 async def test_same_download_chunks_replace_their_own_reservation(install_owners: Any) -> None:
     registry = logs_module.DownloadRegistry(max_concurrent=2, max_in_flight_bytes=100)
     with install_owners(registry, [_Response(API_URL, chunks=[b"a" * 60, b"b" * 30])]):
-        payload = await logs_module._download_logs_to_tempfile("abc123")
+        payload = await logs_module.download_logs_to_tempfile("abc123")
     assert payload["size"] == 90
     assert registry._reserved_total == 0
     registry.cleanup()
@@ -312,18 +313,18 @@ async def test_failed_and_cancelled_downloads_release_their_reservation(install_
             _Response(API_URL, chunks=[b"a" * 90]),
         ],
     ):
-        failed = await logs_module._download_logs_to_tempfile("abc123")
+        failed = await logs_module.download_logs_to_tempfile("abc123")
         assert failed["code"] == ErrorCode.HTTP_ERROR
         assert registry._reserved_total == 0
 
-        cancelled = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        cancelled = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(gate.entered.wait(), 1.0)
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled
         assert registry._reserved_total == 0
 
-        after = await logs_module._download_logs_to_tempfile("abc123")
+        after = await logs_module.download_logs_to_tempfile("abc123")
         assert after["size"] == 90
     registry.cleanup()
 
@@ -341,7 +342,7 @@ async def test_cancelling_a_queued_download_leaves_no_directory_and_frees_no_cap
         created.append(made)
         return made
 
-    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+    monkeypatch.setattr("nextdns_mcp.tools.logs.tool.tempfile.mkdtemp", watch_mkdtemp)
     with install_owners(
         registry,
         [
@@ -350,9 +351,9 @@ async def test_cancelling_a_queued_download_leaves_no_directory_and_frees_no_cap
             _Response(API_URL, chunks=[b"host,reason\nc.com,blocked\n"]),
         ],
     ):
-        active = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        active = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(active_gate.entered.wait(), 1.0)
-        queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        queued = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.sleep(0.1)
         assert len(created) == 1, "queued request must not allocate a temp directory"
         queued.cancel()
@@ -362,27 +363,29 @@ async def test_cancelling_a_queued_download_leaves_no_directory_and_frees_no_cap
 
         active_gate.release.set()
         active_payload = await asyncio.wait_for(active, 1.0)
-        after_payload = await logs_module._download_logs_to_tempfile("abc123")
+        after_payload = await logs_module.download_logs_to_tempfile("abc123")
     assert active_payload["row_count"] == 2
     assert after_payload["row_count"] == 2
     registry.cleanup()
 
 
 async def test_separate_servers_do_not_share_slots_or_byte_budget() -> None:
-    first = ServerResources()
-    second = ServerResources()
+    first_registry = retention.DownloadRegistry()
+    second_registry = retention.DownloadRegistry()
+    first = ServerResources(downloads=first_registry)
+    second = ServerResources(downloads=second_registry)
     try:
-        assert first.downloads._slot_semaphore() is not second.downloads._slot_semaphore()
-        default_budget = first.downloads.effective_budget()
+        assert first_registry._slot_semaphore() is not second_registry._slot_semaphore()
+        default_budget = first_registry.effective_budget()
         assert default_budget == retention.MAX_IN_FLIGHT_DOWNLOAD_BYTES
-        first.downloads.reserve_bytes("/a.csv", default_budget)
+        first_registry.reserve_bytes("/a.csv", default_budget)
         with pytest.raises(retention.DownloadBudgetExceededError):
-            first.downloads.reserve_bytes("/b.csv", 1)
-        second.downloads.reserve_bytes("/b.csv", default_budget)
-        second.downloads.release_bytes("/b.csv")
-        second.downloads.release_bytes("/never-reserved.csv")
+            first_registry.reserve_bytes("/b.csv", 1)
+        second_registry.reserve_bytes("/b.csv", default_budget)
+        second_registry.release_bytes("/b.csv")
+        second_registry.release_bytes("/never-reserved.csv")
     finally:
-        first.downloads.release_bytes("/a.csv")
+        first_registry.release_bytes("/a.csv")
         await first.aclose()
         await second.aclose()
 
@@ -403,7 +406,7 @@ async def test_default_aggregate_budget_honours_a_configured_cap_above_two_gib(
     assert registry.effective_budget() == 100
 
     with install_owners(registry, [_Response(API_URL, chunks=[b"a" * 90, b"b" * 30])]):
-        payload = await logs_module._download_logs_to_tempfile("abc123")
+        payload = await logs_module.download_logs_to_tempfile("abc123")
     assert payload["size"] == 120
     assert registry._reserved_total == 0
     registry.cleanup()
@@ -416,10 +419,10 @@ async def test_default_aggregate_budget_honours_a_configured_cap_above_two_gib(
             _Response(API_URL, chunks=[b"c" * 60]),
         ],
     ):
-        held = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        held = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(mid_gate.entered.wait(), 1.0)
         # Each stream fits under the 150-byte per-download cap, but 100 + 60 > 150 aggregate.
-        over = await logs_module._download_logs_to_tempfile("abc123")
+        over = await logs_module.download_logs_to_tempfile("abc123")
         assert over["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
         assert "150-byte aggregate in-flight disk budget" in over["error"]
         mid_gate.release.set()
@@ -460,22 +463,40 @@ def test_the_byte_budget_is_the_registrys_not_the_callers(monkeypatch: pytest.Mo
     assert registry._reserved_total == 0
 
 
-async def test_an_invalid_per_download_cap_is_a_typed_error(
+async def test_an_invalid_lazy_read_maps_to_the_typed_error(
     install_owners: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A bad ``NEXTDNS_DOWNLOAD_MAX_BYTES`` still maps to the typed payload.
+    """A bad ``NEXTDNS_HTTP_TIMEOUT`` still maps to the typed payload.
 
-    The cap is parsed to size the byte budget before any stream exists, so the
-    parse raises outside ``_stream_download``'s error mapping; the slot path
-    keeps the ``internal_error`` payload the mid-stream parse returned.
+    The bound server's config snapshot validates every eager var at
+    construction, so a bad byte cap can never reach a request - the server
+    refuses to start instead. The HTTP timeout stays lazy: a redirect owner
+    built without a snapshot reads the process environment mid-request, and
+    the ConfigurationError still owes the internal_error payload. The read
+    fails before any stream is accounted, so the budget stays untouched and
+    the temp directory the slot allocated is reclaimed.
     """
     registry = logs_module.DownloadRegistry()
-    monkeypatch.setenv("NEXTDNS_DOWNLOAD_MAX_BYTES", "not-a-number")
-    with install_owners(registry, []):
-        payload = await logs_module._download_logs_to_tempfile("abc123")
+    created: list[str] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def watch_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        made = real_mkdtemp(*args, **kwargs)
+        created.append(made)
+        return made
+
+    monkeypatch.setenv("NEXTDNS_HTTP_TIMEOUT", "not-a-number")
+    monkeypatch.setattr(tempfile, "mkdtemp", watch_mkdtemp)
+    with install_owners(
+        registry,
+        [_Response(API_URL, location=SIGNED_URL)],
+        [_Response(SIGNED_URL, chunks=[b"host,reason\nb.com,blocked\n"])],
+    ):
+        payload = await logs_module.download_logs_to_tempfile("abc123")
     assert payload["code"] == ErrorCode.INTERNAL_ERROR
     assert "Unexpected error while downloading logs" in payload["error"]
     assert registry._reserved_total == 0
+    assert created and not os.path.exists(created[0]), "the failed download left its temp directory behind"
 
 
 def test_partial_budget_reservation_fails_closed_without_mutating_total() -> None:
@@ -507,7 +528,7 @@ async def test_cancelling_slot_acquisition_removes_the_created_directory(
         created.append(made)
         return made
 
-    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+    monkeypatch.setattr("nextdns_mcp.tools.logs.tool.tempfile.mkdtemp", watch_mkdtemp)
     with install_owners(
         registry,
         [
@@ -515,9 +536,9 @@ async def test_cancelling_slot_acquisition_removes_the_created_directory(
             _Response(API_URL, chunks=[b"host,reason\nb.com,blocked\n"]),
         ],
     ):
-        active = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        active = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(active_gate.entered.wait(), 1.0)
-        queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        queued = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.sleep(0.2)
         queued.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -532,7 +553,7 @@ def test_registry_slots_rebind_to_a_new_event_loop() -> None:
     """A contended acquire must queue, not raise, when the loop changed since binding.
 
     ``asyncio.Semaphore`` binds on its first blocking acquire; a registry can
-    outlive a loop (embedded server restart, one ``downloads_owned`` spanning
+    outlive a loop (embedded server restart, one bound registry spanning
     several ``asyncio.run`` sessions).
     """
     registry = logs_module.DownloadRegistry(max_concurrent=1)
@@ -576,13 +597,13 @@ async def test_failed_reclaim_keeps_bytes_charged(install_owners: Any, monkeypat
     comes back with it.
     """
     registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
-    real_remove = retention._remove_temp_file
+    real_remove = retention.remove_temp_file
     unlinks_succeed = [False]
 
     def flaky_remove(path: str) -> bool:
         return real_remove(path) if unlinks_succeed[0] else False
 
-    monkeypatch.setattr(retention, "_remove_temp_file", flaky_remove)
+    monkeypatch.setattr(retention, "remove_temp_file", flaky_remove)
     created: list[str] = []
     real_mkdtemp = tempfile.mkdtemp
 
@@ -591,7 +612,7 @@ async def test_failed_reclaim_keeps_bytes_charged(install_owners: Any, monkeypat
         created.append(made)
         return made
 
-    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+    monkeypatch.setattr("nextdns_mcp.tools.logs.tool.tempfile.mkdtemp", watch_mkdtemp)
 
     class _FailingResponse(_Response):
         async def aiter_bytes(self) -> AsyncIterator[bytes]:
@@ -599,13 +620,13 @@ async def test_failed_reclaim_keeps_bytes_charged(install_owners: Any, monkeypat
             raise httpx.ReadError("connection dropped", request=self.request)
 
     with install_owners(registry, [_FailingResponse(API_URL)]):
-        failed = await logs_module._download_logs_to_tempfile("abc123")
+        failed = await logs_module.download_logs_to_tempfile("abc123")
         assert failed["code"] == ErrorCode.HTTP_ERROR
         assert registry._reserved_total == 80, "failed reclaim must keep bytes charged"
 
     # A later stream cannot spend that capacity while the partial file remains.
     with install_owners(registry, [_Response(API_URL, chunks=[b"b" * 30])]):
-        rejected = await logs_module._download_logs_to_tempfile("abc123")
+        rejected = await logs_module.download_logs_to_tempfile("abc123")
         assert rejected["code"] == ErrorCode.DOWNLOAD_BUDGET_EXCEEDED
 
     unlinks_succeed[0] = True
@@ -624,13 +645,13 @@ async def test_a_later_slot_retries_a_failed_reclaim_and_frees_the_budget(
     slot acquisition - the moment the stranded bytes start costing admission.
     """
     registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
-    real_remove = retention._remove_temp_file
+    real_remove = retention.remove_temp_file
     unlinks_succeed = [False]
 
     def flaky_remove(path: str) -> bool:
         return real_remove(path) if unlinks_succeed[0] else False
 
-    monkeypatch.setattr(retention, "_remove_temp_file", flaky_remove)
+    monkeypatch.setattr(retention, "remove_temp_file", flaky_remove)
 
     class _FailingResponse(_Response):
         async def aiter_bytes(self) -> AsyncIterator[bytes]:
@@ -638,13 +659,13 @@ async def test_a_later_slot_retries_a_failed_reclaim_and_frees_the_budget(
             raise httpx.ReadError("connection dropped", request=self.request)
 
     with install_owners(registry, [_FailingResponse(API_URL)]):
-        failed = await logs_module._download_logs_to_tempfile("abc123")
+        failed = await logs_module.download_logs_to_tempfile("abc123")
         assert failed["code"] == ErrorCode.HTTP_ERROR
         assert registry._reserved_total == 80
 
     unlinks_succeed[0] = True
     with install_owners(registry, [_Response(API_URL, chunks=[b"b" * 30])]):
-        following = await logs_module._download_logs_to_tempfile("abc123")
+        following = await logs_module.download_logs_to_tempfile("abc123")
         assert following["size"] == 30
     assert registry._reserved_total == 0
     registry.cleanup()
@@ -661,7 +682,7 @@ async def test_a_queued_stream_recovers_bytes_parked_while_it_waited(
     behind a transient unlink failure.
     """
     registry = logs_module.DownloadRegistry(max_concurrent=1, max_in_flight_bytes=100)
-    real_remove = retention._remove_temp_file
+    real_remove = retention.remove_temp_file
     removals = 0
 
     def first_unlink_fails(path: str) -> bool:
@@ -669,7 +690,7 @@ async def test_a_queued_stream_recovers_bytes_parked_while_it_waited(
         removals += 1
         return real_remove(path) if removals > 1 else False
 
-    monkeypatch.setattr(retention, "_remove_temp_file", first_unlink_fails)
+    monkeypatch.setattr(retention, "remove_temp_file", first_unlink_fails)
 
     class _FailingResponse(_Response):
         async def aiter_bytes(self) -> AsyncIterator[bytes]:
@@ -683,12 +704,12 @@ async def test_a_queued_stream_recovers_bytes_parked_while_it_waited(
         registry,
         [_FailingResponse(API_URL, mid_gate=hold_slot), _Response(API_URL, chunks=[b"b" * 30])],
     ):
-        holder = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        holder = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.wait_for(hold_slot.entered.wait(), 1.0)
         assert registry._reserved_total == 80
         # Queued now, while nothing is stranded: the retry has to be re-checked
         # at admission, after the holder parks its failed reclaim.
-        waiter = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+        waiter = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
         await asyncio.sleep(0.05)
         assert not waiter.done(), "the waiter skipped the slot queue"
         hold_slot.release.set()
@@ -711,8 +732,8 @@ async def test_unremovable_temp_paths_stop_admitting_new_directories(
     allocating another one, and clears as soon as deletion works again.
     """
     registry = logs_module.DownloadRegistry(max_concurrent=1)
-    real_remove = retention._remove_temp_file
-    monkeypatch.setattr(retention, "_remove_temp_file", lambda path: False)
+    real_remove = retention.remove_temp_file
+    monkeypatch.setattr(retention, "remove_temp_file", lambda path: False)
     created: list[str] = []
     real_mkdtemp = tempfile.mkdtemp
 
@@ -721,7 +742,7 @@ async def test_unremovable_temp_paths_stop_admitting_new_directories(
         created.append(made)
         return made
 
-    monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
+    monkeypatch.setattr("nextdns_mcp.tools.logs.tool.tempfile.mkdtemp", watch_mkdtemp)
 
     class _EmptyFailure(_Response):
         async def aiter_bytes(self) -> AsyncIterator[bytes]:
@@ -731,17 +752,16 @@ async def test_unremovable_temp_paths_stop_admitting_new_directories(
     limit = retention.MAX_UNRECLAIMED_DOWNLOADS
     attempts = limit + 2
     with install_owners(registry, [_EmptyFailure(API_URL) for _ in range(attempts)]):
-        codes = [(await logs_module._download_logs_to_tempfile("abc123"))["code"] for _ in range(attempts)]
+        codes = [(await logs_module.download_logs_to_tempfile("abc123"))["code"] for _ in range(attempts)]
 
     assert codes[:limit] == [ErrorCode.HTTP_ERROR] * limit
     assert set(codes[limit:]) == {ErrorCode.DOWNLOAD_BUDGET_EXCEEDED}
     assert len(created) == limit, "a new temp directory was allocated past the unreclaimed-path limit"
     assert len(registry._failed_reclaims) == limit
 
-    # Recovery: once deletion works the backlog drains and the tool serves again.
-    monkeypatch.setattr(retention, "_remove_temp_file", real_remove)
+    monkeypatch.setattr(retention, "remove_temp_file", real_remove)
     with install_owners(registry, [_Response(API_URL, chunks=[b"host,reason\na.com,blocked\n"])]):
-        recovered = await logs_module._download_logs_to_tempfile("abc123")
+        recovered = await logs_module.download_logs_to_tempfile("abc123")
     assert recovered["row_count"] == 2
     assert registry._failed_reclaims == {}, "the stranded paths were never retried away"
     assert len(created) == limit + 1, "recovery allocated more than its own directory"
@@ -786,20 +806,20 @@ async def test_slot_frees_only_after_a_failed_download_leaves_disk(
 
     remove_started = threading.Event()
     hold_removal = threading.Event()
-    real_remove = retention._remove_temp_file
+    real_remove = retention.remove_temp_file
 
     def gated_remove(path: str) -> bool:
         remove_started.set()
         hold_removal.wait(5.0)
         return real_remove(path)
 
-    monkeypatch.setattr(retention, "_remove_temp_file", gated_remove)
+    monkeypatch.setattr(retention, "remove_temp_file", gated_remove)
     try:
         with install_owners(registry, [_FailingResponse(API_URL), _Response(API_URL, chunks=[b"b" * 150])]):
-            failed = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            failed = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.wait_for(asyncio.to_thread(remove_started.wait, 2.0), 3.0), "reclaim never started"
             reserved_during_reclaim = registry._reserved_total
-            queued = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            queued = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             await asyncio.sleep(0.05)
             assert not queued.done(), "queued download started while a partial CSV was still on disk"
             hold_removal.set()
@@ -808,6 +828,6 @@ async def test_slot_frees_only_after_a_failed_download_leaves_disk(
         assert reserved_during_reclaim == 150
         assert registry._reserved_total == 0
     finally:
-        monkeypatch.setattr(retention, "_remove_temp_file", real_remove)
+        monkeypatch.setattr(retention, "remove_temp_file", real_remove)
         hold_removal.set()
     registry.cleanup()

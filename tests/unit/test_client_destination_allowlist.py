@@ -15,8 +15,9 @@ from typing import Any, ClassVar
 import httpx
 import pytest
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp.client import AccessControlledClient, AccessDeniedError, RawProbeTransport
+from nextdns_mcp import clients as client_module
+from nextdns_mcp.clients import AccessControlledClient, AccessDeniedError, RawProbeTransport
+from nextdns_mcp.constants import LOOPBACK_HOSTS
 from nextdns_mcp.errors import MissingApiKeyError
 
 API_KEY = "test-key-12345"
@@ -204,16 +205,14 @@ class TestAllowListFollowsTheCreationTimeBase:
 
         assert configured == ""
         assert client_module._allowed_destination_hosts(configured) == (
-            client_module.ALLOWED_DESTINATION_HOSTS | client_module.LOOPBACK_HOSTS
+            client_module.ALLOWED_DESTINATION_HOSTS | LOOPBACK_HOSTS
         )
 
     def test_allow_list_ignores_an_env_change_after_the_base_was_taken(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://proxy-b.internal.example.com")
         hosts = client_module._allowed_destination_hosts("https://proxy-a.internal.example.com")
 
-        assert hosts == client_module.ALLOWED_DESTINATION_HOSTS | client_module.LOOPBACK_HOSTS | {
-            "proxy-a.internal.example.com"
-        }
+        assert hosts == client_module.ALLOWED_DESTINATION_HOSTS | LOOPBACK_HOSTS | {"proxy-a.internal.example.com"}
 
     def test_allow_list_without_a_configured_base_holds_only_the_built_ins(
         self, monkeypatch: pytest.MonkeyPatch
@@ -222,7 +221,7 @@ class TestAllowListFollowsTheCreationTimeBase:
         monkeypatch.setenv("NEXTDNS_API_BASE", "https://proxy-b.internal.example.com")
         hosts = client_module._allowed_destination_hosts()
 
-        assert hosts == client_module.ALLOWED_DESTINATION_HOSTS | client_module.LOOPBACK_HOSTS
+        assert hosts == client_module.ALLOWED_DESTINATION_HOSTS | LOOPBACK_HOSTS
 
     def test_allow_list_cache_is_bounded(self) -> None:
         """Distinct bases cannot grow the memoization without bound (WORK-649)."""
@@ -705,6 +704,26 @@ class TestRawPathKeepsTheDestinationAllowList:
 
         assert exc_info.value.code == "access_denied"
         assert seen == []
+
+    async def test_raw_status_and_head_probes_send_guarded_requests(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.method)
+            return httpx.Response(200, headers={"x-probe": "ok"}, json={"data": [1]})
+
+        raw = RawProbeTransport(
+            base_url=API_BASE,
+            transport=httpx.MockTransport(handler),
+            headers={"X-Api-Key": API_KEY},
+        )
+        async with raw:
+            status_response = await raw.get_status("https://api.nextdns.io/profiles")
+            head_response = await raw.head("https://api.nextdns.io/profiles")
+
+        assert status_response.status_code == 200
+        assert head_response.status_code == 200
+        assert seen == ["GET", "HEAD"]
 
 
 class TestStreamFailsClosed:

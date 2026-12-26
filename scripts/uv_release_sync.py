@@ -1,4 +1,10 @@
-"""Keep the two Docker build inputs aligned with the uv release manifest."""
+"""Keep the two Docker build inputs aligned with the uv release manifest.
+
+``.uv-release.json`` is the single source of truth for the pinned uv version
+and digest. ``--check`` (run by ``scripts/validate.sh`` and the unit-test
+workflow) fails on any drift, so a manifest bump that never reaches the
+Dockerfiles cannot slip through.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +22,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 if TYPE_CHECKING:
     from scripts import release_json
 else:
-    import release_json  # type: ignore[import-not-found]
+    import release_json
 
 RELEASE_FILENAME = ".uv-release.json"
 UV_IMAGE = re.compile(
@@ -41,7 +47,6 @@ def _validate_release_metadata(version: str, digest: str, release_file: Path) ->
 
 
 def read_release(release_file: Path) -> tuple[str, str]:
-    """Return the ``(version, digest)`` pair selected by the uv release manifest."""
     metadata = release_json.load_release_object(release_file, "uv")
     version = metadata.get("version")
     digest = metadata.get("digest")
@@ -84,7 +89,8 @@ def _compare_dockerfile(path: Path, source: str, match: re.Match[str], expected:
 
 
 def sync_one(path: Path, expected: str, check: bool) -> bool:
-    """Synchronize one Dockerfile. False means the generated argument was invalid."""
+    """Synchronize one Dockerfile; False on any failure (read, match, check,
+    or write) so the run fails closed instead of raising."""
     try:
         source = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -95,7 +101,6 @@ def sync_one(path: Path, expected: str, check: bool) -> bool:
 
 
 def sync(check: bool, repo_root: Path | None = None) -> int:
-    """Rewrite (or check) each Dockerfile's generated uv image argument."""
     root = repo_root or REPO_ROOT
     version, digest = read_release(root / RELEASE_FILENAME)
     expected = expected_reference(version, digest)

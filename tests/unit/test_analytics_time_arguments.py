@@ -19,8 +19,8 @@ import math
 import pytest
 from fastmcp import Client
 
-from nextdns_mcp import spec_tools
 from nextdns_mcp.server import build_mcp_server
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.utils import _query_bool, normalize_partials, normalize_time_value
 
 
@@ -259,20 +259,11 @@ class TestTheToolsSaySoThemselves:
         assert {"string", "boolean"} <= partials_types
 
     @pytest.mark.asyncio
-    async def test_from_and_to_on_the_plot_tool_name_the_time_spellings(self):
-        """``from``/``to`` are stripped, and the hint says this tool spells them ``from_time``/``to_time``.
-
-        The generated series tools own ``from``/``to``, so the cross-tool owner
-        index can only give generic advice; the alias is the correction the
-        caller needs (issue #787). ``interval=30`` keeps the call off the
-        network: the tool refuses it before any request.
-        """
+    async def test_from_and_to_on_the_plot_tool_are_accepted_via_alias(self) -> None:
+        """``from``/``to`` are accepted via AliasChoices without ignored_arguments (ADR 0001 §8)."""
         payload = await self._call(
             "plotAnalytics",
-            {"metric": "status", "profile_id": "aa11aa", "interval": 30, "from": "-1d", "to": "now"},
+            {"metric": "status", "profile_id": "aa11aa", "interval": 3600, "from": "-1d", "to": "now"},
         )
-        assert payload.get("code") == "invalid_argument"
-        assert payload.get("ignored_arguments") == ["from", "to"]
-        hint = payload.get("ignored_arguments_hint", "")
-        assert "from_time" in hint
-        assert "to_time" in hint
+        assert "ignored_arguments" not in payload
+        assert payload.get("code") != "invalid_argument"

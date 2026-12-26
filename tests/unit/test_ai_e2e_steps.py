@@ -1,8 +1,6 @@
 """Unit tests for the E2E harness's step machinery.
 
-Covers profile-scoped call matching, checklist expectation shape, verify step
-verdicts, the missing-profile-id gate, server-call evidence, step prompts and
-ranges. The rest of the harness suite lives in ``test_ai_e2e_harness.py``,
+The rest of the harness suite lives in ``test_ai_e2e_harness.py``,
 ``test_ai_e2e_measure.py``, ``test_ai_e2e_safety.py``, and
 ``test_ai_e2e_run.py``.
 
@@ -401,7 +399,6 @@ class TestMissingProfileIdNeverLaunchesTheActor:
 
 @pytest.fixture(scope="module")
 def all_steps(harness):
-    """The full checklist a run would execute."""
     return harness.build_steps(harness.TaskTargets(profile_name="P", tag="t0"))
 
 
@@ -725,8 +722,8 @@ class TestDashboardAnswer:
 
         import yaml
 
-        from nextdns_mcp import spec_tools
-        from nextdns_mcp.tools.dashboard.tool import _WIDGET_DISPATCH
+        from nextdns_mcp import spec as spec_tools
+        from nextdns_mcp.apps.dashboard.tool import _WIDGET_DISPATCH
         from scripts import ai_e2e_steps as steps
 
         parses = 0
@@ -764,7 +761,7 @@ class TestDashboardAnswer:
         code += "assert len(dash) == 11\n"
         code += "assert any(s.expect.get('same_answer') for s in dash)\n"
         code += "assert not any(m == 'prefab_ui' or m.startswith('prefab_ui.') for m in sys.modules)\n"
-        code += "assert 'nextdns_mcp.tools.dashboard.tool' not in sys.modules\n"
+        code += "assert 'nextdns_mcp.apps.dashboard.tool' not in sys.modules\n"
         code += "print('ok')\n"
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
         assert result.returncode == 0, result.stderr
@@ -901,7 +898,7 @@ class TestDashboardTableCompleteness:
 
     def test_dashboard_section_drift_raises_runtime_error(self, monkeypatch):
         """The parity guard must survive python -O: an unmapped dashboard section raises RuntimeError."""
-        import nextdns_mcp.tools.dashboard as dashboard_module
+        import nextdns_mcp.apps.dashboard as dashboard_module
         from scripts import ai_e2e_steps as steps
 
         # The drift guard compares the spec table against the published sections;

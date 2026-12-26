@@ -7,30 +7,33 @@ unsupported tool-search mode.
 """
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, ClassVar, Self, cast
 
 import httpx
 import pytest
 from fastmcp import FastMCP
 
-from nextdns_mcp import catalog, config, generative, state
-from nextdns_mcp import client as client_module
+from nextdns_mcp import catalog, config
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import resources as resources_module
 from nextdns_mcp import server as server_module
+from nextdns_mcp.apps.generative import provider as generative
 from nextdns_mcp.call_log import CallLogMiddleware, call_log_path
 from nextdns_mcp.config import ServerConfig
-from nextdns_mcp.lifespan import ServerResources, server_lifespan, server_resources
+from nextdns_mcp.resources import ServerResources, server_lifespan, server_resources
 from nextdns_mcp.server import build_mcp_server
 from nextdns_mcp.server_factory import create_mcp_server
 from nextdns_mcp.tools import doh
 from nextdns_mcp.tools.logs import redirects
 from nextdns_mcp.tools.logs import stream as stream_module
 from nextdns_mcp.utils import resolve_profile_id
+from tests.unit._serving import serving
 
 
 class _FakeResponse:
-    """A streaming response shaped the way ``_write_stream_to_tempfile`` reads one."""
+    """A streaming response shaped the way ``write_stream_to_tempfile`` reads one."""
 
     def __init__(self, url: str, *, chunks: list[bytes]) -> None:
         self.request = httpx.Request("GET", url)
@@ -108,17 +111,11 @@ def test_snapshot_keeps_each_servers_default_profile(monkeypatch) -> None:
     assert resources_a.config.default_profile == "aaa111"
     assert resources_b.config.default_profile == "bbb222"
 
-    token = state.ambient_resources.set(resources_a)
-    try:
-        assert resolve_profile_id()[0] == "aaa111"
-    finally:
-        state.ambient_resources.reset(token)
+    monkeypatch.setattr(config, "request_resources", lambda: resources_a)
+    assert resolve_profile_id()[0] == "aaa111"
 
-    token = state.ambient_resources.set(resources_b)
-    try:
-        assert resolve_profile_id()[0] == "bbb222"
-    finally:
-        state.ambient_resources.reset(token)
+    monkeypatch.setattr(config, "request_resources", lambda: resources_b)
+    assert resolve_profile_id()[0] == "bbb222"
 
 
 def test_snapshot_freezes_values_and_reads_secret_file_from_snapshot(monkeypatch, tmp_path) -> None:
@@ -200,7 +197,7 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     monkeypatch.setattr(
         server_module,
         "register_generative_ui_provider",
-        lambda mcp, enabled, read_only: providers.append((mcp, enabled, read_only)),
+        lambda mcp, enabled, read_only, **_kw: providers.append((mcp, enabled, read_only)),
     )
 
     mcp = build_mcp_server()
@@ -209,6 +206,17 @@ def test_generative_ui_setting_is_evaluated_once_per_build(monkeypatch) -> None:
     assert read_only_reads == 1
     assert providers == [(mcp, True, False)]
     assert catalog.enabled_generative_ui_tool_names(True) == catalog.generative_ui_tool_names()
+
+
+@asynccontextmanager
+async def fastmcp_request_ctx_binding(ctx: Any):
+    from fastmcp.server.dependencies import fastmcp_request_ctx
+
+    token = fastmcp_request_ctx.set(ctx)
+    try:
+        yield
+    finally:
+        fastmcp_request_ctx.reset(token)
 
 
 def _call_log_paths(mcp: FastMCP) -> list[str]:
@@ -261,16 +269,47 @@ def test_create_mcp_server_uses_snapshot_call_log_path_after_env_mutation(
     assert _call_log_paths(mcp) == ([expected] if expected else [])
 
 
-def test_snapshot_read_only_typo_still_raises_on_snapshot_read(monkeypatch) -> None:
+def test_snapshot_read_only_typo_raises_at_snapshot_creation(monkeypatch) -> None:
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "not-a-bool")
-    snapshot = ServerConfig.from_env()
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
+        ServerConfig.from_env()
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "on")
-
     assert config.is_read_only() is True
-    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
-        _ = snapshot.read_only
-    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_READ_ONLY"):
-        build_mcp_server(config=snapshot)
+
+
+def test_snapshot_rejects_a_generative_ui_typo_at_creation(monkeypatch) -> None:
+    """The generative-UI decision is validated where it is snapshotted, not mid-build."""
+    monkeypatch.setenv("NEXTDNS_GENERATIVE_UI", "maybe")
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_GENERATIVE_UI"):
+        ServerConfig.from_env()
+
+
+def test_snapshot_rejects_an_unknown_tool_search_mode_at_creation(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "hybrid")
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_TOOL_SEARCH"):
+        ServerConfig.from_env()
+
+
+def test_snapshot_rejects_an_escape_formulas_typo_at_creation(monkeypatch) -> None:
+    monkeypatch.setenv("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "sure")
+    with pytest.raises(config.ConfigurationError, match="Invalid NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS"):
+        ServerConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "NEXTDNS_REQUEST_MAX_BYTES",
+        "NEXTDNS_DOWNLOAD_MAX_BYTES",
+        "NEXTDNS_REST_MAX_RESPONSE_BYTES",
+        "NEXTDNS_DOH_MAX_RESPONSE_BYTES",
+    ],
+)
+def test_snapshot_rejects_a_bad_byte_cap_at_creation(monkeypatch, name) -> None:
+    """A byte cap that is not a positive integer fails at construction, not mid-request."""
+    monkeypatch.setenv(name, "10mb")
+    with pytest.raises(config.ConfigurationError, match=f"Invalid {name}"):
+        ServerConfig.from_env()
 
 
 def test_per_request_acl_reads_remain_dynamic_after_snapshot(monkeypatch) -> None:
@@ -298,7 +337,7 @@ def test_catalog_provider_registration_falls_back_to_environment(monkeypatch) ->
         registered.append(provider)
 
     class DummyProvider:
-        def __init__(self, *, include_generate_tool: bool = True) -> None:
+        def __init__(self, *, include_generate_tool: bool = True, **_kw: Any) -> None:
             self.include_generate_tool = include_generate_tool
 
     monkeypatch.setattr(generative, "PrefabGenerativeUI", DummyProvider)
@@ -336,35 +375,31 @@ def test_build_mcp_server_accepts_a_prepared_snapshot(monkeypatch) -> None:
     assert server_resources(mcp).config is snapshot
 
 
-def test_served_request_config_beats_the_ambient_lifespan_config(monkeypatch) -> None:
+def test_served_request_config_comes_from_request_channel(monkeypatch) -> None:
+    from fastmcp.server.dependencies import fastmcp_request_ctx
+
     served = ServerConfig.from_env()
-    ambient = ServerConfig.from_env()
     resources = ServerResources(config=served)
-    sibling = ServerResources(config=ambient)
 
     class RequestCtx:
-        lifespan_context: ClassVar[dict[str, Any]] = {state.RESOURCES_LIFESPAN_KEY: resources}
+        lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: resources}
 
-    token = state.ambient_resources.set(sibling)
-    monkeypatch.setattr(state, "fastmcp_request_ctx", SimpleNamespace(get=lambda: RequestCtx()))
+    bound = fastmcp_request_ctx.set(RequestCtx())  # type: ignore[arg-type]
     try:
-        assert state.current_server_config() is served
+        assert resources_module.current_server_config() is served
     finally:
-        state.ambient_resources.reset(token)
+        fastmcp_request_ctx.reset(bound)
 
 
-def test_current_server_config_falls_back_to_ambient_lifespan() -> None:
-    ambient = ServerConfig.from_env()
-    resources = ServerResources(config=ambient)
-    token = state.ambient_resources.set(resources)
-    try:
-        assert state.current_server_config() is ambient
-    finally:
-        state.ambient_resources.reset(token)
+async def test_current_server_config_is_none_inside_lifespan_without_request() -> None:
+    mcp = build_mcp_server(ServerConfig.from_env())
+    async with server_lifespan(mcp) as yielded:
+        assert yielded[resources_module.RESOURCES_LIFESPAN_KEY] is server_resources(mcp)
+        assert resources_module.current_server_config() is None
 
 
 def test_current_server_config_is_none_outside_a_server() -> None:
-    assert state.current_server_config() is None
+    assert resources_module.current_server_config() is None
 
 
 async def test_nested_lifespan_host_serves_each_servers_snapshot(monkeypatch) -> None:
@@ -424,7 +459,7 @@ def test_client_owner_uses_the_snapshot_that_created_it(monkeypatch, mock_api_ke
         return object()
 
     monkeypatch.setattr(client_module, "create_nextdns_client", fake_create_nextdns_client)
-    with client_module.api_client_owned(client_module.ApiClientOwner(config=snapshot)):
+    with serving(ServerResources(api_client=client_module.ApiClientOwner(config=snapshot))):
         assert client_module.get_api_client() is not None
     assert owners == [snapshot]
 
@@ -547,25 +582,29 @@ async def test_log_download_path_uses_snapshot_timeout_and_cap(monkeypatch, tmp_
 
     monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
 
-    async with server_lifespan(mcp):
-        # The autouse redirect fixture publishes a config-less override, which wins
-        # over the ambient lifespan (issue #954): publish this snapshot's own owner.
-        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
-            payload = await redirects._follow_redirects_to_tempfile(
-                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-            )
+    resources = server_resources(mcp)
+
+    class _RequestCtx:
+        lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: resources}
+
+    async with server_lifespan(mcp), fastmcp_request_ctx_binding(_RequestCtx()):
+        # The request channel carries the server's own resources, whose
+        # redirect owner was built from this snapshot - no override needed.
+        payload = await redirects._follow_redirects_to_tempfile(
+            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+        )
         assert payload["size"] == 6
         assert redirect.construct_timeouts == [7.5]
         assert redirect.request_timeouts == [7.5]
 
-        large = await stream_module._write_stream_to_tempfile(
+        large = await stream_module.write_stream_to_tempfile(
             cast(httpx.Response, _FakeResponse("https://api.nextdns.io/file.csv", chunks=[b"abcdefghij"])),
             str(tmp_path / "large.csv"),
         )
         assert large["size"] == 10
 
     with pytest.raises(stream_module.DownloadTooLargeError):
-        await stream_module._write_stream_to_tempfile(
+        await stream_module.write_stream_to_tempfile(
             cast(httpx.Response, _FakeResponse("https://api.nextdns.io/file.csv", chunks=[b"abcdefghij"])),
             str(tmp_path / "outside.csv"),
         )
@@ -588,11 +627,17 @@ async def test_log_download_applies_the_snapshot_escape_formulas_setting(monkeyp
 
     monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
 
-    async with server_lifespan(mcp):
-        with redirects.redirect_client_owned(redirects.RedirectClientOwner(config=snapshot)):
-            payload = await redirects._follow_redirects_to_tempfile(
-                httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
-            )
+    resources = server_resources(mcp)
+
+    class _RequestCtx:
+        lifespan_context: ClassVar[dict[str, Any]] = {resources_module.RESOURCES_LIFESPAN_KEY: resources}
+
+    async with server_lifespan(mcp), fastmcp_request_ctx_binding(_RequestCtx()):
+        # The request channel carries the server's own resources, whose
+        # redirect owner was built from this snapshot - no override needed.
+        payload = await redirects._follow_redirects_to_tempfile(
+            httpx.URL("https://storage.example/file.csv"), str(tmp_path / "download.csv")
+        )
 
     written = Path(payload["file_path"]).read_bytes()
     assert b"'=cmd|" in written, f"the opted-in snapshot left the export raw: {written!r}"

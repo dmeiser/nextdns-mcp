@@ -1,44 +1,47 @@
 """The FastMCP hook: one row per executed call, successful or failed.
 
 SPDX-License-Identifier: MIT
-
-The only module in the package that knows FastMCP exists. It skips the
-synthetic ``search_tools`` / ``call_tool`` so one disclosed call is not
-double-counted, keeps the call safe (a recording fault is a warning), and
-delegates row construction to ``record.build_row`` and the write to ``store``.
 """
 
 import asyncio
 import logging
 from collections.abc import Collection, Mapping
+from contextlib import suppress
 from typing import Any
 
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.server.providers.addressing import parse_hashed_backend_name
 
 from ..constants import GENERATIVE_UI_CONTENT_TOOL_NAMES, SYNTHETIC_TOOL_NAMES, is_write_operation, is_write_tool
+from ..utils import await_uninterruptibly
 from .record import build_row, result_error
-from .store import append_row, call_log_path
+from .store import CallLogWriter, call_log_path
 
 logger = logging.getLogger(__name__)
 
 
+async def resolve_tool_for_dispatch(server: Any, name: str) -> Any:
+    """Resolve a display tool name or ``__<12hex>_<name>`` hashed backend address."""
+    tool = await server.get_tool(name)
+    if tool is not None:
+        return tool
+    parsed = parse_hashed_backend_name(name)
+    if parsed is None:
+        return None
+    digest, local_name = parsed
+    return await server.get_tool_by_hash(digest, local_name)
+
+
 def _normalize_default_profile(default_profile: str | None) -> str:
-    """The configured default to record, or ``''`` when blank (tools treat blank as missing)."""
     return default_profile if default_profile and default_profile.strip() else ""
 
 
 def _resolve_code_tool_names(code_tool_names: Collection[str] | None) -> tuple[str, ...]:
-    """The tools whose ``code`` argument is hashed: caller's names, or the canonical content tools."""
     return GENERATIVE_UI_CONTENT_TOOL_NAMES if code_tool_names is None else tuple(code_tool_names)
 
 
 class CallLogMiddleware(Middleware):
-    """Append one record per tool call this server executes.
-
-    ``endpoints`` maps a generated tool name to the ``(method, path template)``
-    it executes; the server builds it once from the parsed routes, so the log
-    is a view of that parse and not a registry this module populates.
-    """
+    """Append one canonical JSONL record per tool call this server executes."""
 
     def __init__(
         self,
@@ -54,50 +57,42 @@ class CallLogMiddleware(Middleware):
         self._default_profile = _normalize_default_profile(default_profile)
         self._code_tool_names = _resolve_code_tool_names(code_tool_names)
         self._writes: dict[str, bool] = {}
+        self._writer = CallLogWriter(self._path)
+        self._lock = asyncio.Lock()
 
     def _needs_write_lookup(self, name: str) -> bool:
-        """Whether this row still needs the tool's own classification."""
         return bool(self._path) and name not in self._writes
 
     def _cache_endpoint_write(self, name: str) -> None:
-        """A write route settles the flag; a read route leaves it to the tool.
-
-        A write method is a write whatever the tool claims; a read method is not:
-        ``downloadLogs`` is a GET annotated ``read_only_hint=False`` because it
-        writes a CSV, so caching a GET as a read logs a mutation as a read.
-        """
         endpoint = self._endpoints.get(name)
         if endpoint is not None and is_write_operation(endpoint[0]):
             self._writes[name] = True
 
-    async def _note_annotation_write(self, context: MiddlewareContext, name: str) -> None:
-        """Resolve and cache the write flag for a tool with no endpoint.
-
-        The route map cannot speak for local tools; the live catalog can, via
-        the same public classifier the tool-search gate uses. A missing catalog
-        or unknown tool leaves the name uncached so a later call can try again.
-        """
+    async def _resolve_canonical_tool(self, context: MiddlewareContext, name: str) -> str:
+        """Resolve display/hashed name to canonical ``tool.name`` and cache its write flag."""
         self._cache_endpoint_write(name)
-        if not self._needs_write_lookup(name):
-            return
         fastmcp_context = getattr(context, "fastmcp_context", None)
         if fastmcp_context is None:
-            return
+            return name
+        if not self._needs_write_lookup(name) and parse_hashed_backend_name(name) is None:
+            return name
         try:
-            tool = await fastmcp_context.fastmcp.get_tool(name)
+            tool = await resolve_tool_for_dispatch(fastmcp_context.fastmcp, name)
             if tool is None:
-                return
-            self._writes[name] = is_write_tool(name, self._endpoints, tool)
+                return name
+            canonical = str(getattr(tool, "name", name))
+            self._writes[canonical] = is_write_tool(canonical, self._endpoints, tool)
+            return canonical
         except Exception:
-            # Classifying is observation, not participation: a catalog read or
-            # an annotations accessor that fails must never abort the call.
+            # Classifying is observation, not participation: never abort the call.
             logger.debug("could not read the tool catalog for the call log", exc_info=True)
+            return name
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: CallNext) -> Any:
-        name = str(getattr(context.message, "name", ""))
-        if name in SYNTHETIC_TOOL_NAMES:
+        raw_name = str(getattr(context.message, "name", ""))
+        if raw_name in SYNTHETIC_TOOL_NAMES:
             return await call_next(context)
-        await self._note_annotation_write(context, name)
+        name = await self._resolve_canonical_tool(context, raw_name)
         args = getattr(context.message, "arguments", None) or {}
         try:
             result = await call_next(context)
@@ -113,11 +108,7 @@ class CallLogMiddleware(Middleware):
         return result
 
     async def _record_failure(self, name: str, args: Any, exc: Exception) -> None:
-        """Record a failed call; a recording fault never masks the original error.
-
-        The call's own raise happens in the caller after this returns, so a
-        defect in row construction surfaces as a warning, not a replacement.
-        """
+        """Record a failed call; a recording fault never masks the original error."""
         try:
             await self._record(name, args, ok=False, error=f"{type(exc).__name__}: {exc}")
         # Logging is optional and must never fail the call.
@@ -139,16 +130,24 @@ class CallLogMiddleware(Middleware):
         )
 
     def _record_row_into(self, path: str, tool: str, args: Any, ok: bool, error: str, result: Any) -> None:
-        """Build the row and append it; both off the event loop (``_record`` offloads here)."""
-        append_row(path, self._record_row(tool, args, ok, error, result))
+        """Build the row and append it through the persistent handle (``_record`` offloads here)."""
+        self._writer.write_row(self._record_row(tool, args, ok, error, result))
 
     async def _record(self, tool: str, args: Any, ok: bool, error: str, result: Any = None) -> None:
-        """Append one row off the event loop; a failed write never fails the call.
-
-        The whole row is built on the worker thread: projecting a 2,000-point
-        series is the expensive part, and doing it inline made the log slow the
-        call it merely observes.
-        """
+        """Append one row off the event loop under ``self._lock``; a failed write never fails the call."""
         if not self._path:
             return
-        await asyncio.to_thread(self._record_row_into, self._path, tool, args, ok, error, result)
+        async with self._lock:
+            write = asyncio.to_thread(self._record_row_into, self._path, tool, args, ok, error, result)
+            write_task = asyncio.create_task(write)
+            cancelled = await await_uninterruptibly(write_task)
+            if cancelled:
+                with suppress(Exception, asyncio.CancelledError):
+                    write_task.result()
+                raise asyncio.CancelledError
+            write_task.result()
+
+    async def aclose(self) -> None:
+        """Close the persistent log handle after any in-flight write completes."""
+        async with self._lock:
+            await asyncio.to_thread(self._writer.close)

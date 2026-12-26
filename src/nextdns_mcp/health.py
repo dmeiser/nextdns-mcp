@@ -18,10 +18,10 @@ from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .client import ProbeClientOwner, RawProbeTransport
+from .clients import ProbeClientOwner, RawProbeTransport
 from .config import ConfigurationError
 from .errors import MissingApiKeyError
-from .lifespan import server_resources
+from .resources import server_resources
 
 logger = logging.getLogger(__name__)
 
@@ -52,14 +52,9 @@ class _HealthFailure(NamedTuple):
     Both fields are reported to the server log (`_log_readiness_failure`) and
     never over ``/health``: the HTTP transport is unauthenticated by design, so
     the class and reason would tell any host that can reach the port whether the
-    configured API key is accepted (issue #603).
-
-    Attributes:
-        failure_class: ``"auth"`` or ``"unreachable"``.
-        reason: Short operator-facing explanation. Built only from the HTTP
-            status code, the exception type name, and configuration state, so it
-            can never carry API key material, auth headers, or the upstream
-            response body.
+    configured API key is accepted. The reason is built only from the HTTP
+    status code, the exception type name, and configuration state, so it can
+    never carry API key material, auth headers, or the upstream response body.
     """
 
     failure_class: str
@@ -69,14 +64,14 @@ class _HealthFailure(NamedTuple):
 class ReadinessProber:
     """Owns the ``/health`` readiness cache and single-flight lock for one server.
 
-    Explicit owner for the probe state that used to live in the module-global
-    ``_health_probe_cache`` singleton and its module-global lock. Each
-    ``FastMCP`` server gets its own prober when its ``/health`` route is
-    registered, so two servers embedded in one process keep independent
-    readiness state and never serialize each other's probes.
+    Explicit owner for the probe state: the readiness cache and its
+    single-flight lock live here, never in module globals. Each ``FastMCP``
+    server gets its own prober when its ``/health`` route is registered, so
+    two servers embedded in one process keep independent readiness state and
+    never serialize each other's probes.
 
     The prober also holds the server's probe transport owner
-    (:class:`~nextdns_mcp.client.ProbeClientOwner` on its
+    (:class:`~nextdns_mcp.clients.ProbeClientOwner` on its
     ``ServerResources``), so the transport a probe sends through belongs to
     the same server and is closed by the same lifespan.
     """
@@ -95,12 +90,8 @@ class ReadinessProber:
         returns that probe's result, not a stale or duplicate one.
 
         The probe transport comes from this prober's own
-        :class:`~nextdns_mcp.client.ProbeClientOwner` - the one the serving
-        server's ``ServerResources`` holds (issue #603's ACL-free transport).
-
-        Returns:
-            None when the configured credentials work against NextDNS,
-            otherwise a _HealthFailure describing why the service is not ready.
+        :class:`~nextdns_mcp.clients.ProbeClientOwner` - the one the serving
+        server's ``ServerResources`` holds (the ACL-free probe transport).
         """
         fresh, failure = self._cached()
         if fresh:
@@ -138,10 +129,6 @@ class ReadinessProber:
         authentication state. Only the status code and the exception type
         name are reported, never the API key, the auth headers, or the response
         body.
-
-        Returns:
-            None when NextDNS accepted the credentials, otherwise a
-            _HealthFailure.
         """
         try:
             probe_client = await self._probe_client.get_async()
@@ -172,9 +159,6 @@ def register_health_route(mcp: FastMCP) -> None:
     server, so two embedded servers never share readiness state, and it probes
     through the probe transport owner on the same server's ``ServerResources``,
     so the transport is closed by the same lifespan that owns the route.
-
-    Args:
-        mcp: The FastMCP server to attach the route to.
     """
     prober = ReadinessProber(server_resources(mcp).probe_client)
 
@@ -239,7 +223,7 @@ _CONFIG_ENV_VAR = re.compile(r"NEXTDNS_[A-Z0-9_]+")
 
 Every ConfigurationError the client constructors raise names the setting it
 blames, so the classification reads the variable out of the caught exception
-instead of re-reading os.environ and guessing (issue #785)."""
+instead of re-reading os.environ and guessing."""
 
 
 def _configuration_failure(exc: ConfigurationError) -> _HealthFailure:

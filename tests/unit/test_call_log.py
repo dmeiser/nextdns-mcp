@@ -12,6 +12,7 @@ changed state whatever the tool was called.
 SPDX-License-Identifier: MIT
 """
 
+import contextlib
 import json
 import os
 import stat
@@ -21,6 +22,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from nextdns_mcp import call_log
 from nextdns_mcp.call_log import (
     CALL_LOG_ENV,
     CallLogMiddleware,
@@ -29,7 +31,7 @@ from nextdns_mcp.call_log import (
     result_error,
 )
 from nextdns_mcp.call_log.store import append_row
-from nextdns_mcp.client import is_write_operation
+from nextdns_mcp.constants import is_write_operation
 from nextdns_mcp.server import build_mcp_server
 
 
@@ -285,7 +287,7 @@ class TestCallLogMiddleware:
         a harness that sees no record would conclude the model never tried, when
         in fact the call blew up. The raise itself must reach the caller too.
         """
-        from nextdns_mcp import spec_tools
+        from nextdns_mcp.spec import tools as spec_tools
 
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
         monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
@@ -841,10 +843,8 @@ class TestLogPathIsNotFollowed:
             finished.append("write")
 
         def read() -> None:
-            try:
+            with contextlib.suppress(OSError):
                 read_call_log_rows(str(fifo))
-            except OSError:
-                pass
             finished.append("read")
 
         with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
@@ -1463,3 +1463,205 @@ class TestArch3CallLogFixes:
         mw = CallLogMiddleware(path="")
         row = mw._record_row("generate_prefab_ui", {}, True, "", self._R(prefab_app))
         assert row["evidence"]["components"] == ["DataTable"]
+
+
+class TestCallLogWriter:
+    """The persistent ``0600`` append handle stays open across calls and closes cleanly."""
+
+    def test_reuses_one_open_handle_and_reopens_after_close(self, tmp_path, monkeypatch):
+        from nextdns_mcp.call_log import store
+
+        path = tmp_path / "calls.jsonl"
+        real_open = store._open_log_file
+        opens = 0
+
+        def counting_open(target: str):
+            nonlocal opens
+            opens += 1
+            return real_open(target)
+
+        monkeypatch.setattr(store, "_open_log_file", counting_open)
+        writer = store.CallLogWriter(str(path))
+        writer.write_row({"tool": "a", "ok": True})
+        writer.write_row({"tool": "b", "ok": True})
+        writer.write_row({"tool": "c", "ok": True})
+        assert opens == 1
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+        writer.close()
+        writer.close()
+        writer.write_row({"tool": "d", "ok": True})
+        assert opens == 2
+        writer.close()
+        assert [row["tool"] for row in _rows(path)] == ["a", "b", "c", "d"]
+
+    def test_write_oserror_closes_and_resets_handle(self, tmp_path, monkeypatch, caplog):
+        from nextdns_mcp.call_log import store
+
+        path = tmp_path / "calls.jsonl"
+        real_open = store._open_log_file
+        closed_flags: list[bool] = []
+
+        class FailingWriter:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def write(self, _data: str) -> int:
+                raise OSError("disk full")
+
+            def flush(self) -> None:
+                return None
+
+            def close(self) -> None:
+                self.closed = True
+                closed_flags.append(True)
+
+        attempts = 0
+
+        def fake_open(target: str):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return FailingWriter()
+            return real_open(target)
+
+        monkeypatch.setattr(store, "_open_log_file", fake_open)
+        writer = store.CallLogWriter(str(path))
+        with caplog.at_level("WARNING", logger="nextdns_mcp.call_log"):
+            writer.write_row({"tool": "fail", "ok": False})
+        assert closed_flags == [True]
+        assert any("call log write failed" in r.getMessage() for r in caplog.records)
+
+        writer.write_row({"tool": "ok", "ok": True})
+        writer.close()
+        assert [row["tool"] for row in _rows(path)] == ["ok"]
+
+    @pytest.mark.asyncio
+    async def test_server_lifespan_closes_call_log_middleware(self, monkeypatch, tmp_path):
+        from nextdns_mcp.resources import server_resources
+
+        monkeypatch.setenv("NEXTDNS_API_KEY", "sk-test")
+        monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "off")
+        path = tmp_path / "calls.jsonl"
+        monkeypatch.setenv(CALL_LOG_ENV, str(path))
+
+        server = build_mcp_server()
+        resources = server_resources(server)
+        mw = resources.call_log_middleware
+        assert isinstance(mw, CallLogMiddleware)
+        async with Client(server) as client:
+            await client.call_tool("listProfiles", {}, raise_on_error=False)
+            assert mw._writer._fh is not None
+            assert not mw._writer._fh.closed
+        assert mw._writer._fh is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_record_holds_lock_until_write_finishes_and_aclose_closes_once(tmp_path, monkeypatch):
+    """Cancelling ``_record`` mid-write must not let ``aclose`` close under the live thread."""
+    import asyncio
+    import threading
+
+    from nextdns_mcp.call_log import store
+
+    path = tmp_path / "calls.jsonl"
+    middleware = CallLogMiddleware(path=str(path), endpoints={})
+    entered = threading.Event()
+    release = threading.Event()
+    opens = 0
+    real_open = store._open_log_file
+    real_record = middleware._record_row_into
+
+    def counting_open(p):
+        nonlocal opens
+        opens += 1
+        return real_open(p)
+
+    def blocking_record(p, tool, args, ok, error, result):
+        entered.set()
+        assert release.wait(timeout=5)
+        real_record(p, tool, args, ok, error, result)
+
+    monkeypatch.setattr(store, "_open_log_file", counting_open)
+    monkeypatch.setattr(middleware, "_record_row_into", blocking_record)
+
+    record_task = asyncio.create_task(middleware._record("getProfile", {"profile_id": "abc123"}, ok=True, error=""))
+    assert await asyncio.to_thread(entered.wait, 5)
+    record_task.cancel()
+    close_task = asyncio.create_task(middleware.aclose())
+    try:
+        await asyncio.sleep(0.05)
+        assert not close_task.done()
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await record_task
+    await close_task
+
+    assert opens == 1
+    assert middleware._writer._fh is None
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [row["tool"] for row in rows] == ["getProfile"]
+
+
+def test_evidence_action_walk_handles_non_str_keys_depth_cap_and_scalars() -> None:
+    from nextdns_mcp.call_log.evidence import COMPONENT_MAX_DEPTH, _action_names, _is_action_key
+
+    assert _is_action_key(123) is False
+    assert _action_names("scalar") == set()
+    deep: dict[str, object] = {"action": "showToast"}
+    for _ in range(COMPONENT_MAX_DEPTH + 2):
+        deep = {"onSuccess": deep}
+    assert _action_names(deep) == set()
+    assert _action_names({"onSuccess": "scalar"}) == set()
+    assert _action_names({"onSuccess": [{"action": "showToast"}]}) == {"showToast"}
+
+
+@pytest.mark.asyncio
+async def test_middleware_canonical_lookup_swallows_catalog_error(tmp_path) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    mw = CallLogMiddleware(path=tmp_path / "calls.jsonl", endpoints={})
+    fastmcp = MagicMock()
+    fastmcp.get_tool = AsyncMock(side_effect=RuntimeError("catalog boom"))
+    ctx = MagicMock()
+    ctx.fastmcp_context = MagicMock(fastmcp=fastmcp)
+    assert await mw._resolve_canonical_tool(ctx, "listProfiles") == "listProfiles"
+
+
+PUBLIC_SURFACE = (
+    ("middleware", "CallLogMiddleware"),
+    ("store", "CALL_LOG_ENV"),
+    ("store", "call_log_path"),
+    ("store", "get_call_log"),
+    ("store", "read_call_log_rows"),
+    ("record", "result_error"),
+)
+
+
+@pytest.mark.parametrize(("module", "name"), PUBLIC_SURFACE)
+def test_public_name_resolves_from_the_package_root(module: str, name: str) -> None:
+    """The import path callers use did not move, and each published name has one home.
+
+    ``server_factory.py`` imports ``CallLogMiddleware`` from the package root
+    and the e2e harness reads rows through the same surface; an import that
+    reaches past the package into a submodule would bypass it.
+    """
+    bound = getattr(call_log, name)
+    origin = getattr(bound, "__module__", None)
+    if origin is not None:
+        assert origin == f"nextdns_mcp.call_log.{module}", f"{name} resolves from {origin}, not its owning module"
+    assert name in call_log.__all__, f"{name} is not in the package's public surface"
+
+
+def test_package_root_reports_an_absent_name_as_absent() -> None:
+    """The lazy resolver honours the module ``AttributeError`` contract.
+
+    ``hasattr`` and ``getattr(..., default)`` stay usable on the package root,
+    so a typo is an absent attribute rather than an import attempt.
+    """
+    with pytest.raises(AttributeError, match="has no attribute 'CallLogMiddlewar'"):
+        _ = call_log.CallLogMiddlewar
+    assert not hasattr(call_log, "CallLogMiddlewar")
+    assert getattr(call_log, "CallLogMiddlewar", None) is None

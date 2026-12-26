@@ -24,7 +24,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 if TYPE_CHECKING:
     from scripts import release_json
 else:
-    import release_json  # type: ignore[import-not-found]
+    import release_json
 
 _EXACT_VERSION = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 _SHA256 = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -47,7 +47,8 @@ def _release_for_version(release_file: Path, version: str) -> dict[str, object]:
     release = releases.get(version) if isinstance(releases, dict) else None
     if not isinstance(release, dict):
         raise SystemExit(f"missing Deno release metadata for version {version} in {release_file}")
-    return release
+    loaded: dict[str, object] = release
+    return loaded
 
 
 def _resolve_value(release: dict[str, object], field: str) -> object:

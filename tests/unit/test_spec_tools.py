@@ -18,7 +18,8 @@ import yaml
 from fastmcp import Client, FastMCP
 
 from nextdns_mcp import server as server_module
-from nextdns_mcp import spec_tools, transport
+from nextdns_mcp import transport
+from nextdns_mcp.spec import tools as spec_tools
 
 SPEC_OPERATIONS = 79
 WITHHELD = ("streamLogs",)
@@ -32,8 +33,9 @@ COMPOSITES = (
 def _fake_api(payload: dict[str, Any], calls: list[Any]):
     """Stand in for the HTTP layer, recording how the endpoint was addressed."""
 
-    async def _request(method, url, params=None, json_body=None, **extra):
-        calls.append({"method": method, "url": url, "params": params, "body": json_body, **extra})
+    async def _request(method, url, params=None, json_body=None, content=None, **extra):
+        body = json.loads(content) if content is not None else json_body
+        calls.append({"method": method, "url": url, "params": params, "body": body, **extra})
         return payload
 
     return _request
@@ -63,12 +65,11 @@ class TestSpecLoaderChoice:
         spec_tools.load_spec()
         assert used == [yaml.CSafeLoader]
 
-    def test_the_fallback_loader_returns_the_same_document(self, monkeypatch):
+    def test_the_shipped_document_matches_safe_load_with_c_loader(self, monkeypatch):
         expected = yaml.safe_load(spec_tools.SPEC_PATH.read_text(encoding="utf-8"))
-        monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
         used = self._spy_on_yaml_load(monkeypatch)
         assert spec_tools.load_spec() == expected
-        assert used == [yaml.SafeLoader]
+        assert used == [yaml.CSafeLoader]
 
 
 class TestGeneratedCatalog:
@@ -299,7 +300,11 @@ class TestToolCall:
             path="/weird/{thing_id}",
             summary="Weird",
             description="",
-            flat_param_schema={"properties": {}, "required": ["thing_id"]},
+            flat_param_schema={
+                "type": "object",
+                "properties": {"thing_id": {"type": "string"}},
+                "required": ["thing_id"],
+            },
             parameter_map={},
         )
 
@@ -316,7 +321,7 @@ class TestToolCall:
             calls.append({"profile_id": profile_id})
             return {"path": "/tmp/x.csv", "bytes": 10}
 
-        monkeypatch.setattr(logs_module, "_download_logs_to_tempfile", fake_download)
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", fake_download)
         tool = self._tool(monkeypatch, calls, "downloadLogs")
         result = await tool.run({"profile_id": "abc123"})
         assert result.structured_content == {"path": "/tmp/x.csv", "bytes": 10}
@@ -449,7 +454,9 @@ class TestRegistration:
 
         async with Client(build_mcp_server()) as client:
             names = [tool.name for tool in await client.list_tools()]
-        assert len(names) == SPEC_OPERATIONS - len(WITHHELD) + len(COMPOSITES)
+        from nextdns_mcp.apps.analytics import analytics_app_only_tool_names
+
+        assert len(names) == SPEC_OPERATIONS - len(WITHHELD) + len(COMPOSITES) + len(analytics_app_only_tool_names())
         assert "addToDenylist" in names
         assert "manageLists" not in names
 
@@ -470,17 +477,18 @@ class TestRegistration:
         # needs here is the accepted interval range and the worked example.
         assert "interval`` must be between 60 and 86400 seconds" in tools["plotAnalytics"].description
         # WORK-649: composites carry the same human-readable titles as spec tools.
-        from nextdns_mcp.spec_tools import title_of
+        from nextdns_mcp.spec.titles import title_of
 
         for name in COMPOSITES:
             assert tools[name].title == title_of(name)
 
-    async def test_a_composite_is_found_by_search(self, monkeypatch):
+    async def test_a_composite_is_found_by_search_or_pinned_listing(self, monkeypatch):
         monkeypatch.setenv("NEXTDNS_API_KEY", "k")
         monkeypatch.setenv("NEXTDNS_TOOL_SEARCH", "bm25")
         from nextdns_mcp.server import build_mcp_server
 
         async with Client(build_mcp_server()) as client:
+            listed = {tool.name for tool in await client.list_tools()}
             found = await client.call_tool("search_tools", {"query": "DNS-over-HTTPS lookup"}, raise_on_error=False)
             hits = [hit["name"] for hit in (found.structured_content or {})["result"]]
             charted = await client.call_tool(
@@ -488,7 +496,8 @@ class TestRegistration:
             )
             chart_hits = [hit["name"] for hit in (charted.structured_content or {})["result"]]
         assert hits[0] == "dohLookup"
-        assert chart_hits[0] in ("plotAnalytics", "overviewDashboard")
+        assert {"plotAnalytics", "overviewDashboard"} <= listed
+        assert "plotAnalytics" not in chart_hits and "overviewDashboard" not in chart_hits
 
     async def test_loose_argument_types_are_coerced_before_the_call(self, monkeypatch):
         """A client that sends "20" for an integer parameter means 20.
@@ -520,7 +529,12 @@ class TestRegistration:
 
         async with Client(build_mcp_server()) as client:
             listed = await client.list_tools()
-            assert [tool.name for tool in listed] == ["search_tools", "call_tool"]
+            assert {tool.name for tool in listed} == {
+                "overviewDashboard",
+                "plotAnalytics",
+                "search_tools",
+                "call_tool",
+            }
             found = await client.call_tool(
                 "search_tools", {"query": "add a domain to the denylist"}, raise_on_error=False
             )
@@ -551,17 +565,17 @@ class TestPublishedTitles:
 
     @pytest.mark.parametrize(("operation_id", "expected"), CASES)
     def test_the_title_splits_the_camel_case(self, operation_id, expected):
-        from nextdns_mcp.spec_tools import title_of
+        from nextdns_mcp.spec.titles import title_of
 
         assert title_of(operation_id) == expected
 
     def test_an_id_with_no_word_characters_falls_back_to_the_id_itself(self):
-        from nextdns_mcp.spec_tools import title_of
+        from nextdns_mcp.spec.titles import title_of
 
         assert title_of("") == ""
 
     def test_every_published_tool_carries_a_segmented_title(self):
-        from nextdns_mcp import spec_tools as spec
+        from nextdns_mcp import spec
 
         for route in spec.spec_routes(spec.load_spec()):
             if not route.operation_id:
@@ -575,8 +589,8 @@ class TestDescriptionsSteerTheReader:
     """The two descriptions gemma-4-12b read before choosing a worse tool."""
 
     def _describe(self, operation_id):
-        from nextdns_mcp import spec_tools as spec
-        from nextdns_mcp.spec_descriptions import describe
+        from nextdns_mcp import spec
+        from nextdns_mcp.spec.descriptions import describe
 
         for route in spec.spec_routes(spec.load_spec()):
             if route.operation_id == operation_id:
@@ -589,8 +603,16 @@ class TestDescriptionsSteerTheReader:
         assert "embeds every section" in text
 
     def test_a_whole_collection_write_points_at_the_entry_tools(self):
-        """Its old wording ("instead of adding or removing entries one at a time")
-        read as encouragement to use it FOR a remove - which gemma did."""
+        """Replace descriptions name the real sibling entry tools with no placeholders."""
         text = self._describe("replaceSecurityTLDs")
-        assert "SET THE WHOLE COLLECTION" in text
-        assert "removeFromX" in text
+        assert "addSecurityTLD" in text
+        assert "removeSecurityTLD" in text
+        assert "removeFromX" not in text
+
+    def test_no_openapi_placeholder_tokens_remain(self):
+        from nextdns_mcp import spec
+
+        for route in spec.spec_routes(spec.load_spec()):
+            desc = route.description or ""
+            for token in ("addToX", "removeFromX", "updateXEntry"):
+                assert token not in desc, f"{route.operation_id} still contains {token}"

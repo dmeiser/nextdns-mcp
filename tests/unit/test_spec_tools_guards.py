@@ -18,15 +18,21 @@ from typing import Any, cast
 import pytest
 
 from nextdns_mcp import server as server_module
-from nextdns_mcp import spec_arguments, spec_series, spec_tools, spec_validation, transport
+from nextdns_mcp import transport
+from nextdns_mcp import utils as utils_module
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.spec import normalize as spec_arguments
+from nextdns_mcp.spec import schema as spec_validation
+from nextdns_mcp.spec import series as spec_series
+from nextdns_mcp.spec import tools as spec_tools
 
 
 def _fake_api(payload: dict[str, Any], calls: list[Any]):
     """Stand in for the HTTP layer, recording how the endpoint was addressed."""
 
-    async def _request(method, url, params=None, json_body=None, **extra):
-        calls.append({"method": method, "url": url, "params": params, "body": json_body, **extra})
+    async def _request(method, url, params=None, json_body=None, content=None, **extra):
+        body = json.loads(content) if content is not None else json_body
+        calls.append({"method": method, "url": url, "params": params, "body": body, **extra})
         return payload
 
     return _request
@@ -147,7 +153,6 @@ class TestRefusalsBeforeTransport:
         assert calls == []
 
     async def test_a_null_path_value_is_missing_not_the_text_none(self, monkeypatch, calls):
-        """An explicit null for a path parameter means "not filled in"."""
         tool = self._tool(monkeypatch, calls, "getDenylist")
         result = await tool.run({"profile_id": None})
         payload = result.structured_content
@@ -183,18 +188,23 @@ class TestRefusalsBeforeTransport:
 
     def test_many_schema_violations_are_named_then_counted(self):
         """Up to five violations are named; the rest are counted, not hidden."""
-        from types import SimpleNamespace
+        import pydantic_core
 
-        problems = [SimpleNamespace(absolute_path=[f"f{i}"], message=f"bad {i}") for i in range(7)]
-        described = spec_validation._describe_schema_errors(problems[: spec_validation._SCHEMA_ERROR_LIMIT], 2)
-        assert "f0: bad 0" in described
-        assert "f4: bad 4" in described
-        assert "f5" not in described.split("; and")[0]
+        schema = {
+            "type": "array",
+            "items": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
+        }
+        validator = spec_validation.compile_schema(schema)
+        with pytest.raises(pydantic_core.ValidationError) as exc_info:
+            validator.validate_python([{} for _ in range(7)])
+        described = spec_validation.format_validation_errors(exc_info.value, prefix="body")
+        assert "body.0.id:" in described
+        assert "body.4.id:" in described
+        assert "body.5.id" not in described.split("; and")[0]
         assert "and 2 more" in described
 
     def test_a_root_schema_violation_is_located_at_the_arguments(self):
-        error = SimpleNamespace(absolute_path=[])
-        assert spec_validation._schema_error_where(error) == "<arguments>"
+        assert utils_module._format_error_location(()) == "<arguments>"
 
 
 class TestDelegationGuardsRunFirst:
@@ -216,7 +226,7 @@ class TestDelegationGuardsRunFirst:
             calls.append({"profile_id": profile_id})
             return {"ok": True}
 
-        monkeypatch.setattr(logs_module, "_download_logs_to_tempfile", fake_download)
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", fake_download)
         return spec_tools.SpecApiTool(
             {r.operation_id: r for r in spec_tools.spec_routes()}["downloadLogs"],
             delegated_handler=server_module._DELEGATED_HANDLERS["downloadLogs"],
@@ -254,7 +264,7 @@ class TestDelegationGuardsRunFirst:
             calls.append({"profile_id": profile_id})
             return {"code": "http_error", "error": "HTTP error while downloading logs"}
 
-        monkeypatch.setattr(logs_module, "_download_logs_to_tempfile", failing_download)
+        monkeypatch.setattr(logs_module, "download_logs_to_tempfile", failing_download)
         tool = spec_tools.SpecApiTool(
             {r.operation_id: r for r in spec_tools.spec_routes()}["downloadLogs"],
             delegated_handler=server_module._DELEGATED_HANDLERS["downloadLogs"],
@@ -264,23 +274,48 @@ class TestDelegationGuardsRunFirst:
         assert result.structured_content["code"] == "http_error"
         assert calls == [{"profile_id": "abc123"}]
 
-    async def test_a_resolver_error_that_is_not_missing_is_forwarded_typed(self, monkeypatch, calls):
-        """Whatever else the resolver answers is the caller's answer, verbatim.
-
-        The shape guards above catch every malformed id a caller can send
-        through the public surface, so this pins the forwarding contract
-        itself: a resolver error other than \"missing\" (an access denial, for
-        instance) must reach the caller as the typed payload rather than be
-        swallowed into a downloader call with a None profile.
-        """
+    async def test_delegated_download_logs_uses_default_profile_uniformly(self, monkeypatch, calls):
+        """ADR 0001 §5: NEXTDNS_DEFAULT_PROFILE applies uniformly, including downloadLogs."""
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "def123")
         tool = self._downloader(monkeypatch, calls)
-        denial = {"code": "access_denied", "error": "profile abcdef is not readable"}
-        monkeypatch.setattr(spec_tools, "resolve_profile_id", lambda pid, **kwargs: (None, denial))
-        result = await tool.run({"profile_id": "abcdef"})
-        payload = result.structured_content
-        assert result.is_error, "a resolver denial is an error, not a result"
-        assert payload == denial
-        assert calls == [], "the delegation must not run when the resolver refused"
+        result = await tool.run({})
+        assert not result.is_error
+        assert calls == [{"profile_id": "def123"}]
+
+    @pytest.mark.parametrize("bad_default", ["a/b", "ab%cd", "../abc", "nope", "abcdefg123456", "ab cd"])
+    @pytest.mark.parametrize("omit_argument", [True, False])
+    async def test_malformed_default_profile_is_refused_on_delegated_download(
+        self, monkeypatch, calls, bad_default, omit_argument
+    ):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", bad_default)
+        tool = self._downloader(monkeypatch, calls)
+        args = {} if omit_argument else {"profile_id": None}
+        result = await tool.run(args)
+        assert result.is_error
+        assert result.structured_content is not None
+        assert result.structured_content["code"] == ErrorCode.INVALID_PROFILE_ID
+        assert calls == []
+
+    @pytest.mark.parametrize("bad_default", ["a/b", "ab%cd", "../abc", "nope", "abcdefg123456", "ab cd"])
+    async def test_malformed_default_profile_is_refused_on_generated_routes(self, monkeypatch, bad_default):
+        calls: list[Any] = []
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", bad_default)
+        monkeypatch.setattr(spec_tools, "api_request_payload", _fake_api({"data": []}, calls))
+        route = {r.operation_id: r for r in spec_tools.spec_routes()}["getDenylist"]
+        tool = spec_tools.SpecApiTool(route)
+        for args in ({}, {"profile_id": "  "}):
+            result = await tool.run(args)
+            assert result.is_error
+            assert result.structured_content is not None
+            assert result.structured_content["code"] == ErrorCode.INVALID_PROFILE_ID
+        assert calls == []
+
+    async def test_explicit_profile_id_still_wins_over_malformed_default(self, monkeypatch, calls):
+        monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "bad/id")
+        tool = self._downloader(monkeypatch, calls)
+        result = await tool.run({"profile_id": "abc123"})
+        assert not result.is_error
+        assert calls == [{"profile_id": "abc123"}]
 
 
 class TestRequestBodyByteCeiling:
@@ -363,7 +398,7 @@ class TestSchemaErrorTextIsBounded:
         tool = spec_tools.SpecApiTool({r.operation_id: r for r in spec_tools.spec_routes()}["getAnalyticsStatusSeries"])
         payload = (await tool.run({"profile_id": "abc123", "from": "-1d", "partials": "x" * 5000})).structured_content
         assert payload["code"] == "invalid_argument"
-        assert "x" * (spec_validation._SCHEMA_ERROR_MSG_CHARS + 1) not in payload["error"]
+        assert "x" * (utils_module.VALIDATION_DETAIL_MSG_CHARS + 1) not in payload["error"]
         assert len(payload["error"]) < 1200
         assert calls == []
 
@@ -464,7 +499,6 @@ class TestGeneratedSeriesBudget:
         assert calls, "the guard bounds what is returned, after the bounded fetch"
 
     async def test_a_budgeted_series_answer_passes_the_ceiling(self, monkeypatch, calls):
-        """A small, budgeted answer goes through untouched."""
         tool = self._tool(monkeypatch, calls)
         result = await tool.run({"profile_id": "abc123", "from": "-365d", "interval": 86400})
         assert result.structured_content == {"data": []}
@@ -545,8 +579,8 @@ class TestSeriesStreamCeilingWiring:
 
         shipped = spec_series.transport_capabilities(spec_tools.api_request_payload)
         other = spec_series.transport_capabilities(injected)
-        assert shipped == (True, True)
-        assert other == (True, False)
+        assert shipped == (True, True, True)
+        assert other == (True, False, False)
 
         cap = {"max_response_bytes": spec_tools.MAX_SERIES_RESPONSE_BYTES}
         assert spec_series.ceiling_measured_on_the_wire(shipped, cap)
@@ -584,22 +618,13 @@ class TestSchemaProblemStreamIsBounded:
     def calls(self):
         return []
 
-    def test_retention_stops_at_the_rendered_few_and_counting_at_the_cap(self):
-        import jsonschema as js
-
-        validator = js.Draft202012Validator({"type": "array", "items": {"required": ["id"]}})
-        body = [{"wrong": i} for i in range(1500)]
-        kept, extra = spec_validation._schema_problems(validator, body)
-        assert len(kept) == spec_validation._SCHEMA_ERROR_LIMIT
-        assert extra == spec_validation._SCHEMA_ERROR_COUNT_CAP
-
-    async def test_an_over_cap_violation_tail_says_at_least(self, monkeypatch, calls):
+    async def test_an_over_cap_violation_count_reports_remaining(self, monkeypatch, calls):
         monkeypatch.setattr(spec_tools, "api_request_payload", _fake_api({"data": []}, calls))
         tool = spec_tools.SpecApiTool({r.operation_id: r for r in spec_tools.spec_routes()}["replaceDenylist"])
-        body = [{"wrong": i} for i in range(spec_validation._SCHEMA_ERROR_COUNT_CAP + 100)]
+        body = [{"wrong": i} for i in range(1500)]
         payload = (await tool.run({"profile_id": "abc123", "body": body})).structured_content
         assert payload["code"] == "invalid_argument"
-        assert f"and at least {spec_validation._SCHEMA_ERROR_COUNT_CAP} more" in payload["error"]
+        assert "and 1495 more" in payload["error"]
         assert calls == []
 
 
@@ -688,16 +713,18 @@ class TestLegacyInjectedTransportCompatibility:
 
         async def star(method, url, **extra): ...
 
-        assert not spec_series._transport_accepts_cap(legacy)
-        assert spec_series._transport_accepts_cap(modern)
-        assert spec_series._transport_accepts_cap(star)
+        assert not spec_series.transport_capabilities(legacy).accepts_cap
+        assert spec_series.transport_capabilities(modern).accepts_cap
+        assert spec_series.transport_capabilities(star).accepts_cap
 
     def test_the_default_transport_supports_the_cap(self):
-        assert spec_series._transport_accepts_cap(spec_tools.api_request_payload)
+        caps = spec_series.transport_capabilities(spec_tools.api_request_payload)
+        assert caps.accepts_cap
+        assert caps.accepts_content
 
     def test_a_callable_without_an_introspectable_signature_is_treated_as_legacy(self):
         """The unpriced path still enforces the ceiling, so the guess is safe the only way."""
-        assert not spec_series._transport_accepts_cap(iter)  # builtin whose signature() raises ValueError
+        assert not spec_series.transport_capabilities(iter).accepts_cap  # builtin whose signature() raises ValueError
 
 
 class TestTransportCapabilityProbeIsPerTool:
@@ -791,26 +818,10 @@ def test_a_big_non_series_payload_is_not_refused_by_the_series_backstop():
     assert spec_series.series_refusal(route, big) is None
 
 
-def test_truncate_description_no_boundary():
-    from nextdns_mcp import spec_descriptions
-
-    out = spec_descriptions._truncate_description("a" * 2000, 100)
-    assert len(out) == 100
-
-
-def test_truncate_description_prefers_boundary():
-    from nextdns_mcp import spec_descriptions
-
-    text = "x" * 30 + "\n" + "y" * 30
-    out = spec_descriptions._truncate_description(text, 40)
-    assert len(out) <= 40
-    assert out.endswith("x")
-
-
 def test_empty_write_refusal_branches():
     from types import SimpleNamespace
 
-    from nextdns_mcp import spec_tools
+    from nextdns_mcp.spec import tools as spec_tools_mod
 
     route = SimpleNamespace(
         method="PATCH",
@@ -818,9 +829,10 @@ def test_empty_write_refusal_branches():
         description="",
         path="/x",
         flat_param_schema={},
+        parameter_map={},
         summary="",
     )
-    tool = spec_tools.SpecApiTool(route=route)
+    tool = spec_tools_mod.SpecApiTool(route=route)
     res = tool._empty_write_refusal("PATCH", None)
     assert res is not None and res.is_error
     res2 = tool._empty_write_refusal("PATCH", {})
@@ -830,17 +842,19 @@ def test_empty_write_refusal_branches():
 
 
 def test_split_body_drops_none():
+    from types import SimpleNamespace
 
-    located = [("typoSquatting", "typoSquatting", "body")]
-    args = {"typoSquatting": None}
-    body = spec_arguments._split_body_arguments(located, args)
+    route = SimpleNamespace(
+        path="/x", parameter_map={"typoSquatting": {"openapi_name": "typoSquatting", "location": "body"}}
+    )
+    _path, _query, body = spec_arguments.split_arguments(route, {"typoSquatting": None})
     assert body is None
 
 
 def test_empty_write_run_path():
     from types import SimpleNamespace
 
-    from nextdns_mcp import spec_tools
+    from nextdns_mcp.spec import tools as spec_tools_mod
 
     route = SimpleNamespace(
         method="PATCH",
@@ -851,7 +865,7 @@ def test_empty_write_run_path():
         summary="",
         parameter_map={},
     )
-    tool = spec_tools.SpecApiTool(route=route)
+    tool = spec_tools_mod.SpecApiTool(route=route)
     tool._request_refusal = lambda args: None
 
     async def main():
@@ -969,12 +983,10 @@ class TestPlotsSpecToolsImportCycle:
         import sys
 
         code = (
-            "import sys; import nextdns_mcp.tools.plots; sys.exit(1 if 'nextdns_mcp.spec_tools' in sys.modules else 0)"
+            "import sys; import nextdns_mcp.apps.plots; sys.exit(1 if 'nextdns_mcp.spec.tools' in sys.modules else 0)"
         )
         result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-        assert result.returncode == 0, (
-            "tools.plots pulled in spec_tools again (import cycle restored): " + result.stderr
-        )
+        assert result.returncode == 0, "apps.plots pulled in spec.tools again (import cycle restored): " + result.stderr
 
     def test_the_series_ceiling_lives_in_transport(self):
 

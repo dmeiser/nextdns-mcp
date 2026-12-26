@@ -27,7 +27,6 @@ __pycache__/
 *.pyd
 .venv/
 venv/
-.mypy_cache/
 .ruff_cache/
 
 tests/

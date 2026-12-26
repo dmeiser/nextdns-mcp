@@ -4,6 +4,8 @@ SPDX-License-Identifier: MIT
 """
 
 import asyncio
+import base64
+import gzip
 import os
 import socket
 import subprocess
@@ -50,6 +52,18 @@ def _external_assets(html: str) -> list[str]:
     return parser.urls
 
 
+def _decoded_renderer_js(html: str) -> str:
+    """Gunzip the packed renderer's base64 ``prefab-js`` payload back to JS source.
+
+    The document ships its JS as inert base64 gzip, so the #750 oracle strings
+    only survive in the decoded payload, never in the wire bytes.
+    """
+    marker = '<script type="text/plain" id="prefab-js">'
+    start = html.index(marker) + len(marker)
+    end = html.index("</script>", start)
+    return gzip.decompress(base64.b64decode(html[start:end])).decode("utf-8")
+
+
 @pytest.mark.asyncio
 async def test_every_ui_resource_is_bundled_with_no_external_csp(monkeypatch: pytest.MonkeyPatch) -> None:
     """The #750 oracle: both composites and the generative tool run without CDN assets or origins.
@@ -78,8 +92,10 @@ async def test_every_ui_resource_is_bundled_with_no_external_csp(monkeypatch: py
                 # The pinned renderer bundles the same streaming-capable bundle in
                 # both modes; the empty CSP, not the absence of this handler, is
                 # what keeps partial tool input from starting browser-side Python.
-                assert "ontoolinputpartial" in resource.text
-                assert "cdn.jsdelivr.net/pyodide/" in resource.text
+                # The bridge strings travel inside the packed payload now.
+                decoded_js = _decoded_renderer_js(resource.text)
+                assert "ontoolinputpartial" in decoded_js
+                assert "cdn.jsdelivr.net/pyodide/" in decoded_js
 
 
 def _free_port() -> int:
@@ -153,8 +169,3 @@ def test_bundled_resources_read_over_streamable_http() -> None:
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait(timeout=10)
-
-
-@pytest.mark.parametrize("dockerfile", ("Dockerfile", "Dockerfile.alpine"))
-def test_both_images_default_to_the_bundled_renderer(dockerfile: str) -> None:
-    assert "PREFAB_BUNDLED_RENDERER=1" in (_REPO_ROOT / dockerfile).read_text(encoding="utf-8")

@@ -206,7 +206,8 @@ def _list_update_check(rest: Any, verify_data: dict[str, Any], endpoint: str) ->
     ok = verdict == common.ENTRY_FOUND and flag is False
     return _outcome(
         ok,
-        f"list {verify_data['name']} entry {verify_data['values'][0]!r} did not read back inactive ({verdict}: active={flag!r})",
+        f"list {verify_data['name']} entry {verify_data['values'][0]!r} "
+        f"did not read back inactive ({verdict}: active={flag!r})",
         {
             "endpoint": endpoint,
             "verified_inactive": ok,
@@ -360,7 +361,8 @@ def _plot_profile_id(client: Any, pid: str) -> str:
     environment is not a fallback, or a config that deliberately clears the
     plot profile gets silently overridden by the ambient value.
     """
-    return getattr(client, "plot_profile", "") or pid
+    target: str = getattr(client, "plot_profile", "")
+    return target or pid
 
 
 async def _verify_plot_step(

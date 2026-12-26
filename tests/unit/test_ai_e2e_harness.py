@@ -981,7 +981,7 @@ class TestConsolidatedHelpers:
             assert not hasattr(ai_e2e_checklist, name), f"ai_e2e_checklist re-declares {name}"
             assert getattr(harness, name) is getattr(harness.common, name)
         # The analytics tool table keys ARE the metric list; no parallel copy.
-        assert harness.AGGREGATE_METRICS == list(harness.common._ANALYTICS_TOOLS)
+        assert list(harness.common._ANALYTICS_TOOLS) == harness.AGGREGATE_METRICS
         assert set(harness.common._SETTINGS_OPS) == set(harness.SETTINGS_CATEGORIES)
 
     def test_payload_unwrappers_are_shared(self, harness):

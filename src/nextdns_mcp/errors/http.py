@@ -37,7 +37,6 @@ MAX_ERROR_JSON_BYTES = 256 * 1024
 
 
 def _is_error_object_bytes(raw: bytes) -> bool:
-    """True when a response body is within the error budget and starts a JSON object."""
     return len(raw) <= MAX_ERROR_JSON_BYTES and raw[:BODY_SLICE_BYTES].lstrip().startswith(b"{")
 
 
@@ -79,23 +78,17 @@ def http_error_payload(message: str, exc: Exception, fallback_code: str = ErrorC
     If the failed response body is a structured JSON error, its fields are
     surfaced so they are not lost, with every string (top level or nested in
     dicts and lists) bounded at ``MAX_RESPONSE_BODY_CHARS`` and the payload
-    flagged with ``response_body_truncated`` when any value was cut (issue
-    #297). Bodies past ``MAX_ERROR_JSON_BYTES`` or not shaped as a JSON object
+    flagged with ``response_body_truncated`` when any value was cut. Bodies
+    past ``MAX_ERROR_JSON_BYTES`` or not shaped as a JSON object
     are never decoded; the bounded prefix stands in for them. Otherwise a
     generic payload built from ``fallback_code`` is returned, always carrying
     ``status_code`` when the response has one. The composed payload is finally
     capped at ``MAX_ERROR_PAYLOAD_CHARS`` so no error result can flood the
     caller's context. (ACL denials do not reach this helper: the
     access-control layer raises the typed ``AccessDeniedError`` instead of
-    faking a response.)
-
-    Args:
-        message: The human-readable message used when no structured body exists.
-        exc: The caught exception; a ``response`` attribute is read when present.
-        fallback_code: Typed code used when the body is not a structured error.
-
-    Returns:
-        A standardized error payload dict.
+    faking a response.) ``message`` is only what the caller reports when no
+    structured body exists; ``fallback_code`` only applies when the body is
+    not a structured error.
     """
     response = getattr(exc, "response", None)
     status_code = getattr(response, "status_code", None) if response is not None else None
@@ -126,7 +119,8 @@ def _set_transport_status_code(payload: dict[str, Any], status_code: Any) -> Non
 
 
 def _normalize_structured_fields(payload: dict[str, Any], fallback_code: str, status_code: Any) -> None:
-    """Normalize ``code`` and ``status_code`` in a structured upstream error payload."""
+    """An upstream ``code`` may be missing, blank, or non-string; substituting
+    the fallback keeps every payload's ``code`` typed and branchable."""
     code = payload.get("code")
     if not isinstance(code, str) or not code.strip():
         payload["code"] = fallback_code
@@ -163,7 +157,7 @@ def _attach_error_body(payload: dict[str, Any], response: Any) -> None:
 
     An unparseable body is the only case where the text stands in for a
     diagnosis, so it is included - but bounded, because the payload goes into
-    an LLM context and a 2 MB HTML error page does not (issue #297). The
+    an LLM context and a 2 MB HTML error page does not. The
     ``response_body_truncated`` flag covers both ways content was dropped: a
     character cut at the cap, and a byte slice that stopped short of the body.
     """

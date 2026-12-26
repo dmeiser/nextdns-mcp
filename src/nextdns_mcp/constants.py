@@ -8,9 +8,8 @@ control layer (``client``), the API transport (``transport``), the call log
 definitions, and none of them has to import another to say what a profile id
 looks like, which HTTP methods change state, which tool names belong to the
 disclosure transform, which hosts count as loopback, or which bytes may not
-appear in a log line. A shared home breaks the old ``utils`` -> ``client`` edge
-and keeps the synthetic-tool name set a single definition shared by the log and
-the transform. The control-character class lives here rather than in ``utils``
+appear in a log line. A shared home keeps the synthetic-tool name set a single
+definition shared by the log and the transform. The control-character class lives here rather than in ``utils``
 because the logging layer cannot reach ``utils``: ``utils`` imports ``config``
 and ``config`` imports ``logging_config``, so that edge would close a cycle.
 The DoH answer
@@ -38,22 +37,12 @@ LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 # trailing newline, so ``"abc123\n"`` validated as a profile id. An upstream
 # ``/profiles/abc123%0a/settings`` decodes to exactly that, and the newline keeps
 # the id out of the ``NEXTDNS_PROTECTED_PROFILES`` denylist comparison, so the
-# request was classified against a profile the ACL never named (issue #747).
+# request was classified against a profile the ACL never named.
 SAFE_PROFILE_ID_PATTERN = re.compile(r"\A[a-z0-9]{6,10}\Z")
 
 PROFILE_ID_HINT = "the profile id is 6 to 10 characters; listProfiles() returns the ids this API key can access"
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-
-# The one renderer document this server advertises. The composite app tools and
-# the generative tool publish the same bundled HTML (``prefab_ui`` builds both
-# resources from ``get_renderer_html(mode="bundled")``), so advertising it under
-# upstream's second ``ui://prefab/generative.html`` URI made a host that rendered
-# a composite result and a generated result transfer the same bytes twice, with
-# no URI a host cache could deduplicate. The name lives here because both
-# consumers publish it and ``server`` must not import ``generative`` at module
-# scope (issue #780 keeps the Prefab UI tree out of catalog reads).
-RENDERER_RESOURCE_URI = "ui://nextdns/renderer.html"
 
 SYNTHETIC_TOOL_NAMES = frozenset({"search_tools", "call_tool"})
 
@@ -88,7 +77,7 @@ DNS_STATUS_CODES = {
 CONTROL_CHARS_PATTERN = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f]")
 
 # Upstream labels are data, not client formatting: strip invisible bidi/zero-width controls and
-# U+2028/U+2029, which some clients render as line breaks (issue #763).
+# U+2028/U+2029, which some clients render as line breaks.
 _LABEL_BIDI_CHARS_RE = re.compile(
     r"[\u061c\u180e\u200b-\u200f\u202a-\u202e\u2028-\u2029\u2060-\u206f\ufeff\U000e0000-\U000e007f]"
 )
@@ -103,13 +92,24 @@ def sanitize_template_text(value: str) -> str:
     return _BRACE_RUN_RE.sub(lambda match: " ".join(match.group()), text)
 
 
+# Shared chart palette (pure leaf constants used by charts, apps.themes, and generative Theme allowlist).
+DEFAULT_BAR_COLOR = "#3b82f6"
+BLOCKED_BAR_COLOR = "#ef4444"
+DASHBOARD_THEME_CSS = (
+    "\n:root, .dark {\n"
+    f"  --chart-1: {DEFAULT_BAR_COLOR};\n"
+    "  --chart-2: #10b981;\n"
+    "  --chart-3: #f59e0b;\n"
+    f"  --chart-4: {BLOCKED_BAR_COLOR};\n"
+    "  --chart-5: #8b5cf6;\n"
+    "}\n"
+)
+
 # The ceiling on one tool result, in bytes. The render path
-# (``generative.generate_prefab_ui``), the hand-written chart and dashboard
-# surfaces (``chart_ui.bounded_app_result``) and the sandbox's bounded stdout
-# read (``generative_sandbox``, which derives its wire-line cap from it) all
-# measure against this one number. It was written out separately in the render
-# and chart layers, which is how the two ceilings came to measure the same
-# payload differently.
+# (``apps.generative.provider``), the curated chart and dashboard
+# surfaces (``apps.themes.bounded_app_view``) and the sandbox's bounded stdout
+# read (``apps.generative.sandbox``, which derives its wire-line cap from it) all
+# measure against this one number.
 MAX_RESULT_BYTES = 256 * 1024
 
 # The separators the compact stdlib form uses. ``json.dumps`` defaults put a

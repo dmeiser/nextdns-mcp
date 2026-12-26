@@ -22,8 +22,8 @@ from typing import Any
 
 import httpx
 
-from ... import client
-from ...errors import ConfigurationError, ErrorCode, error_payload, http_error_payload
+from ... import clients as client
+from ...errors import ErrorCode, error_payload, http_error_payload
 from ...transport import access_denied_payload_for
 from . import redirects, retention, stream
 from .guard import DownloadRedirectRefusedError
@@ -39,15 +39,15 @@ async def _download_logs_controlled(
     Returns a ``(payload, downloaded)`` pair; ``downloaded`` is True only when
     the whole body was written, which is what tells the caller's cleanup guard
     to keep the file. HTTP and unexpected errors are re-raised for the caller's
-    handlers, in the same order the single-function version caught them.
+    handlers.
     """
     try:
-        payload = await redirects._stream_download_to_path(profile_id, path, account_bytes)
+        payload = await redirects.stream_download_to_path(profile_id, path, account_bytes)
         return payload, True
     except DownloadRedirectRefusedError as e:
         # The refusal contains only scheme and host, keeping the signed URL's
         # query out of logs and the typed payload.
-        logger.warning(f"Refusing log download redirect: {e}")
+        logger.warning("Refusing log download redirect: %s", e)
         return (
             error_payload(
                 ErrorCode.HTTP_ERROR, "Refusing log download redirect to a non-public or non-https destination"
@@ -55,15 +55,15 @@ async def _download_logs_controlled(
             False,
         )
     except client.AccessDeniedError as e:
-        logger.warning(f"Access denied downloading logs: {client.log_safe_error(e)}")
+        logger.warning("Access denied downloading logs: %s", client.log_safe_error(e))
         return access_denied_payload_for(e), False
     except stream.DownloadTooLargeError as e:
-        logger.warning(f"Download aborted, size cap exceeded: {e}")
+        logger.warning("Download aborted, size cap exceeded: %s", e)
         return error_payload(ErrorCode.DOWNLOAD_TOO_LARGE, str(e)), False
     except TimeoutError:
         # asyncio.timeout raises builtin TimeoutError, not httpx.HTTPError;
-        # without this branch the chain deadline became an empty internal_error
-        # (issue #760).
+        # without this branch the chain deadline would surface as an empty
+        # internal_error.
         logger.error("Timed out while downloading logs")
         return error_payload(ErrorCode.HTTP_ERROR, "Timed out while downloading logs"), False
 
@@ -120,14 +120,14 @@ async def _reclaim_abandoned_temp_dir(creating: asyncio.Future[str]) -> None:
     if made is None:
         return
     removal = asyncio.ensure_future(
-        asyncio.to_thread(retention._remove_temp_file, os.path.join(made, LOG_TEMP_CSV_NAME))
+        asyncio.to_thread(retention.remove_temp_file, os.path.join(made, LOG_TEMP_CSV_NAME))
     )
     await stream.settle_task(removal)
 
 
 async def _undo_registration(path: str) -> bool:
     """Take a cancelled download's path back out of its owning registry."""
-    forgetting = asyncio.ensure_future(asyncio.to_thread(retention._forget_download, path))
+    forgetting = asyncio.ensure_future(asyncio.to_thread(retention.forget_download, path))
     _, absorbed = await stream.settle_task(forgetting)
     return absorbed
 
@@ -139,7 +139,7 @@ async def _reclaim_download(path: str) -> tuple[bool, bool]:
     the file is gone (or never existed); ``False`` means reclaim failed and the
     caller must keep the path's bytes charged.
     """
-    removing = asyncio.ensure_future(asyncio.to_thread(retention._remove_temp_file, path))
+    removing = asyncio.ensure_future(asyncio.to_thread(retention.remove_temp_file, path))
     result, absorbed = await stream.settle_task(removing)
     return bool(result), absorbed
 
@@ -176,6 +176,16 @@ async def _finish_abandoned_download(
     return unlinked, absorbed
 
 
+def _download_temp_dir() -> str:
+    """One temp directory for this download's CSV; ``mkdtemp``'s str overload, pinned.
+
+    A separate function because ``asyncio.to_thread`` cannot infer the result
+    type through ``mkdtemp``'s str/bytes overloads, and the download path is
+    always the str flavor.
+    """
+    return tempfile.mkdtemp(prefix=LOG_TEMP_DIR_PREFIX)
+
+
 async def _create_download_path() -> str:
     """Create this download's temp directory on the worker pool and return the CSV path.
 
@@ -188,7 +198,7 @@ async def _create_download_path() -> str:
     leak the cancellation contract forbids. The shield lets the creation land,
     reclaims what it made, and re-raises the cancellation.
     """
-    creating = asyncio.ensure_future(asyncio.to_thread(tempfile.mkdtemp, prefix=LOG_TEMP_DIR_PREFIX))
+    creating = asyncio.ensure_future(asyncio.to_thread(_download_temp_dir))
     try:
         temp_dir = await asyncio.shield(creating)
     except asyncio.CancelledError:
@@ -209,7 +219,7 @@ async def _register_successful_download(path: str, downloaded: bool) -> dict[str
     if not downloaded:
         return None
     try:
-        await asyncio.to_thread(retention._note_successful_download, path, downloaded, evict=False)
+        await asyncio.to_thread(retention.note_successful_download, path, downloaded, evict=False)
     except Exception as e:
         # Do not hand out an unregistered path: no shutdown or eviction could
         # reclaim it. Keep the traceback so this catch-all cannot hide a
@@ -258,7 +268,7 @@ async def _register_or_reject(
     if rejection is not None:
         return rejection
     abort = threading.Event()
-    committing = asyncio.ensure_future(asyncio.to_thread(retention._commit_download, path, abort))
+    committing = asyncio.ensure_future(asyncio.to_thread(retention.commit_download, path, abort))
     try:
         committed = await asyncio.shield(committing)
     except asyncio.CancelledError:
@@ -282,7 +292,7 @@ async def _finish_download_cleanup(
     return True, False
 
 
-async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
+async def download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     """Stream a log CSV download to a temp file without double-buffering.
 
     The response body is streamed directly to disk (bounded by the OS temp
@@ -290,7 +300,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     tool payload returns only the file path, size, row count, and preview —
     never the full CSV text.
 
-    Under a server lifespan or ``downloads_owned``, at most
+    Under a serving server whose ``ServerResources`` owns a registry, at most
     ``MAX_CONCURRENT_DOWNLOADS`` downloads run at once (excess calls queue),
     and concurrent streams share one aggregate disk budget of at least
     ``MAX_IN_FLIGHT_DOWNLOAD_BYTES`` (and never below the largest per-download
@@ -316,7 +326,7 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
     try:
         registry = retention.current_download_registry()
     except retention.MissingDownloadRegistryError as e:
-        logger.warning(f"Download refused, no registry owns this call: {e}")
+        logger.warning("Download refused, no registry owns this call: %s", e)
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Downloaded logs could not be handed out: {e}")
     try:
         # The slot comes before the temp directory, so a queued request holds no
@@ -326,17 +336,10 @@ async def _download_logs_to_tempfile(profile_id: str) -> dict[str, Any]:
             # Created off the loop, and shielded: see ``_create_download_path``.
             path = await _create_download_path()
             return await _stream_download(profile_id, path, bind(path), registrations, commits, registry)
-    except ConfigurationError as e:
-        # The per-download cap is parsed to size the byte budget, which happens
-        # before any stream exists for ``_stream_download`` to guard: a bad
-        # ``NEXTDNS_DOWNLOAD_MAX_BYTES`` still owes the typed payload it returned
-        # when the cap was first read mid-stream.
-        logger.error(f"Invalid download configuration: {e}")
-        return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     except retention.DownloadBudgetExceededError as e:
         # Admission itself refused (the unreclaimed-path limit): no directory was
         # created, and the same typed code the mid-stream budget check returns.
-        logger.warning(f"Download refused at admission: {e}")
+        logger.warning("Download refused at admission: %s", e)
         return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
 
 
@@ -356,13 +359,13 @@ async def _stream_download(
             return rejection
         return payload
     except retention.DownloadBudgetExceededError as e:
-        logger.warning(f"Download aborted, in-flight disk budget exceeded: {e}")
+        logger.warning("Download aborted, in-flight disk budget exceeded: %s", e)
         return error_payload(ErrorCode.DOWNLOAD_BUDGET_EXCEEDED, str(e))
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error downloading logs: {client.log_safe_error(e)}")
+        logger.error("HTTP error downloading logs: %s", client.log_safe_error(e))
         return _http_error_payload(e)
     except Exception as e:
-        logger.error(f"Unexpected error downloading logs: {client.log_safe_error(e)}")
+        logger.error("Unexpected error downloading logs: %s", client.log_safe_error(e))
         return error_payload(ErrorCode.INTERNAL_ERROR, f"Unexpected error while downloading logs: {e}")
     finally:
         await _release_after_cleanup(path, registrations, commits, registry)
@@ -386,4 +389,4 @@ async def _release_after_cleanup(
     else:
         registry.release_bytes(path)
     if cancelled:
-        raise asyncio.CancelledError()
+        raise asyncio.CancelledError

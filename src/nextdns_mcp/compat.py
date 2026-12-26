@@ -14,13 +14,10 @@ from starlette.responses import JSONResponse
 
 
 def register_compat_routes(mcp: FastMCP) -> None:
-    """Register the OpenWebUI compatibility endpoints on the FastMCP HTTP app.
+    """Attach the compat routes the module docstring describes; they stay off the
+    health app so a health regression cannot mask a client-compat break, or vice versa."""
 
-    Args:
-        mcp: The FastMCP server to attach the routes to.
-    """
-
-    async def v1_models(_request: Request) -> JSONResponse:
+    async def v1_models(_request: Request) -> JSONResponse:  # ruff: ignore[unused-async]
         """Answer OpenWebUI's automatic model-discovery probe to prevent noisy 404 logs."""
         return JSONResponse({"object": "list", "data": []})
 

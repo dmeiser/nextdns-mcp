@@ -321,7 +321,7 @@ class TestStepEndpointExpectations:
         return {step.id: step for step in harness.build_steps(harness.TaskTargets(profile_name="PN", tag="tg"))}
 
     def _operations(self, harness) -> dict:
-        from nextdns_mcp import spec_tools
+        from nextdns_mcp import spec as spec_tools
 
         return {
             route.operation_id: f"{route.method} {route.path}"

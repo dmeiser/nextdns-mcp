@@ -53,7 +53,6 @@ def test_apply_version_rejects_many_duplicate_lines(tmp_path: Path) -> None:
 
 
 def test_apply_version_rejects_missing_version(tmp_path: Path) -> None:
-    """A file with no matching line still raises."""
     root = _make_root(tmp_path, pyproject_version_lines=["1.0.0"])
     _write(root, "pyproject.toml", '[project]\nname = "nextdns-mcp"\n')
 
@@ -62,7 +61,6 @@ def test_apply_version_rejects_missing_version(tmp_path: Path) -> None:
 
 
 def test_apply_version_rewrites_single_match_in_every_file(tmp_path: Path) -> None:
-    """The single-match path still rewrites all four tracked files."""
     root = _make_root(tmp_path, pyproject_version_lines=["4.3.1"])
 
     apply_version(root, "4.3.2")

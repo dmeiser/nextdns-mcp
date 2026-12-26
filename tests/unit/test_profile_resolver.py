@@ -16,19 +16,20 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp import spec_tools
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import utils as utils_module
+from nextdns_mcp.apps.dashboard import overviewDashboard
+from nextdns_mcp.apps.plots import plotAnalytics
 from nextdns_mcp.errors import ErrorCode
-from nextdns_mcp.tools.dashboard import overviewDashboard
+from nextdns_mcp.resources import ServerResources
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools.doh import dohLookup
-from nextdns_mcp.tools.plots import plotAnalytics
 from nextdns_mcp.utils import resolve_default_profile, resolve_profile_id
+from tests.unit._serving import serving
 
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """Clean environment for each test."""
     for key in list(os.environ.keys()):
         monkeypatch.delenv(key, raising=False)
     return monkeypatch.setenv
@@ -36,13 +37,12 @@ def clean_env(monkeypatch):
 
 @pytest.fixture
 def mock_api_client(monkeypatch, request):
-    """Replace the module-level api_client with a mock."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    resources_cm = serving(ServerResources(api_client=client_module.ApiClientOwner()))
+    resources_cm.__enter__()
+    request.addfinalizer(lambda: resources_cm.__exit__(None, None, None))
     return client
 
 
@@ -56,8 +56,6 @@ _DELEGATED_PROFILE_ID_SITES = ["downloadLogs"]
 
 
 class TestResolveProfileIdWithDefault:
-    """Tests for resolve_profile_id with default fallback (allow_default=True)."""
-
     @pytest.mark.parametrize("profile_id", ["abc123", "ab12xyz0", "abc123def0"])
     def test_returns_explicit_valid_profile_string(self, profile_id):
         resolved, error = resolve_profile_id(profile_id)
@@ -107,7 +105,7 @@ class TestResolveProfileIdWithDefault:
         resolved, error = resolve_profile_id(None)
         assert resolved is None
         assert error is not None
-        assert error["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert error["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
         assert "No profile_id provided and NEXTDNS_DEFAULT_PROFILE not set" in error["error"]
         assert "Provide profile_id parameter" in error.get("hint", "")
 
@@ -115,7 +113,7 @@ class TestResolveProfileIdWithDefault:
         resolved, error = resolve_profile_id("")
         assert resolved is None
         assert error is not None
-        assert error["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert error["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
         assert "No profile_id provided and NEXTDNS_DEFAULT_PROFILE not set" in error["error"]
 
     @pytest.mark.parametrize(
@@ -153,8 +151,6 @@ class TestResolveProfileIdWithDefault:
 
 
 class TestResolveProfileIdMandatory:
-    """Tests for resolve_profile_id without default fallback (allow_default=False)."""
-
     def test_accepts_valid_profile_string(self):
         resolved, error = resolve_profile_id("abc123", allow_default=False)
         assert resolved == "abc123"
@@ -170,7 +166,7 @@ class TestResolveProfileIdMandatory:
         resolved, error = resolve_profile_id(None, allow_default=False)
         assert resolved is None
         assert error is not None
-        assert error["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert error["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
         assert error["error"] == (
             "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation"
         )
@@ -180,7 +176,7 @@ class TestResolveProfileIdMandatory:
         resolved, error = resolve_profile_id("", allow_default=False)
         assert resolved is None
         assert error is not None
-        assert error["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert error["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
 
     @pytest.mark.parametrize("falsy_id", [0, False], ids=["zero", "false"])
     def test_reports_falsy_non_blank_values_as_invalid_even_if_default_profile_is_configured(self, falsy_id, clean_env):
@@ -197,7 +193,7 @@ class TestResolveProfileIdMandatory:
         resolved, error = resolve_profile_id(blank_id, allow_default=False)
         assert resolved is None
         assert error is not None
-        assert error["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert error["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
         assert error["error"] == (
             "profile_id is required for this tool; NEXTDNS_DEFAULT_PROFILE is not used by this operation"
         )
@@ -241,7 +237,7 @@ class TestResolveDefaultProfile:
         resolved = resolve_default_profile(None)
         assert resolved[0] is None
         assert resolved[1] is not None
-        assert resolved[1]["code"] == ErrorCode.MISSING_PROFILE_ID
+        assert resolved[1]["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
 
     def test_malformed_profile_stays_invalid(self):
         resolved = resolve_default_profile("nope!")
@@ -260,7 +256,7 @@ class TestResolveDefaultProfile:
 class TestProfileIdCallSites:
     """Every ``resolve_profile_id`` call site must distinguish absent from malformed.
 
-    An omitted ``profile_id`` is an absent argument (``missing_profile_id``), not
+    An omitted ``profile_id`` is an absent argument (``missing_required_argument``), not
     a malformed one: the resolver must never quote a value the caller never sent
     back at the LLM driving the tool. And neither answer may be reached by way of
     a request — a call with no id it could authorize must stop at the resolver.
@@ -273,7 +269,8 @@ class TestProfileIdCallSites:
     @pytest.mark.parametrize("omitted", [None, ""], ids=["none", "blank"])
     async def test_omitted_profile_id_reports_missing(self, call, omitted, mock_api_client):
         result = await call(omitted)
-        assert result["code"] == ErrorCode.MISSING_PROFILE_ID
+        payload = result.structured_content if hasattr(result, "structured_content") else result
+        assert payload["code"] == ErrorCode.MISSING_REQUIRED_ARGUMENT
         assert mock_api_client.request.await_count == 0, "the call reached the network without a profile id"
 
     @pytest.mark.asyncio
@@ -284,8 +281,9 @@ class TestProfileIdCallSites:
     )
     async def test_malformed_profile_id_reports_invalid(self, call, mock_api_client):
         result = await call("nope!")
-        assert result["code"] == ErrorCode.INVALID_PROFILE_ID
-        assert result["error"] == "Invalid profile_id format: nope!"
+        payload = result.structured_content if hasattr(result, "structured_content") else result
+        assert payload["code"] == ErrorCode.INVALID_PROFILE_ID
+        assert payload["error"] == "Invalid profile_id format: nope!"
         assert mock_api_client.request.await_count == 0, "the malformed id was sent upstream anyway"
 
 
@@ -328,14 +326,35 @@ class TestDelegatedProfileIdCallSite:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("site", _DELEGATED_PROFILE_ID_SITES)
-    async def test_resolver_answering_neither_is_internal_error(
-        self, site, monkeypatch, download_tool, download_handler
-    ):
-        monkeypatch.setattr(spec_tools, "resolve_profile_id", lambda *a, **kw: (None, None))
-        result = await download_tool.run({"profile_id": "abc123"})
+    async def test_integer_profile_id_is_coerced_to_str(
+        self, site: str, download_tool: Any, download_handler: Any
+    ) -> None:
+        result = await download_tool.run({"profile_id": 123456})
+        assert result.is_error is False
+        download_handler.assert_awaited_once_with("123456")
+
+    @pytest.mark.asyncio
+    async def test_a_non_string_profile_id_is_refused_by_the_compiled_schema(
+        self, download_tool: Any, download_handler: Any
+    ) -> None:
+        """The shape guard only judges strings; other types reach the schema validator.
+
+        An object whose ``__str__`` is a valid id slips past the malformed-id
+        guard (which only inspects ``str`` values) and past normalization (which
+        coerces only ints), so the delegated route validates the surviving
+        arguments against the published schema before the handoff: the schema's
+        ``type: string`` refuses the object, and the guarded downloader is never
+        called with a stringified value the schema would have rejected.
+        """
+
+        class _Stringifiable:
+            def __str__(self) -> str:
+                return "abc123"
+
+        result = await download_tool.run({"profile_id": _Stringifiable()})
         assert result.is_error is True
-        assert result.structured_content["code"] == ErrorCode.INTERNAL_ERROR
-        assert "profile resolution failed" in result.structured_content["error"].lower()
+        assert result.structured_content["code"] == ErrorCode.INVALID_ARGUMENT
+        assert "profile_id" in result.structured_content["error"]
         download_handler.assert_not_awaited()
 
 

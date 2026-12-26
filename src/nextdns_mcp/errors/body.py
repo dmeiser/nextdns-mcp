@@ -12,7 +12,7 @@ neither this package nor the call log owns.
 
 A name that crosses out of this module is public here (``bound_structured_fields``,
 ``read_response_body_prefix``, ``cap_with_marker``); the ``_``-prefixed helpers are
-this module's own, which is what ``tests/unit/test_error_boundaries.py`` enforces.
+this module's own.
 
 SPDX-License-Identifier: MIT
 """
@@ -99,21 +99,9 @@ BODY_SLICE_BYTES = MAX_RESPONSE_BODY_CHARS * _UTF8_MAX_CODEPOINT_BYTES + _UTF8_M
 
 
 def _bound_value(value: Any, spec: BoundSpec = _BODY_BOUNDS, depth: int = 1) -> tuple[Any, bool]:
-    """Bound every free-form string and oversized number in a JSON value.
-
-    Strings and numbers are capped at ``spec.max_string_chars`` (at most
-    ``MAX_RESPONSE_BODY_CHARS``) and cut values carry ``TRUNCATION_MARKER``;
-    dicts and lists are rebuilt with their elements bounded.
-
-    Args:
-        value: Any JSON-decoded value.
-        spec: The bounds to apply; defaults to the document field spec.
-        depth: The level of ``value`` in the document (1 by default: the value
-            sits one level below the document root).
-
-    Returns:
-        A ``(bounded_value, truncated)`` pair.
-    """
+    """The package's one seam to the shared bounder, so every caller here caps
+    strings and containers with identical semantics; ``depth`` keeps the nesting
+    count accurate for values below the document root."""
     return bound_json(value, spec, depth=depth)
 
 
@@ -123,11 +111,11 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     Every free-form string is capped at ``MAX_RESPONSE_BODY_CHARS`` (dict keys,
     and strings nested in dicts and lists too) and cut strings are flagged with
     ``TRUNCATION_MARKER``, so a multi-hundred-KB upstream ``details`` field
-    cannot crowd the LLM context for a request that already failed (issue
-    #297), and neither can a field whose *name* is the blob (issue #600).
-    Typed fields (``code``, ``error``, ``status_code``) are exempt from the
-    key-count cap because the issue #148 contract has callers branch on them,
-    but their string values and containers are bounded like every other field.
+    cannot crowd the LLM context for a request that already failed, and
+    neither can a field whose *name* is the blob. Typed fields
+    (``code``, ``error``, ``status_code``) are exempt from the key-count cap
+    because callers branch on them, but their string values and containers
+    are bounded like every other field.
 
     Public by name because ``errors.http`` composes the payload this walk bounds.
 
@@ -135,20 +123,12 @@ def bound_structured_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], bo
     past ``MAX_BODY_DEPTH`` is projected to None, lists keep their leading
     ``MAX_BODY_ITEMS`` items with the dropped ones named, and the document
     keeps its leading ``MAX_BODY_KEYS`` free-form keys, so no upstream
-    document can stall or crash the failure handler with its shape alone
-    (issue #753). Any key, item, or subtree the caps dropped flags the cut,
+    document can stall or crash the failure handler with its shape alone. Any
+    key, item, or subtree the caps dropped flags the cut,
     so the payload's ``response_body_truncated`` marker still names a
-    shortened document.
-
-    Args:
-        payload: The structured error document; read only, never written to.
-
-    Returns:
-        A ``(bounded_payload, truncated)`` pair: the bounded copy the caller
-        serves, and True when at least one key or value was truncated. The
-        document handed in keeps its contents, so a caller that still holds it
-        (a log line, a retry, the next failure built from the same parsed body)
-        cannot be handed a half-rewritten version of it.
+    shortened document. The payload handed in is only read, never written to:
+    a caller that still holds it (a log line, a retry, the next failure built
+    from the same parsed body) cannot be handed a half-rewritten version of it.
     """
     typed, free = _split_typed_fields(payload)
     bounded: dict[str, Any] = {}
@@ -170,9 +150,9 @@ def _split_typed_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[A
     """The typed fields of a structured error document, and the free-form rest.
 
     The typed fields (``_TYPED_STRUCTURED_FIELDS``) survive the key cap
-    whatever their value type - the issue #148 contract has callers branch on
-    them, and ``status_code`` is a number - so they are lifted out before the
-    cap counts. Their values are still bounded at every depth and string length.
+    whatever their value type - callers branch on them, and ``status_code``
+    is a number - so they are lifted out before the cap counts. Their values
+    are still bounded at every depth and string length.
     """
     typed: dict[str, Any] = {}
     free: dict[Any, Any] = {}
@@ -196,8 +176,8 @@ def read_response_body_prefix(response: Any) -> tuple[str | None, bool]:
       must not turn the failure handler into a second crash because the
       failure happened mid-stream (reproduced on a streaming 503). The body is
       then reported as absent.
-    - A large unparseable body (a multi-hundred-KB HTML error page) used to be
-      decoded whole just so the first 2 KB could be sliced off it. The bytes
+    - A large unparseable body (a multi-hundred-KB HTML error page) is never
+      decoded whole just so the first 2 KB can be sliced off it: the bytes
       are sliced first, with a multibyte margin, and only the slice is
       decoded; whatever came after it is never paid for.
 
@@ -206,12 +186,13 @@ def read_response_body_prefix(response: Any) -> tuple[str | None, bool]:
     need it.
     """
     try:
-        raw = getattr(response, "content", None)
+        raw: bytes | None = getattr(response, "content", None)
     except RuntimeError:
         return None, False
     if raw is None:
         try:
-            return getattr(response, "text", None), False
+            text: str | None = getattr(response, "text", None)
+            return text, False
         except RuntimeError:
             return None, False
     return raw[:BODY_SLICE_BYTES].decode("utf-8", errors="ignore"), len(raw) > BODY_SLICE_BYTES
@@ -241,7 +222,8 @@ def cap_with_marker(text: str, limit: int, marker: str) -> tuple[str, bool]:
     root: a name that crosses a module boundary is that module's API, and
     ``utils.sanitize_label`` must reach the one cap without naming a private.
     """
-    return bound_json(text, BoundSpec(max_string_chars=limit, string_marker=marker))
+    bounded: tuple[str, bool] = bound_json(text, BoundSpec(max_string_chars=limit, string_marker=marker))
+    return bounded
 
 
 def _payload_size(payload: dict[str, Any]) -> int:
@@ -271,8 +253,7 @@ def _essential_payload(payload: dict[str, Any]) -> dict[str, Any]:
     bounded = _bound_essentials(essential, _ESSENTIAL_PAYLOAD_BOUNDS)
     if _payload_size(bounded) <= MAX_ESSENTIAL_PAYLOAD_CHARS:
         return bounded
-    tightened = _bound_essentials(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
-    return tightened
+    return _bound_essentials(bounded, _TIGHT_ESSENTIAL_PAYLOAD_BOUNDS)
 
 
 def _fit_payload_fields(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:

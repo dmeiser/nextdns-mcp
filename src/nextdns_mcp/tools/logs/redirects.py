@@ -4,11 +4,11 @@ The download endpoint answers with a redirect to a signed URL, and the
 follow-up fetch must not carry the ``X-Api-Key`` header to a host the API
 does not control: each chain is fetched with a fresh unauthenticated client
 borrowing its owner's persistent, bounded connection pool, so repeated
-downloads reuse eligible keep-alive connections (issue #656) without sharing
+downloads reuse eligible keep-alive connections without sharing
 a cookie jar across concurrent downloads. Every hop is checked by
 :mod:`.guard` before any request is made to it, and the pool's TCP
 connections resolve, vet, and dial only globally routable addresses per
-connection (issue #963).
+connection.
 
 The client carries no credentials and no default headers, so the API key
 still never crosses to a redirect target. Its cookie jar is created empty
@@ -16,30 +16,29 @@ for the chain, so a ``Set-Cookie`` from one hop still reaches the next hop
 of the same download and never reaches another download. The per-request
 timeout comes from the resolved owner's own config snapshot, which is the
 serving server's snapshot for served traffic and the caller's snapshot for
-a standalone owner (issue #954).
+a standalone owner.
 
 The connection pool is owned per server, not per process: a
 ``RedirectClientOwner`` lives on the server's ``ServerResources`` (see
-``nextdns_mcp.lifespan``), so one embedded server's shutdown closes only its
+``nextdns_mcp.resources``), so one embedded server's shutdown closes only its
 own pool. Shutdown waits for that owner's own in-flight chains to finish
-streaming before closing the pool (issue #774), without holding any
+streaming before closing the pool, without holding any
 process-global lock across a body stream.
 
 SPDX-License-Identifier: MIT
 """
 
 import asyncio
-import contextvars
-from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
 
-from ... import client
-from ...config import ServerConfig
+from ... import clients
+from ...clients import resolve_http_timeout
+from ...config import ServerConfig, request_resources
 from ...errors import StateOwnershipError
-from ...state import publish_owner, resolve_http_timeout, resolve_owner
 from . import guard, stream
 
 _MAX_DOWNLOAD_REDIRECTS = 5
@@ -50,11 +49,11 @@ class _PoolGeneration:
 
     Tracking in-flight chains per pool (rather than per owner) means a chain
     started on a replacement pool after ``aclose()`` never delays retirement
-    of the pool it replaced (issue #963 review).
+    of the pool it replaced.
     """
 
     def __init__(self) -> None:
-        self.transport = guard._PinnedTransport()
+        self.transport = guard.PinnedTransport()
         self.in_flight = 0
         self.drained = asyncio.Event()
         self.drained.set()
@@ -73,9 +72,8 @@ class _PoolGeneration:
 class RedirectClientOwner:
     """Owns one persistent redirect connection pool for one explicit lifetime.
 
-    Explicit owner for the client state that used to live in the module-global
-    ``_redirect_client`` singleton (mirrors ``client.ApiClientOwner`` and
-    ``tools.doh.DohClientOwner``): a server lifespan owns one owner per server
+    Explicit owner for the redirect client pool (mirrors ``client.ApiClientOwner``
+    and ``tools.doh.DohClientOwner``): a server lifespan owns one owner per server
     on its ``ServerResources``, and standalone callers build their own. The
     pool is created lazily on first use and reused until :meth:`aclose`, so
     repeated downloads keep their keep-alive connection reuse per owner - and
@@ -87,7 +85,7 @@ class RedirectClientOwner:
     never cross to a redirect target, and an isolated cookie jar per chain.
     Its timeout is taken from this owner's own config snapshot when it has
     one, falling back to the process environment for an owner built without
-    one (issue #954).
+    one.
 
     Clients are built with ``trust_env=False`` so the client never reads
     environment proxy settings at all: an ambient ``HTTPS_PROXY`` or
@@ -105,7 +103,7 @@ class RedirectClientOwner:
         self._retiring: set[asyncio.Task[None]] = set()
 
     @property
-    def _transport(self) -> guard._PinnedTransport | None:
+    def _transport(self) -> guard.PinnedTransport | None:
         return self._generation.transport if self._generation is not None else None
 
     def _ensure_generation(self) -> _PoolGeneration:
@@ -113,12 +111,12 @@ class RedirectClientOwner:
             self._generation = _PoolGeneration()
         return self._generation
 
-    def _get_transport(self) -> guard._PinnedTransport:
+    def _get_transport(self) -> guard.PinnedTransport:
         return self._ensure_generation().transport
 
-    def _client_for(self, transport: guard._PinnedTransport) -> httpx.AsyncClient:
+    def _client_for(self, transport: guard.PinnedTransport) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            transport=guard._BorrowedTransport(transport),
+            transport=guard.BorrowedTransport(transport),
             timeout=resolve_http_timeout(self.config),
             follow_redirects=False,
             trust_env=False,
@@ -139,7 +137,7 @@ class RedirectClientOwner:
         return generation
 
     @asynccontextmanager
-    async def open_chain(self) -> AsyncIterator[httpx.AsyncClient]:
+    async def open_chain(self) -> AsyncGenerator[httpx.AsyncClient, None]:
         """Open one redirect chain with its own cookie jar, tracked until its body finishes."""
         generation = self._chain_started()
         try:
@@ -172,40 +170,28 @@ class RedirectClientOwner:
             await asyncio.shield(retirement)
 
 
-_redirect_client_owner: contextvars.ContextVar[RedirectClientOwner | None] = contextvars.ContextVar(
-    "nextdns_redirect_client_owner", default=None
-)
-
-
 def current_redirect_client_owner() -> RedirectClientOwner:
     """Return the owner of the redirect-chain client state for the current context.
 
-    Resolution order - the shared :func:`resolve_owner`, never a hand-rolled
-    one (issue #954): an owner published with :func:`redirect_client_owned`,
-    then the resources of the FastMCP server serving this request, then the
-    resources of the server lifespan this task runs in.
+    Resolution: the ``RedirectClientOwner`` the resources of the FastMCP server
+    serving this request (or the server lifespan this task runs in) holds,
+    through ``request_resources()``.
 
     Raises:
-        StateOwnershipError: When no owner is active. Code reached outside a
-            server lifespan must publish one with :func:`redirect_client_owned`.
+        StateOwnershipError: When no server is serving. Code reached outside a
+            server context must bind a ``ServerResources`` holding an owner -
+            what a server lifespan does - or use a ``RedirectClientOwner``
+            directly.
     """
-    owner = resolve_owner(
-        _redirect_client_owner,
-        lambda resources: resources.redirect_client,
-        lambda: StateOwnershipError(
-            "No redirect client owner is active in this context. Server code runs inside a server "
-            "lifespan, which publishes one; standalone callers must wrap the work in "
-            "`with redirects.redirect_client_owned(redirects.RedirectClientOwner()):`."
-        ),
-    )
+    resources = request_resources()
+    owner = getattr(resources, "redirect_client", None) if resources is not None else None
+    if not isinstance(owner, RedirectClientOwner):
+        raise StateOwnershipError(
+            "No redirect client owner is active in this context. Server code runs inside a "
+            "server lifespan, whose ServerResources owns one; standalone callers build a "
+            "RedirectClientOwner and bind it through a ServerResources, or use the owner directly."
+        )
     return owner
-
-
-@contextmanager
-def redirect_client_owned(owner: RedirectClientOwner) -> Iterator[RedirectClientOwner]:
-    """Publish ``owner`` as the current context's redirect client owner for the block."""
-    with publish_owner(_redirect_client_owner, owner) as published:
-        yield published
 
 
 async def close_redirect_client() -> None:
@@ -243,7 +229,7 @@ async def _follow_redirects_to_tempfile(
     async with asyncio.timeout(timeout * (_MAX_DOWNLOAD_REDIRECTS + 1)):
         async with owner.open_chain() as unauthenticated:
             while True:
-                guard._check_download_redirect_target(next_url)
+                guard.check_download_redirect_target(next_url)
                 async with unauthenticated.stream(
                     "GET",
                     next_url,
@@ -258,17 +244,19 @@ async def _follow_redirects_to_tempfile(
                             )
                         next_url = response.request.url.join(response.headers["location"])
                         continue
-                    return await stream._write_stream_to_tempfile(response, path, account_bytes)
+                    return await stream.write_stream_to_tempfile(response, path, account_bytes)
 
 
-async def _stream_download_to_path(
+async def stream_download_to_path(
     profile_id: str, path: str, account_bytes: Callable[[int], None] | None = None
 ) -> dict[str, Any]:
-    """Stream the log download for ``profile_id`` into ``path`` and return the payload."""
-    async with (await client.get_api_client_async()).stream(
+    """The initial request is the only authenticated hop; any redirect it answers
+    with is handed to the unauthenticated chain fetcher, so the API key never
+    leaves the API origin."""
+    async with (await clients.get_api_client_async()).stream(
         "GET", f"/profiles/{profile_id}/logs/download", headers={"Accept-Encoding": "identity"}
     ) as initial:
         if not initial.has_redirect_location or initial.is_error:
-            return await stream._write_stream_to_tempfile(initial, path, account_bytes)
+            return await stream.write_stream_to_tempfile(initial, path, account_bytes)
         redirect_url = initial.request.url.join(initial.headers["location"])
     return await _follow_redirects_to_tempfile(redirect_url, path, account_bytes)

@@ -1,5 +1,3 @@
-"""Unit tests for access control configuration."""
-
 import pytest
 
 from nextdns_mcp.config import (
@@ -15,14 +13,12 @@ from nextdns_mcp.config import (
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    """Clean access control environment variables before each test."""
     monkeypatch.delenv("NEXTDNS_READABLE_PROFILES", raising=False)
     monkeypatch.delenv("NEXTDNS_WRITABLE_PROFILES", raising=False)
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
 
 
 def test_readable_profiles_empty_config(monkeypatch):
-    """Test with no readable profiles configured (deny all)."""
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
 
@@ -31,7 +27,6 @@ def test_readable_profiles_empty_config(monkeypatch):
 
 
 def test_readable_profiles_all(monkeypatch):
-    """Test with readable profiles set to ALL (allow all)."""
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
 
@@ -40,7 +35,6 @@ def test_readable_profiles_all(monkeypatch):
 
 
 def test_readable_profiles_restricted(monkeypatch):
-    """Test with readable profiles restriction."""
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
 
@@ -51,7 +45,6 @@ def test_readable_profiles_restricted(monkeypatch):
 
 
 def test_readable_includes_writable(monkeypatch):
-    """Test that writable profiles are also readable."""
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "profile1,profile2")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile2,profile3")
 
@@ -66,7 +59,6 @@ def test_readable_includes_writable(monkeypatch):
 
 
 def test_writable_all_implies_readable_all(monkeypatch):
-    """Test that writable profiles set to ALL implies readable ALL."""
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "profile1")
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
 
@@ -77,7 +69,6 @@ def test_writable_all_implies_readable_all(monkeypatch):
 
 
 def test_readable_unset_writable_set(monkeypatch):
-    """Test that unset readable profiles adopt writable profiles."""
     monkeypatch.delenv("NEXTDNS_READABLE_PROFILES", raising=False)
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile1,profile2")
 
@@ -89,7 +80,6 @@ def test_readable_unset_writable_set(monkeypatch):
 
 
 def test_readable_unset_writable_all(monkeypatch):
-    """Test that unset readable profiles adopt writable ALL."""
     monkeypatch.delenv("NEXTDNS_READABLE_PROFILES", raising=False)
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
 
@@ -100,7 +90,6 @@ def test_readable_unset_writable_all(monkeypatch):
 
 
 def test_writable_profiles_empty_config(monkeypatch):
-    """Test with no writable profiles configured (deny all)."""
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "")
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
 
@@ -109,7 +98,6 @@ def test_writable_profiles_empty_config(monkeypatch):
 
 
 def test_writable_profiles_all(monkeypatch):
-    """Test with writable profiles set to ALL (allow all)."""
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
 
@@ -118,7 +106,6 @@ def test_writable_profiles_all(monkeypatch):
 
 
 def test_writable_profiles_restricted(monkeypatch):
-    """Test with writable profiles restriction."""
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile1,profile2")
     monkeypatch.delenv("NEXTDNS_READ_ONLY", raising=False)
 
@@ -129,7 +116,6 @@ def test_writable_profiles_restricted(monkeypatch):
 
 
 def test_readonly_mode_blocks_all_writes(monkeypatch):
-    """Test that read-only mode blocks all writes."""
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "profile1,profile2")
     monkeypatch.setenv("NEXTDNS_READ_ONLY", "true")
 

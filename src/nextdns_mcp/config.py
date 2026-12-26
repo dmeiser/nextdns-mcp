@@ -5,8 +5,8 @@ server: the API key, the API base URL, the HTTP timeout, the download size
 cap, the request-body byte ceiling, the tool-search mode, and the startup
 validation that ties them together.
 
-Two concerns used to live here and now have their own modules, re-exported
-below so every existing ``nextdns_mcp.config`` import keeps resolving:
+Two concerns live in their own modules and are re-exported below so every
+``nextdns_mcp.config`` import keeps resolving:
 
 - logging setup — :mod:`nextdns_mcp.logging_config` (``configure_logging``);
 - profile access control — :mod:`nextdns_mcp.profile_access` (read-only
@@ -20,8 +20,10 @@ import logging
 import math
 import os
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import Any, cast
 
 from httpx import URL, InvalidURL
 
@@ -29,11 +31,9 @@ from .constants import DNS_STATUS_CODES, SAFE_PROFILE_ID_PATTERN, VALID_DNS_RECO
 from .errors import ConfigurationError, MissingApiKeyError
 from .logging_config import configure_logging
 from .profile_access import (
-    _BOOL_TOKENS,
     ALLOW_ALL_PROFILES,
+    BOOL_TOKENS,
     ProfileAccessControl,
-    _parse_bool_env,
-    _strict_bool_env,
     can_read_profile,
     can_write_profile,
     get_protected_profiles,
@@ -43,7 +43,11 @@ from .profile_access import (
     get_writable_profiles_set,
     is_read_only,
     load_profile_access_control,
+    parse_bool_env,
+    parse_profile_access_control,
+    parse_profile_access_from_mapping,
     parse_profile_list,
+    strict_bool_env,
 )
 from .profile_access import BOOL_FALSE_TOKENS as BOOL_FALSE_TOKENS
 from .profile_access import BOOL_TRUE_TOKENS as BOOL_TRUE_TOKENS
@@ -68,9 +72,13 @@ __all__ = [
     "MissingApiKeyError",
     "ProfileAccessControl",
     "ServerConfig",
+    "apply_fastmcp_update_default",
     "can_read_profile",
     "can_write_profile",
     "configure_logging",
+    "current_access_control",
+    "current_server_config",
+    "environ_get",
     "get_api_base",
     "get_api_key",
     "get_default_profile",
@@ -82,14 +90,19 @@ __all__ = [
     "get_readable_profiles_set",
     "get_request_max_bytes",
     "get_rest_max_response_bytes",
+    "get_sandbox_cache_root",
     "get_tool_search_mode",
     "get_writable_profiles",
     "get_writable_profiles_set",
-    "is_generative_ui_enabled",
+    "has_environ_var",
     "is_download_escape_formulas_enabled",
+    "is_generative_ui_enabled",
     "is_read_only",
     "load_profile_access_control",
+    "parse_profile_access_control",
     "parse_profile_list",
+    "process_environ",
+    "request_resources",
     "validate_configuration",
 ]
 
@@ -165,27 +178,39 @@ def _positive_int_env(env: Mapping[str, str], name: str, default: int) -> int:
     return val
 
 
+def process_environ() -> Mapping[str, str]:
+    """Return the live process environment mapping."""
+    return os.environ
+
+
+def environ_get(name: str, default: str = "") -> str:
+    """Read one variable from the process environment."""
+    return os.environ.get(name, default)
+
+
+def has_environ_var(name: str) -> bool:
+    """Return whether a variable name is present in the process environment."""
+    return name in os.environ
+
+
+def apply_fastmcp_update_default() -> None:
+    """Default ``FASTMCP_CHECK_FOR_UPDATES`` to ``off`` without overriding an explicit value."""
+    os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+
+
 def _effective_environ(environ: Mapping[str, str] | None) -> Mapping[str, str]:
     """Return the caller's snapshot when supplied, otherwise the process environment."""
-    return os.environ if environ is None else environ
+    return process_environ() if environ is None else environ
 
 
 def get_api_base(environ: Mapping[str, str] | None = None) -> str:
     """Get the API base URL from ``environ`` (the process environment by default).
 
     Passing the mapping a server snapshotted at creation is what keeps its
-    base URL stable while the process environment moves on.
-
-    Returns:
-        str: The configured base URL with any trailing slash removed
-            (default ``https://api.nextdns.io``).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_API_BASE is malformed, does not use
-            https:// with a host, or carries userinfo, a query, or a fragment.
-            Validation runs on every read, not only at startup validation, so
-            a runtime change cannot silently redirect the API key or expose it
-            in a log line.
+    base URL stable while the process environment moves on. The value is read
+    with any trailing slash removed, and validation runs on *every* read, not
+    only at startup validation, so a runtime change cannot silently redirect
+    the API key or expose it in a log line.
     """
     env = _effective_environ(environ)
     base_url = env.get("NEXTDNS_API_BASE", DEFAULT_API_BASE).rstrip("/")
@@ -196,13 +221,13 @@ def get_api_base(environ: Mapping[str, str] | None = None) -> str:
 def _read_api_key_file(key_file: str) -> str | None:
     """Read a Docker-secret API key file; an empty/blank file reads as unset."""
     try:
-        logger.debug(f"Reading API key from file: {key_file}")
-        with open(key_file, "r") as f:
+        logger.debug("Reading API key from file: %s", key_file)
+        with open(key_file) as f:
             return f.read().strip() or None
     except FileNotFoundError:
-        logger.error(f"API key file not found: {key_file}")
+        logger.error("API key file not found: %s", key_file)
     except (OSError, UnicodeDecodeError) as e:
-        logger.error(f"Failed to read API key file: {e}")
+        logger.error("Failed to read API key file: %s", e)
     return None
 
 
@@ -227,14 +252,9 @@ def get_api_key(environ: Mapping[str, str] | None = None) -> str | None:
 
 
 def get_http_timeout(environ: Mapping[str, str] | None = None) -> float:
-    """Get HTTP timeout from ``environ`` (the process environment by default).
-
-    Returns:
-        float: Configured HTTP timeout in seconds (default 30.0).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_HTTP_TIMEOUT is not a positive finite number.
-    """
+    """Reads ``NEXTDNS_HTTP_TIMEOUT`` as seconds; anything that is not a
+    positive finite number fails as ``ConfigurationError`` rather than hanging
+    or spinning a request."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_HTTP_TIMEOUT")
     if raw is None:
@@ -253,18 +273,8 @@ def get_http_timeout(environ: Mapping[str, str] | None = None) -> float:
 
 
 def get_download_max_bytes(environ: Mapping[str, str] | None = None) -> int:
-    """Get the download cap from ``environ`` (the process environment by default).
-
-    The cap is read from the ``NEXTDNS_DOWNLOAD_MAX_BYTES`` environment
-    variable; see :data:`DEFAULT_DOWNLOAD_MAX_BYTES` for the default.
-
-    Returns:
-        int: Configured maximum bytes a log download may stream to disk
-            (default 1 GiB).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_DOWNLOAD_MAX_BYTES is not a positive integer.
-    """
+    """Get the log-download disk cap from ``NEXTDNS_DOWNLOAD_MAX_BYTES``
+    (default 1 GiB); a non-positive value fails as ``ConfigurationError``."""
     return _positive_int_env(_effective_environ(environ), "NEXTDNS_DOWNLOAD_MAX_BYTES", DEFAULT_DOWNLOAD_MAX_BYTES)
 
 
@@ -283,18 +293,8 @@ def get_doh_max_response_bytes(environ: Mapping[str, str] | None = None) -> int:
 
 
 def get_request_max_bytes(environ: Mapping[str, str] | None = None) -> int:
-    """Get the request-body byte ceiling from ``environ`` (the process environment by default).
-
-    The cap is read from the ``NEXTDNS_REQUEST_MAX_BYTES`` environment
-    variable; see :data:`DEFAULT_REQUEST_MAX_BYTES` for the default.
-
-    Returns:
-        int: Configured maximum serialized JSON bytes a request body may
-            carry (default 32 MiB).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_REQUEST_MAX_BYTES is not a positive integer.
-    """
+    """Get the request-body byte ceiling from ``NEXTDNS_REQUEST_MAX_BYTES``
+    (default 32 MiB); a non-positive value fails as ``ConfigurationError``."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_REQUEST_MAX_BYTES")
     if raw is None:
@@ -318,21 +318,30 @@ def get_default_profile(environ: Mapping[str, str] | None = None) -> str | None:
     return env.get("NEXTDNS_DEFAULT_PROFILE")
 
 
-def is_generative_ui_enabled(environ: Mapping[str, str] | None = None) -> bool:
-    """Check if Generative UI (on-the-fly Prefab UI generation) is enabled.
+def get_sandbox_cache_root(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the standard ``XDG_CACHE_HOME``-based sandbox cache root, or ``None``.
 
-    Opt-in beta feature (disabled by default). Can be enabled by setting
-    NEXTDNS_GENERATIVE_UI to 'true', '1', 'on', or 'yes'.
-
-    Raises:
-        ConfigurationError: If NEXTDNS_GENERATIVE_UI holds an unrecognized token.
+    ADR 0002 §2 adds no new environment knobs: the container images point the
+    standard ``XDG_CACHE_HOME`` at their pre-baked cache, and an unset value
+    leaves the caller on the ``~/.cache/nextdns-mcp`` default.
     """
     env = _effective_environ(environ)
+    xdg_cache = env.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache:
+        return os.path.join(xdg_cache, "nextdns-mcp")
+    return None
+
+
+def is_generative_ui_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Opt-in beta feature, off by default: ``NEXTDNS_GENERATIVE_UI`` accepts
+    the shared boolean tokens, and an unrecognized token fails as
+    ``ConfigurationError`` rather than guessing a mode."""
+    env = _effective_environ(environ)
     raw = env.get("NEXTDNS_GENERATIVE_UI", "off")
-    parsed = _parse_bool_env(raw)
+    parsed = parse_bool_env(raw)
     if parsed is None:
         raise ConfigurationError(
-            f"Invalid NEXTDNS_GENERATIVE_UI: {raw!r}. Expected one of {sorted(_BOOL_TOKENS - {''})}."
+            f"Invalid NEXTDNS_GENERATIVE_UI: {raw!r}. Expected one of {sorted(BOOL_TOKENS - {''})}."
         )
     return parsed
 
@@ -343,14 +352,11 @@ def is_download_escape_formulas_enabled(environ: Mapping[str, str] | None = None
     Opt-in and off by default: the raw export is the fidelity contract, and the
     size cap, preview decoding and write coalescing are all measured on the raw
     chunk bytes. Enable it with NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS set to 'true',
-    '1', 'on', or 'yes'; the download then writes no cell that spreadsheet
+    '1', 'on', or 'yes' (an unrecognized token fails as ``ConfigurationError``
+    rather than guessing); the download then writes no cell that spreadsheet
     software would evaluate as a formula (CWE-1236).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS holds an
-            unrecognized token.
     """
-    return _strict_bool_env("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "", environ)
+    return strict_bool_env("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "", environ)
 
 
 TOOL_SEARCH_MODES: tuple[str, ...] = ("off", "bm25")
@@ -359,20 +365,11 @@ DEFAULT_TOOL_SEARCH_MODE = "bm25"
 
 
 def get_tool_search_mode(environ: Mapping[str, str] | None = None) -> str:
-    """Get the tool-search mode from ``environ`` (the process environment by default).
-
-    Reads ``NEXTDNS_TOOL_SEARCH``: ``"bm25"`` (the default) enables FastMCP's
+    """Reads ``NEXTDNS_TOOL_SEARCH``: ``"bm25"`` (the default) enables FastMCP's
     search transform, which hides the real tool catalog behind a
     ``search_tools`` + ``call_tool`` pair; ``"off"`` keeps the normal full
-    listing. Unset or empty means ``"bm25"``.
-
-    Returns:
-        str: One of ``"off"`` or ``"bm25"`` (default ``"bm25"``).
-
-    Raises:
-        ConfigurationError: If NEXTDNS_TOOL_SEARCH is not one of the accepted
-            values.
-    """
+    listing. Unset or empty means ``"bm25"``, and any other value fails as
+    ``ConfigurationError`` instead of silently choosing a mode."""
     env = _effective_environ(environ)
     raw = env.get("NEXTDNS_TOOL_SEARCH", "").strip().lower()
     if not raw:
@@ -398,6 +395,9 @@ _SERVER_CONFIG_ENV_KEYS = (
     "NEXTDNS_GENERATIVE_UI",
     "NEXTDNS_TOOL_SEARCH",
     "NEXTDNS_READ_ONLY",
+    "NEXTDNS_READABLE_PROFILES",
+    "NEXTDNS_WRITABLE_PROFILES",
+    "NEXTDNS_PROTECTED_PROFILES",
     "NEXTDNS_CALL_LOG",
 )
 
@@ -406,21 +406,19 @@ _SERVER_CONFIG_ENV_KEYS = (
 class ServerConfig:
     """The immutable configuration a single server was created with.
 
-    A server snapshots the environment once, then every consumer reads through
-    this object instead of ``os.environ``. Two embedded servers built under
-    different environment values therefore keep different settings even after
-    the process environment changes. Validation stays at the same use sites as
-    before: the snapshot holds raw values and the existing getters parse them,
-    so an invalid value still fails where it always did (for example the
-    readiness probe can still report an invalid timeout as unready).
+    ``_environ`` is defensively copied into a ``MappingProxyType`` on every
+    construction path. The boolean, mode, and byte-cap inputs are validated
+    eagerly here, so an invalid value raises ``ConfigurationError`` at
+    construction; ``NEXTDNS_HTTP_TIMEOUT`` and ``NEXTDNS_API_BASE`` stay lazy
+    on read so a server with an invalid timeout or base URL can still build and
+    report unready on ``/health``.
 
-    The caller can supply the one generative-UI decision already made for the
-    build; that avoids a second read of the same setting when the server
-    assembles its catalog and provider. The build-time ``NEXTDNS_READ_ONLY``
-    and ``NEXTDNS_CALL_LOG`` settings are likewise read from the snapshot, so
-    rebuilding from the same snapshot under a different environment produces
-    the same catalog and call-log destination; per-request access checks still
-    read the live environment (ADR 0004).
+    ``dynamic_acl`` selects the ACL mode (ADR 0004 §4): ``from_env()`` sets it
+    True for the CLI server so :meth:`resolve_access_control` re-reads the four
+    raw ACL strings from ``os.environ`` per request (through the bounded
+    lru-cached parser); an explicit ``ServerConfig(mapping)`` sets it False and
+    computes one frozen ``ProfileAccessControl`` from the mapping at
+    construction, never touching process ``os.environ`` for ACL decisions.
 
     One deliberate exception to the freeze is a key sourced from
     ``NEXTDNS_API_KEY_FILE``: the path is frozen, but the file is re-read when
@@ -430,12 +428,37 @@ class ServerConfig:
 
     _environ: Mapping[str, str]
     _generative_ui_enabled: bool | None = None
+    dynamic_acl: bool = False
+    _frozen_acl: ProfileAccessControl = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        copied = MappingProxyType(dict(self._environ))
+        object.__setattr__(self, "_environ", copied)
+        # Validate the snapshot's boolean, mode, and byte-cap inputs eagerly: an
+        # invalid value fails at construction, not mid-request. NEXTDNS_HTTP_TIMEOUT
+        # and NEXTDNS_API_BASE stay lazy on read - ``/health`` must still build and
+        # report unready for those - and NEXTDNS_READ_ONLY and
+        # NEXTDNS_PROTECTED_PROFILES are shape-validated by the ACL parse below.
+        strict_bool_env("NEXTDNS_DOWNLOAD_ESCAPE_FORMULAS", "", copied)
+        is_generative_ui_enabled(copied)
+        get_tool_search_mode(copied)
+        _positive_int_env(copied, "NEXTDNS_REQUEST_MAX_BYTES", DEFAULT_REQUEST_MAX_BYTES)
+        _positive_int_env(copied, "NEXTDNS_DOWNLOAD_MAX_BYTES", DEFAULT_DOWNLOAD_MAX_BYTES)
+        _positive_int_env(copied, "NEXTDNS_REST_MAX_RESPONSE_BYTES", DEFAULT_REST_MAX_RESPONSE_BYTES)
+        _positive_int_env(copied, "NEXTDNS_DOH_MAX_RESPONSE_BYTES", DEFAULT_DOH_MAX_RESPONSE_BYTES)
+        object.__setattr__(self, "_frozen_acl", parse_profile_access_from_mapping(copied))
 
     @classmethod
     def from_env(cls, *, generative_ui_enabled: bool | None = None) -> "ServerConfig":
-        """Snapshot the server configuration inputs from the current environment."""
-        snapshot = MappingProxyType({key: os.environ[key] for key in _SERVER_CONFIG_ENV_KEYS if key in os.environ})
-        return cls(snapshot, generative_ui_enabled)
+        """Snapshot the server configuration inputs from the current environment with dynamic ACL."""
+        snapshot = {key: os.environ[key] for key in _SERVER_CONFIG_ENV_KEYS if key in os.environ}
+        return cls(snapshot, generative_ui_enabled, True)
+
+    def resolve_access_control(self) -> ProfileAccessControl:
+        """Return this server's per-request (dynamic) or frozen ACL snapshot."""
+        if self.dynamic_acl:
+            return parse_profile_access_from_mapping(os.environ)
+        return self._frozen_acl
 
     @property
     def api_base(self) -> str:
@@ -493,14 +516,61 @@ class ServerConfig:
     @property
     def call_log_path(self) -> str:
         """The snapshot's build-time call-log path, or "" when call logging was off."""
-        # Keep this import lazy: call_log's package init reaches tool_search_shape -> utils -> config.
+        # Keep this import lazy: call_log.middleware imports utils, which imports config.
         from .call_log import call_log_path
 
         return call_log_path(self._environ)
 
 
+RESOURCES_LIFESPAN_KEY = "nextdns_resources"
+
+
+def _resources_in(lifespan_context: Any) -> Any | None:
+    """The server resources a lifespan context carries, or ``None``."""
+    if isinstance(lifespan_context, dict):
+        return lifespan_context.get(RESOURCES_LIFESPAN_KEY)
+    return None
+
+
+def request_resources() -> Any | None:
+    """Resolve the serving server's ``ServerResources`` from FastMCP's contexts.
+
+    Checks the active tool ``Context.lifespan_context`` first, then transport
+    ``fastmcp_request_ctx.get().lifespan_context`` for non-tool HTTP routes.
+    ``fastmcp`` is imported inside the function so importing this module never
+    pulls FastMCP into lightweight row-reader processes.
+    """
+    from fastmcp.server.dependencies import fastmcp_request_ctx, get_context
+
+    context: Any | None = None
+    with suppress(RuntimeError):
+        context = get_context()
+    if context is not None:
+        resources = _resources_in(context.lifespan_context)
+        if resources is not None:
+            return resources
+
+    request_ctx = fastmcp_request_ctx.get()
+    if request_ctx is None:
+        return None
+    return _resources_in(request_ctx.lifespan_context)
+
+
+def current_server_config() -> ServerConfig | None:
+    """The ``ServerConfig`` of the serving server, or ``None`` outside a served call."""
+    resources = request_resources()
+    return cast(ServerConfig, resources.config) if resources is not None else None
+
+
+def current_access_control() -> ProfileAccessControl:
+    """The ACL snapshot for this call from the serving server, or process ACL outside one."""
+    config = current_server_config()
+    return config.resolve_access_control() if config is not None else load_profile_access_control()
+
+
 def _log_api_key_error() -> None:
-    """Log error message for missing API key."""
+    """Name both ways to supply the key, so the operator is not left guessing
+    which mechanism this deployment is supposed to use."""
     logger.critical("NEXTDNS_API_KEY is required")
     logger.critical("Set either:")
     logger.critical("  - NEXTDNS_API_KEY environment variable")
@@ -514,11 +584,11 @@ def _log_profile_access(profile_set: Collection[str] | None, access_type: str) -
     to decide which of the three sentences to log, so it needs no mutable copy.
     """
     if profile_set is None:
-        logger.info(f"No profiles are {access_type} (deny all by default)")
+        logger.info("No profiles are %s (deny all by default)", access_type)
     elif not profile_set:
-        logger.info(f"All profiles are {access_type} (no restrictions)")
+        logger.info("All profiles are %s (no restrictions)", access_type)
     else:
-        logger.info(f"{access_type.capitalize()} profiles restricted to: {sorted(profile_set)}")
+        logger.info("%s profiles restricted to: %s", access_type.capitalize(), sorted(profile_set))
 
 
 def _log_protected_profiles(access: ProfileAccessControl) -> None:
@@ -531,11 +601,12 @@ def _log_protected_profiles(access: ProfileAccessControl) -> None:
     ``validate_configuration``).
     """
     if access.protected:
-        logger.info(f"Protected profiles (writes denied even under ALL): {', '.join(sorted(access.protected))}")
+        logger.info("Protected profiles (writes denied even under ALL): %s", ", ".join(sorted(access.protected)))
 
 
 def _log_access_control_settings() -> None:
-    """Log current access control configuration."""
+    """Make the resolved access decisions visible at startup, so a
+    misconfigured ACL is auditable from the log alone."""
     access = load_profile_access_control()
     read_only = access.read_only
 
@@ -549,15 +620,9 @@ def _log_access_control_settings() -> None:
 
 
 def validate_configuration() -> None:
-    """Validate required configuration is present and valid.
-
-    Raises:
-        MissingApiKeyError: If no API key is configured. This is a
-            ``ConfigurationError`` subclass, so a single
-            ``except ConfigurationError`` also covers the invalid-value cases
-            below.
-        ConfigurationError: If configuration values are invalid.
-    """
+    """Fail fast at startup on a missing or invalid setting: the missing-key
+    case raises a ``ConfigurationError`` subclass, so one ``except
+    ConfigurationError`` covers every failure this function can produce."""
     if not get_api_key():
         _log_api_key_error()
         raise MissingApiKeyError(
@@ -572,8 +637,8 @@ def validate_configuration() -> None:
     get_doh_max_response_bytes()
     get_api_base()
     get_tool_search_mode()
-    _strict_bool_env("NEXTDNS_READ_ONLY", "")
-    _strict_bool_env("NEXTDNS_GENERATIVE_UI", "off")
+    strict_bool_env("NEXTDNS_READ_ONLY", "")
+    strict_bool_env("NEXTDNS_GENERATIVE_UI", "off")
     is_download_escape_formulas_enabled()
 
     _log_access_control_settings()

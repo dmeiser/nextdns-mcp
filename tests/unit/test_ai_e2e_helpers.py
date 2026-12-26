@@ -1,10 +1,4 @@
-"""Unit tests for the remaining branches of the AI E2E helper modules.
-
-Covers actor event parsing and process cleanup, checklist identity/payload
-matching, common skip/unsupported/unwrap helpers, config file/env layering,
-MeasureClient error handling, feedback formatting, and report rendering and
-failure-mode summarization.
-"""
+"""Unit tests for the remaining branches of the AI E2E helper modules."""
 
 from __future__ import annotations
 
@@ -21,9 +15,6 @@ import pytest
 
 def _mod(name: str) -> Any:
     return importlib.import_module(f"scripts.{name}")
-
-
-# --- ai_e2e_actor ---------------------------------------------------------
 
 
 def test_actor_tools_used_and_flatten_text(harness: Any) -> None:
@@ -87,12 +78,10 @@ async def test_run_actor_retries_and_spawn_failure(
     run = await actor.run_actor(cfg, "hi", tmp_path, retries=2)
     assert run.ok is True and sleeps == [2]
 
-    # Every attempt retryable exhausts the loop and returns a fresh ActorRun.
     monkeypatch.setattr(actor, "_actor_attempt", AsyncMock(return_value=(harness.ActorRun(ok=False), True)))
     exhausted = await actor.run_actor(cfg, "hi", tmp_path, retries=1)
     assert exhausted.ok is False and exhausted.exit_code is None
 
-    # _actor_attempt returns retryable=True when the process could not be spawned.
     monkeypatch.setattr(actor.shutil, "which", lambda name: "/bin/true")
     monkeypatch.setattr(actor, "_spawn_actor", AsyncMock(return_value=None))
     result, retryable = await real_attempt(["true"], {}, tmp_path, 1.0)
@@ -101,9 +90,6 @@ async def test_run_actor_retries_and_spawn_failure(
     monkeypatch.setattr(actor.asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError("exec format error")))
     spawned = await actor._spawn_actor(["bad-bin"], {}, tmp_path, harness.ActorRun(), 1.0)
     assert spawned is None
-
-
-# --- ai_e2e_checklist -----------------------------------------------------
 
 
 def test_checklist_answered_identities_and_payloads(harness: Any) -> None:
@@ -140,12 +126,8 @@ def test_checklist_answered_identities_and_payloads(harness: Any) -> None:
     assert checklist._expect_label(step) == "(no call expectation)"
 
 
-# --- ai_e2e_common --------------------------------------------------------
-
-
 def test_common_skip_unsupported_and_unwrap(harness: Any) -> None:
     common = harness.common
-    # Structured dict with none of the skip/unsupported flags falls through.
     res = {"structured": {"other": 1}}
     assert common._structured_skip_reason(res["structured"], res) == ""
     assert common._skip_reason(res) == "skipped"
@@ -160,9 +142,6 @@ def test_common_skip_unsupported_and_unwrap(harness: Any) -> None:
     assert common._not_supported_reason("plain") == "unsupported"
 
     assert common._unwrap_id("not-a-dict") == ""
-
-
-# --- ai_e2e_config --------------------------------------------------------
 
 
 def test_config_file_and_env_overrides(harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +159,6 @@ def test_config_file_and_env_overrides(harness: Any, tmp_path: Path, monkeypatch
     cfg_mod._apply_server_env_overrides(cfg)
     assert cfg.profile_name == "custom-{run}" and cfg.server["cwd"] == "/srv"
 
-    # Missing httpx aborts with HarnessAbortError.
     import builtins
 
     real_import = builtins.__import__
@@ -193,9 +171,6 @@ def test_config_file_and_env_overrides(harness: Any, tmp_path: Path, monkeypatch
     monkeypatch.setattr(builtins, "__import__", _no_httpx)
     with pytest.raises(harness.HarnessAbortError, match="requires httpx"):
         cfg_mod._probe_httpx()
-
-
-# --- ai_e2e_measure -------------------------------------------------------
 
 
 async def test_measure_client_requests_and_self_heal(harness: Any, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,9 +204,6 @@ async def test_measure_client_requests_and_self_heal(harness: Any, monkeypatch: 
     assert measure._mcp_result_data(res) == {"data": {"id": "p1"}}
 
 
-# --- ai_e2e_feedback ------------------------------------------------------
-
-
 def test_feedback_lines_and_attempt_overflow(harness: Any) -> None:
     fb = _mod("ai_e2e_feedback")
     assert fb._error_message_from_line("{not-json") == ""
@@ -252,9 +224,6 @@ def test_feedback_lines_and_attempt_overflow(harness: Any) -> None:
     assert attempt_lines[-1] == "  ATTEMPT : ... 2 more attempt(s)"
 
 
-# --- ai_e2e_reporting -----------------------------------------------------
-
-
 def test_reporting_render_write_and_summarize(harness: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     reporting = _mod("ai_e2e_reporting")
     rep = harness.Report(
@@ -271,18 +240,15 @@ def test_reporting_render_write_and_summarize(harness: Any, tmp_path: Path, caps
         harness.CheckResult(id="s1", section="lists", description="skip", status="skipped", reason="no data")
     )
 
-    # Stdout report includes the raw actor stream on stderr.
     reporting.write_report(rep, "-")
     captured = capsys.readouterr()
     assert "--- actor event stream ---" in captured.err and "raw-line" in captured.err
 
-    # File report writes the default .actor.jsonl sidecar.
     target = tmp_path / "out" / "report.jsonl"
     reporting.write_report(rep, str(target))
     sidecar = tmp_path / "out" / "report.actor.jsonl"
     assert sidecar.read_text() == "raw-line\n"
 
-    # Explicit actor_log path is honoured.
     explicit = tmp_path / "custom" / "events.jsonl"
     reporting.write_report(rep, str(target), str(explicit))
     assert explicit.exists()
@@ -291,7 +257,6 @@ def test_reporting_render_write_and_summarize(harness: Any, tmp_path: Path, caps
     assert "skipped sections: analytics" in text and "setup   : created via MCP" in text
     assert reporting._failed_step_lines(rep) == []
 
-    # Failure-mode grouping covers ok records, plain server errors, unmatched expected calls, and blank lines.
     summary_file = tmp_path / "failures.jsonl"
     rows = [
         {
@@ -317,7 +282,6 @@ async def test_actor_empty_retry_loop_and_spawn_error(
 ) -> None:
     actor = _mod("ai_e2e_actor")
     cfg = harness.HarnessConfig()
-    # A negative retry count skips the attempt loop entirely and returns a fresh run.
     fresh = await actor.run_actor(cfg, "hi", tmp_path, retries=-1)
     assert fresh.ok is False and fresh.command == cfg.render_argv(actor._argv_values(cfg, "hi", tmp_path))
 

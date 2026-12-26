@@ -1,11 +1,7 @@
 """Unit tests for the REST verifiers in ``scripts/ai_e2e_verify.py``.
 
-Covers the profile, settings, list, rewrite, analytics, plot, and log
-verifiers dispatched by ``verify_step`` / ``harness._verify_step``, including
-their pass/fail/skip verdicts, the parameters they read with, and the
-``NEXTDNS_PLOT_PROFILE`` override. The unknown-verifier guard, ``list_update``,
-``list_remove``, ``rewrite_delete``, and the empty-pid ``profile_gone`` case
-live in ``test_ai_e2e_steps.py``.
+The unknown-verifier guard, ``list_update``, ``list_remove``, ``rewrite_delete``,
+and the empty-pid ``profile_gone`` case live in ``test_ai_e2e_steps.py``.
 
 SPDX-License-Identifier: MIT
 """

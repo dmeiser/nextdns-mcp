@@ -1,4 +1,6 @@
-"""Unit tests for the custom dohLookup tool."""
+"""Cover the dohLookup contract: the access gate runs before argument
+validation, one persistent client is reused across lookups, and no error path
+leaks the merged query string into logs."""
 
 import json
 import logging
@@ -11,7 +13,8 @@ import pytest
 
 import nextdns_mcp.tools.doh as doh_module
 from nextdns_mcp import utils as utils_module
-from nextdns_mcp.tools.doh import _dohLookup_impl as dohLookup
+from nextdns_mcp.resources import ServerResources
+from nextdns_mcp.tools.doh import dohLookup
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +60,7 @@ async def mock_doh_client(monkeypatch):
 
     doh.py holds its persistent AsyncClient behind an explicit owner for
     connection reuse (issues #149, #642), so the fixture adopts the mock into
-    one owner and publishes it for the test's context. The client streams
+    one owner and binds that owner for the test's resolution. The client streams
     through ``client.stream``, matching the bounded DoH read path.
     """
     mock_client = AsyncMock(spec=httpx.AsyncClient)
@@ -73,16 +76,18 @@ async def mock_doh_client(monkeypatch):
     mock_client.stream_status = 200
     mock_client.stream_side_effect = None
     mock_client.stream = MagicMock(side_effect=_stream)
-    with doh_module.doh_client_owned(doh_module.DohClientOwner(client=mock_client)):
-        yield mock_client
+    owner = doh_module.DohClientOwner(client=mock_client)
+    # Bind only the owner channel: tests that read config (default profile,
+    # ceilings) do so from the process environment after this fixture runs,
+    # so the serving server's config snapshot must stay unbound for those
+    # reads - the same split the response-ceiling tests use.
+    monkeypatch.setattr(doh_module, "request_resources", lambda: ServerResources(doh_client_owner=owner))
+    yield mock_client
 
 
 class TestDohLookup:
-    """Test the dohLookup custom tool."""
-
     @pytest.mark.asyncio
     async def test_doh_lookup_denies_unreadable_profile(self, mock_profile_id, monkeypatch):
-        """Test that dohLookup respects read access controls."""
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "zzz999")
         monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "zzz999")
         result = await dohLookup("example.com", mock_profile_id, "A")
@@ -109,7 +114,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_rejects_invalid_profile_id(self, monkeypatch):
-        """Test that dohLookup rejects unsafe profile IDs."""
         result = await dohLookup("example.com", "abc/def", "A")
         assert "error" in result
         assert "Invalid profile_id format" in result["error"]
@@ -117,7 +121,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_basic_query(self, mock_profile_id):
-        """Test basic DoH lookup."""
         result = await dohLookup("google.com", mock_profile_id, "A")
 
         assert "Status" in result["data"]
@@ -129,7 +132,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_uses_default_profile(self, monkeypatch, mock_doh_client):
-        """Test that dohLookup uses NEXTDNS_DEFAULT_PROFILE when profile_id not provided."""
         test_profile = "abc123"
 
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", test_profile)
@@ -147,7 +149,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_no_profile_error(self, monkeypatch):
-        """Test error when no profile_id provided and no default set."""
         monkeypatch.delenv("NEXTDNS_DEFAULT_PROFILE", raising=False)
 
         result = await dohLookup("example.com", None, "A")
@@ -158,7 +159,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_invalid_record_type(self, mock_profile_id):
-        """Test error handling for invalid record type."""
         result = await dohLookup("example.com", mock_profile_id, "INVALID")
 
         assert "error" in result
@@ -187,7 +187,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_valid_record_types(self, mock_profile_id):
-        """Test all valid DNS record types are accepted."""
         valid_types = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "TXT", "SRV", "CAA"]
 
         for record_type in valid_types:
@@ -198,7 +197,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_adds_metadata(self, mock_profile_id):
-        """Test that dohLookup adds helpful metadata to response."""
         result = await dohLookup("example.com", mock_profile_id, "A")
 
         assert "_metadata" in result
@@ -209,7 +207,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_status_descriptions(self, mock_profile_id, mock_doh_client):
-        """Test that status codes get human-readable descriptions."""
         status_tests = [
             (0, "NOERROR - Success"),
             (2, "SERVFAIL - Server failure"),
@@ -241,7 +238,8 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_http_error(self, mock_profile_id, mock_doh_client):
-        """Test error handling for HTTP errors surfaces a typed http_error payload."""
+        """An upstream HTTP failure must surface as the typed http_error
+        payload callers branch on, never a raw exception escaping the tool."""
         http_exc = httpx.HTTPError("Connection failed")
         # ``content`` is bytes on a real httpx.Response (the bounded body read
         # slices it), so the mock stays faithful to that shape.
@@ -286,7 +284,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_generic_exception(self, mock_profile_id, mock_doh_client):
-        """Test error handling for unexpected exceptions."""
         mock_doh_client.stream_side_effect = Exception("Unexpected error")
 
         result = await dohLookup("example.com", mock_profile_id, "A")
@@ -297,7 +294,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_correct_url_format(self, mock_profile_id):
-        """Test that DoH endpoint URL is correctly formatted."""
         result = await dohLookup("example.com", mock_profile_id, "A")
 
         expected_url = f"https://dns.nextdns.io/{mock_profile_id}/dns-query?name=example.com&type=A"
@@ -306,7 +302,6 @@ class TestDohLookup:
 
     @pytest.mark.asyncio
     async def test_doh_lookup_case_insensitive_record_type(self, mock_profile_id):
-        """Test that record type is case-insensitive."""
         result = await dohLookup("example.com", mock_profile_id, "a")
         assert "_metadata" in result
         assert result["_metadata"]["query_type"] == "A"
@@ -400,97 +395,117 @@ class TestDohClientReuse:
     async def test_close_doh_client_closes_the_published_owner(self, monkeypatch):
         """The module delegate closes the currently published owner's client."""
         owner = doh_module.DohClientOwner()
-        with doh_module.doh_client_owned(owner):
-            client = owner.get()
-            assert not client.is_closed
-            await doh_module.close_doh_client()
-            assert client.is_closed
+        monkeypatch.setattr(doh_module, "request_resources", lambda: ServerResources(doh_client_owner=owner))
+        client = owner.get()
+        assert not client.is_closed
+        await doh_module.close_doh_client()
+        assert client.is_closed
 
     @pytest.mark.asyncio
     async def test_close_doh_client_without_an_owner_raises(self, monkeypatch):
-        """The module delegate fails loudly when no owner is published."""
+        """The module delegate fails loudly when no owner is bound."""
         from nextdns_mcp.errors import StateOwnershipError
 
-        token = doh_module.doh_client_owner.set(None)
-        try:
-            with pytest.raises(StateOwnershipError):
-                await doh_module.close_doh_client()
-        finally:
-            doh_module.doh_client_owner.reset(token)
+        # The autouse fixture binds an owner; hide it the way a standalone
+        # caller outside any lifespan sees: no resources at all.
+        monkeypatch.setattr(doh_module, "request_resources", lambda: None)
+        with pytest.raises(StateOwnershipError):
+            await doh_module.close_doh_client()
 
 
 class TestOptionalProfileIdCoercion:
-    """Test OptionalProfileId coerces int profile_id to str via FastMCP TypeAdapter."""
+    """Numeric-only profile IDs arrive from some hosts as ints: TypedArgumentTool
+    must coerce int to str but reject bool/list/dict - only int counts numeric."""
 
     @pytest.mark.asyncio
-    async def test_integer_profile_id_coerced_to_str(self):
+    async def test_integer_profile_id_coerced_to_str(self) -> None:
         """Numeric-only profile ID (e.g. 315244) arriving as int must be coerced to str."""
+        import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool, bind_normalization
+        from nextdns_mcp.spec import normalize_arguments, with_ignored_arguments
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
+        # The int-to-str coercion is the injected normalizer's job: the
+        # composition layer wires it into the base at build time.
+        SampleTool = bind_normalization(
+            TypedArgumentTool, normalizer=normalize_arguments, with_ignored_fn=with_ignored_arguments
+        )
+        mcp_srv.add_tool(SampleTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
         result = await tool.run({"domain": "example.com", "profile_id": 315244, "record_type": "A"})
-        assert result.content[0].text == "'315244'"
+        block = result.content[0]
+        assert isinstance(block, mcp.types.TextContent)
+        assert block.text == "'315244'"
 
     @pytest.mark.asyncio
-    async def test_none_profile_id_stays_none(self):
+    async def test_none_profile_id_stays_none(self) -> None:
         """None profile_id must not be coerced to the string 'None'."""
+        import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
         result = await tool.run({"domain": "example.com", "record_type": "A"})
-        assert result.content[0].text == "None"
+        block = result.content[0]
+        assert isinstance(block, mcp.types.TextContent)
+        assert block.text == "None"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_value", [True, [], {}])
-    async def test_non_int_non_str_profile_id_is_rejected(self, bad_value):
-        """Only int is coerced: bool/list/dict must fail validation, never become 'True'/'[]'/'{}'."""
+    async def test_non_int_non_str_profile_id_is_rejected(self, bad_value: object) -> None:
+        """Only int is coerced: bool/list/dict must fail validation with typed invalid_argument."""
         from fastmcp import FastMCP
-        from fastmcp.exceptions import ValidationError
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
-        with pytest.raises(ValidationError):
-            await tool.run({"domain": "example.com", "profile_id": bad_value, "record_type": "A"})
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
+        result = await tool.run({"domain": "example.com", "profile_id": bad_value, "record_type": "A"})
+        assert result.is_error is True
+        assert result.structured_content is not None
+        assert result.structured_content["code"] == "invalid_argument"
 
     @pytest.mark.asyncio
-    async def test_string_profile_id_unchanged(self):
+    async def test_string_profile_id_unchanged(self) -> None:
         """String profile IDs (the normal case) pass through unchanged."""
+        import mcp.types
         from fastmcp import FastMCP
 
-        from nextdns_mcp.coercion import OptionalProfileId
+        from nextdns_mcp.apps.tool_base import TypedArgumentTool
 
-        mcp = FastMCP("test", strict_input_validation=False)
+        mcp_srv = FastMCP("test", strict_input_validation=False)
 
-        @mcp.tool()
-        async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> str:
+        async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> str:
             return f"{profile_id!r}"
 
-        tool = await mcp.get_tool("dohLookup")
+        mcp_srv.add_tool(TypedArgumentTool.from_function(dohLookup, name="dohLookup"))
+        tool = await mcp_srv.get_tool("dohLookup")
+        assert tool is not None
         result = await tool.run({"domain": "example.com", "profile_id": "4faf86", "record_type": "A"})
-        assert result.content[0].text == "'4faf86'"
+        block = result.content[0]
+        assert isinstance(block, mcp.types.TextContent)
+        assert block.text == "'4faf86'"
 
 
 class TestProfileResolutionGuard:

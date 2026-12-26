@@ -38,7 +38,7 @@ x-mcp-divergences:
     partials: normalize_partials
   withheld-operations:
     # Server-Sent Events; an MCP tool call is request/response, so the
-    # transport cannot carry it (nextdns_mcp.spec_tools.WITHHELD_OPERATIONS).
+    # transport cannot carry it (nextdns_mcp.spec.WITHHELD_OPERATIONS).
     streamLogs: SSE transport
   delegated-operations:
     # Served by a guarded implementation instead of the raw redirect: signed
@@ -792,8 +792,6 @@ paths:
       summary: Update profile settings
       description: |
         Updates configuration settings for a profile. Only provided fields will be updated.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: updateSettings
       security:
         - ApiKeyAuth: []
@@ -1622,8 +1620,6 @@ paths:
       summary: Add domain to denylist
       description: |
         Adds a domain to the profile's denylist (blocks the domain).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addToDenylist
       security:
         - ApiKeyAuth: []
@@ -1644,11 +1640,9 @@ paths:
     put:
       summary: Replace denylist
       description: |
-        Replaces the entire denylist with the provided list of domains. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire denylist with the provided list of domains. To change a single entry, use addToDenylist, removeFromDenylist, or updateDenylistEntry instead.
 
         **Warning**: This operation removes all existing entries and replaces them.
-        **Safety Note**: Only use with designated test profiles.
-
       operationId: replaceDenylist
       security:
         - ApiKeyAuth: []
@@ -1684,8 +1678,6 @@ paths:
       summary: Update denylist entry
       description: |
         Updates properties of a denylist entry — one of the profile's denylist entries/domains — (e.g., enable or disable one entry).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: updateDenylistEntry
       security:
         - ApiKeyAuth: []
@@ -1714,8 +1706,6 @@ paths:
       summary: Remove domain from denylist
       description: |
         Removes a domain from the profile's denylist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removeFromDenylist
       security:
         - ApiKeyAuth: []
@@ -1752,8 +1742,6 @@ paths:
       summary: Add domain to allowlist
       description: |
         Adds a domain to the profile's allowlist (bypasses all blocking for the domain).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addToAllowlist
       security:
         - ApiKeyAuth: []
@@ -1774,11 +1762,9 @@ paths:
     put:
       summary: Replace allowlist
       description: |
-        Replaces the entire allowlist with the provided list of domains. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire allowlist with the provided list of domains. To change a single entry, use addToAllowlist, removeFromAllowlist, or updateAllowlistEntry instead.
 
         **Warning**: This operation removes all existing entries and replaces them.
-        **Safety Note**: Only use with designated test profiles.
-
       operationId: replaceAllowlist
       security:
         - ApiKeyAuth: []
@@ -1814,8 +1800,6 @@ paths:
       summary: Update allowlist entry
       description: |
         Updates properties of an allowlist entry — one of the profile's allowlist entries/domains — (e.g., enable or disable one entry).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: updateAllowlistEntry
       security:
         - ApiKeyAuth: []
@@ -1844,8 +1828,6 @@ paths:
       summary: Remove domain from allowlist
       description: |
         Removes a domain from the profile's allowlist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removeFromAllowlist
       security:
         - ApiKeyAuth: []
@@ -1881,8 +1863,9 @@ paths:
     put:
       summary: Replace parental control services
       description: |
-        Replaces the entire list of blocked services. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire list of blocked services. To change a single entry, use addToParentalControlServices, removeFromParentalControlServices, or updateParentalControlServiceEntry instead.
 
+        **Warning**: This operation removes all existing entries and replaces them.
       operationId: replaceParentalControlServices
       security:
         - ApiKeyAuth: []
@@ -1912,8 +1895,6 @@ paths:
       summary: Add service to parental control
       description: |
         Adds a service to the parental control blocklist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addToParentalControlServices
       security:
         - ApiKeyAuth: []
@@ -1936,8 +1917,6 @@ paths:
       summary: Update parental control service entry
       description: |
         Updates properties of a parental control service entry — one of the profile's blocked services, a parental-control services entry — (e.g., enable or disable one entry).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: updateParentalControlServiceEntry
       security:
         - ApiKeyAuth: []
@@ -1971,8 +1950,6 @@ paths:
       summary: Remove service from parental control
       description: |
         Removes a service from the parental control blocklist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removeFromParentalControlServices
       security:
         - ApiKeyAuth: []
@@ -2013,8 +1990,9 @@ paths:
     put:
       summary: Replace parental control categories
       description: |
-        Replaces the entire list of blocked categories. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire list of blocked categories. To change a single entry, use addToParentalControlCategories, removeFromParentalControlCategories, or updateParentalControlCategoryEntry instead.
 
+        **Warning**: This operation removes all existing entries and replaces them.
       operationId: replaceParentalControlCategories
       security:
         - ApiKeyAuth: []
@@ -2044,8 +2022,6 @@ paths:
       summary: Add category to parental control
       description: |
         Adds a category to the parental control blocklist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addToParentalControlCategories
       security:
         - ApiKeyAuth: []
@@ -2068,8 +2044,6 @@ paths:
       summary: Update parental control category entry
       description: |
         Updates properties of a parental control category entry — one of the profile's blocked categories, a parental-control categories entry — (e.g., enable or disable one category entry).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: updateParentalControlCategoryEntry
       security:
         - ApiKeyAuth: []
@@ -2103,8 +2077,6 @@ paths:
       summary: Remove category from parental control
       description: |
         Removes a category from the parental control blocklist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removeFromParentalControlCategories
       security:
         - ApiKeyAuth: []
@@ -2363,8 +2335,6 @@ paths:
       summary: Add TLD to security blocklist
       description: |
         Adds a top-level domain to the security blocklist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addSecurityTLD
       security:
         - ApiKeyAuth: []
@@ -2387,11 +2357,9 @@ paths:
     put:
       summary: Replace security TLD blocklist
       description: |
-        Replaces the entire security TLD blocklist with the provided list. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire security TLD blocklist with the provided list. To change a single entry, use addSecurityTLD or removeSecurityTLD instead.
 
         **Warning**: This operation removes all existing entries and replaces them.
-        **Safety Note**: Only use with designated test profiles.
-
       operationId: replaceSecurityTLDs
       security:
         - ApiKeyAuth: []
@@ -2424,8 +2392,6 @@ paths:
       summary: Remove TLD from security blocklist
       description: |
         Removes a top-level domain from the security blocklist.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removeSecurityTLD
       security:
         - ApiKeyAuth: []
@@ -2462,8 +2428,6 @@ paths:
       summary: Add privacy blocklist
       description: |
         Adds a privacy protection blocklist to the profile.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addPrivacyBlocklist
       security:
         - ApiKeyAuth: []
@@ -2486,11 +2450,9 @@ paths:
     put:
       summary: Replace privacy blocklists
       description: |
-        Replaces the entire privacy blocklists collection with the provided list. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire privacy blocklists collection with the provided list. To change a single entry, use addPrivacyBlocklist or removePrivacyBlocklist instead.
 
         **Warning**: This operation removes all existing entries and replaces them.
-        **Safety Note**: Only use with designated test profiles.
-
       operationId: replacePrivacyBlocklists
       security:
         - ApiKeyAuth: []
@@ -2523,8 +2485,6 @@ paths:
       summary: Remove privacy blocklist
       description: |
         Removes a privacy protection blocklist from the profile.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removePrivacyBlocklist
       security:
         - ApiKeyAuth: []
@@ -2561,8 +2521,6 @@ paths:
       summary: Add native tracking protection
       description: |
         Adds a native tracking protection blocker to the profile (e.g., Alexa, Roku, Samsung, etc.).
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: addPrivacyNative
       security:
         - ApiKeyAuth: []
@@ -2585,11 +2543,9 @@ paths:
     put:
       summary: Replace native tracking protection
       description: |
-        Replaces the entire native tracking protection collection with the provided list. Use this to SET THE WHOLE COLLECTION in one call. A request to change one entry is not this operation: use that entry's own tool instead (addToX / removeFromX / updateXEntry). This operation rewrites the entire list, so anything left out is deleted.
+        Replaces the entire native tracking protection collection with the provided list. To change a single entry, use addPrivacyNative or removePrivacyNative instead.
 
         **Warning**: This operation removes all existing entries and replaces them.
-        **Safety Note**: Only use with designated test profiles.
-
       operationId: replacePrivacyNatives
       security:
         - ApiKeyAuth: []
@@ -2622,8 +2578,6 @@ paths:
       summary: Remove native tracking protection
       description: |
         Removes a native tracking protection blocker from the profile.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: removePrivacyNative
       security:
         - ApiKeyAuth: []
@@ -2705,8 +2659,6 @@ paths:
         **WARNING**: Permanently deletes all query logs for this profile.
 
         This action cannot be undone. Use with caution.
-
-        **Safety Note**: Only use with designated test profiles.
       operationId: clearLogs
       x-mcp-destructive: true
       security:

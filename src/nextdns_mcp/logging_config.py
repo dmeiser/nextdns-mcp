@@ -24,10 +24,11 @@ class SanitizingFormatter(logging.Formatter):
     ACL denial names, the tool name an argument filter was given, the profile id
     a read was refused for. A CR or LF in one of those splits one record into two
     lines that read like real records, and a raw ESC byte reaches the operator's
-    terminal as a formatting command (issue #767). Escaping the message at the
+    terminal as a formatting command. Escaping the message at the
     formatter is the one choke point that covers every current and future log
-    site, even ones that interpolate a value directly (issue #139's rule still
-    asks those sites to go through ``redacted`` / ``log_safe_error``).
+    site, even ones that interpolate a value directly; the redaction rule
+    still asks sites that interpolate a URL or an exception to use ``redacted``
+    / ``log_safe_error``.
 
     Only the composed message is escaped. ``exc_info`` keeps its line breaks:
     a traceback's newlines are the artifact being printed, not caller data, and
@@ -51,7 +52,7 @@ def configure_logging() -> None:
 
     The ``httpx`` and ``httpcore`` loggers are pinned to WARNING: httpx logs
     every request at INFO with the fully merged URL, whose query string can
-    carry the PII the client redacts from its own request line (issue #139).
+    carry the PII the client redacts from its own request line.
     The handler carries :class:`SanitizingFormatter`, so a record that still
     contains a caller-supplied control character cannot forge a second line.
     """

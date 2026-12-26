@@ -4,8 +4,8 @@ Applies the documented environment defaults *before* importing the server
 module. This ordering matters because FastMCP builds its settings object at
 package import time and reads ``FASTMCP_CHECK_FOR_UPDATES`` only then:
 defaulting it to ``"off"`` works without mutating FastMCP's live settings
-object only if the variable is already set when ``fastmcp`` is first imported
-(issue #643). The ``python -m nextdns_mcp.server`` module entrypoint cannot
+object only if the variable is already set when ``fastmcp`` is first
+imported. The ``python -m nextdns_mcp.server`` module entrypoint cannot
 do that (it imports fastmcp before its own ``__main__`` block runs), so it
 re-executes through this entrypoint whenever the variable was not exported by
 the parent shell. An explicit operator value always wins, and ``configure()``
@@ -23,7 +23,8 @@ from dotenv import load_dotenv
 
 
 def main() -> None:
-    """Load the operator's .env, default the update check off, and run the server."""
+    """The one entry point that can set env defaults before FastMCP imports (see above);
+    kept deliberately thin so the ordering guarantee stays auditable."""
     load_dotenv()
     os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
     from nextdns_mcp.server import run_server
@@ -31,6 +32,5 @@ def main() -> None:
     run_server()
 
 
-if __name__ == "__main__":  # pragma: no cover
-    # This guard runs only as a module entrypoint; main() itself is covered directly.
+if __name__ == "__main__":
     main()

@@ -28,7 +28,6 @@ from tests.unit._run_container_e2e_support import make_runner_config as _make_co
 
 
 def _health_response(status_code: int, payload: str) -> MagicMock:
-    """Build a mock httpx response carrying a JSON body."""
     response = MagicMock()
     response.status_code = status_code
     response.text = payload
@@ -117,7 +116,6 @@ async def test_check_health_endpoint_rejects_503_with_extra_fields():
 
 
 async def test_check_health_endpoint_rejects_503_with_wrong_status_field():
-    """A 503 that is not shaped as an error payload is a failure."""
     payload = '{"status": "ok"}'
     with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=_health_response(503, payload))):
         passed, detail = await check_health_endpoint(HEALTH_URL, API_KEY, expect_ok=False)
@@ -205,7 +203,6 @@ async def test_preflight_runtime_probes_health_without_blocking_the_loop(runner,
 
 
 async def test_health_only_mode_awaits_the_health_probe(tmp_path, monkeypatch):
-    """--health-only reaches /health through the async probe as well."""
     runner = ContainerE2ERunner(_make_config(tmp_path, mode=RunMode.HEALTH_ONLY))
 
     async def _fake_get(self, url, **kwargs):
@@ -217,12 +214,10 @@ async def test_health_only_mode_awaits_the_health_probe(tmp_path, monkeypatch):
 
 
 def test_runner_health_url_is_derived_from_the_mcp_endpoint(runner):
-    """Without an explicit --health-url, /health is derived from the /mcp endpoint."""
     assert runner.health_url == "http://127.0.0.1:8000/health"
 
 
 def test_runner_health_url_honors_explicit_override(tmp_path):
-    """An explicit health URL overrides the derived one."""
     config = _make_config(tmp_path)
     runner = ContainerE2ERunner(
         RunnerConfig(
@@ -240,7 +235,6 @@ def test_runner_health_url_honors_explicit_override(tmp_path):
 
 
 async def test_runner_check_health_reports_failure(runner):
-    """check_health() returns False when the served endpoint violates the contract."""
     with patch(
         "scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(False, "boom"))
     ) as mock_check:
@@ -250,7 +244,6 @@ async def test_runner_check_health_reports_failure(runner):
 
 
 async def test_runner_check_health_reports_success(runner):
-    """check_health() returns True when the served endpoint conforms."""
     with patch("scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(True, "fine"))) as mock_check:
         assert await runner.check_health() is True
 
@@ -258,7 +251,6 @@ async def test_runner_check_health_reports_success(runner):
 
 
 async def test_health_only_mode_skips_the_mcp_tool_suite(tmp_path):
-    """--health-only validates /health and returns without running the tool suite."""
     runner = ContainerE2ERunner(_make_config(tmp_path, mode=RunMode.HEALTH_ONLY))
 
     with (
@@ -294,7 +286,6 @@ async def test_run_waits_for_the_mcp_endpoint_before_probing_health(runner):
 
 
 async def test_health_failure_aborts_the_mcp_tool_suite(runner):
-    """A failing /health check returns non-zero without running the tool suite."""
     with (
         patch("scripts.run_container_e2e.check_health_endpoint", AsyncMock(return_value=(False, "boom"))),
         patch.object(runner, "check_endpoint_readiness", return_value=True) as mock_ready,
@@ -308,7 +299,6 @@ async def test_health_failure_aborts_the_mcp_tool_suite(runner):
 
 
 def test_parse_args_health_defaults(monkeypatch):
-    """Health arguments default to deriving /health and expecting a 200."""
     monkeypatch.setenv("MCP_ENDPOINT", "http://test:8000/mcp")
     for var in ("HEALTH_URL", "API_KEY_UNUSED", "EXPECT_HEALTH", "HEALTH_ONLY"):
         monkeypatch.delenv(var, raising=False)
@@ -321,7 +311,6 @@ def test_parse_args_health_defaults(monkeypatch):
 
 
 def test_parse_args_health_overrides(monkeypatch):
-    """Health arguments are overridable from the command line and the environment."""
     monkeypatch.setenv("HEALTH_URL", "http://env:8000/health")
     monkeypatch.setenv("EXPECT_HEALTH", "not-ok")
     monkeypatch.setenv("HEALTH_ONLY", "true")
@@ -354,7 +343,8 @@ def test_runner_startup_fails_when_a_published_read_has_no_response_schema(tmp_p
     """
     spec = tmp_path / "one-read.yaml"
     spec.write_text(
-        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n      responses:\n        '200': {}\n",
+        "paths:\n  /profiles/{profile_id}/logs:\n    get:\n"
+        "      operationId: getLogs\n      responses:\n        '200': {}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr("scripts.run_container_e2e.SPEC_PATH", spec)

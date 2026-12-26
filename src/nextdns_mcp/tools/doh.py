@@ -3,32 +3,28 @@
 SPDX-License-Identifier: MIT
 
 The read gate is checked before resolution and again at send time against one
-environment snapshot (issue #179). ADR 0001 records why this composite bypasses
-the REST access-controlled client. The published wrapper forwards every
-argument to ``_dohLookup_impl`` by keyword; ``doh_lookup`` is the send-time gate
-used directly by access-control tests.
+environment snapshot. ADR 0001 records why this composite bypasses
+the REST access-controlled client; ``doh_lookup`` is the send-time gate used
+directly by access-control tests.
 """
 
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
-from ..client import log_safe_error
-from ..coercion import OptionalProfileId
+from ..clients import LazyAsyncClientOwner, log_safe_error, resolve_http_timeout
 from ..config import (
     ProfileAccessControl,
     ServerConfig,
+    current_access_control,
+    current_server_config,
     get_doh_max_response_bytes,
-    load_profile_access_control,
+    request_resources,
 )
 from ..constants import DNS_STATUS_CODES, VALID_DNS_RECORD_TYPES, escape_control_chars
 from ..errors import ErrorCode, NextDNSResponseTooLargeError, StateOwnershipError, error_payload, http_error_payload
-from ..state import LazyAsyncClientOwner, current_server_config, publish_owner, resolve_http_timeout, resolve_owner
 from ..transport import access_denied_payload, stream_response_capped
 from ..utils import resolve_default_profile
 
@@ -43,8 +39,8 @@ def _create_doh_client(config: ServerConfig | None) -> httpx.AsyncClient:
 class DohClientOwner(LazyAsyncClientOwner[httpx.AsyncClient]):
     """Owns one persistent DoH HTTP client for one explicit lifetime.
 
-    Explicit owner for the client state that used to live in the module-global
-    ``_doh_client`` singleton. The client is created lazily on first use and
+    Explicit owner for the DoH client state: the client lives here, never in
+    a module-global singleton. The client is created lazily on first use and
     reused until :meth:`aclose`, and two owners in one process never share a
     client, so one owner's shutdown cannot close another owner's connections.
     An existing client may be adopted (``DohClientOwner(client)``) - the owner
@@ -59,37 +55,26 @@ class DohClientOwner(LazyAsyncClientOwner[httpx.AsyncClient]):
         super().__init__(_create_doh_client, config, client)
 
 
-doh_client_owner: ContextVar[DohClientOwner | None] = ContextVar("nextdns_doh_client_owner", default=None)
-
-
 def current_doh_client_owner() -> DohClientOwner:
     """Return the owner of the DoH client state for the current context.
 
-    Resolution order: an owner published with :func:`doh_client_owned`, then
-    the resources of the FastMCP server serving this request, then the
-    resources of the server lifespan this task runs in.
+    Resolution: the resources of the FastMCP server serving this request (or
+    the server lifespan this task runs in), through ``request_resources()``.
 
     Raises:
-        StateOwnershipError: When no owner is active. Code reached outside a
-            server lifespan must publish one with :func:`doh_client_owned`.
+        StateOwnershipError: When no server is serving. Code reached outside a
+            server context must bind a ``ServerResources`` holding an owner -
+            what a server lifespan does - or use a ``DohClientOwner`` directly.
     """
-    owner = resolve_owner(
-        doh_client_owner,
-        lambda resources: resources.doh_client,
-        lambda: StateOwnershipError(
+    resources = request_resources()
+    owner = getattr(resources, "doh_client", None) if resources is not None else None
+    if not isinstance(owner, DohClientOwner):
+        raise StateOwnershipError(
             "No DoH client owner is active in this context. Server code runs inside a server "
-            "lifespan, which publishes one; standalone callers must wrap the work in "
-            "`with doh_module.doh_client_owned(doh_module.DohClientOwner()):`."
-        ),
-    )
+            "lifespan, whose ServerResources owns one; standalone callers build a DohClientOwner "
+            "and bind it through a ServerResources, or use the owner directly."
+        )
     return owner
-
-
-@contextmanager
-def doh_client_owned(owner: DohClientOwner) -> Iterator[DohClientOwner]:
-    """Publish ``owner`` as the current context's DoH client owner for the block."""
-    with publish_owner(doh_client_owner, owner) as published:
-        yield published
 
 
 async def close_doh_client() -> None:
@@ -102,11 +87,9 @@ async def close_doh_client() -> None:
 
 
 def _normalize_and_validate_record_type(record_type: str) -> tuple[bool, str]:
-    """Validate DNS record type.
-
-    Returns:
-        Tuple of (is_valid, record_type_upper)
-    """
+    """The resolver matches types case-insensitively, so the type is canonicalized
+    to upper case once here; the flag lets the caller refuse an unknown type with
+    the published list instead of sending a query that would fail upstream."""
     record_type_upper = record_type.upper()
     is_valid = record_type_upper in VALID_DNS_RECORD_TYPES
     return is_valid, record_type_upper
@@ -115,7 +98,9 @@ def _normalize_and_validate_record_type(record_type: str) -> tuple[bool, str]:
 def _build_doh_metadata(
     profile_id: str, domain: str, record_type: str, doh_url: str, status: int | None
 ) -> dict[str, Any]:
-    """Build metadata for DoH response."""
+    """Context that travels with the answer — the exact endpoint queried and a
+    plain-language DNS status — so a lookup can be reported or replayed without
+    re-deriving either from the raw payload."""
     metadata: dict[str, Any] = {
         "profile_id": profile_id,
         "query_domain": domain,
@@ -157,7 +142,7 @@ def _doh_success_payload(
     """Wrap a decoded DoH answer with its lookup metadata."""
     metadata = _build_doh_metadata(target_profile, domain, record_type, doh_url, result.get("Status"))
     if result.get("Status") is not None:
-        logger.debug(f"DoH lookup result: {domain} -> {metadata['status_description']}")
+        logger.debug("DoH lookup result: %s -> %s", domain, metadata["status_description"])
     return {"data": result, "_metadata": metadata}
 
 
@@ -170,7 +155,7 @@ async def doh_lookup(
     query, against the caller's request snapshot. The decision to query
     upstream and the query itself are therefore always authorized by the same
     environment values, even if the environment changes while the request is
-    in flight (issue #179).
+    in flight.
     """
     if not access.can_read(target_profile):
         return _read_denied(target_profile)
@@ -198,13 +183,13 @@ async def doh_lookup(
             type=record_type,
         )
     except httpx.HTTPError as e:
-        logger.error(f"HTTP error during DoH lookup: {log_safe_error(e)}")
+        logger.error("HTTP error during DoH lookup: %s", log_safe_error(e))
         logger.debug("HTTP error during DoH lookup for %s", domain)
         payload = http_error_payload(f"HTTP error during DoH lookup: {e!s}", e, fallback_code=ErrorCode.HTTP_ERROR)
         payload.update(profile_id=target_profile, domain=domain, type=record_type)
         return payload
     except Exception as e:
-        logger.error(f"Unexpected error during DoH lookup: {log_safe_error(e)}")
+        logger.error("Unexpected error during DoH lookup: %s", log_safe_error(e))
         logger.debug("Unexpected error during DoH lookup for %s", domain)
         return error_payload(
             ErrorCode.INTERNAL_ERROR,
@@ -215,17 +200,25 @@ async def doh_lookup(
         )
 
 
-async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> dict[str, Any]:
-    """Implementation of DoH lookup functionality.
+async def dohLookup(domain: str, profile_id: str | None = None, record_type: str = "A") -> dict[str, Any]:
+    """Perform a DNS-over-HTTPS lookup using a NextDNS profile.
 
-    See dohLookup() for full documentation.
+    Args:
+        domain: The domain name to look up (e.g., "adwords.google.com")
+        profile_id: NextDNS profile ID. If not provided, uses NEXTDNS_DEFAULT_PROFILE.
+        record_type: DNS record type to query (default "A").
+
+    Returns:
+        dict: Wrapper with the raw DNS response under ``data`` and lookup
+        context under ``_metadata``, so the metadata can never collide with
+        a DNS answer whose name is literally ``_metadata``.
     """
     resolved = resolve_default_profile(profile_id)
     if resolved[1] is not None:
         return resolved[1]
     target_profile = resolved[0]
 
-    access = load_profile_access_control()
+    access = current_access_control()
     if not access.can_read(target_profile):
         return _read_denied(target_profile)
 
@@ -251,19 +244,3 @@ async def _dohLookup_impl(domain: str, profile_id: OptionalProfileId = None, rec
     )
     logger.debug("DoH lookup: %s (%s) via profile %s", domain, record_type_upper, target_profile)
     return await doh_lookup(doh_url, domain, record_type_upper, target_profile, access)
-
-
-async def dohLookup(domain: str, profile_id: OptionalProfileId = None, record_type: str = "A") -> dict[str, Any]:
-    """Perform a DNS-over-HTTPS lookup using a NextDNS profile.
-
-    Args:
-        domain: The domain name to look up (e.g., "adwords.google.com")
-        profile_id: NextDNS profile ID. If not provided, uses NEXTDNS_DEFAULT_PROFILE.
-        record_type: DNS record type to query (default "A").
-
-    Returns:
-        dict: Wrapper with the raw DNS response under ``data`` and lookup
-        context under ``_metadata``, so the metadata can never collide with
-        a DNS answer whose name is literally ``_metadata``.
-    """
-    return await _dohLookup_impl(domain=domain, profile_id=profile_id, record_type=record_type)

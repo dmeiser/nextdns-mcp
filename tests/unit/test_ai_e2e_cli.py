@@ -1,9 +1,5 @@
 """Unit tests for the AI E2E CLI entry point (``scripts/ai_e2e_cli.py``).
 
-Covers flag overrides, targeted selection, ``--summarize`` / ``--print-steps``
-early exits, ``--env-file`` loading, the missing-key skip path, exit codes for
-passed / failed / skipped verdicts, and ``--quiet`` / ``--verbose`` reporting.
-
 SPDX-License-Identifier: MIT
 """
 
@@ -17,6 +13,7 @@ import pytest
 from scripts import ai_e2e_cli as cli
 from scripts import ai_e2e_run
 from scripts.ai_e2e_common import CheckResult, Report
+from scripts.ai_e2e_reporting import write_report
 from tests.unit._ai_e2e_support import install_probe_httpx_stub
 
 
@@ -29,7 +26,6 @@ def _stub_probe_httpx(monkeypatch: Any):
 
 @pytest.fixture
 def passed_run(monkeypatch: Any, tmp_path: Path) -> AsyncMock:
-    """Set an API key, keep cwd isolated, and stub ``run_harness`` with one passed check."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-key")
     monkeypatch.chdir(tmp_path)
     run = AsyncMock(return_value=Report(results=[CheckResult("s1", "profiles", "create", "passed")]))
@@ -107,7 +103,7 @@ def test_defaults_leave_config_fields_unchanged(harness: Any, passed_run: AsyncM
 
 def test_summarize_exits_before_any_run(harness: Any, passed_run: AsyncMock, tmp_path: Path, capsys: Any):
     for idx, status in enumerate(("failed", "failed")):
-        cli.write_report(
+        write_report(
             Report(results=[CheckResult("s1", "lists", "add", status, error="boom")]),
             str(tmp_path / f"r{idx}.jsonl"),
         )
@@ -203,6 +199,8 @@ def test_a_key_file_credential_does_not_skip_the_run(
     key_file.write_text("sk-from-file\n", encoding="utf-8")
     monkeypatch.delenv("NEXTDNS_API_KEY", raising=False)
     monkeypatch.setenv("NEXTDNS_API_KEY_FILE", str(key_file))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_REPO_ROOT", tmp_path, raising=False)
 
     assert cli.main(["--report", "-", "--quiet"]) == 0
     api_key, _ = _awaited_args(passed_run)

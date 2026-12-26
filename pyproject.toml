@@ -1,6 +1,6 @@
 [project]
 name = "nextdns-mcp"
-version = "4.4.1"
+version = "5.0.0"
 description = "NextDNS MCP Server - Model Context Protocol server for NextDNS API built with FastMCP"
 authors = [{name = "NextDNS MCP Contributors"}]
 license = {text = "MIT"}
@@ -13,16 +13,17 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "fastmcp>=4.1.8",
+    "fastmcp==4.2.9",
     "httpx>=0.28.1",
     # Transitive via fastmcp/mcp; floor excludes the releases affected by
     # CVE-2026-126360 (GHSA-mf5v-w3w3-f6cg), so a fresh resolve from
     # pyproject.toml alone can no longer pick a vulnerable version.
     "opentelemetry-api>=1.45.2",
+    "pydantic>=2.12,<3",
+    "pydantic-core>=2.41,<3",
     "pyyaml>=6.0.3",
     "python-dotenv>=1.2.2",
-    "jsonschema>=4.23",
-    "prefab-ui>=0.21.1,<0.22",
+    "prefab-ui==0.21.1",
 ]
 
 [build-system]
@@ -35,6 +36,8 @@ packages = ["src/nextdns_mcp"]
 [tool.hatch.build]
 include = [
     "src/nextdns_mcp/*.yaml",
+    "src/nextdns_mcp/**/*.js",
+    "src/nextdns_mcp/**/*.lock",
 ]
 
 [tool.pytest.ini_options]
@@ -54,23 +57,323 @@ target-version = "py312"
 extend-exclude = [".worktrees"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
-extend-select = ["I", "RUF100"]
+preview = true
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "ASYNC",
+    "C4",
+    "PIE",
+    "PERF",
+    "RET",
+    "RSE",
+    "RUF",
+    "LOG",
+    "G",
+    "ANN",
+    "PYI",
+    "complex-structure",
+    "private-member-access",
+    "import-private-name",
+]
+# ``Any`` is deliberate at the JSON-boundary and wire seams (json_bounds,
+# payload, tools), where the value's shape is decided at runtime; ty delegates
+# the untyped-definition rules to Ruff, so ANN401 (``any-type``) stays off
+# while every other ANN/PYI annotation rule stays on.
+ignore = ["any-type"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 # Entry points bootstrap the repo root and src/ onto sys.path before package imports.
-"scripts/ai_e2e_harness.py" = ["E402"]
-"scripts/run_container_e2e.py" = ["E402"]
-"scripts/validate_schema.py" = ["E402"]
+"scripts/ai_e2e_harness.py" = ["module-import-not-at-top-of-file", "private-member-access"]
+"scripts/validate_schema.py" = ["module-import-not-at-top-of-file"]
+# Implements httpcore.AsyncNetworkBackend, whose signature requires a `timeout` parameter.
+"src/nextdns_mcp/tools/logs/guard.py" = ["async-function-with-timeout"]
+# Live E2E harness scripts share private helpers across sibling modules.
+"scripts/ai_e2e_cli.py" = ["private-member-access"]
+"scripts/ai_e2e_config.py" = ["private-member-access"]
+"scripts/ai_e2e_measure.py" = ["private-member-access"]
+"scripts/ai_e2e_run.py" = ["private-member-access"]
+"scripts/ai_e2e_steps.py" = ["private-member-access"]
+"scripts/ai_e2e_verify.py" = ["private-member-access"]
+"scripts/container_e2e_phases.py" = ["private-member-access"]
+"scripts/container_e2e_validation.py" = ["private-member-access", "async-function-with-timeout"]
+"scripts/run_container_e2e.py" = ["module-import-not-at-top-of-file", "private-member-access"]
+# Tests exercise internal helpers, async stubs, tmp_path fixtures, and exact literal checks.
+# The ANN group stays off here: legacy untyped test doubles and fixtures are
+# intentional, and ty checks unannotated bodies unconditionally anyway.
+"tests/**" = [
+    "private-member-access",
+    "import-private-name",
+    "unused-async",
+    "async-function-with-timeout",
+    "async-busy-wait",
+    "yield-in-context-manager-in-async-generator",
+    "blocking-path-call-in-async-function",
+    "float-equality-comparison",
+    "pytest-raises-ambiguous-pattern",
+    "possibly-missing-f-string-prefix",
+    "complex-structure",
+    "class-as-data-structure",
+    "mutable-class-default",
+    "ANN",
+]
 
-[tool.mypy]
-python_version = "3.12"
-files = ["src", "scripts", "tests"]
-mypy_path = "src"
+[tool.ty.environment]
+# Matches the repo's floor (requires-python >= 3.12) and the CI runner's
+# analysis target; keeps stdlib stub resolution stable across runners.
+python-version = "3.12"
 
-[[tool.mypy.overrides]]
-module = ["nextdns_mcp.*", "scripts.*"]
-disallow_untyped_defs = true
+[tool.ty.src]
+# One check covers every gate directory: the package, the CI/ops scripts, the
+# benchmark harness, and the test suite (relaxed per-file below).
+include = ["src", "scripts", "benchmarks", "tests"]
+
+[tool.ty.rules]
+# Astral's strict recommendation (docs.astral.sh/ty/coming-from-mypy-or-pyright):
+# enable ty's opt-in rules that mypy's strict mode covered, at error severity,
+# so src/, scripts/, and benchmarks/ keep full strictness with zero warnings.
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+unsound-return = "error"
+redundant-cast = "error"
+unused-type-ignore-comment = "error"
+blanket-ignore-comment = "error"
+possibly-unresolved-reference = "error"
+
+# ty checks the bodies of unannotated functions unconditionally (there is no
+# check_untyped_defs equivalent), so the legacy untyped test doubles in
+# tests/ trip the same rules strict production code trips. Relax exactly the
+# test-double rules that fire there — and nothing else — while src/, scripts/,
+# and benchmarks/ keep every rule at full strictness.
+[[tool.ty.overrides]]
+include = ["tests/**"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+missing-attribute = "ignore"
+not-subscriptable = "ignore"
+missing-union-attribute = "ignore"
+invalid-assignment = "ignore"
+no-matching-overload = "ignore"
+incompatible-method-override = "ignore"
+parameter-already-assigned = "ignore"
+not-iterable = "ignore"
+lost-keyword-for-regular-parameter = "ignore"
+invalid-type-form = "ignore"
+unsupported-operator = "ignore"
+unsound-return = "ignore"
+missing-type-argument = "ignore"
+
+[tool.importlinter]
+root_package = "nextdns_mcp"
+include_external_packages = true
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "errors package imports only pure helpers (no framework, I/O, or UI modules)"
+type = "forbidden"
+source_modules = ["nextdns_mcp.errors"]
+forbidden_modules = [
+    "nextdns_mcp.apps",
+    "nextdns_mcp.call_log",
+    "nextdns_mcp.catalog",
+    "nextdns_mcp.charts",
+    "nextdns_mcp.clients",
+    "nextdns_mcp.compat",
+    "nextdns_mcp.compression",
+    "nextdns_mcp.config",
+    "nextdns_mcp.constants",
+    "nextdns_mcp.disclosure",
+    "nextdns_mcp.health",
+    "nextdns_mcp.logging_config",
+    "nextdns_mcp.private_fs",
+    "nextdns_mcp.profile_access",
+    "nextdns_mcp.resources",
+    "nextdns_mcp.run_options",
+    "nextdns_mcp.server",
+    "nextdns_mcp.server_factory",
+    "nextdns_mcp.spec",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.usage",
+    "nextdns_mcp.utils",
+    "prefab_ui",
+    "fastmcp",
+    "httpx",
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+name = "errors leaves are independent and http is their only composer"
+type = "layers"
+containers = ["nextdns_mcp.errors"]
+layers = [
+    "http",
+    # One independent sibling layer: the leaves never import each other, and
+    # only http composes them into payloads.
+    "codes|exceptions|body|rate_limit|upstream",
+]
+
+[[tool.importlinter.contracts]]
+name = "charts module is free of prefab_ui and apps"
+type = "forbidden"
+source_modules = ["nextdns_mcp.charts"]
+forbidden_modules = ["prefab_ui", "nextdns_mcp.apps"]
+
+[[tool.importlinter.contracts]]
+name = "spec package is free of prefab_ui and apps"
+type = "forbidden"
+source_modules = ["nextdns_mcp.spec"]
+forbidden_modules = [
+    "prefab_ui",
+    "nextdns_mcp.apps",
+]
+
+[[tool.importlinter.contracts]]
+name = "apps and spec are independent"
+type = "independence"
+modules = ["nextdns_mcp.spec", "nextdns_mcp.apps"]
+
+[[tool.importlinter.contracts]]
+name = "transport, clients, config, and profile_access stay free of prefab_ui and sandbox"
+type = "forbidden"
+source_modules = [
+    "nextdns_mcp.transport",
+    "nextdns_mcp.clients",
+    "nextdns_mcp.config",
+    "nextdns_mcp.profile_access",
+]
+forbidden_modules = [
+    "prefab_ui",
+    "nextdns_mcp.apps",
+]
+
+[[tool.importlinter.contracts]]
+name = "spec.loader is independent of server, transport, and UI"
+type = "forbidden"
+source_modules = ["nextdns_mcp.spec.loader"]
+forbidden_modules = [
+    "nextdns_mcp.server",
+    "nextdns_mcp.server_factory",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.clients",
+    "prefab_ui",
+    "nextdns_mcp.apps",
+]
+
+[[tool.importlinter.contracts]]
+name = "call_log stays free of generative validator"
+type = "forbidden"
+source_modules = ["nextdns_mcp.call_log"]
+forbidden_modules = ["nextdns_mcp.apps.generative.validator"]
+
+[[tool.importlinter.contracts]]
+name = "call_log DAG: middleware over the write side over the pure row facts"
+type = "layers"
+containers = ["nextdns_mcp.call_log"]
+layers = [
+    "middleware",
+    "store",
+    "record",
+    # One independent sibling layer: projection and evidence never import
+    # each other, and neither reaches the write side or the hook.
+    "projection|evidence",
+]
+
+[[tool.importlinter.contracts]]
+name = "call_log.record stays pure: no write side, no FastMCP hook, no network stack"
+type = "forbidden"
+source_modules = ["nextdns_mcp.call_log.record"]
+forbidden_modules = [
+    "nextdns_mcp.call_log.store",
+    "nextdns_mcp.call_log.middleware",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.clients",
+    "fastmcp",
+]
+
+[[tool.importlinter.contracts]]
+name = "generative validator stays free of spec, transport, clients, config, and profile_access"
+type = "forbidden"
+source_modules = ["nextdns_mcp.apps.generative.validator"]
+forbidden_modules = [
+    "nextdns_mcp.spec",
+    "nextdns_mcp.transport",
+    "nextdns_mcp.clients",
+    "nextdns_mcp.config",
+    "nextdns_mcp.profile_access",
+]
+
+[[tool.importlinter.contracts]]
+name = "logs preview stays pure text accounting: no I/O libraries, fetchers, or siblings"
+type = "forbidden"
+source_modules = ["nextdns_mcp.tools.logs.preview"]
+forbidden_modules = [
+    "httpx",
+    "os",
+    # The parent package covers every sibling module, so no per-submodule entries.
+    "nextdns_mcp.tools.logs",
+]
+
+[[tool.importlinter.contracts]]
+name = "logs guard vets destinations without fetchers, streaming, or sibling coupling"
+type = "forbidden"
+source_modules = ["nextdns_mcp.tools.logs.guard"]
+forbidden_modules = [
+    "nextdns_mcp.clients",
+    "nextdns_mcp.transport",
+    # The parent package covers every sibling module, so no per-submodule entries.
+    "nextdns_mcp.tools.logs",
+]
+
+[[tool.importlinter.contracts]]
+name = "logs package DAG: tool over redirects over stream over guard, retention, preview"
+type = "layers"
+containers = ["nextdns_mcp.tools.logs"]
+layers = [
+    "tool",
+    "redirects",
+    "stream",
+    "guard",
+    "retention",
+    "preview",
+]
+
+[[tool.importlinter.contracts]]
+name = "server and transport layering"
+type = "layers"
+containers = ["nextdns_mcp"]
+layers = [
+    # The entrypoint pair: ``__main__.main()`` loads the server module at call
+    # time, so the two share one layer and may reference each other.
+    "server:__main__",
+    "server_factory",
+    # One independent sibling layer: the feature layer never reaches sideways -
+    # ``apps`` and ``spec`` stay independent, ``tools`` never imports the
+    # resource lifecycles, and ``resources`` never imports the feature layer
+    # (its tool-owned dependencies are injected by the composition layer).
+    "spec | apps | tools | resources",
+    # The transport stack composes the clients; the clients know nothing of
+    # the transport that serves them. Two ordered layers, not one: a merged
+    # layer would let ``clients`` import ``transport`` and silently invert
+    # the dependency the comments below forbid.
+    "transport",
+    "clients",
+    # The core: the configuration and the ACL resolver sit over the pure
+    # error leaves, which import nothing. Three ordered layers so every
+    # reverse edge (``profile_access -> config``, ``errors -> config``, ...)
+    # is strictly forbidden instead of merely discouraged.
+    "config",
+    "profile_access",
+    "errors",
+]
 
 [tool.uv]
 # Rolling 7-day dependency cooldown: ignore releases published within the
@@ -80,12 +383,14 @@ exclude-newer = "1 week"
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.3",
+    "jsonschema>=4.23",
     "types-jsonschema>=4.26.0.20261006",
-    "xenon>=0.9.3",
     "pytest>=9.0.0",
     "pytest-asyncio>=1.2.0",
+    "pytest-benchmark>=5.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.10",
-    "mypy>=1.20.1",
+    "ty>=1.5,<2",
     "types-pyyaml>=6.0.12.20250915",
 ]

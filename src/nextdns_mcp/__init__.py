@@ -3,4 +3,5 @@
 SPDX-License-Identifier: MIT
 """
 
-__version__ = "4.4.1"
+__version__ = "5.0.0"
+__all__ = ["__version__"]

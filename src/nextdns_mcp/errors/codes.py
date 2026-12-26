@@ -12,12 +12,12 @@ from typing import Any
 
 
 class ErrorCode:
-    """Typed codes for the standardized error payload contract."""
+    """Codes stay stable strings so callers branch on the typed ``code`` field
+    instead of parsing the free-form ``error`` message text."""
 
     INVALID_PROFILE_ID = "invalid_profile_id"
     INVALID_ENTRY_ID = "invalid_entry_id"
     INVALID_RECORD_TYPE = "invalid_record_type"
-    MISSING_PROFILE_ID = "missing_profile_id"
     READ_ACCESS_DENIED = "read_access_denied"
     WRITE_ACCESS_DENIED = "write_access_denied"
     ACCESS_DENIED = "access_denied"
@@ -34,16 +34,9 @@ class ErrorCode:
 
 
 def error_payload(code: str, message: str, **extra: Any) -> dict[str, Any]:
-    """Build a standardized error payload with a typed ``code`` and ``error`` message.
-
-    Args:
-        code: A stable typed error code (see :class:`ErrorCode`).
-        message: A human-readable description of the failure.
-        **extra: Optional context fields (e.g. ``status_code``, ``profile_id``).
-
-    Returns:
-        A dict of the form ``{"error": message, "code": code, **extra}``.
-    """
+    """Every failure path builds its payload here so the ``{"error", "code"}``
+    shape is identical across tools; ``extra`` carries endpoint context without
+    letting any caller drift the shape."""
     payload: dict[str, Any] = {"error": message, "code": code}
     payload.update(extra)
     return payload

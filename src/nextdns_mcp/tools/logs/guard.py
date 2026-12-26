@@ -1,4 +1,4 @@
-"""SSRF vetting of the log-download redirect chain and per-connection dialing (issue #266).
+"""SSRF vetting of the log-download redirect chain and per-connection dialing.
 
 The follow-up fetch is unauthenticated, so a ``Location`` from the API
 response is checked before any request is made to it: a hop is refused when
@@ -10,7 +10,7 @@ other than the API origin. The scheme check applies to pinned hosts too, so a
 pin can never allow a plaintext fetch.
 
 Known properties of this reachability check:
-- The vetted address IS the dialled address (issue #266 review, issue #963):
+- The vetted address IS the dialled address:
   ``_PinnedNetworkBackend.connect_tcp`` resolves a hop's host, refuses the
   connection if any answer is not globally routable, and dials one of those
   vetted addresses directly. Resolution and vetting happen per TCP connection
@@ -32,8 +32,9 @@ SPDX-License-Identifier: MIT
 import asyncio
 import ipaddress
 import socket
+import ssl
 from collections.abc import Coroutine, Iterable
-from typing import Any
+from typing import Any, cast
 
 import httpcore
 import httpx
@@ -51,7 +52,7 @@ class DownloadRedirectRefusedError(Exception):
     SSRF guard for the redirect chain: the unauthenticated follow-up fetch is
     never aimed at a non-https or non-globally-routable destination, so a
     compromised or malicious API response cannot use it to reach an internal
-    service such as a cloud metadata endpoint (issue #266). Public destinations
+    service such as a cloud metadata endpoint. Public destinations
     on any host remain reachable.
     """
 
@@ -118,7 +119,6 @@ async def _close_streams(streams: Iterable[httpcore.AsyncNetworkStream]) -> None
 
 
 async def _close_all(streams: list[httpcore.AsyncNetworkStream]) -> None:
-    """Close a batch of streams concurrently."""
     async with asyncio.TaskGroup() as group:
         for stream in streams:
             group.create_task(stream.aclose())
@@ -165,7 +165,7 @@ async def _abort_all(
 
 
 class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
-    """Vet and dial only public addresses for each new TCP connection (issue #963).
+    """Vet and dial only public addresses for each new TCP connection.
 
     Resolution, vetting, and dialing happen together per connection, closing
     the DNS-rebinding window without a process-global lock or resolver patch.
@@ -176,7 +176,12 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
     """
 
     def __init__(self, delegate: httpcore.AsyncNetworkBackend | None = None) -> None:
-        self._delegate = httpcore.AnyIOBackend() if delegate is None else delegate
+        # ty unions httpcore's conditional AnyIOBackend export with its anyio-less
+        # fallback stub; anyio is a locked runtime dependency, so the cast pins the
+        # real backend the base-class interface describes.
+        self._delegate: httpcore.AsyncNetworkBackend = cast(
+            httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend() if delegate is None else delegate
+        )
 
     async def connect_tcp(
         self,
@@ -210,7 +215,7 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         An immediate refusal (including ``ConnectTimeout``) moves straight to the
         next address; a stalled first dial starts the next address after
         ``_DIAL_STAGGER_SECONDS`` so one blackholed address cannot consume the
-        whole timeout before a reachable alternate is tried (issue #963 review).
+        whole timeout before a reachable alternate is tried.
         """
         addresses = list(dict.fromkeys(info[4][0] for info in infos))
         try:
@@ -298,17 +303,16 @@ class _PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._delegate.sleep(seconds)
 
 
-class _PinnedTransport(httpx.AsyncHTTPTransport):
+class PinnedTransport(httpx.AsyncHTTPTransport):
     """An httpx connection pool that vets and dials public IPs per TCP connection."""
 
     def __init__(self) -> None:
         super().__init__()
         # httpx takes no network_backend; rebuild its pool with the pinned
-        # backend before any connection is opened, keeping httpx's trust
-        # context (including SSL_CERT_FILE / SSL_CERT_DIR) and idle expiry.
-        # private httpx/httpcore attribute `_ssl_context`: re-check on dependency bumps.
+        # backend before any connection is opened, using stdlib default TLS
+        # roots (honoring SSL_CERT_FILE / SSL_CERT_DIR) and idle expiry.
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        ssl_context = self._pool._ssl_context
+        ssl_context = ssl.create_default_context()
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ssl_context,
             max_connections=limits.max_connections,
@@ -318,10 +322,10 @@ class _PinnedTransport(httpx.AsyncHTTPTransport):
         )
 
 
-class _BorrowedTransport(httpx.AsyncBaseTransport):
+class BorrowedTransport(httpx.AsyncBaseTransport):
     """A per-download view of an owner's pool that leaves pool lifetime to the owner."""
 
-    def __init__(self, shared: _PinnedTransport) -> None:
+    def __init__(self, shared: PinnedTransport) -> None:
         self._shared = shared
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -331,7 +335,7 @@ class _BorrowedTransport(httpx.AsyncBaseTransport):
         """Per-download clients never close the shared pool."""
 
 
-def _check_download_redirect_target(next_url: httpx.URL) -> None:
+def check_download_redirect_target(next_url: httpx.URL) -> None:
     """Vet one redirect hop's scheme before any request is made to it.
 
     Host resolution and public-address vetting happen per connection in

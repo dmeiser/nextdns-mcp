@@ -23,9 +23,10 @@ The generation decision and its exceptions are recorded in
   the API. Raise the variable if you legitimately replace a larger collection.
 - **Discovery**: By default (`NEXTDNS_TOOL_SEARCH=bm25`), `tools/list` exposes
   `overviewDashboard`, `plotAnalytics`, `search_tools`, and `call_tool`; `search_tools`
-  finds the other operations and every tool stays callable by exact name. Set
-  `NEXTDNS_TOOL_SEARCH=off` to list the full catalog instead. Disclosure rules are in
-  [ADR 0003](architecture/0003-bm25-progressive-tool-disclosure.md).
+  finds the other operations and every tool stays callable by exact name. A zero-hit
+  search returns compact guidance under 2 KiB — domain areas and example query terms —
+  never a catalog dump. Set `NEXTDNS_TOOL_SEARCH=off` to list the full catalog instead.
+  Disclosure rules are in [ADR 0003](architecture/0003-bm25-progressive-tool-disclosure.md).
 
 ## Finding the tools
 
@@ -119,7 +120,9 @@ The rendered chart is bounded independently of the fetch: it draws at most 250
 downsampled intervals and at most 25 series - the busiest ones, with every omitted
 series summed interval by interval into one `Other` series, so plotted totals still
 match the summary. A rendered chart over the 256 KiB result ceiling is refused with
-a `response_too_large` payload naming its size rather than delivered trimmed.
+a `response_too_large` payload naming its size rather than delivered trimmed. The
+stacked/unstacked toggle is client-side `Rx` state, so switching it costs no server
+call and no LLM turn.
 
 ### overviewDashboard
 Renders an interactive Prefab UI overview dashboard or individual widget card.
@@ -156,6 +159,14 @@ one `Other` rollup (25 entries in all, with totals preserved), and the time-seri
 card draws at most 25 series including that rollup. A rendered page over the 256 KiB
 result ceiling is refused with a `response_too_large` payload naming its size; ask
 for fewer rows or one section at a time.
+
+The dashboard also carries a client-side `Rx` explorer: the Table/Bar/Pie `viewMode`
+selector switches views with zero server calls. Its Refresh and Lookup Domain buttons
+call the read-only `visibility=["app"]` callbacks `refreshDashboardSection` and
+`domainLookup`, which return bounded rows plus a summary and stay ACL-enforced like
+every plain tool; `visibility=["app"]` is audience metadata, not authorization. The
+raw wire listing includes these callbacks with `_meta.ui.visibility` for MCP Apps
+hosts to filter, and `search_tools` excludes them.
 
 ### Generative UI (Beta)
 Generative UI is an opt-in beta feature (disabled by default). When enabled by setting

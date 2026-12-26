@@ -11,10 +11,9 @@ and the component types of a Prefab UI document. Reads the full payload
 from collections.abc import Iterator
 from typing import Any
 
-from ..generative_validation import ACTIVE_COMPONENT_TYPES, ALLOWED_COMPONENT_TYPES
 from ..payload import is_prefab_payload
 
-_WIRE_COMPONENT_TYPES = ALLOWED_COMPONENT_TYPES | ACTIVE_COMPONENT_TYPES
+_HEADING_OR_PARAGRAPH_TYPES = frozenset({"H1", "H2", "H3", "H4", "P"})
 
 EVIDENCE_MAX_ITEMS = 50
 EVIDENCE_MAX_ID_CHARS = 120
@@ -30,9 +29,10 @@ def _identity_entry(node: Any) -> tuple[str, dict[str, str]] | None:
     identifier = node.get("id")
     if not isinstance(identifier, str) or not identifier:
         return None
-    entry = {"id": identifier[:EVIDENCE_MAX_ID_CHARS]}
-    if isinstance(node.get("name"), str):
-        entry["name"] = node["name"][:EVIDENCE_MAX_ID_CHARS]
+    entry: dict[str, str] = {"id": identifier[:EVIDENCE_MAX_ID_CHARS]}
+    name = node.get("name")
+    if isinstance(name, str):
+        entry["name"] = name[:EVIDENCE_MAX_ID_CHARS]
     return identifier, entry
 
 
@@ -61,7 +61,7 @@ def _walk_identities(node: Any, out: list[dict[str, str]], seen: set[str]) -> No
 
     Iterative (no RecursionError on a deeply nested payload) and bounded by
     ``COMPONENT_MAX_DEPTH``, so a hostile or degenerate tree cannot exhaust
-    the stack the way the old mutual recursion could.
+    the stack.
     """
     stack: list[Any] = [iter([(node, 0)])]
     while stack:
@@ -175,8 +175,7 @@ def _walk_component_node(
 ) -> None:
     """One node of the component walk: lists fan out, dicts name and push children."""
     if isinstance(current, list):
-        for item in current:
-            stack.append((item, depth + 1))
+        stack.extend((item, depth + 1) for item in current)
         return
     if not isinstance(current, dict):
         return
@@ -197,8 +196,13 @@ def _push_case_children(cases: Any, depth: int, stack: list[tuple[Any, int]]) ->
 
 
 def _is_component_cell(value: Any) -> bool:
-    """Whether a ``DataTable`` cell value is a wire component, as validation defines it."""
-    return isinstance(value, dict) and isinstance(value.get("type"), str) and value["type"] in _WIRE_COMPONENT_TYPES
+    """Whether a ``DataTable`` cell value is shaped like a Prefab wire component."""
+    if not isinstance(value, dict):
+        return False
+    kind = value.get("type")
+    if not isinstance(kind, str) or not kind:
+        return False
+    return kind in _HEADING_OR_PARAGRAPH_TYPES or (len(kind) > 1 and kind[0].isupper() and kind[1].islower())
 
 
 def _push_cell_items(items: list[Any], depth: int, stack: list[tuple[Any, int]]) -> None:
@@ -275,7 +279,7 @@ def _walk_defs(structured: dict[str, Any], types: set[str], actions: set[str]) -
 def _created_id_of(data: Any) -> str:
     """The id a create answer carries, bounded; empty when it does not."""
     if isinstance(data, dict) and isinstance(data.get("id"), str):
-        return data["id"][:EVIDENCE_MAX_ID_CHARS]
+        return str(data["id"])[:EVIDENCE_MAX_ID_CHARS]
     return ""
 
 

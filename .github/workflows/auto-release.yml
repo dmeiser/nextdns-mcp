@@ -56,7 +56,8 @@ jobs:
           # Tests workflow on the same head may still be running (or queued)
           # at that point. Gate on the dispatched Unit Tests *workflow run*
           # conclusion (not a single check-run name): that workflow also runs
-          # mypy, ruff and complexity as separate jobs, so polling only the
+          # the quality job (ty, ruff, lint-imports, and the repository and
+          # workflow invariant checks) beside unit-tests, so polling only the
           # "unit-tests" job would let a red sibling job through (OCR).
           deadline=$((SECONDS + 1800))  # 30-minute bound
           no_run_polls=0

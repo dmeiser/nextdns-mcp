@@ -246,9 +246,7 @@ jobs:
           # check-run names. A required entry must be present, completed, and
           # conclude 'success': 'skipped' is the absence of evidence, not evidence.
           REQUIRED_CHECKS=(
-            "mypy"
-            "ruff"
-            "complexity"
+            "quality"
             "unit-tests"
             "pip-audit (uv.lock)"
             "Analyze (actions)"

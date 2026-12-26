@@ -22,7 +22,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_actor import run_actor
@@ -257,7 +257,7 @@ _LOGS_DOWNLOAD_STEP = "logs.download"
 
 def _targets_plot_profile(step: Any) -> bool:
     """Whether this step reads the plot profile instead of the test profile."""
-    return step.section in _PLOT_SECTIONS or step.id == _LOGS_DOWNLOAD_STEP
+    return step.section in _PLOT_SECTIONS or bool(step.id == _LOGS_DOWNLOAD_STEP)
 
 
 async def _resolve_plot_profile(state: _RunState, client: Any) -> None:
@@ -306,10 +306,11 @@ async def _heal_profile(state: _RunState, client: Any) -> None:
 
 def _render_step_prompt(state: _RunState, step: Any) -> tuple[str, str]:
     """The step's prompt with the profile id it should act on rendered in."""
-    prompt_pid = state.pid
+    prompt_pid: str = state.pid
     if _targets_plot_profile(step) and state.plot_profile:
-        prompt_pid = state.plot_profile
-    return step.prompt.replace("{profile_id}", prompt_pid), prompt_pid
+        prompt_pid = cast(str, state.plot_profile)
+    rendered: str = step.prompt.replace("{profile_id}", prompt_pid)
+    return rendered, prompt_pid
 
 
 def _call_log_offset(state: _RunState) -> int:
@@ -381,11 +382,14 @@ def _final_text_part(run: Any) -> list[str]:
 
 def _attempt_text(error: str, reason: str, run: Any, server_calls: list[dict[str, Any]]) -> str:
     return " ".join(
-        [error, reason]
-        + _extract_error_events(run)
-        + _call_result_texts(run)
-        + _server_error_texts(server_calls)
-        + _final_text_part(run)
+        [
+            error,
+            reason,
+            *_extract_error_events(run),
+            *_call_result_texts(run),
+            *_server_error_texts(server_calls),
+            *_final_text_part(run),
+        ]
     ).lower()
 
 
@@ -589,7 +593,7 @@ def _needs_profile_id(step: Any) -> bool:
     # cannot run without one: it used to launch the actor on a prompt with the
     # placeholder rendered empty, and the deletion verifier then false-passed
     # on the empty id.
-    return step.section != "profiles" or "{profile_id}" in step.prompt
+    return bool(step.section != "profiles") or "{profile_id}" in step.prompt
 
 
 def _skip_step(state: _RunState, step: Any) -> bool:
@@ -667,7 +671,7 @@ async def _run_one_step(state: _RunState, client: Any, i: int, step: Any) -> Non
     if step.section != "profiles" and state.pid:
         await _heal_profile(state, client)
     prompt, prompt_pid = _render_step_prompt(state, step)
-    attempts_by_kind = {kind: 0 for kind in TRANSIENT_ATTEMPTS}
+    attempts_by_kind = dict.fromkeys(TRANSIENT_ATTEMPTS, 0)
     transients: list[str] = []
     att, attempt = await _attempt_all(state, client, i, step, prompt, prompt_pid, transients, attempts_by_kind)
     _note_outage(state, att.run)
@@ -722,7 +726,7 @@ def _prepare_scratch_dir() -> Path:
     have destroyed files the harness never created, to reclaim space a
     per-run scratch dir already reclaims at exit.
     """
-    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%client%d-%H%M%S')}-{os.getpid()}"
+    scratch = Path.home() / ".cache" / "nextdns-mcp-e2e" / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(scratch)
     # tempfile resolves and caches its directory at the first use. Priming
@@ -870,4 +874,5 @@ async def run_harness(api_key: str, config: HarnessConfig) -> Report:
     another in-process run's actor I/O or step deadlines.
     """
     async with _RUN_HARNESS_LOCK:
-        return await run_harness_scoped(api_key, config)
+        report: Report = await run_harness_scoped(api_key, config)
+        return report

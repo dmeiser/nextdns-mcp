@@ -1,4 +1,7 @@
-"""Unit tests for get_mcp_run_options function."""
+"""Pin the MCP run-option contract: transport resolution must fail loudly
+rather than silently downgrade (#294), ports must be typed (#283), and the
+default HTTP bind must stay loopback-only because the endpoint is
+unauthenticated (#142)."""
 
 import os
 from unittest.mock import patch
@@ -10,22 +13,17 @@ from nextdns_mcp.run_options import _is_loopback_host, _parse_port, _resolve_tra
 
 
 class TestGetMcpRunOptions:
-    """Test get_mcp_run_options function."""
-
     def test_default_stdio_returns_empty_dict(self):
-        """Test that default (stdio) returns empty dict."""
         with patch.dict(os.environ, {}, clear=True):
             options = get_mcp_run_options()
             assert options == {}
 
     def test_stdio_explicit_returns_empty_dict(self):
-        """Test that explicit stdio returns empty dict."""
         with patch.dict(os.environ, {"MCP_TRANSPORT": "stdio"}):
             options = get_mcp_run_options()
             assert options == {}
 
     def test_http_returns_transport_dict_with_defaults(self):
-        """Test that HTTP mode returns dict with default host and port."""
         with patch.dict(os.environ, {"MCP_TRANSPORT": "http"}, clear=True):
             options = get_mcp_run_options()
             assert options == {"transport": "http", "host": "127.0.0.1", "port": 8000, "json_response": True}
@@ -43,7 +41,6 @@ class TestGetMcpRunOptions:
             )
 
     def test_http_with_custom_host_and_port(self):
-        """Test that HTTP mode respects custom host and port."""
         with patch.dict(
             os.environ,
             {"MCP_TRANSPORT": "http", "MCP_HOST": "127.0.0.1", "MCP_PORT": "9999"},
@@ -52,7 +49,6 @@ class TestGetMcpRunOptions:
             assert options == {"transport": "http", "host": "127.0.0.1", "port": 9999, "json_response": True}
 
     def test_http_case_insensitive(self):
-        """Test that transport mode is case-insensitive."""
         for transport_value in ["HTTP", "Http", "http"]:
             with patch.dict(os.environ, {"MCP_TRANSPORT": transport_value}, clear=True):
                 options = get_mcp_run_options()
@@ -69,19 +65,22 @@ class TestGetMcpRunOptions:
             get_mcp_run_options()
 
     def test_http_with_only_custom_host(self):
-        """Test HTTP with only host customized."""
+        """Partial configuration must not drop keys: consumers spread the
+        whole dict into ``mcp.run(**options)``."""
         with patch.dict(os.environ, {"MCP_TRANSPORT": "http", "MCP_HOST": "localhost"}, clear=True):
             options = get_mcp_run_options()
             assert options == {"transport": "http", "host": "localhost", "port": 8000, "json_response": True}
 
     def test_http_with_only_custom_port(self):
-        """Test HTTP with only port customized."""
+        """Partial configuration must not drop keys: consumers spread the
+        whole dict into ``mcp.run(**options)``."""
         with patch.dict(os.environ, {"MCP_TRANSPORT": "http", "MCP_PORT": "3000"}, clear=True):
             options = get_mcp_run_options()
             assert options == {"transport": "http", "host": "127.0.0.1", "port": 3000, "json_response": True}
 
     def test_http_non_loopback_host_emits_security_warning(self):
-        """Test that an explicit non-loopback bind logs a security warning."""
+        """An explicit non-loopback bind is an operator decision, but it must
+        be loud: the HTTP endpoint has no authentication of its own."""
         with (
             patch.dict(os.environ, {"MCP_TRANSPORT": "http", "MCP_HOST": "0.0.0.0"}, clear=True),
             patch("nextdns_mcp.run_options.logger.warning") as mock_warning,
@@ -92,7 +91,8 @@ class TestGetMcpRunOptions:
             assert "SECURITY" in mock_warning.call_args.args[0]
 
     def test_http_loopback_host_emits_no_security_warning(self):
-        """Test that the default loopback bind emits no security warning."""
+        """The default bind is safe by design; warning on it would train
+        operators to ignore the warning that matters."""
         with (
             patch.dict(os.environ, {"MCP_TRANSPORT": "http"}, clear=True),
             patch("nextdns_mcp.run_options.logger.warning") as mock_warning,
@@ -109,7 +109,8 @@ class TestGetMcpRunOptions:
             get_mcp_run_options()
 
     def test_options_can_be_unpacked_to_mcp_run(self):
-        """Test that returned dict can be unpacked with **kwargs."""
+        """Every key must be a valid identifier: consumers spread the dict
+        straight into ``mcp.run(**options)``."""
         with patch.dict(os.environ, {"MCP_TRANSPORT": "http"}, clear=True):
             options = get_mcp_run_options()
             assert isinstance(options, dict)
@@ -206,16 +207,12 @@ class TestParsePort:
 
 
 class TestIsLoopbackHost:
-    """Test _is_loopback_host helper."""
-
     @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
     def test_loopback_hosts(self, host):
-        """Test that loopback addresses are recognized."""
         assert _is_loopback_host(host) is True
 
     @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.10", "10.0.0.5"])
     def test_non_loopback_hosts(self, host):
-        """Test that non-loopback addresses are not recognized as loopback."""
         assert _is_loopback_host(host) is False
 
 
@@ -232,9 +229,6 @@ class TestServerModuleReExports:
         from nextdns_mcp import run_options
 
         assert server_module.get_mcp_run_options is run_options.get_mcp_run_options
-        assert server_module._resolve_transport is run_options._resolve_transport
-        assert server_module._parse_port is run_options._parse_port
-        assert server_module._is_loopback_host is run_options._is_loopback_host
 
     def test_catalog_helpers_remain_importable_from_server(self):
         import nextdns_mcp.server as server_module

@@ -81,7 +81,7 @@ class TestImportHasNoServerSideEffects:
             "import nextdns_mcp.server as server\n"
             "after = dict(os.environ)\n"
             "assert created == [], created\n"
-            "assert server.mcp_server_owner.get() is None\n"
+            "assert not hasattr(server, 'get_mcp_server'), 'the global accessor is gone'\n"
             "assert after == before, sorted(set(after) ^ set(before))\n"
             "assert 'FASTMCP_CHECK_FOR_UPDATES' not in after\n"
             "print('ok')\n"
@@ -105,16 +105,14 @@ class TestConfigureUpdateCheckContract:
 
     def test_configure_applies_the_side_effects_on_demand(self, monkeypatch):
         """configure() is what applies the env default and builds the server."""
+        from fastmcp import FastMCP
+
         from nextdns_mcp import server
 
         monkeypatch.delenv("FASTMCP_CHECK_FOR_UPDATES", raising=False)
 
-        token = server.mcp_server_owner.set(None)
-        try:
-            built = server.configure()
-            assert built is server.get_mcp_server()
-        finally:
-            server.mcp_server_owner.reset(token)
+        built = server.configure()
+        assert isinstance(built, FastMCP)
 
         assert os.environ["FASTMCP_CHECK_FOR_UPDATES"] == "off"
 
@@ -132,11 +130,7 @@ class TestConfigureUpdateCheckContract:
         monkeypatch.delenv("FASTMCP_CHECK_FOR_UPDATES", raising=False)
         monkeypatch.setattr(fastmcp.settings, "check_for_updates", "stable")
 
-        token = server.mcp_server_owner.set(None)
-        try:
-            server.configure()
-        finally:
-            server.mcp_server_owner.reset(token)
+        server.configure()
 
         assert fastmcp.settings.check_for_updates == "stable"
 
@@ -149,11 +143,7 @@ class TestConfigureUpdateCheckContract:
         monkeypatch.setenv("FASTMCP_CHECK_FOR_UPDATES", "stable")
         monkeypatch.setattr(fastmcp.settings, "check_for_updates", "stable")
 
-        token = server.mcp_server_owner.set(None)
-        try:
-            server.configure()
-        finally:
-            server.mcp_server_owner.reset(token)
+        server.configure()
 
         assert os.environ["FASTMCP_CHECK_FOR_UPDATES"] == "stable"
         assert fastmcp.settings.check_for_updates == "stable"

@@ -1,5 +1,3 @@
-"""Pytest configuration and fixtures for NextDNS MCP Server tests."""
-
 import os
 import sys
 import tempfile
@@ -27,13 +25,11 @@ class _FakeServer(SimpleNamespace):
 
 @pytest.fixture
 def mock_api_key() -> str:
-    """Provide a mock API key for testing."""
     return "test_api_key_12345"
 
 
 @pytest.fixture
 def mock_profile_id() -> str:
-    """Provide a mock profile ID for testing."""
     return "abc123"
 
 
@@ -82,29 +78,8 @@ def restore_nextdns_modules() -> Iterator[None]:
             setattr(parent, child, module)
 
 
-@pytest.fixture(autouse=True)
-def own_redirect_client() -> Iterator[None]:
-    """Publish a per-test redirect-client owner (issue #656's client, now per-server).
-
-    The downloadLogs redirect chain resolves its persistent client through the
-    current ``RedirectClientOwner`` - a server lifespan publishes the owner its
-    ``ServerResources`` holds, and served requests resolve it from the request's
-    lifespan context (issue #774). Tests run outside any lifespan, so one owner
-    is published here for every test: a client created in one test can never
-    leak into the next (or into a later real-client test), exactly what the old
-    module-global reset guaranteed. Tests that exercise ownership itself
-    publish their own owner with ``redirect_client_owned`` inside the test.
-    """
-    from nextdns_mcp.tools.logs import redirects as logs_redirects
-
-    token = logs_redirects._redirect_client_owner.set(logs_redirects.RedirectClientOwner())
-    yield
-    logs_redirects._redirect_client_owner.reset(token)
-
-
 @pytest.fixture
 def temp_api_key_file(mock_api_key: str) -> Iterator[Path]:
-    """Create a temporary file with an API key."""
     with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
         f.write(mock_api_key)
         temp_path = Path(f.name)

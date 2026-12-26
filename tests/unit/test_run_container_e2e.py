@@ -50,7 +50,6 @@ def test_expected_tools_match_registered_and_schema_tools():
 
 
 def test_expected_tools_are_derived_at_runner_construction_not_import(tmp_path: Path, monkeypatch):
-    """The expected catalog is computed from the spec the runner actually loads."""
     spec_file = tmp_path / "one-read.yaml"
     spec_file.write_text(
         "paths:\n  /profiles/{profile_id}/logs:\n    get:\n      operationId: getLogs\n"
@@ -116,7 +115,6 @@ def test_read_arguments_come_from_the_served_schema(runner: ContainerE2ERunner):
 
 
 def test_record_result(runner: ContainerE2ERunner, tmp_path: Path):
-    """Test that record_result appends valid JSON lines."""
     runner.record_result(
         tool="listProfiles",
         status="OK",
@@ -137,7 +135,6 @@ def test_record_result(runner: ContainerE2ERunner, tmp_path: Path):
 
 
 def test_record_skip(runner: ContainerE2ERunner):
-    """Test that record_skip appends skip lines and updates skipped count."""
     runner.record_skip(tool="plotAnalytics", reason="No profile")
     assert runner.skipped_count == 1
 
@@ -151,7 +148,6 @@ def test_record_skip(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_execute_call_success(runner: ContainerE2ERunner):
-    """Test successful tool call with JSON response."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -199,7 +195,6 @@ async def test_execute_call_decodes_a_tool_result_once(runner: ContainerE2ERunne
 
 @pytest.mark.asyncio
 async def test_execute_call_error_in_json(runner: ContainerE2ERunner):
-    """Test tool call returning an error field in JSON payload."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -241,7 +236,6 @@ async def test_execute_call_error_key_marks_call_failed_even_when_value_is_falsy
 
 @pytest.mark.asyncio
 async def test_execute_call_retry_on_exception(runner: ContainerE2ERunner):
-    """Test tool call retry on transient exception."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -343,7 +337,6 @@ async def test_execute_call_fails_honestly_when_the_rate_limit_outlasts_the_atte
 
 
 def test_rate_limit_payload_is_recognised_by_status_or_upstream_code(runner: ContainerE2ERunner):
-    """Either signal marks the payload: the status alone, or the upstream code alone."""
     assert runner._is_rate_limited(RATE_LIMITED_PAYLOAD) is True
     assert runner._is_rate_limited({"status_code": 429}) is True
     assert runner._is_rate_limited({"upstream_code": "rateLimit"}) is True
@@ -359,7 +352,6 @@ def test_rate_limit_delay_honours_an_advertised_retry_after(runner: ContainerE2E
 
 
 def test_rate_limit_delay_walks_the_backoff_table_and_holds_its_last_entry(tmp_path: Path):
-    """Attempt 1 gets the first delay, and attempts past the table get the last one."""
     runner = ContainerE2ERunner(
         _make_config(tmp_path, pacing=PacingConfig(rate_limit_backoff=(5.0, 10.0), read_delay=0.0))
     )
@@ -382,7 +374,6 @@ def test_rate_limit_delay_honours_an_upstream_rate_limit_reset(runner: Container
 
 
 def test_rate_limit_delay_ignores_a_past_or_unparseable_rate_limit_reset(runner: ContainerE2ERunner):
-    """A reset that already passed or is not a number falls back to the table."""
     import time
 
     assert runner._rate_limit_delay({"rate_limit_reset": str(time.time() - 10)}, attempt=1) == 0.0
@@ -408,7 +399,6 @@ def test_rate_limit_delay_caps_an_extreme_advertised_retry_after(runner: Contain
 
 
 def test_rate_limit_delay_is_clamped_to_the_suite_wide_wait_budget(tmp_path: Path):
-    """429 waits share one suite budget, not a fresh ladder per tool call."""
     r = ContainerE2ERunner(
         _make_config(
             tmp_path,
@@ -426,7 +416,6 @@ def test_rate_limit_delay_is_clamped_to_the_suite_wide_wait_budget(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_retry_stops_when_the_suite_wait_budget_is_exhausted(tmp_path: Path, monkeypatch):
-    """A throttled call fails fast once the suite-wide 429 budget is spent."""
     from mcp.types import TextContent
 
     sleep_calls: list[float] = []
@@ -481,7 +470,6 @@ def test_non_finite_advertised_limits_fall_back_to_the_backoff_table(runner: Con
 
 @pytest.mark.asyncio
 async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monkeypatch):
-    """A suite that spent the 429 budget must not leave deleteProfile with no wait."""
     from scripts import container_e2e_phases as phases
 
     sleep_calls: list[float] = []
@@ -518,7 +506,6 @@ async def test_teardown_delete_gets_a_fresh_429_wait_budget(tmp_path: Path, monk
 
 @pytest.mark.asyncio
 async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: Path, monkeypatch):
-    """Teardown outlasts a throttle window by one attempt more than a suite call."""
     from scripts import container_e2e_phases as phases
     from scripts.run_container_e2e import DEFAULT_MAX_RETRIES
 
@@ -550,19 +537,17 @@ async def test_teardown_delete_gets_more_attempts_than_a_normal_call(tmp_path: P
 
 
 def test_generative_ui_tool_names_come_from_the_server_catalog():
-    """The script's generative-UI names are the server's, not a second copy."""
     from nextdns_mcp import server as mcp_server
     from scripts import run_container_e2e as e2e
 
-    assert e2e.GENERATIVE_UI_TOOLS == mcp_server.generative_ui_tool_names()
-    assert e2e.GENERATIVE_UI_CONTENT_TOOLS == mcp_server.generative_ui_content_tool_names()
-    assert e2e.GENERATIVE_UI_DATA_TOOLS == mcp_server.generative_ui_data_tool_names()
+    assert mcp_server.generative_ui_tool_names() == e2e.GENERATIVE_UI_TOOLS
+    assert mcp_server.generative_ui_content_tool_names() == e2e.GENERATIVE_UI_CONTENT_TOOLS
+    assert mcp_server.generative_ui_data_tool_names() == e2e.GENERATIVE_UI_DATA_TOOLS
     assert e2e.PREFAB_UI_TOOL in mcp_server.generative_ui_content_tool_names()
 
 
 @pytest.mark.asyncio
 async def test_execute_call_plot_prefab_content(runner: ContainerE2ERunner):
-    """Test plotAnalytics returns interactive Prefab UI content."""
     session = AsyncMock()
     mock_result = MagicMock()
     mock_result.is_error = False
@@ -578,7 +563,6 @@ async def test_execute_call_plot_prefab_content(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_check_endpoint_readiness_success(runner: ContainerE2ERunner):
-    """Test endpoint readiness check succeeding."""
     mock_resp = MagicMock()
     mock_resp.status_code = 400
 
@@ -589,7 +573,6 @@ async def test_check_endpoint_readiness_success(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_check_endpoint_readiness_failure(runner: ContainerE2ERunner):
-    """Test endpoint readiness check failing."""
     with patch("httpx.AsyncClient.get", side_effect=RuntimeError("connection refused")):
         ready = await runner.check_endpoint_readiness(max_attempts=1)
         assert ready is False
@@ -597,7 +580,6 @@ async def test_check_endpoint_readiness_failure(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_run_preflight_fails_on_missing_tools(runner: ContainerE2ERunner):
-    """Test that runner fails preflight when tools are missing."""
     mock_tools_res = MagicMock()
     mock_tools_res.tools = [Tool(name="dohLookup", description="", input_schema={})]
 
@@ -622,14 +604,26 @@ async def test_run_preflight_fails_on_missing_tools(runner: ContainerE2ERunner):
 
 @pytest.mark.asyncio
 async def test_run_success_read_only(runner: ContainerE2ERunner):
-    """Test a complete read-only run with mocked session.
-
-    The plot sweep needs a data-bearing profile to target; without one the
+    """The plot sweep needs a data-bearing profile to target; without one the
     nine plotAnalytics calls record skips, and skips fail the run (a call
     that never executed certifies nothing), so this run gets one.
     """
+    from mcp.types import ToolAnnotations
+
+    from nextdns_mcp.catalog import analytics_app_only_tool_names
+
     runner.plot_profile = "analytics-profile"
     tools_list = [Tool(name=t, description="", input_schema={}) for t in runner.expected_tools]
+    tools_list.extend(
+        Tool(
+            name=name,
+            description="",
+            input_schema={},
+            _meta={"ui": {"visibility": ["app"]}},
+            annotations=ToolAnnotations(read_only_hint=True),
+        )
+        for name in analytics_app_only_tool_names()
+    )
     mock_tools_res = MagicMock()
     mock_tools_res.tools = tools_list
 
@@ -745,106 +739,16 @@ def test_write_cases_are_the_documented_sequence():
     assert [name for name, _ in WRITE_CASES] == [name for name, _, _ in WRITE_ORACLE]
 
 
-class TestE2EWorkflowSecretHandling:
-    """Guards on .github/workflows/e2e-container.yml (SEC-5 and SEC-7).
+class TestWaitForContainerReadyScript:
+    """The readiness wait behind every container start (WORK-508).
 
-    The live run must not put the real credential on a command line (it is
-    readable through /proc/<pid>/cmdline; the script reads the environment
-    already), and the live container must run with the data-bearing plot
-    profile on the write denylist, the way the actor harness protects it.
+    The workflow-level contracts that used to live here — SEC-5/SEC-7 secret
+    handling and the shared ``scripts/start_container.sh`` delegation — are
+    enforced in ``scripts/check_workflows.py`` against synthetic fixtures, so
+    no test reads the live workflow. What stays here is the script's own
+    behavior: a curl that fails before emitting ``%{http_code}`` must not
+    report ready (WORK-481), and a real HTTP status keeps the ready path.
     """
-
-    WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "e2e-container.yml"
-
-    def _steps(self) -> dict:
-        import yaml
-
-        doc = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
-        return {step.get("name", ""): step for step in doc["jobs"]["e2e"]["steps"]}
-
-    def test_the_live_run_never_puts_the_real_key_on_the_command_line(self):
-        step = next(s for name, s in self._steps().items() if name.startswith("Run E2E validation"))
-        assert '--api-key "${NEXTDNS_API_KEY}"' not in step["run"]
-        assert "NEXTDNS_API_KEY" in step["env"]
-
-    def test_the_health_run_may_still_pass_its_fake_key(self):
-        """The health-only probe uses a fake literal credential, not the secret."""
-        step = next(s for name, s in self._steps().items() if name.startswith("Validate /health"))
-        assert "--api-key" in step["run"]
-        assert "NEXTDNS_API_KEY" not in step.get("env", {})
-
-    def test_the_live_container_denies_writes_to_the_plot_profile(self):
-        step = next(s for name, s in self._steps().items() if name.startswith("Start MCP Server Container"))
-        assert "NEXTDNS_PLOT_PROFILE" in step["env"]
-        assert 'NEXTDNS_PROTECTED_PROFILES="${NEXTDNS_PLOT_PROFILE}"' in step["run"]
-        assert 'if [ -n "${NEXTDNS_PLOT_PROFILE}" ]' in step["run"]
-
-
-class TestE2EWorkflowReadinessWait:
-    """All three container starts delegate startup and readiness to one helper.
-
-    The ``docker run`` block and its readiness wait were copy-pasted into
-    each start step (WORK-508), varying only by image, name, port, and env;
-    both now live in ``scripts/start_container.sh`` so the detach, port
-    mapping, and readiness handling cannot drift between copies. The wait
-    itself is ``scripts/wait_for_container_ready.sh`` (its 000-status curl
-    guard and 30s budget are covered below).
-    """
-
-    WORKFLOW = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "e2e-container.yml"
-
-    def _steps(self) -> dict:
-        import yaml
-
-        doc = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
-        return {step.get("name", ""): step for step in doc["jobs"]["e2e"]["steps"]}
-
-    def test_each_container_start_calls_the_shared_start_helper(self):
-        expected = {
-            "Start MCP Server Container": (
-                "nextdns-container-e2e 8000",
-                [
-                    "NEXTDNS_API_KEY=${NEXTDNS_API_KEY}",
-                    'NEXTDNS_READABLE_PROFILES="ALL"',
-                    'NEXTDNS_WRITABLE_PROFILES="ALL"',
-                    'NEXTDNS_TOOL_SEARCH="off"',
-                    'MCP_TRANSPORT="http"',
-                    'MCP_HOST="0.0.0.0"',
-                    'MCP_PORT="8000"',
-                ],
-            ),
-            "Start container with an invalid credential": (
-                "nextdns-container-e2e-health 8001",
-                [
-                    "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
-                    'NEXTDNS_READABLE_PROFILES="ALL"',
-                    'MCP_TRANSPORT="http"',
-                    'MCP_HOST="0.0.0.0"',
-                    'MCP_PORT="8000"',
-                ],
-            ),
-            "Start container with generative UI enabled": (
-                "nextdns-container-e2e-prefab 8002",
-                [
-                    "NEXTDNS_API_KEY=e2e-invalid-key-not-a-real-credential",
-                    'NEXTDNS_GENERATIVE_UI="on"',
-                    'NEXTDNS_TOOL_SEARCH="off"',
-                    'MCP_TRANSPORT="http"',
-                    'MCP_HOST="0.0.0.0"',
-                    'MCP_PORT="8000"',
-                ],
-            ),
-        }
-        steps = self._steps()
-        for prefix, (name_and_port, env_assignments) in expected.items():
-            step = next(s for name, s in steps.items() if name.startswith(prefix))
-            assert "bash scripts/start_container.sh" in step["run"], f"{prefix} does not use the shared start helper"
-            assert '"nextdns-mcp:${{ matrix.variant }}"' in step["run"], f"{prefix} lost the matrix image"
-            assert name_and_port in step["run"], f"{prefix} lost its container name/port {name_and_port!r}"
-            for assignment in env_assignments:
-                assert assignment in step["run"], f"{prefix} lost env assignment {assignment!r}"
-            assert "docker run" not in step["run"], f"{prefix} still carries its own docker run block"
-            assert "wait_for_container_ready" not in step["run"], f"{prefix} still waits outside the helper"
 
     @staticmethod
     def _run_wait_script(tmp_path: Path, curl_body: str) -> subprocess.CompletedProcess[str]:
@@ -878,7 +782,6 @@ class TestE2EWorkflowReadinessWait:
         assert result.returncode == 1
 
     def test_a_real_http_status_still_reports_ready(self, tmp_path: Path):
-        """A non-empty status other than 000 keeps the existing ready path."""
         result = self._run_wait_script(tmp_path, "#!/usr/bin/env bash\nprintf '200'\nexit 0\n")
         assert "Container is ready (HTTP 200" in result.stdout
         assert result.returncode == 0
@@ -983,113 +886,6 @@ class TestStartContainerScript:
         assert docker_args == []
 
 
-class TestE2EWorkflowLiveSerialization:
-    """Refs never cancel each other; the live suite serializes via queue.
-
-    A single constant concurrency group with the default ``queue: single``
-    held one pending run repo-wide, so ANY ref's arrival — a merge to main,
-    another PR's push, another lane's dispatch — superseded a pending run
-    belonging to a different ref. Under parallel PR load every pending run
-    was cancelled before its jobs started (``conclusion: cancelled,
-    jobs: []``), which made the required E2E contexts unattainable for every
-    PR head (WORK-381). Keying the group to ``${{ github.ref }}`` confines
-    that supersession to the same ref but lets different branches' live
-    suites overlap on the shared NextDNS account and 429 each other.
-    ``queue: max`` (GA May 2026) allows up to 100 pending runs per group, so
-    a repo-wide group with ``cancel-in-progress: false`` queues later
-    arrivals instead of cancelling any pending required check (and without
-    a GitHub environment, which neither serializes on its own nor completes
-    required checks without human reviewer approval).
-    """
-
-    WORKFLOWS_DIR = Path(__file__).resolve().parents[2] / ".github" / "workflows"
-    WORKFLOW = WORKFLOWS_DIR / "e2e-container.yml"
-
-    def _doc(self) -> dict:
-        import yaml
-
-        return yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
-
-    def _job(self) -> dict:
-        return self._doc()["jobs"]["e2e"]
-
-    def test_the_workflow_queues_live_runs_repo_wide(self):
-        concurrency = self._doc().get("concurrency")
-        assert concurrency is not None, "the E2E workflow has no concurrency group; supersession is undefined"
-        assert concurrency["group"] == "nextdns-live-api"
-        assert concurrency["queue"] == "max"
-
-    def test_the_workflow_never_cancels_a_suite_in_progress(self):
-        assert self._doc()["concurrency"]["cancel-in-progress"] is False
-
-    def test_the_matrix_job_relies_on_workflow_concurrency(self):
-        assert "concurrency" not in self._job()
-
-    def test_the_matrix_still_serializes_the_image_variants(self):
-        assert self._job()["strategy"]["max-parallel"] == 1
-
-    def test_the_matrix_job_does_not_gate_on_an_environment_reviewer(self):
-        # GitHub environments neither serialize deployments on their own nor
-        # let an unattended required check complete past required reviewers.
-        assert "environment" not in self._job()
-
-    def test_the_live_suite_runs_under_the_repo_wide_queue_without_a_lease(self):
-        steps = self._job()["steps"]
-        assert not any("live_api_lock" in str(s.get("run", "")) for s in steps)
-        # The job is bounded so one hung suite cannot hold the queue's running
-        # slot for GitHub's default, but no step gets its own timeout: a step
-        # timeout SIGTERMs the suite past the finally that deletes the test
-        # profile, and the runner installs no signal handler.
-        assert self._job()["timeout-minutes"] == 120
-        assert not any("timeout-minutes" in s for s in steps)
-        assert self._job().get("permissions", {}).get("contents") != "write"
-
-    def test_only_e2e_workflow_holds_the_live_api_concurrency_group(self):
-        import yaml
-
-        e2e_group = self._doc()["concurrency"]["group"]
-        for wf_path in sorted(self.WORKFLOWS_DIR.glob("*.yml")):
-            if wf_path == self.WORKFLOW:
-                continue
-            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-            wf_group = (doc.get("concurrency") or {}).get("group")
-            assert wf_group != e2e_group, f"{wf_path.name} must not share E2E concurrency group {e2e_group}"
-            for job_name, job in (doc.get("jobs") or {}).items():
-                job_group = (job.get("concurrency") or {}).get("group")
-                assert job_group != e2e_group, (
-                    f"{wf_path.name} job {job_name} must not share E2E concurrency group {e2e_group}"
-                )
-
-    def test_pr_checks_and_unit_tests_have_no_repo_wide_concurrency_lock(self):
-        import yaml
-
-        for name in (
-            "unit-tests.yml",
-            "codeql.yml",
-            "openapi-lint.yml",
-            "version-guard.yml",
-            "dependency-audit.yml",
-        ):
-            doc = yaml.safe_load((self.WORKFLOWS_DIR / name).read_text(encoding="utf-8"))
-            concurrency = doc.get("concurrency")
-            if concurrency is not None:
-                group = concurrency.get("group", "")
-                assert "github.ref" in group, f"{name} concurrency must be scoped to the branch or PR ref"
-                cancel = concurrency.get("cancel-in-progress")
-                pull_request_only = "${{ github.event_name == 'pull_request' }}"
-                allowed_cancel = {
-                    "codeql.yml": pull_request_only,
-                    "dependency-audit.yml": pull_request_only,
-                    "unit-tests.yml": pull_request_only,
-                    "openapi-lint.yml": pull_request_only,
-                }
-                assert cancel is True or cancel == allowed_cancel.get(name), (
-                    f"{name} concurrency must cancel superseded PR runs without cancelling non-PR evidence"
-                )
-            for job_name, job in (doc.get("jobs") or {}).items():
-                assert "concurrency" not in job, f"{name} job {job_name} should run concurrently"
-
-
 def test_settings_write_payloads_are_the_shared_table():
     """The seven settings payloads are SETTINGS_CATEGORIES' `set` payloads verbatim.
 
@@ -1129,8 +925,6 @@ def test_settings_write_tools_come_from_the_shared_catalog():
 
 
 def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
-    """The plot sweep iterates the server's own nine chartable metrics, not a copy."""
-
     session = AsyncMock()
     mock_call_res = MagicMock()
     mock_call_res.is_error = False
@@ -1145,7 +939,6 @@ def test_plot_sweep_walks_the_server_metric_table(tmp_path: Path):
 
 
 def test_plot_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_path: Path):
-    """A supplied plot_profile_id is honored even when self.plot_profile is empty."""
     session = AsyncMock()
     mock_call_res = MagicMock()
     mock_call_res.is_error = False
@@ -1161,7 +954,6 @@ def test_plot_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_pa
 
 
 def test_dashboard_sweep_runs_on_supplied_profile_when_instance_state_is_unset(tmp_path: Path):
-    """A supplied plot_profile_id is honored even when self.plot_profile is empty."""
     session = AsyncMock()
     mock_call_res = MagicMock()
     mock_call_res.is_error = False
@@ -1225,7 +1017,7 @@ async def test_run_write_checks_issues_the_documented_sequence(runner: Container
     calls = [(call.args[0], call.kwargs["arguments"]) for call in session.call_tool.call_args_list]
     assert [name for name, _ in calls] == [name for name, _, _ in WRITE_ORACLE] + WRITE_TAIL
 
-    for (name, arguments), (_, entry_name, pattern) in zip(calls, WRITE_ORACLE):
+    for (name, arguments), (_, entry_name, pattern) in zip(calls, WRITE_ORACLE, strict=False):
         assert arguments["profile_id"] == "profile-123", name
         if entry_name is None:
             continue
@@ -1469,7 +1261,6 @@ async def test_run_deletes_the_created_profile_when_the_suite_raises(tmp_path: P
 
 
 def test_parse_args(monkeypatch):
-    """Test argument parsing defaults and overrides."""
     monkeypatch.setenv("MCP_ENDPOINT", "http://test:8000/mcp")
     monkeypatch.setenv("ALLOW_LIVE_WRITES", "true")
     monkeypatch.setenv("VARIANT", "alpine")
@@ -1483,7 +1274,6 @@ def test_parse_args(monkeypatch):
 
 
 def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
-    """--health-only and --generative-ui-only are mutually exclusive (exit 2)."""
     for var in ("HEALTH_ONLY", "GENERATIVE_UI_ONLY"):
         monkeypatch.delenv(var, raising=False)
 
@@ -1496,7 +1286,6 @@ def test_parse_args_rejects_conflicting_mode_flags(monkeypatch):
 
 
 def test_parse_args_rejects_conflicting_mode_env_vars(monkeypatch):
-    """HEALTH_ONLY=true together with GENERATIVE_UI_ONLY=true is rejected (exit 2)."""
     monkeypatch.setenv("HEALTH_ONLY", "true")
     monkeypatch.setenv("GENERATIVE_UI_ONLY", "true")
 
@@ -1506,7 +1295,6 @@ def test_parse_args_rejects_conflicting_mode_env_vars(monkeypatch):
 
 
 def test_parse_args_explicit_mode_flag_overrides_single_env_var(monkeypatch):
-    """An explicit CLI mode flag wins over a single mode env var from the shell."""
     monkeypatch.setenv("HEALTH_ONLY", "true")
     monkeypatch.delenv("GENERATIVE_UI_ONLY", raising=False)
 

@@ -83,7 +83,6 @@ opencode.json
 
 # Local caches
 .ruff_cache/
-.mypy_cache/
 
 # Test outputs
 temp-report/

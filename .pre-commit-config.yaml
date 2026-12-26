@@ -1,0 +1,36 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check src/ tests/ scripts/ benchmarks/
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: ruff-format
+        name: ruff format --check
+        entry: uv run ruff format --check src/ tests/ scripts/ benchmarks/
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: ty
+        name: ty
+        entry: uv run ty check
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: import-linter
+        name: lint-imports
+        entry: uv run lint-imports
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: check-invariants
+        name: check_invariants.py
+        entry: uv run python scripts/check_invariants.py
+        language: system
+        pass_filenames: false

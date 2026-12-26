@@ -22,8 +22,10 @@ from urllib.parse import urlsplit
 import pytest
 from fastmcp import Client
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp import spec_series, spec_tools, transport
+from nextdns_mcp import clients as client_module
+from nextdns_mcp import transport
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps.dashboard import data as dashboard_module
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN
 from nextdns_mcp.errors import (
     ErrorCode,
@@ -32,9 +34,11 @@ from nextdns_mcp.errors import (
     NextDNSRateLimitError,
     NextDNSServerError,
 )
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.server import build_mcp_server
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.dashboard import data as dashboard_module
+from nextdns_mcp.spec import series as spec_series
+from nextdns_mcp.spec import tools as spec_tools
+from tests.unit._serving import serving
 
 _UPSTREAM: dict[str, tuple[int, str | bytes]] = {}
 
@@ -116,13 +120,13 @@ async def stub_nextdns_api(monkeypatch, request):
         timeout=5.0,
         follow_redirects=False,
     )
-    client_module.__dict__.pop("api_client", None)
-    monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
+    # The server's own owner builds from its config snapshot (one positional
+    # arg); standalone callers build with none. Accept both.
+    monkeypatch.setattr(client_module, "create_nextdns_client", lambda config=None: client)
     try:
-        with client_module.api_client_owned(client_module.ApiClientOwner()):
+        with serving(ServerResources(api_client=client_module.ApiClientOwner())):
             yield base_url
     finally:
-        client_module.__dict__.pop("api_client", None)
         try:
             if not client.is_closed:
                 await client.aclose()
@@ -365,7 +369,6 @@ async def test_the_cap_counts_decoded_bytes_of_a_gzipped_body(stub_nextdns_api):
 
 @pytest.mark.asyncio
 async def test_the_cap_boundary_is_exact_a_single_chunk_exactly_at_the_cap_parses(stub_nextdns_api):
-    """Exactly the cap is not "exceeded": a one-chunk body of cap bytes parses."""
     body = json.dumps({"data": [f"row-{i}" for i in range(300)]})
     _serve(200, body)
     payload = await transport.api_request_payload("GET", "/profiles", max_response_bytes=len(body))

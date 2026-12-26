@@ -19,6 +19,7 @@ from typing import Any, Self
 import pytest
 
 from nextdns_mcp.errors import ErrorCode
+from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import retention, stream, tool
 from tests.unit._log_download_guard_support import (
@@ -27,9 +28,8 @@ from tests.unit._log_download_guard_support import (
 from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
-from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
-)
+from tests.unit._log_download_guard_support import bound_registry
+from tests.unit._log_download_guard_support import public_dns as _public_dns  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 from tests.unit.test_log_download_guard_retention import (
     _REAL_OPEN_PRIVATE,
     _RELEASE_SECONDS,
@@ -41,7 +41,7 @@ class TestRegistryFailureEdges:
     """The two registry error branches stay covered after failed downloads skip registration."""
 
     def test_forgetting_without_an_owner_is_a_no_op(self):
-        retention._forget_download("/tmp/no-owner.csv")
+        retention.forget_download("/tmp/no-owner.csv")
 
     async def test_registering_an_unsuccessful_download_is_a_no_op(self):
         assert await tool._register_successful_download("/tmp/failed.csv", False) is None
@@ -50,8 +50,8 @@ class TestRegistryFailureEdges:
         def explode(path: str, downloaded: bool) -> None:
             raise RuntimeError("registry down")
 
-        monkeypatch.setattr(retention, "_note_successful_download", explode)
-        with logs_module.downloads_owned():
+        monkeypatch.setattr(retention, "note_successful_download", explode)
+        with bound_registry():
             rejection = await tool._register_successful_download("/tmp/download.csv", True)
         assert rejection is not None
         assert rejection["code"] == ErrorCode.INTERNAL_ERROR
@@ -83,11 +83,10 @@ class TestCancellationAtRetentionCap:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
@@ -98,7 +97,7 @@ class TestCancellationAtRetentionCap:
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS
 
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             await asyncio.wait_for(started.wait(), _WRITE_START_SECONDS)
             download.cancel()
             gate.set_result(None)
@@ -119,7 +118,7 @@ class TestCancellationDuringCommit:
         entered = threading.Event()
         release = threading.Event()
         aborts: list[threading.Event] = []
-        original_commit = retention._commit_download
+        original_commit = retention.commit_download
 
         def parked_commit(path: str, abort: Any | None = None) -> bool:
             if abort is not None:
@@ -131,7 +130,7 @@ class TestCancellationDuringCommit:
                 return True
             return original_commit(path, abort)
 
-        monkeypatch.setattr(retention, "_commit_download", parked_commit)
+        monkeypatch.setattr(retention, "commit_download", parked_commit)
         created: list[str] = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -142,11 +141,10 @@ class TestCancellationDuringCommit:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
@@ -156,7 +154,7 @@ class TestCancellationDuringCommit:
                 returned.append(csv)
 
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
             if aborts:
@@ -176,9 +174,13 @@ class TestFinalCleanupAwaits:
     """The last cleanup awaits must not be the ones that drop a cancellation or a handle."""
 
     async def test_an_interrupt_during_shutdown_is_logged_before_cancellation_wins(self, monkeypatch, caplog):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
-        resources = lifespan_module.ServerResources()
+        resources = lifespan_module.ServerResources(
+            doh_client_owner=doh_module.DohClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+            redirect_client_owner=logs_module.RedirectClientOwner(),
+        )
         entered = threading.Event()
         release = threading.Event()
         real_cleanup = resources.downloads.cleanup
@@ -235,7 +237,7 @@ class TestFinalCleanupAwaits:
 
         monkeypatch.setattr(stream, "_open_private", _ParkingOpen())
         download = asyncio.create_task(
-            stream._write_stream_to_tempfile(
+            stream.write_stream_to_tempfile(
                 _FakeResponse("https://x/file.csv", chunks=["host,reason\na.com,blocked\n"]),
                 str(tmp_path / "download.csv"),
             )
@@ -272,7 +274,7 @@ class TestPlainShutdownCancellation:
     """A cancellation that reaches the stack directly is passed through, not logged as a failure."""
 
     async def test_a_cancellation_before_cleanup_is_not_treated_as_a_close_failure(self, monkeypatch, caplog):
-        from nextdns_mcp import lifespan as lifespan_module
+        from nextdns_mcp import resources as lifespan_module
 
         resources = lifespan_module.ServerResources()
         entered = asyncio.Event()
@@ -296,7 +298,7 @@ class TestInFlightRegistrationsAreNotRetained:
     """Only committed handoffs count against the retention cap."""
 
     def test_an_in_flight_path_does_not_inflate_another_commits_eviction(self, tmp_path):
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
                 csv = tmp_path / f"returned{index}.csv"
@@ -312,7 +314,7 @@ class TestInFlightRegistrationsAreNotRetained:
             committed = tmp_path / "committed.csv"
             committed.write_text("csv")
             registry.note(str(committed), True, evict=False)
-            retention._commit_download(str(committed))
+            retention.commit_download(str(committed))
 
             assert len(registry) == retention.MAX_RETAINED_DOWNLOADS + 1
             assert not returned[0].exists(), "the committing download did not evict exactly one old CSV"
@@ -338,7 +340,7 @@ class TestCleanupLeavesInFlightAlone:
     """Lifetime cleanup must not delete a CSV whose download still owns it."""
 
     def test_cleanup_only_reclaims_committed_paths(self, tmp_path):
-        with logs_module.downloads_owned() as registry:
+        with bound_registry() as registry:
             committed = tmp_path / "committed.csv"
             committed.write_text("csv")
             registry.note(str(committed), True)
@@ -353,7 +355,7 @@ class TestCleanupLeavesInFlightAlone:
             assert in_flight.exists(), "cleanup deleted a CSV whose download had not handed it back"
             assert str(in_flight) in registry
 
-            retention._commit_download(str(in_flight))
+            retention.commit_download(str(in_flight))
             assert in_flight.exists(), "a handoff committed after cleanup returned a deleted file"
 
 
@@ -366,7 +368,7 @@ class TestCancellationBeforeCommitStarts:
         entered = threading.Event()
         release = threading.Event()
         aborts: list[threading.Event] = []
-        original_commit = retention._commit_download
+        original_commit = retention.commit_download
 
         def parked_commit(path: str, abort: Any | None = None) -> bool:
             if abort is not None:
@@ -378,7 +380,7 @@ class TestCancellationBeforeCommitStarts:
                 return True
             return original_commit(path, abort)
 
-        monkeypatch.setattr(retention, "_commit_download", parked_commit)
+        monkeypatch.setattr(retention, "commit_download", parked_commit)
         created: list[str] = []
         real_mkdtemp = tempfile.mkdtemp
 
@@ -389,11 +391,10 @@ class TestCancellationBeforeCommitStarts:
 
         monkeypatch.setattr(tool.tempfile, "mkdtemp", watch_mkdtemp)
         signed = "https://storage.example/file.csv?Signature=deadbeef"
-        with (
-            logs_module.downloads_owned() as registry,
-            owned_fake_api_client(
-                _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)])
-            ),
+        registry = logs_module.DownloadRegistry()
+        with owned_fake_api_client(
+            _FakeClient([_FakeResponse("https://api.nextdns.io/profiles/abc123/logs/download", location=signed)]),
+            downloads=registry,
         ):
             returned = []
             for index in range(retention.MAX_RETAINED_DOWNLOADS):
@@ -403,7 +404,7 @@ class TestCancellationBeforeCommitStarts:
                 returned.append(csv)
 
             unauthenticated([_FakeResponse(signed, chunks=["host,reason\na.com,blocked\n"])])
-            download = asyncio.create_task(logs_module._download_logs_to_tempfile("abc123"))
+            download = asyncio.create_task(logs_module.download_logs_to_tempfile("abc123"))
             assert await asyncio.to_thread(entered.wait, _WRITE_START_SECONDS)
             download.cancel()
             if aborts:

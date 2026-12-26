@@ -134,7 +134,6 @@ def _assert_health_failure(body: dict[str, Any], health_url: str) -> tuple[bool,
 
 
 def _leaks_key(body_text: str, api_key: str) -> bool:
-    """True when the configured key literally appears in a response body."""
     return bool(api_key) and api_key in body_text
 
 
@@ -234,7 +233,6 @@ def expected_tools(spec: dict[str, Any]) -> list[str]:
 
 
 def _settings_write_cases() -> list[tuple[str, dict[str, Any]]]:
-    """The settings write cases: the shared catalog's update tool and payload per category."""
     return [
         (
             ai_e2e_common._SETTINGS_OPS[cat][1],
@@ -291,7 +289,6 @@ def _write_operation_id(method: str, op: Any) -> str | None:
 
 
 def _spec_write_operations(spec: dict[str, Any]) -> set[str]:
-    """operationIds of every state-changing operation in a parsed document."""
     found: set[str] = set()
     for method, op in validate_schema._iter_spec_operations(spec):
         if op_id := _write_operation_id(method, op):
@@ -332,7 +329,7 @@ def _is_text_content(block: Any) -> bool:
     objects, and the field of an admitted block is read by the shared
     implementation rather than by a second copy here.
     """
-    return isinstance(block, TextContent) or getattr(block, "type", "") == "text"
+    return isinstance(block, TextContent) or bool(getattr(block, "type", "") == "text")
 
 
 @dataclass(frozen=True)
@@ -392,7 +389,6 @@ def is_prefab_payload(result: Any, content: ResponseContent | None = None) -> bo
 
 
 def has_view_payload(candidates: list[Any]) -> bool:
-    """True when any candidate carries a Prefab document with a top-level view."""
     return any(is_prefab_mapping(candidate) and "view" in candidate for candidate in candidates)
 
 
@@ -497,14 +493,15 @@ def _input_schema(tool: Any) -> dict[str, Any]:
     are read here.
     """
     schema = getattr(tool, "input_schema", None)
-    if schema is not None:
+    if isinstance(schema, dict):
         return schema
-    return getattr(tool, "inputSchema", None) or {}
+    fallback = getattr(tool, "inputSchema", None)
+    return fallback if isinstance(fallback, dict) else {}
 
 
 def _skips_schema_validation(spec: dict[str, Any], parsed_json: Any) -> bool:
     """Nothing to validate: no spec loaded, no payload, or an empty-success answer."""
-    return not spec or parsed_json is None or parsed_json == {"success": True}
+    return not spec or parsed_json is None or bool(parsed_json == {"success": True})
 
 
 def validate_against_schema(spec: dict[str, Any], tool_name: str, parsed_json: Any) -> tuple[str, str]:
@@ -562,4 +559,6 @@ def is_rate_limited(payload: Any) -> bool:
     """
     if not isinstance(payload, dict):
         return False
-    return payload.get("status_code") == RATE_LIMIT_STATUS or payload.get("upstream_code") == RATE_LIMIT_UPSTREAM_CODE
+    return bool(payload.get("status_code") == RATE_LIMIT_STATUS) or bool(
+        payload.get("upstream_code") == RATE_LIMIT_UPSTREAM_CODE
+    )

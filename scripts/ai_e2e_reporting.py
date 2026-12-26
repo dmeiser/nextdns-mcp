@@ -15,7 +15,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from scripts import ai_e2e_common as common
 from scripts.ai_e2e_common import Report
@@ -76,13 +76,15 @@ def _headline_lines(report: Report) -> list[str]:
     summary = report.summary()
     lines = [
         f"VERDICT : {summary['verdict']}",
-        f"total   : {summary['total']}  (passed {summary['passed']}, skipped {summary['skipped']}, failed {summary['failed']})",
+        f"total   : {summary['total']}  "
+        f"(passed {summary['passed']}, skipped {summary['skipped']}, failed {summary['failed']})",
         f"profile : {report.profile_id}  ({report.profile_name})",
     ]
     if report.setup:
         lines.append(f"setup   : {report.setup}")
     lines.append(
-        f"actor   : {report.actor_kind} — {len(report.actor_tools_used)} tool(s) observed, {summary['actor_tool_calls']} event(s)"
+        f"actor   : {report.actor_kind} — {len(report.actor_tools_used)} tool(s) observed, "
+        f"{summary['actor_tool_calls']} event(s)"
     )
     lines.append(f"tools   : {', '.join(report.actor_tools_used) or '(none)'}")
     lines.append(f"cleanup : {summary['cleanup']}")
@@ -91,7 +93,7 @@ def _headline_lines(report: Report) -> list[str]:
 
 def _step_feedback(result: Any) -> list[str] | None:
     fb = (result.mcp_response or {}).get("feedback") if isinstance(result.mcp_response, dict) else None
-    return fb or None
+    return cast(list[str] | None, fb) or None
 
 
 def _result_lines(report: Report) -> list[str]:
@@ -121,7 +123,8 @@ def _section_counts(report: Report) -> dict[str, dict[str, int]]:
 def _summary_lines(report: Report) -> list[str]:
     summary = report.summary()
     lines = [
-        f"  verdict: {summary['verdict']}  ({summary['passed']} passed, {summary['skipped']} skipped, {summary['failed']} failed of {summary['total']} steps)"
+        f"  verdict: {summary['verdict']}  ({summary['passed']} passed, {summary['skipped']} skipped, "
+        f"{summary['failed']} failed of {summary['total']} steps)"
     ]
     for section, counts in _section_counts(report).items():
         lines.append(
@@ -296,9 +299,9 @@ def _add_step_modes(by_mode: dict[tuple[str, str], list[str]], row: dict[str, An
         by_mode.setdefault((mode, tool), []).append(str(row.get("id") or "?"))
 
 
-def _group_failures(steps: list[dict[str, Any]]) -> tuple[dict[tuple[str, str], list[str]], Counter]:
+def _group_failures(steps: list[dict[str, Any]]) -> tuple[dict[tuple[str, str], list[str]], Counter[str]]:
     by_mode: dict[tuple[str, str], list[str]] = {}
-    skip_reasons: Counter = Counter()
+    skip_reasons: Counter[str] = Counter()
     for row in steps:
         reason = _skip_reason_for(row)
         if reason is not None:
@@ -338,7 +341,7 @@ def _mode_lines(by_mode: dict[tuple[str, str], list[str]]) -> list[str]:
     return lines
 
 
-def _skip_lines(skip_reasons: Counter) -> list[str]:
+def _skip_lines(skip_reasons: Counter[str]) -> list[str]:
     if not skip_reasons:
         return []
     lines = ["  skipped, never attempted:"]

@@ -64,7 +64,7 @@ async def test_reap_timeout_and_stream_cancellation(monkeypatch: pytest.MonkeyPa
         def kill(self) -> None:
             return None
 
-    monkeypatch.setattr(ai_e2e_actor.asyncio, "wait_for", AsyncMock(side_effect=TimeoutError("reap timed out")))
+    monkeypatch.setattr("scripts.ai_e2e_actor.asyncio.wait_for", AsyncMock(side_effect=TimeoutError("reap timed out")))
     await ai_e2e_actor._reap_killed_process(_Proc())  # type: ignore[arg-type]
 
     # Cancellation arriving while the post-exit drains are still gathering.
@@ -78,7 +78,7 @@ async def test_reap_timeout_and_stream_cancellation(monkeypatch: pytest.MonkeyPa
         return await real_wait_for(aw, timeout=timeout)
 
     monkeypatch.setattr(ai_e2e_actor, "_kill_process_group", lambda proc: killed.append(proc.pid))
-    monkeypatch.setattr(ai_e2e_actor.asyncio, "wait_for", _wait_for)
+    monkeypatch.setattr("scripts.ai_e2e_actor.asyncio.wait_for", _wait_for)
     with pytest.raises(asyncio.CancelledError):
         await ai_e2e_actor._collect_streams(_Proc(), timeout_s=5.0)  # type: ignore[arg-type]
     assert killed == [1]
@@ -117,15 +117,16 @@ def test_api_base_or_empty_and_run_env_journaling() -> None:
 async def test_unknown_verifier_reaches_every_family() -> None:
 
     bad_step = SimpleNamespace(verify="not-a-verifier", id="x", section="profiles", expect={})
-    results = []
-    for family in (
-        ai_e2e_verify._verify_profile_steps,
-        ai_e2e_verify._verify_settings_steps,
-        ai_e2e_verify._verify_list_steps,
-        ai_e2e_verify._verify_rewrite_steps,
-        ai_e2e_verify._verify_log_steps,
-    ):
-        results.append(await family(None, None, "pid1", bad_step, {"spec": {"path": "/x"}}))
+    results = [
+        await family(None, None, "pid1", bad_step, {"spec": {"path": "/x"}})
+        for family in (
+            ai_e2e_verify._verify_profile_steps,
+            ai_e2e_verify._verify_settings_steps,
+            ai_e2e_verify._verify_list_steps,
+            ai_e2e_verify._verify_rewrite_steps,
+            ai_e2e_verify._verify_log_steps,
+        )
+    ]
     assert all(status == "failed" for status, *_ in results)
     assert all("unknown verifier" in error for _s, error, *_ in results)
 
@@ -169,7 +170,7 @@ async def test_endpoint_polling_and_rate_limit_budget(monkeypatch: pytest.Monkey
     async def _sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
-    monkeypatch.setattr(container_e2e_transport.asyncio, "sleep", _sleep)
+    monkeypatch.setattr("scripts.container_e2e_transport.asyncio.sleep", _sleep)
 
     client = _Client([ConnectionError("refused"), _Resp(400)])
     assert await container_e2e_transport._poll_endpoint(client, "http://x/mcp", max_attempts=3) is True  # type: ignore[arg-type]
@@ -203,7 +204,7 @@ async def test_call_with_retries_recovers_from_rate_limit(tmp_path: Path, monkey
                 isError=False, content=[TextContent(type="text", text='{"ok": true}', annotations=None)]
             )
 
-    monkeypatch.setattr(container_e2e_transport.asyncio, "sleep", AsyncMock(return_value=None))
+    monkeypatch.setattr("scripts.container_e2e_transport.asyncio.sleep", AsyncMock(return_value=None))
     pacing = container_e2e_transport.PaceController(container_e2e_config.PacingConfig(rate_limit_backoff=(0.0,)))
     executor = container_e2e_transport.ToolExecutor({}, tmp_path / "report.jsonl", pacing)
     duration, last_error, _result, content = await executor._call_with_retries(
@@ -425,7 +426,7 @@ async def test_rate_limit_loop_exhausts_retries(tmp_path: Path, monkeypatch: pyt
                 isError=True, content=[TextContent(type="text", text='{"status_code": 429}', annotations=None)]
             )
 
-    monkeypatch.setattr(container_e2e_transport.asyncio, "sleep", AsyncMock(return_value=None))
+    monkeypatch.setattr("scripts.container_e2e_transport.asyncio.sleep", AsyncMock(return_value=None))
     pacing = container_e2e_transport.PaceController(container_e2e_config.PacingConfig(rate_limit_backoff=(0.0,)))
     executor = container_e2e_transport.ToolExecutor({}, tmp_path / "report.jsonl", pacing)
     _duration, last_error, _result, content = await executor._call_with_retries(

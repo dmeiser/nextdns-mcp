@@ -15,23 +15,22 @@ SPDX-License-Identifier: MIT
 import io
 import logging
 import sys
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import httpx
 import pytest
-from fastmcp.exceptions import ToolError
-from prefab_ui.app import PrefabApp
 
-from nextdns_mcp import client, generative, spec_tools
+from nextdns_mcp import clients as client
+from nextdns_mcp.apps import plots
+from nextdns_mcp.apps.generative import validator as generative_validation
 from nextdns_mcp.constants import CONTROL_CHARS_PATTERN, escape_control_chars
 from nextdns_mcp.logging_config import SanitizingFormatter, configure_logging
-from nextdns_mcp.relaxation import StripExtraFieldsMiddleware
-from nextdns_mcp.tools import doh, plots
+from nextdns_mcp.spec import tools as spec_tools
+from nextdns_mcp.tools import doh
 
 if TYPE_CHECKING:
-    from fastmcp import FastMCP
+    pass
 
 # What a caller can put into a profile id, a URL path, or a tool name: a record
 # break that forges a complete CRITICAL line, and an ANSI escape that repaints
@@ -263,7 +262,7 @@ class TestCitedCallSites:
         """``record_type`` is free text from the caller, so its rejection line is the vector."""
         monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.tools.doh"):
-            payload = await doh._dohLookup_impl("example.com", "abc123", f"A{_FORGED_LINE}")
+            payload = await doh.dohLookup("example.com", "abc123", f"A{_FORGED_LINE}")
 
         assert payload["code"] == "invalid_record_type"
         messages = [record.getMessage() for record in caplog.records]
@@ -283,33 +282,12 @@ class TestCitedCallSites:
         monkeypatch.setattr(plots, "_fetch_series_payload", fake_fetch)
         monkeypatch.setattr(plots, "_plot_rendered_series", lambda *args: {"ok": True})
 
-        with caplog.at_level(logging.INFO, logger="nextdns_mcp.tools.plots"):
+        with caplog.at_level(logging.INFO, logger="nextdns_mcp.apps.plots"):
             result = await plots._fetch_plot_series(f"dns_queries{_FORGED_ESCAPE}", f"abc123{_FORGED_LINE}", {})
 
         assert result == {"ok": True}
         messages = [record.getMessage() for record in caplog.records]
         assert any("Plotting analytics series: dns_queries\\x1b" in msg for msg in messages)
-        for msg in messages:
-            assert not CONTROL_CHARS_PATTERN.search(msg)
-
-    @pytest.mark.asyncio
-    async def test_relaxation_failure_logs_an_escaped_tool_name(
-        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        middleware = StripExtraFieldsMiddleware()
-
-        async def failing_schema_fetch(*args: object) -> dict[str, object]:
-            raise RuntimeError("could not read the parameter schema")
-
-        monkeypatch.setattr(middleware, "_tool_parameters", failing_schema_fetch)
-
-        with caplog.at_level(logging.ERROR, logger="nextdns_mcp.relaxation"), pytest.raises(ToolError):
-            await middleware._prepare_arguments(
-                cast("FastMCP[Any]", SimpleNamespace()), f"getProfile{_FORGED_LINE}", {}
-            )
-
-        messages = [record.getMessage() for record in caplog.records]
-        assert any("Failed to prepare arguments for tool 'getProfile\\r\\n" in msg for msg in messages)
         for msg in messages:
             assert not CONTROL_CHARS_PATTERN.search(msg)
 
@@ -325,41 +303,42 @@ class TestSecurityRefusalWarnings:
     def test_rejected_link_target_logs_the_rule_without_the_rejected_url(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """URL userinfo and control characters stay in the exception, never in the record."""
+        """URL userinfo and control characters never reach the log record."""
         href = f"http://{self._USERINFO}/p{_FORGED_ESCAPE}{_FORGED_LINE}"
-        app = PrefabApp.from_json({"view": {"type": "Link", "content": "docs", "href": href}})
+        wire = {"$prefab": {"version": "0.3"}, "view": {"type": "Link", "content": "docs", "href": href}}
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative.validate_generated_tree(app)
+            generative_validation.validate_generated_tree(wire)
 
-        # The caller-facing refusal still names the rejected URL.
         assert "Generated UI rejected:" in str(excinfo.value)
-        assert self._USERINFO in str(excinfo.value)
+        assert self._USERINFO not in str(excinfo.value)
         warnings = [
             r.getMessage()
             for r in caplog.records
             if r.name == "nextdns_mcp.generative" and r.levelno == logging.WARNING
         ]
-        assert warnings == ["Generated UI tree refused: Link href must be an https:// URL"]
+        assert warnings == ["Generated UI tree refused: Link.href must be a literal https:// URL"]
         for msg in warnings:
             assert "supersecret" not in msg
             assert not CONTROL_CHARS_PATTERN.search(msg)
 
     def test_reserved_state_key_logs_the_rule_without_the_key_name(self, caplog: pytest.LogCaptureFixture) -> None:
-        """A token carried in a reserved state key is reported to the caller, not logged."""
-        wire = {"view": {"type": "Slider", "name": f"$api-token={self._TOKEN_ID}", "value": 5}}
-        app = PrefabApp.from_json(wire)
+        """A token carried in a reserved state key never reaches the log record or message."""
+        wire = {
+            "$prefab": {"version": "0.3"},
+            "view": {"type": "Slider", "name": f"$api-token={self._TOKEN_ID}", "value": 5},
+        }
 
         with caplog.at_level(logging.WARNING, logger="nextdns_mcp.generative"), pytest.raises(ValueError) as excinfo:
-            generative.validate_generated_tree(app)
+            generative_validation.validate_generated_tree(wire)
 
-        assert self._TOKEN_ID in str(excinfo.value)
+        assert self._TOKEN_ID not in str(excinfo.value)
         warnings = [
             r.getMessage()
             for r in caplog.records
             if r.name == "nextdns_mcp.generative" and r.levelno == logging.WARNING
         ]
-        assert warnings == ["Generated UI tree refused: state key uses the reserved '$' state-key prefix"]
+        assert warnings == ["Generated UI tree refused: Slider.name uses an invalid or reserved '$'-prefixed state key"]
         assert all(self._TOKEN_ID not in msg for msg in warnings)
 
     @pytest.mark.asyncio
@@ -377,7 +356,7 @@ class TestSecurityRefusalWarnings:
         routes = {route.operation_id: route for route in spec_tools.spec_routes()}
         tool = spec_tools.SpecApiTool(routes["getDenylist"])
 
-        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec_tools"):
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec.tools"):
             result = await tool.run({"profile_id": f"../{self._USERINFO}?token=supersecret{_FORGED_LINE}"})
 
         assert result.is_error
@@ -387,7 +366,7 @@ class TestSecurityRefusalWarnings:
         warnings = [
             r.getMessage()
             for r in caplog.records
-            if r.name == "nextdns_mcp.spec_tools" and r.levelno == logging.WARNING
+            if r.name == "nextdns_mcp.spec.tools" and r.levelno == logging.WARNING
         ]
         assert warnings == ["Spec tool getDenylist refused unsafe path arguments: profile_id"]
         for msg in warnings:
@@ -408,7 +387,7 @@ class TestSecurityRefusalWarnings:
         routes = {route.operation_id: route for route in spec_tools.spec_routes()}
         tool = spec_tools.SpecApiTool(routes["getDenylist"])
 
-        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec_tools"):
+        with caplog.at_level(logging.WARNING, logger="nextdns_mcp.spec.tools"):
             result = await tool.run({"profile_id": self._TOKEN_ID})
 
         assert result.is_error
@@ -418,7 +397,7 @@ class TestSecurityRefusalWarnings:
         warnings = [
             r.getMessage()
             for r in caplog.records
-            if r.name == "nextdns_mcp.spec_tools" and r.levelno == logging.WARNING
+            if r.name == "nextdns_mcp.spec.tools" and r.levelno == logging.WARNING
         ]
         assert warnings == ["Spec tool getDenylist refused a malformed profile_id"]
         for msg in warnings:

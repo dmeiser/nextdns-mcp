@@ -24,7 +24,7 @@ The package is split by responsibility, one concern per module:
 Import the surface from here (``from nextdns_mcp.errors import ErrorCode``); names
 beginning with ``_`` inside the submodules are package-internal, and a helper that
 crosses into another module - here or in another module of the package - does so
-under a public name, which is what ``tests/unit/test_error_boundaries.py`` enforces.
+under a public name.
 The recursive JSON bounder these modules delegate to is not part of this contract:
 it lives in ``nextdns_mcp.json_bounds``, shared with the call log.
 
@@ -49,7 +49,6 @@ from .exceptions import (
     NextDNSRateLimitError,
     NextDNSResponseTooLargeError,
     NextDNSServerError,
-    StateOwnershipAttributeError,
     StateOwnershipError,
 )
 
@@ -76,7 +75,6 @@ __all__ = [
     "NextDNSRateLimitError",
     "NextDNSResponseTooLargeError",
     "NextDNSServerError",
-    "StateOwnershipAttributeError",
     "StateOwnershipError",
     "cap_with_marker",
     "error_payload",
@@ -97,7 +95,7 @@ def __getattr__(name: str) -> Any:
     surface is unchanged - ``from nextdns_mcp.errors import http_error_payload``
     works exactly as before.
     """
-    _LAZY_PARSERS = {
+    lazy_parsers = {
         "BODY_SLICE_BYTES": "body",
         "MAX_RESPONSE_BODY_CHARS": "body",
         "TRUNCATION_MARKER": "body",
@@ -108,7 +106,7 @@ def __getattr__(name: str) -> Any:
         "upstream_error_codes": "upstream",
         "upstream_error_details": "upstream",
     }
-    module = _LAZY_PARSERS.get(name)
+    module = lazy_parsers.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     return getattr(importlib.import_module(f".{module}", __name__), name)

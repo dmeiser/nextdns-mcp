@@ -13,7 +13,7 @@ import secrets
 import struct
 import threading
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Self, cast
@@ -23,13 +23,15 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import config as config_module
-from nextdns_mcp import spec_tools, state, transport
-from nextdns_mcp.lifespan import ServerResources
+from nextdns_mcp import transport
+from nextdns_mcp.resources import ServerResources
+from nextdns_mcp.spec import tools as spec_tools
 from nextdns_mcp.tools import doh as doh_module
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import redirects
+from tests.unit._serving import serving
 
 _ROUTES: dict[str, tuple[int, dict[str, str], bytes]] = {}
 
@@ -64,9 +66,14 @@ async def stub_api(monkeypatch: pytest.MonkeyPatch) -> Any:
     base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
     client = client_module.AccessControlledClient(base_url=base_url, timeout=5.0)
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
+    # Bind only the owner channel: the ceiling tests drive their cap from the
+    # process environment after this fixture runs, so the serving server's
+    # config snapshot must stay unbound for those reads - the same split the
+    # DoH ceiling fixture uses.
+    resources = ServerResources(api_client=client_module.ApiClientOwner())
+    monkeypatch.setattr(client_module, "request_resources", lambda: resources)
     try:
-        with client_module.api_client_owned(client_module.ApiClientOwner()):
-            yield base_url
+        yield base_url
     finally:
         if not client.is_closed:
             await client.aclose()
@@ -194,11 +201,8 @@ async def test_direct_rest_call_without_explicit_cap_uses_server_snapshot(
     monkeypatch.setenv("NEXTDNS_REST_MAX_RESPONSE_BYTES", "99999999")
     _ROUTES["/profiles"] = (200, {"Content-Type": "application/json"}, json.dumps({"data": ["y" * 100] * 100}).encode())
 
-    token = state.ambient_resources.set(ServerResources(config=snapshot))
-    try:
-        payload = await transport.api_request_payload("GET", "/profiles")
-    finally:
-        state.ambient_resources.reset(token)
+    monkeypatch.setattr(config_module, "request_resources", lambda: ServerResources(config=snapshot))
+    payload = await transport.api_request_payload("GET", "/profiles")
 
     assert payload["code"] == "response_too_large"
     assert payload["max_response_bytes"] == 4096
@@ -214,15 +218,19 @@ def doh_stream_client(monkeypatch: pytest.MonkeyPatch) -> Any:
     holder: dict[str, Any] = {}
 
     @asynccontextmanager
-    async def _stream(*args: Any, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+    async def _stream(*args: Any, **kwargs: Any) -> AsyncGenerator[httpx.Response, None]:
         yield holder["response"]
 
     class _Client:
         stream = staticmethod(_stream)
 
     owner._client = cast(Any, _Client())
-    with doh_module.doh_client_owned(owner):
-        yield holder
+    # Bind only the owner channel: these tests drive the ceiling from the
+    # process environment (or their own snapshot patch), so the serving
+    # server's config snapshot must stay unbound for the ceiling read.
+    resources = ServerResources(doh_client_owner=owner)
+    monkeypatch.setattr(doh_module, "request_resources", lambda: resources)
+    yield holder
 
 
 @pytest.mark.asyncio
@@ -272,17 +280,14 @@ async def test_doh_uses_server_snapshot_ceiling(doh_stream_client: Any, monkeypa
     response, _ = _streaming_response(json.dumps({"Status": 0, "Answer": ["a" * 2000]}).encode())
     doh_stream_client["response"] = response
 
-    token = state.ambient_resources.set(ServerResources(config=snapshot))
-    try:
-        result = await doh_module.doh_lookup(
-            "https://dns.nextdns.io/abc123/dns-query",
-            "example.com",
-            "A",
-            "abc123",
-            config_module.load_profile_access_control(),
-        )
-    finally:
-        state.ambient_resources.reset(token)
+    monkeypatch.setattr(config_module, "request_resources", lambda: ServerResources(config=snapshot))
+    result = await doh_module.doh_lookup(
+        "https://dns.nextdns.io/abc123/dns-query",
+        "example.com",
+        "A",
+        "abc123",
+        config_module.load_profile_access_control(),
+    )
 
     assert result["code"] == "response_too_large"
     assert result["max_response_bytes"] == 512
@@ -626,7 +631,9 @@ async def test_compressed_wire_over_allowance_raises_typed_error(stub_api: str) 
     assert len(raw) < 1024 < wire_limit < len(wire)
 
     response, _ = _streaming_response(wire, headers={"Content-Encoding": "gzip"})
-    with pytest.raises(transport.NextDNSResponseTooLargeError) as exc:
+    from nextdns_mcp.errors import NextDNSResponseTooLargeError
+
+    with pytest.raises(NextDNSResponseTooLargeError) as exc:
         await transport.read_body_capped(response, 1024)
     assert exc.value.max_response_bytes == wire_limit
 
@@ -668,10 +675,10 @@ def log_download_clients(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
     holder: dict[str, Any] = {}
     api_client = _ApiStreamClient(holder)
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: api_client)
-    monkeypatch.setattr(redirects.guard, "_check_download_redirect_target", _public_target)
+    monkeypatch.setattr("nextdns_mcp.tools.logs.guard.check_download_redirect_target", _public_target)
 
     @asynccontextmanager
-    async def _unauth_stream(*args: Any, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+    async def _unauth_stream(*args: Any, **kwargs: Any) -> AsyncGenerator[httpx.Response, None]:
         yield holder["redirect_response"]
 
     class _Unauth:
@@ -685,10 +692,12 @@ def log_download_clients(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
             return None
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *args, **kwargs: cast(Any, _Unauth()))
-    with (
-        client_module.api_client_owned(client_module.ApiClientOwner()),
-        redirects.redirect_client_owned(redirects.RedirectClientOwner()),
-        logs_module.downloads_owned(),
+    with serving(
+        ServerResources(
+            api_client=client_module.ApiClientOwner(),
+            redirect_client_owner=redirects.RedirectClientOwner(),
+            downloads=logs_module.DownloadRegistry(),
+        )
     ):
         holder["tmp_path"] = tmp_path
         yield holder
@@ -703,7 +712,7 @@ class _ApiStreamClient:
         self._holder = holder
 
     @asynccontextmanager
-    async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+    async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncGenerator[httpx.Response, None]:
         yield self._holder["initial_response"]
 
 
@@ -725,7 +734,7 @@ async def test_log_download_bounds_unexpected_gzip_amplification(
     else:
         log_download_clients["initial_response"] = response
 
-    payload = await logs_module._download_logs_to_tempfile("abc123")
+    payload = await logs_module.download_logs_to_tempfile("abc123")
 
     assert payload["code"] == "http_error"
     assert spy.max_output == 0
@@ -750,7 +759,7 @@ async def test_log_download_rejects_gzip_at_default_download_cap(
     else:
         log_download_clients["initial_response"] = response
 
-    payload = await logs_module._download_logs_to_tempfile("abc123")
+    payload = await logs_module.download_logs_to_tempfile("abc123")
 
     assert payload["code"] == "http_error"
     assert spy.max_output == 0
@@ -771,7 +780,7 @@ async def test_log_download_rejects_unsupported_content_encoding(
     else:
         log_download_clients["initial_response"] = response
 
-    payload = await logs_module._download_logs_to_tempfile("abc123")
+    payload = await logs_module.download_logs_to_tempfile("abc123")
 
     assert payload["code"] == "http_error"
     assert not list(log_download_clients["tmp_path"].iterdir())
@@ -783,7 +792,7 @@ async def test_gzip_encoded_error_status_reads_bounded_body(log_download_clients
     response, _ = _streaming_response(error_gzip, status_code=503, headers={"Content-Encoding": "gzip"})
     log_download_clients["initial_response"] = response
 
-    payload = await logs_module._download_logs_to_tempfile("abc123")
+    payload = await logs_module.download_logs_to_tempfile("abc123")
 
     assert payload["code"] == "http_error"
     assert payload["status_code"] == 503

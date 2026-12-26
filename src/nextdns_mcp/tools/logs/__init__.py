@@ -10,7 +10,7 @@ responsibility, one concern per module:
   ``MAX_RETAINED_DOWNLOADS``, shutdown reclaim, and temp-file removal.
 - ``guard`` - SSRF vetting of the redirect chain (https-only, globally
   routable hosts, fail-closed resolution) and the per-connection network
-  backend that dials only the vetted address (issue #266, issue #963).
+  backend that dials only the vetted address.
 - ``preview`` - the pure text accounting for the bounded preview (line and
   byte caps); no httpx, no os, no I/O.
 - ``stream`` - streaming the response body to disk under the total-size cap,
@@ -27,33 +27,27 @@ nothing else is part of the package's contract. The internal rebinds below it
 are not exports - they stay out of ``__all__`` - but they are still rebinds of
 the owning module's names, the same objects and not copies. Only the
 downloader is resolved on this package at call time, by ``server``'s
-``_delegate_download_logs``; ``lifespan`` never imports ``download_registry``
-from here - it owns each server's ``DownloadRegistry`` on ``ServerResources``,
-and ``current_download_registry`` resolves it from the published server
-resources or an explicit ``downloads_owned`` block. Monkeypatching a rebinding
-here would not reach the owning module's global; patch the owning submodule
-instead. The redirect client's
-owner global lives on ``redirects`` for the same reason: only the functions
-and the owner names are re-exported here, never a mutable client singleton -
-the client itself is per-server state on ``ServerResources`` (issue #774).
+``_delegate_download_logs``. No registry context variable lives here: each
+server's ``DownloadRegistry`` and redirect client are owned on its
+``ServerResources`` by the composition layer, and
+``current_download_registry``/``current_redirect_client_owner`` resolve the
+owned objects from the serving server's request resources. Monkeypatching a
+rebinding here would not reach the owning module's global; patch the owning
+submodule instead.
 """
 
 from ...errors import BODY_SLICE_BYTES
+from ...transport import read_body_capped as read_body_capped
 from .guard import (
     ALLOWED_DOWNLOAD_HOSTS,
     DownloadRedirectRefusedError,
-    _check_download_redirect_target,  # noqa: F401
-    _is_public_address,  # noqa: F401
+    check_download_redirect_target,
 )
 from .preview import DOWNLOAD_PREVIEW_MAX_BYTES, DOWNLOAD_PREVIEW_MAX_LINES
 from .redirects import (
-    _MAX_DOWNLOAD_REDIRECTS,  # noqa: F401
     RedirectClientOwner,
-    _follow_redirects_to_tempfile,  # noqa: F401
-    _redirect_client_owner,  # noqa: F401
     close_redirect_client,
     current_redirect_client_owner,
-    redirect_client_owned,
 )
 from .retention import (
     MAX_CONCURRENT_DOWNLOADS,
@@ -63,24 +57,18 @@ from .retention import (
     DownloadBudgetExceededError,
     DownloadRegistry,
     MissingDownloadRegistryError,
-    _download_registry,  # noqa: F401
-    _note_successful_download,  # noqa: F401
-    _remove_temp_file,  # noqa: F401
     cleanup_successful_downloads,
     current_download_registry,
-    download_registry,
-    downloads_owned,
+    note_successful_download,
+    remove_temp_file,
 )
 from .stream import (
     DownloadTooLargeError,
-    _raise_for_streamed_status,  # noqa: F401
-    _write_stream_to_tempfile,  # noqa: F401
-    read_body_capped,
     settle_task,
+    write_stream_to_tempfile,
 )
 from .tool import (
-    _download_error_details,  # noqa: F401
-    _download_logs_to_tempfile,  # noqa: F401
+    download_logs_to_tempfile,
 )
 
 __all__ = [
@@ -98,13 +86,15 @@ __all__ = [
     "DownloadTooLargeError",
     "MissingDownloadRegistryError",
     "RedirectClientOwner",
+    "check_download_redirect_target",
     "cleanup_successful_downloads",
     "close_redirect_client",
     "current_download_registry",
     "current_redirect_client_owner",
-    "download_registry",
-    "downloads_owned",
+    "download_logs_to_tempfile",
+    "note_successful_download",
     "read_body_capped",
-    "redirect_client_owned",
+    "remove_temp_file",
     "settle_task",
+    "write_stream_to_tempfile",
 ]

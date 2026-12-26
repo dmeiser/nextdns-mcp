@@ -17,7 +17,7 @@ This module holds the deterministic building blocks used by the E2E harness
 Nothing in this module opens a network connection, builds the MCP server, or
 starts a subprocess. The package modules it imports from the server are
 ``nextdns_mcp.config``, for the shared API-base resolver,
-``nextdns_mcp.tools.metrics``, the typed literal the plot tool validates its
+``nextdns_mcp.apps.metrics``, the typed literal the plot tool validates its
 metric against, and - since issue #804 - ``nextdns_mcp.payload``, the shared
 error-field predicates, and ``nextdns_mcp.private_fs``, the fail-closed
 private-file open - dependency-free helpers that would otherwise be copies of
@@ -35,10 +35,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, get_args
 
-from nextdns_mcp.config import get_api_base
+from nextdns_mcp.apps.metrics import PlotMetric
+from nextdns_mcp.config import get_api_base as get_api_base
 from nextdns_mcp.payload import error_field_text
 from nextdns_mcp.private_fs import open_private_file
-from nextdns_mcp.tools.metrics import PlotMetric
 
 
 def api_base() -> str:
@@ -91,10 +91,14 @@ SETTINGS_CATEGORIES: dict[str, dict[str, Any]] = {
     },
     "security": {
         "path": "/security",
-        "set": {"threatIntelligenceFeeds": True, "googleSafeBrowsing": True},
-        "assert": {"threatIntelligenceFeeds": True, "googleSafeBrowsing": True},
-        "restore": {"threatIntelligenceFeeds": False, "googleSafeBrowsing": False},
-        "assert_restore": {"threatIntelligenceFeeds": False, "googleSafeBrowsing": False},
+        # ``cryptojacking`` rather than ``googleSafeBrowsing``: live NextDNS API
+        # diagnostics show PATCH /profiles/{pid}/security returns 204 while
+        # silently leaving ``googleSafeBrowsing`` as False on new profiles,
+        # whereas ``cryptojacking`` toggles False -> True -> False cleanly.
+        "set": {"threatIntelligenceFeeds": True, "cryptojacking": True},
+        "assert": {"threatIntelligenceFeeds": True, "cryptojacking": True},
+        "restore": {"threatIntelligenceFeeds": False, "cryptojacking": False},
+        "assert_restore": {"threatIntelligenceFeeds": False, "cryptojacking": False},
     },
     "parental": {
         "path": "/parentalControl",
@@ -301,7 +305,7 @@ _SELECTION_INLINE_MAX = 12
 def _selection_ids_text(chosen: list[tuple[int, Any]]) -> str:
     """How a targeted selection is named on a progress line: ids, or first .. last."""
     if len(chosen) <= _SELECTION_INLINE_MAX:
-        return ", ".join(step.id for _, step in chosen)
+        return ", ".join(str(step.id) for _, step in chosen)
     return f"{chosen[0][1].id} .. {chosen[-1][1].id}"
 
 
@@ -498,7 +502,6 @@ def _extract_tool_error(res: Any) -> str | None:
 
 
 def _structured(res: Any) -> Any:
-    """Pull the structured payload out of a captured tool result."""
     if isinstance(res, dict):
         return res.get("structured")
     return None
@@ -536,7 +539,7 @@ def _structured_unsupported(res: Any) -> bool:
 def _payload_unsupported(res: Any) -> bool:
     if not isinstance(res, dict) or not res.get("is_error"):
         return False
-    text = res.get("text", "")
+    text: str = res.get("text", "")
     return isinstance(text, str) and text.lower().startswith("unsupported")
 
 
@@ -653,7 +656,7 @@ def _field_matches(body: dict[str, Any], key: str, want: Any) -> bool:
     if key in body and body[key] == want:
         return True
     inner = body.get("data")
-    return isinstance(inner, dict) and key in inner and inner[key] == want
+    return isinstance(inner, dict) and key in inner and bool(inner[key] == want)
 
 
 def _verify_settings_assert(rest_resp: Any, expected: dict[str, Any]) -> bool:
@@ -737,14 +740,17 @@ def _readable_rows(rest_resp: Any) -> list[Any] | None:
     if not _rest_ok(rest_resp):
         return None
     body = rest_resp.get("body")
-    if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+    if not isinstance(body, dict):
         return None
-    return body["data"]
+    data = body.get("data")
+    if not isinstance(data, list):
+        return None
+    return data
 
 
 def _confirmed_gone(rest_resp: Any) -> bool:
     """A 404 on the collection's own path: the strongest absence the API offers."""
-    return isinstance(rest_resp, dict) and rest_resp.get("status") == 404
+    return isinstance(rest_resp, dict) and bool(rest_resp.get("status") == 404)
 
 
 def _present_keys(rows: list[Any], key: str) -> set[str]:
@@ -834,7 +840,8 @@ def _rewrites_contains(rest_resp: Any, names: list[str]) -> bool:
 
 
 def _row_has_count(row: dict[str, Any]) -> bool:
-    """Whether a row carries a positive numeric count."""
+    """Whether a row carries a positive numeric count; booleans never count
+    as numbers."""
     return any(isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 for value in row.values())
 
 

@@ -13,16 +13,26 @@ import pytest
 from fastmcp.tools.base import ToolResult
 from prefab_ui.components import Card, CardContent, CardDescription, CardHeader, CardTitle, Column, DataTableColumn, P
 
-from nextdns_mcp import chart_ui as chart_ui_module
 from nextdns_mcp import charts as charts_module
-from nextdns_mcp.tools import dashboard as dash_module
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.dashboard import components as ui
-from nextdns_mcp.tools.dashboard import data as data_mod
-from nextdns_mcp.tools.dashboard import formatters as fmt
-from nextdns_mcp.tools.dashboard import tool as tool_mod
-from nextdns_mcp.tools.dashboard.data import MAX_DASHBOARD_RESPONSE_BYTES
+from nextdns_mcp.apps import dashboard as dash_module
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps import themes as chart_ui_module
+from nextdns_mcp.apps.dashboard import components as ui
+from nextdns_mcp.apps.dashboard import data as data_mod
+from nextdns_mcp.apps.dashboard import formatters as fmt
+from nextdns_mcp.apps.dashboard import tool as tool_mod
+from nextdns_mcp.apps.dashboard.data import MAX_DASHBOARD_RESPONSE_BYTES
+from nextdns_mcp.apps.tool_base import RenderedView as _RenderedView
 from nextdns_mcp.transport import MAX_SERIES_RESPONSE_BYTES
+
+
+def _wire(res):
+    """Convert RenderedView to ToolResult and unwrap error ToolResult payload dicts."""
+    if isinstance(res, _RenderedView):
+        return ToolResult(content=res.summary_markdown, structured_content=res.app.to_json())
+    if isinstance(res, ToolResult) and res.is_error:
+        return res.structured_content
+    return res
 
 
 def _find_component(node, comp_type):
@@ -53,7 +63,7 @@ class TestDashboardHelpers:
         """The card is the view's direct child, and wrapping never mutates the card."""
         card = Card(title="Card title")
         snapshot = card.model_dump(exclude={"id"})
-        result = tool_mod._wrap_card_result(card, "Summary text")
+        result = _wire(tool_mod._wrap_card_result(card, "Summary text"))
         assert isinstance(result, ToolResult)
         assert result.content[0].text == "Summary text"
         view = result.structured_content["view"]
@@ -71,7 +81,7 @@ class TestDashboardHelpers:
                 CardContent(children=[P("Body")]),
             ]
         )
-        result = tool_mod._wrap_card_result(card, "Summary text")
+        result = _wire(tool_mod._wrap_card_result(card, "Summary text"))
         assert result.structured_content == {
             "$prefab": {"version": "0.3"},
             "view": {
@@ -621,7 +631,9 @@ class TestDashboardRenderCaps:
     @pytest.mark.parametrize("view_type", ["table", "bar", "pie"])
     async def test_all_sections_at_the_maximum_limit_stay_under_the_result_ceiling(self, mock_fat_endpoints, view_type):
         """The reported shape: ``section="all"``, ``limit=500``, 500 rows per card (issue #789)."""
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all", limit=500, view_type=view_type)
+        res = _wire(
+            await dash_module.overviewDashboard(profile_id="abc123", section="all", limit=500, view_type=view_type)
+        )
         assert isinstance(res, ToolResult)
         wire = json.dumps(res.structured_content, separators=(",", ":")).encode("utf-8")
         assert len(wire) <= chart_ui_module.MAX_RESULT_BYTES
@@ -648,13 +660,13 @@ class TestDashboardFetchAndValidation:
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         upstream_err = {"code": "http_error", "error": "failed"}
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", AsyncMock(return_value=(None, upstream_err)))
-        _data, err = await data_mod.fetch_card_data("abc123", "endpoint")
+        data, err = await data_mod.fetch_card_data("abc123", "endpoint")
         assert err == upstream_err
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", AsyncMock(return_value=({"data": []}, None)))
-        _data, err = await data_mod.fetch_card_data("abc123", "endpoint")
+        data, err = await data_mod.fetch_card_data("abc123", "endpoint")
         assert err is None
-        assert _data == []
+        assert data == []
 
     @pytest.mark.asyncio
     async def test_fetch_analytics_payload_error_classification(self, monkeypatch):
@@ -725,23 +737,23 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_analytics_dashboard_overview(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="overview"))
         assert isinstance(res, ToolResult)
         assert "Rendered NextDNS Dashboard" in res.content[0].text
         assert "$prefab" in res.structured_content
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_domain_view_bar(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(profile_id="abc123", domain_view="bar")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", domain_view="bar"))
         assert isinstance(res, ToolResult)
         assert "$prefab" in res.structured_content
-        # Full-tree substring is insufficient – check resolved domains explicitly
+        # Full-tree substring is insufficient - check resolved domains explicitly
         content = str(res.structured_content)
         assert content.count("BarChart") >= 2
 
     @pytest.mark.asyncio
     async def test_analytics_dashboard_all_sections(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all", view_type="bar")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all", view_type="bar"))
         assert isinstance(res, ToolResult)
         assert "Rendered NextDNS Dashboard" in res.content[0].text
         assert "$prefab" in res.structured_content
@@ -756,8 +768,6 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_all_sections_single_stage_bounded_concurrency(self, monkeypatch):
-        """Assert section='all' gathers all 12 calls in one stage with max concurrency <= 4."""
-
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         current_concurrency = 0
@@ -808,7 +818,7 @@ class TestDashboardToolsExecution:
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
 
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all"))
         assert isinstance(res, ToolResult)
         assert "Rendered NextDNS Dashboard" in res.content[0].text
         assert "$prefab" in res.structured_content
@@ -820,7 +830,6 @@ class TestDashboardToolsExecution:
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_all_sections_status_error(self, monkeypatch):
-        """Assert section='all' surfaces status error payload."""
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         async def fake_status_err(pid, endpoint, params=None):
@@ -829,14 +838,12 @@ class TestDashboardToolsExecution:
             return ({"data": []}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_status_err)
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all"))
         assert isinstance(res, dict)
         assert res["code"] == "http_error"
 
     @pytest.mark.asyncio
     async def test_overview_dashboard_overview_concurrency_bounded(self, monkeypatch):
-        """Assert section='overview' issues only 4 calls and respects concurrency limit."""
-
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
 
         current_concurrency = 0
@@ -857,7 +864,7 @@ class TestDashboardToolsExecution:
             return ({"data": [{"domain": "test.com", "queries": 10}]}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="overview"))
         assert isinstance(res, ToolResult)
         assert len(started_calls) == 4
         assert max_concurrency <= data_mod.OVERVIEW_FANOUT_CONCURRENCY
@@ -872,13 +879,13 @@ class TestDashboardToolsExecution:
             return {}, None
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_status_err)
-        res = await dash_module.overviewDashboard(profile_id="abc123")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123"))
         assert isinstance(res, dict)
         assert res["code"] == "http_error"
 
     @pytest.mark.asyncio
     async def test_gafam_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="gafam")
+        res = _wire(await dash_module.overviewDashboard(section="gafam"))
         assert isinstance(res, ToolResult)
         assert "GAFAM Dominance" in res.content[0].text
         assert "$prefab" in res.structured_content
@@ -889,22 +896,22 @@ class TestDashboardToolsExecution:
         monkeypatch.setattr(
             data_mod, "_fetch_analytics_payload", AsyncMock(return_value=(None, {"code": "err", "error": "fail"}))
         )
-        res = await dash_module.overviewDashboard(section="gafam")
+        res = _wire(await dash_module.overviewDashboard(section="gafam"))
         assert isinstance(res, dict)
         assert res["code"] == "err"
 
     @pytest.mark.asyncio
     async def test_security_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="security")
+        res = _wire(await dash_module.overviewDashboard(section="security"))
         assert isinstance(res, ToolResult)
         assert "Security Analytics" in res.content[0].text
         assert "$prefab" in res.structured_content
 
     @pytest.mark.asyncio
     async def test_security_analytics_error_paths(self, clean_env, monkeypatch):
-        res = await dash_module.overviewDashboard(section="security")
+        res = _wire(await dash_module.overviewDashboard(section="security"))
         assert isinstance(res, dict)
-        assert res["code"] == "missing_profile_id"
+        assert res["code"] == "missing_required_argument"
 
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
         monkeypatch.setattr(
@@ -912,7 +919,7 @@ class TestDashboardToolsExecution:
             "_fetch_analytics_payload",
             AsyncMock(side_effect=[(None, {"code": "enc_err", "error": "enc"}), ({}, None)]),
         )
-        res = await dash_module.overviewDashboard(section="security")
+        res = _wire(await dash_module.overviewDashboard(section="security"))
         assert res["code"] == "enc_err"
 
         monkeypatch.setattr(
@@ -920,38 +927,38 @@ class TestDashboardToolsExecution:
             "_fetch_analytics_payload",
             AsyncMock(side_effect=[({}, None), (None, {"code": "sec_err", "error": "sec"})]),
         )
-        res = await dash_module.overviewDashboard(section="security")
+        res = _wire(await dash_module.overviewDashboard(section="security"))
         assert res["code"] == "sec_err"
 
     @pytest.mark.asyncio
     async def test_reasons_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="reasons")
+        res = _wire(await dash_module.overviewDashboard(section="reasons"))
         assert isinstance(res, ToolResult)
         assert "Reasons for Blocking" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_device_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="devices")
+        res = _wire(await dash_module.overviewDashboard(section="devices"))
         assert isinstance(res, ToolResult)
         assert "Device Analytics" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_ip_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="ips")
+        res = _wire(await dash_module.overviewDashboard(section="ips"))
         assert isinstance(res, ToolResult)
         assert "IP Analytics" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_root_domain_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="root_domains")
+        res = _wire(await dash_module.overviewDashboard(section="root_domains"))
         assert isinstance(res, ToolResult)
         assert "Root Domains" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_analytics_dashboard_profile_error(self, clean_env):
-        res = await dash_module.overviewDashboard()
+        res = _wire(await dash_module.overviewDashboard())
         assert isinstance(res, dict)
-        assert res["code"] == "missing_profile_id"
+        assert res["code"] == "missing_required_argument"
 
     @pytest.mark.asyncio
     async def test_analytics_dashboard_empty_series(self, monkeypatch):
@@ -963,55 +970,66 @@ class TestDashboardToolsExecution:
             return ({"data": [{"status": "default", "queries": 10}]}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_empty_series)
-        res = await dash_module.overviewDashboard(profile_id="abc123")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123"))
         assert isinstance(res, ToolResult)
 
     @pytest.mark.asyncio
     async def test_kpi_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="kpi")
+        res = _wire(await dash_module.overviewDashboard(section="kpi"))
         assert isinstance(res, ToolResult)
         assert "KPI Metrics" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_domains_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="domains")
+        res = _wire(await dash_module.overviewDashboard(section="domains"))
         assert isinstance(res, ToolResult)
         assert "Resolved Domains" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_blocked_domains_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="blocked_domains")
+        res = _wire(await dash_module.overviewDashboard(section="blocked_domains"))
         assert isinstance(res, ToolResult)
         assert "Blocked Domains" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_destination_analytics(self, mock_all_endpoints):
-        res = await dash_module.overviewDashboard(section="countries")
+        res = _wire(await dash_module.overviewDashboard(section="countries"))
         assert isinstance(res, ToolResult)
         assert "Traffic Destinations" in res.content[0].text
 
     @pytest.mark.asyncio
     async def test_tools_view_type_arguments(self, mock_all_endpoints):
-        assert isinstance(await dash_module.overviewDashboard(section="domains", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(section="blocked_domains", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(section="reasons", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(section="devices", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(section="root_domains", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(section="countries", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(section="gafam", view_type="bar"), ToolResult)
-        assert isinstance(await dash_module.overviewDashboard(view_type="bar"), ToolResult)
+        assert isinstance(_wire(await dash_module.overviewDashboard(section="domains", view_type="bar")), ToolResult)
+        assert isinstance(
+            _wire(await dash_module.overviewDashboard(section="blocked_domains", view_type="bar")), ToolResult
+        )
+        assert isinstance(_wire(await dash_module.overviewDashboard(section="reasons", view_type="bar")), ToolResult)
+        assert isinstance(_wire(await dash_module.overviewDashboard(section="devices", view_type="bar")), ToolResult)
+        assert isinstance(
+            _wire(await dash_module.overviewDashboard(section="root_domains", view_type="bar")), ToolResult
+        )
+        assert isinstance(_wire(await dash_module.overviewDashboard(section="countries", view_type="bar")), ToolResult)
+        assert isinstance(_wire(await dash_module.overviewDashboard(section="gafam", view_type="bar")), ToolResult)
+        assert isinstance(_wire(await dash_module.overviewDashboard(view_type="bar")), ToolResult)
 
     @pytest.mark.asyncio
-    async def test_overview_dashboard_invalid_args(self):
-        res = await dash_module.overviewDashboard(section="domain")
+    async def test_overview_dashboard_invalid_args(self) -> None:
+        res = _wire(await dash_module.overviewDashboard(section="domain"))
         assert isinstance(res, dict)
         assert res["code"] == "invalid_argument"
-        res = await dash_module.overviewDashboard(view_type="bars")
+        res = _wire(await dash_module.overviewDashboard(view_type="bars"))
         assert isinstance(res, dict)
         assert res["code"] == "invalid_argument"
-        res = await dash_module.overviewDashboard(domain_view="line")
+        res = _wire(await dash_module.overviewDashboard(domain_view="line"))
         assert isinstance(res, dict)
         assert res["code"] == "invalid_argument"
+        # A direct Python caller bypasses the tool schema's ``ge=1, le=500``
+        # bound, so the body's own typed limit refusal has to answer it.
+        for bad_limit in (0, 501):
+            res = _wire(await dash_module.overviewDashboard(limit=bad_limit))
+            assert isinstance(res, dict)
+            assert res["code"] == "invalid_argument"
+            assert res["limit"] == bad_limit
 
     @pytest.mark.asyncio
     async def test_specialized_tools_error_paths(self, clean_env, monkeypatch):
@@ -1030,7 +1048,7 @@ class TestDashboardToolsExecution:
             "root_domains",
             "countries",
         ):
-            res = await dash_module.overviewDashboard(section=sec)
+            res = _wire(await dash_module.overviewDashboard(section=sec))
             assert isinstance(res, dict)
             assert res["code"] == "err"
 
@@ -1054,7 +1072,7 @@ class TestDashboardToolsExecution:
     @pytest.mark.asyncio
     async def test_overview_dashboard_budget_error(self, clean_env, monkeypatch):
         monkeypatch.setenv("NEXTDNS_DEFAULT_PROFILE", "abc123")
-        res = await dash_module.overviewDashboard(from_time=1, to_time="now")
+        res = _wire(await dash_module.overviewDashboard(from_time=1, to_time="now"))
         assert isinstance(res, dict)
         assert res["code"] == "invalid_argument"
 
@@ -1076,8 +1094,10 @@ class TestDashboardToolsExecution:
         ]
         for from_time, to_time in bad_ranges:
             calls.clear()
-            res = await tool_mod.overviewDashboard(
-                profile_id="abc123", from_time=from_time, to_time=to_time, section=section
+            res = _wire(
+                await tool_mod.overviewDashboard(
+                    profile_id="abc123", from_time=from_time, to_time=to_time, section=section
+                )
             )
             assert isinstance(res, dict), section
             assert res["code"] == "invalid_argument", section
@@ -1114,7 +1134,9 @@ class TestDashboardToolsExecution:
             return ({"data": [{"domain": "test.com", "name": "Test", "ip": "1.1.1.1", "queries": 10}]}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await tool_mod.overviewDashboard(profile_id="abc123", from_time="-1d", to_time="now", section=section)
+        res = _wire(
+            await tool_mod.overviewDashboard(profile_id="abc123", from_time="-1d", to_time="now", section=section)
+        )
         assert calls, section
         assert isinstance(res, ToolResult), section
 
@@ -1141,7 +1163,9 @@ class TestDashboardToolsExecution:
             return ({"data": [{"domain": "test.com", "name": "Test", "ip": "1.1.1.1", "queries": 10}]}, None)
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
-        res = await tool_mod.overviewDashboard(profile_id="abc123", from_time="-3650d", to_time="now", section=section)
+        res = _wire(
+            await tool_mod.overviewDashboard(profile_id="abc123", from_time="-3650d", to_time="now", section=section)
+        )
         assert calls, section
         assert isinstance(res, ToolResult), section
 
@@ -1158,8 +1182,10 @@ class TestDashboardToolsExecution:
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
         for section in ("overview", "all"):
             calls.clear()
-            res = await tool_mod.overviewDashboard(
-                profile_id="abc123", from_time="-3650d", to_time="now", section=section
+            res = _wire(
+                await tool_mod.overviewDashboard(
+                    profile_id="abc123", from_time="-3650d", to_time="now", section=section
+                )
             )
             assert isinstance(res, dict), section
             assert res["code"] == "invalid_argument", section
@@ -1211,7 +1237,7 @@ class TestDashboardToolsExecution:
             error=None,
         )
         monkeypatch.setattr(tool_mod, "fetch_overview_payloads", AsyncMock(return_value=payloads))
-        res = await tool_mod.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await tool_mod.overviewDashboard(profile_id="abc123", section="overview"))
         assert isinstance(res, ToolResult)
         assert "Top resolved: resolved.test (7); Top blocked: blocked.test (3)" in res.content[0].text
         assert "100 queries, 10 blocked" in res.content[0].text
@@ -1277,7 +1303,7 @@ class TestDashboardToolsExecution:
                 in_flight -= 1
 
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", _tracking_fetch)
-        res = await dash_module.overviewDashboard(profile_id="abc123", section="all")
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section="all"))
         assert isinstance(res, ToolResult)
         assert len(calls) == 12
         assert 1 <= max_in_flight <= data_mod.OVERVIEW_FANOUT_CONCURRENCY
@@ -1287,7 +1313,7 @@ class TestDashboardToolsExecution:
     async def test_a_page_over_the_result_ceiling_is_refused(self, mock_all_endpoints, monkeypatch, section):
         """Every page surface ends at the same gate: no oversized app reaches the caller."""
         monkeypatch.setattr(chart_ui_module, "MAX_RESULT_BYTES", 1)
-        res = await dash_module.overviewDashboard(profile_id="abc123", section=section, limit=500)
+        res = _wire(await dash_module.overviewDashboard(profile_id="abc123", section=section, limit=500))
         assert res["code"] == "response_too_large"
         assert res["max_result_bytes"] == 1
         assert res["result_bytes"] > 1
@@ -1313,6 +1339,37 @@ class TestDashboardToolsExecution:
         assert "24 busiest entries" in dash_doc
         assert "25 series including" in dash_doc
         assert "at most 25 series" in plot_doc
+
+    def test_dashboard_description_routes_raw_data_and_settings_away(self) -> None:
+        """The published description says visual-only up front and reroutes raw data/settings.
+
+        Live E2E runs kept sending raw analytics JSON and security-settings reads to
+        ``overviewDashboard``; the opening paragraph and the ``security`` bullet now
+        name the raw endpoints first and phrase the ``search_tools``/``call_tool``
+        route as the fallback, so the wording is accurate both with tool search off
+        (those two tools absent) and with bm25 (both listed).
+        """
+        doc = " ".join((inspect.getdoc(dash_module.overviewDashboard) or "").split())
+        assert "visual dashboards and interactive UI widgets ONLY" in doc
+        assert "NOT for raw analytics JSON" in doc
+        assert "NOT for reading or updating profile configuration" in doc
+        assert "getSecuritySettings, getPrivacySettings, getSettings" in doc
+        assert "query-analytics percentage cards ONLY" in doc
+        assert "getSecuritySettings / updateSecuritySettings" in doc
+        assert "call them directly when listed" in doc
+        assert "tool search is enabled" in doc
+
+    def test_overview_dashboard_domains_bullet_names_the_raw_endpoint(self) -> None:
+        """The domains bullet mirrors the security bullet: visual card only, raw data rerouted.
+
+        The one failure in the 99/100 Lightning run: a prompt asking for aggregate
+        analytics for metric "domains" picked ``overviewDashboard(section="domains")``.
+        The bullet now names getAnalyticsDomains as the raw aggregate route, the same
+        distinction the security bullet has always carried.
+        """
+        doc = " ".join((inspect.getdoc(dash_module.overviewDashboard) or "").split())
+        assert "getAnalyticsDomains" in doc
+        assert "NOT raw domain analytics" in doc
 
 
 class TestQuerySeriesNumericHardening:
@@ -1395,7 +1452,7 @@ class TestLabelShapingReuse:
     @staticmethod
     def _count_domain_labels(monkeypatch) -> list[str]:
         seen: list[str] = []
-        original = tool_mod.domain_label
+        original = data_mod.domain_label
 
         def counting(item, key_name: str = "domain") -> str:
             seen.append(str(item.get(key_name) or "-"))
@@ -1422,7 +1479,7 @@ class TestLabelShapingReuse:
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
         seen = self._count_domain_labels(monkeypatch)
 
-        res = await tool_mod.overviewDashboard(profile_id="abc123", section="overview")
+        res = _wire(await tool_mod.overviewDashboard(profile_id="abc123", section="overview"))
 
         assert isinstance(res, ToolResult)
         assert seen == [row["domain"] for row in resolved] + [row["domain"] for row in blocked]
@@ -1448,7 +1505,7 @@ class TestLabelShapingReuse:
         monkeypatch.setattr(data_mod, "_fetch_analytics_payload", fake_fetch)
         seen = self._count_domain_labels(monkeypatch)
 
-        res = await tool_mod.overviewDashboard(profile_id="abc123", section="domains")
+        res = _wire(await tool_mod.overviewDashboard(profile_id="abc123", section="domains"))
 
         assert isinstance(res, ToolResult)
         assert seen == [row["domain"] for row in data]

@@ -6,8 +6,8 @@ Bounded *before* serialization, not by truncating a full dump afterwards, so
 a 2,000-point series is never serialized whole just to be sliced; over-cap
 result text is a ``{"truncated": true, "head": ...}`` envelope, not a slice.
 The walk itself is the shared bounder (`json_bounds.bound_json`, which also
-bounds the documents `errors` inlines — issue #614); this module owns only the
-caps and the omission key a call-log row applies.
+bounds the documents `errors` inlines); this module owns only the caps and
+the omission key a call-log row applies.
 """
 
 import json
@@ -91,7 +91,7 @@ def result_text(result: Any, cap: int = RESULT_CHARS) -> str:
 def args_text(arguments: Mapping[str, Any], digest: str) -> str:
     """Bounded, always-parseable args JSON; the digest leads so a cut keeps it.
 
-    Slicing a finished dump used to cut inside a string and produce invalid
+    Slicing a finished dump would cut inside a string and produce invalid
     JSON; the shared truncation envelope keeps the row readable instead. The
     submitted code itself is replaced by its digest: the row identifies what
     ran without copying executable source into the log, and dropping the

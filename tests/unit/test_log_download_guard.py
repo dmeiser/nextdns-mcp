@@ -22,9 +22,12 @@ import httpcore
 import httpx
 import pytest
 
-from nextdns_mcp import state as state_module
+from nextdns_mcp import clients as state_module
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.tools import logs as logs_module
 from nextdns_mcp.tools.logs import guard, redirects
+from nextdns_mcp.tools.logs import guard as logs_guard
+from nextdns_mcp.tools.logs import redirects as logs_redirects
 from tests.unit._log_download_guard_support import (
     PRIVATE_IPS,
     PUBLIC_IP,
@@ -36,8 +39,9 @@ from tests.unit._log_download_guard_support import (
     FakeResponse as _FakeResponse,
 )
 from tests.unit._log_download_guard_support import (
-    public_dns as _public_dns,  # noqa: F401  # autouse fake DNS for this module
+    public_dns as _public_dns,  # ruff: ignore[unused-import]  # autouse fake DNS for this module
 )
+from tests.unit._serving import serving
 
 
 class TestAddressVetting:
@@ -45,11 +49,11 @@ class TestAddressVetting:
 
     @pytest.mark.parametrize("address", PRIVATE_IPS)
     def test_a_non_public_address_is_not_public(self, address):
-        assert logs_module._is_public_address(address) is False
+        assert logs_guard._is_public_address(address) is False
 
     @pytest.mark.parametrize("address", [PUBLIC_IP, "8.8.4.4", "2606:4700:4700::1111"])
     def test_a_globally_routable_address_is_public(self, address):
-        assert logs_module._is_public_address(address) is True
+        assert logs_guard._is_public_address(address) is True
 
     def test_the_shared_resolver_answers_with_the_real_sockaddr_shape(self):
         """The shared fake-DNS fixture keeps the caller's port and the family's shape.
@@ -115,14 +119,14 @@ class TestRedirectRefusal:
 
     def test_a_plaintext_target_is_refused(self):
         with pytest.raises(logs_module.DownloadRedirectRefusedError, match="scheme not allowed"):
-            logs_module._check_download_redirect_target(httpx.URL("http://downloads.example/file.csv"))
+            logs_module.check_download_redirect_target(httpx.URL("http://downloads.example/file.csv"))
 
     def test_a_non_http_target_is_refused(self):
         with pytest.raises(logs_module.DownloadRedirectRefusedError):
-            logs_module._check_download_redirect_target(httpx.URL("file:///etc/passwd"))
+            logs_module.check_download_redirect_target(httpx.URL("file:///etc/passwd"))
 
     def test_a_public_https_target_is_accepted(self):
-        logs_module._check_download_redirect_target(httpx.URL("https://storage.example/file.csv"))
+        logs_module.check_download_redirect_target(httpx.URL("https://storage.example/file.csv"))
 
 
 class _RecordingNetworkBackend(httpcore.AsyncNetworkBackend):
@@ -505,7 +509,7 @@ class TestPinnedTransport:
         ca_file = tmp_path / "ca.pem"
         ca_file.write_text(_TEST_CA_PEM)
         monkeypatch.setenv("SSL_CERT_FILE", str(ca_file))
-        transport = guard._PinnedTransport()
+        transport = guard.PinnedTransport()
         try:
             assert transport._pool._keepalive_expiry == 5.0
             ssl_context = transport._pool._ssl_context
@@ -547,7 +551,7 @@ class TestUnauthenticatedFollowUp:
             ]
         )
 
-        payload = await logs_module._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "download.csv"))
+        payload = await logs_redirects._follow_redirects_to_tempfile(httpx.URL(signed), str(tmp_path / "download.csv"))
 
         assert payload["row_count"] == 2
         assert [url for _, url in follower.calls] == [signed, "https://storage.example/second.csv"]
@@ -584,14 +588,14 @@ class TestUnauthenticatedFollowUp:
         """A cycle cannot hang the call: the hop count is bounded."""
         hops = [
             _FakeResponse(f"https://storage.example/{n}", location=f"https://storage.example/{n + 1}")
-            for n in range(logs_module._MAX_DOWNLOAD_REDIRECTS + 3)
+            for n in range(logs_redirects._MAX_DOWNLOAD_REDIRECTS + 3)
         ]
         client = unauthenticated(hops)
         with pytest.raises(httpx.TooManyRedirects):
-            await logs_module._follow_redirects_to_tempfile(
+            await logs_redirects._follow_redirects_to_tempfile(
                 httpx.URL("https://storage.example/0"), str(tmp_path / "d.csv")
             )
-        assert len(client.calls) == logs_module._MAX_DOWNLOAD_REDIRECTS + 1
+        assert len(client.calls) == logs_redirects._MAX_DOWNLOAD_REDIRECTS + 1
 
     async def test_the_redirect_chain_reuses_one_pool_closed_at_shutdown(self, tmp_path, unauthenticated):
         """Two downloads borrow one persistent pool (issue #656), each with its own
@@ -604,7 +608,7 @@ class TestUnauthenticatedFollowUp:
         )
         owner = redirects.current_redirect_client_owner()
         for name in ("one.csv", "two.csv"):
-            await logs_module._follow_redirects_to_tempfile(
+            await logs_redirects._follow_redirects_to_tempfile(
                 httpx.URL(f"https://storage.example/{name}"), str(tmp_path / name)
             )
         assert len(client.calls) == 2
@@ -618,37 +622,40 @@ class TestUnauthenticatedFollowUp:
 
     async def test_close_before_any_download_is_a_noop(self):
         """The shutdown close is safe when no download ever created the pool."""
-        await logs_module.close_redirect_client()
-        assert redirects.current_redirect_client_owner()._transport is None
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            await logs_module.close_redirect_client()
+            assert redirects.current_redirect_client_owner()._transport is None
 
     async def test_close_waits_for_an_active_fetch(self):
         """Shutdown waits for this owner's active stream (issue #774) and then closes
         its pool."""
-        owner = redirects.current_redirect_client_owner()
-        async with owner.open_chain():
-            transport = owner._transport
-            close_task = asyncio.create_task(owner.aclose())
-            await asyncio.sleep(0.05)
-            assert not close_task.done(), "close completed while a stream was active"
-        await asyncio.wait_for(close_task, timeout=5)
-        assert owner._transport is None
-        assert transport is not None
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            owner = redirects.current_redirect_client_owner()
+            async with owner.open_chain():
+                transport = owner._transport
+                close_task = asyncio.create_task(owner.aclose())
+                await asyncio.sleep(0.05)
+                assert not close_task.done(), "close completed while a stream was active"
+            await asyncio.wait_for(close_task, timeout=5)
+            assert owner._transport is None
+            assert transport is not None
 
     async def test_a_chain_started_during_close_uses_a_fresh_pool(self):
         """A close detaches the old pool immediately, so a later chain never reuses it."""
-        owner = redirects.current_redirect_client_owner()
-        async with owner.open_chain():
-            old_transport = owner._transport
-            close_task = asyncio.create_task(owner.aclose())
-            await asyncio.sleep(0)
-            assert owner._transport is None
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            owner = redirects.current_redirect_client_owner()
             async with owner.open_chain():
-                assert owner._transport is not old_transport
-        await asyncio.wait_for(close_task, timeout=5)
-        await owner.aclose()
+                old_transport = owner._transport
+                close_task = asyncio.create_task(owner.aclose())
+                await asyncio.sleep(0)
+                assert owner._transport is None
+                async with owner.open_chain():
+                    assert owner._transport is not old_transport
+            await asyncio.wait_for(close_task, timeout=5)
+            await owner.aclose()
 
     @staticmethod
-    def _record_pool_close(transport: guard._PinnedTransport) -> asyncio.Event:
+    def _record_pool_close(transport: guard.PinnedTransport) -> asyncio.Event:
         """Wrap a pool's ``aclose`` so tests can await the actual close call."""
         closed = asyncio.Event()
         original_close = transport.aclose
@@ -727,21 +734,22 @@ class TestUnauthenticatedFollowUp:
 
     async def test_a_cancelled_chain_releases_the_owner_for_shutdown(self):
         """Cancelling an active chain still decrements the owner's in-flight count."""
-        owner = redirects.current_redirect_client_owner()
-        started = asyncio.Event()
+        with serving(ServerResources(redirect_client_owner=redirects.RedirectClientOwner())):
+            owner = redirects.current_redirect_client_owner()
+            started = asyncio.Event()
 
-        async def hold_chain() -> None:
-            async with owner.open_chain():
-                started.set()
-                await asyncio.Event().wait()
+            async def hold_chain() -> None:
+                async with owner.open_chain():
+                    started.set()
+                    await asyncio.Event().wait()
 
-        task = asyncio.create_task(hold_chain())
-        await asyncio.wait_for(started.wait(), timeout=5)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert owner._generation is not None and owner._generation.in_flight == 0
-        await asyncio.wait_for(owner.aclose(), timeout=5)
+            task = asyncio.create_task(hold_chain())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert owner._generation is not None and owner._generation.in_flight == 0
+            await asyncio.wait_for(owner.aclose(), timeout=5)
 
     async def test_open_chain_lazily_builds_the_pool(self):
         """Opening a chain on a fresh owner builds the shared pool on first use."""
@@ -760,7 +768,7 @@ class TestUnauthenticatedFollowUp:
         try:
             first = owner.get()
             second = owner.get()
-            assert isinstance(first._transport, guard._BorrowedTransport)
+            assert isinstance(first._transport, guard.BorrowedTransport)
             assert first._transport._shared is second._transport._shared
             await first.aclose()
             await second.aclose()
@@ -782,7 +790,7 @@ class TestUnauthenticatedFollowUp:
     async def test_an_ambient_proxy_does_not_take_over_the_redirect_client(self, monkeypatch):
         """``HTTPS_PROXY``/``ALL_PROXY`` must not become download egress behind
         the owner's back (issue #971): a proxy resolves and dials the host
-        itself, outside the vetted-address dial in ``guard._PinnedTransport``.
+        itself, outside the vetted-address dial in ``guard.PinnedTransport``.
         The client is built with ``trust_env=False`` and mounts no proxy
         transport, so the redirect target resolves to the owner's pooled
         transport."""
@@ -809,7 +817,7 @@ class TestUnauthenticatedFollowUp:
             ]
         )
         for name in ("one.csv", "two.csv"):
-            await logs_module._follow_redirects_to_tempfile(
+            await logs_redirects._follow_redirects_to_tempfile(
                 httpx.URL(f"https://storage.example/{name}"), str(tmp_path / name)
             )
         assert client.jars == [{}, {}], f"a download requested with the previous download's cookies: {client.jars}"
@@ -820,7 +828,7 @@ class TestUnauthenticatedFollowUp:
         client = unauthenticated([_FakeResponse("https://storage.example/one.csv", chunks=["a\n"])])
         async with redirects.current_redirect_client_owner().open_chain() as chain_client:
             chain_client.cookies["session"] = "stale"
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/one.csv"), str(tmp_path / "one.csv")
         )
         assert client.jars == [{}], f"the chain started with a cookie from another jar: {client.jars}"
@@ -838,7 +846,7 @@ class TestUnauthenticatedFollowUp:
                 _FakeResponse("https://storage.example/final.csv", chunks=["host,reason\na.com,blocked\n"]),
             ]
         )
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/first.csv"), str(tmp_path / "d.csv")
         )
         assert client.jars == [{}, {"session": "s1"}], "the chain must not clear its own hops' cookies"
@@ -859,11 +867,11 @@ class TestUnauthenticatedFollowUp:
             ]
         )
         monkeypatch.setattr(state_module, "get_http_timeout", lambda: 5.0)
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/one.csv"), str(tmp_path / "one.csv")
         )
         monkeypatch.setattr(state_module, "get_http_timeout", lambda: 9.0)
-        await logs_module._follow_redirects_to_tempfile(
+        await logs_redirects._follow_redirects_to_tempfile(
             httpx.URL("https://storage.example/two.csv"), str(tmp_path / "two.csv")
         )
         assert client.timeouts == [5.0, 9.0], f"the request timeout froze at first construction: {client.timeouts}"
@@ -875,7 +883,7 @@ class TestTempFileCleanup:
     def test_a_file_that_was_never_written_is_not_an_error(self, tmp_path, caplog):
         """The ACL can refuse before a byte is written, so there is nothing to unlink."""
         missing = str(tmp_path / "download.csv")
-        logs_module._remove_temp_file(missing)
+        logs_module.remove_temp_file(missing)
         assert "Failed to remove" not in caplog.text
 
     def test_a_file_that_cannot_be_removed_is_reported(self, tmp_path, monkeypatch, caplog):
@@ -888,7 +896,7 @@ class TestTempFileCleanup:
 
         monkeypatch.setattr(os, "unlink", refuse)
         with caplog.at_level("WARNING"):
-            logs_module._remove_temp_file(str(path))
+            logs_module.remove_temp_file(str(path))
         assert "Failed to remove temp log file" in caplog.text
 
     def test_a_parent_directory_that_cannot_be_removed_is_not_fatal(self, tmp_path, monkeypatch):
@@ -905,5 +913,5 @@ class TestTempFileCleanup:
             raise OSError("not empty")
 
         monkeypatch.setattr(os, "rmdir", refuse)
-        logs_module._remove_temp_file(str(path))
+        logs_module.remove_temp_file(str(path))
         assert not path.exists()

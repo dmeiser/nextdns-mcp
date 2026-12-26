@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from prefab_ui.app import PrefabApp
 
-from nextdns_mcp.generative import PrefabGenerativeUI
+from nextdns_mcp.apps.generative.provider import PrefabGenerativeUI
 
 
 async def tool_map(gen_ui: PrefabGenerativeUI) -> dict[str, Any]:

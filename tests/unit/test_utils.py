@@ -79,3 +79,15 @@ def test_parameters_properties_reads_an_already_fetched_schema():
     assert utils_module.parameters_properties({}) == {}
     assert utils_module.parameters_properties({"properties": None}) == {}
     assert utils_module.parameters_properties(None) == {}
+
+
+async def test_await_uninterruptibly_caller_cancel_racing_completion_returns_true():
+    import asyncio
+
+    inner = asyncio.create_task(asyncio.sleep(0.01, result="ok"))
+    waiter = asyncio.create_task(utils_module.await_uninterruptibly(inner))
+    await asyncio.sleep(0)
+
+    inner.add_done_callback(lambda _task: waiter.cancel())
+    assert await waiter is True
+    assert inner.result() == "ok"

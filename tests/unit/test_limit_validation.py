@@ -14,11 +14,14 @@ import httpx
 import pytest
 from fastmcp.tools.base import ToolResult
 
-from nextdns_mcp import client as client_module
+from nextdns_mcp import clients as client_module
 from nextdns_mcp import utils as utils_module
-from nextdns_mcp.tools import dashboard as dash_module
-from nextdns_mcp.tools import plots as plots_module
-from nextdns_mcp.tools.dashboard import data as data_mod
+from nextdns_mcp.apps import dashboard as dash_module
+from nextdns_mcp.apps import plots as plots_module
+from nextdns_mcp.apps.dashboard import data as data_mod
+from nextdns_mcp.apps.tool_base import RenderedView
+from nextdns_mcp.resources import ServerResources
+from tests.unit._serving import serving
 
 
 class _StreamedResponse:
@@ -47,7 +50,10 @@ class _StreamedResponse:
 
 @pytest.fixture
 def mock_api_client(monkeypatch, request):
-    """Replace the module-level api_client; ``.stream`` records the call."""
+    """Stand in for the real API client so the tests can prove whether upstream
+    was touched at all - the pre-flight rejection tests assert on an empty
+    ``stream_calls`` record. The finalizer closes the ``serving`` context so
+    the mock cannot leak into later tests."""
     monkeypatch.setenv("NEXTDNS_API_KEY", "test-api-key")
     client = AsyncMock()
     client.stream_state = {"body": json.dumps({"meta": {"series": {"times": []}}, "data": []}).encode()}
@@ -59,9 +65,9 @@ def mock_api_client(monkeypatch, request):
 
     client.stream = _stream
     monkeypatch.setattr(client_module, "create_nextdns_client", lambda: client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    resources_cm = serving(ServerResources(api_client=client_module.ApiClientOwner()))
+    resources_cm.__enter__()
+    request.addfinalizer(lambda: resources_cm.__exit__(None, None, None))
     return client
 
 
@@ -141,22 +147,22 @@ class TestOverviewDashboardLimitValidation:
     @pytest.mark.parametrize("section", ["overview", "all", "gafam", "domains"])
     async def test_invalid_limit_rejected_before_any_request(self, recording_fetch, limit, section):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=limit, section=section)
-        assert isinstance(res, dict)
-        assert res["code"] == "invalid_argument"
-        assert res["limit"] == limit
+        assert isinstance(res, ToolResult) and res.is_error
+        assert res.structured_content["code"] == "invalid_argument"
+        assert res.structured_content["limit"] == limit
         assert recording_fetch == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("limit", [1, 500])
     async def test_boundary_limits_reach_upstream(self, recording_fetch, limit):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=limit, section="overview")
-        assert isinstance(res, ToolResult)
+        assert isinstance(res, RenderedView)
         assert recording_fetch != []
 
     @pytest.mark.asyncio
     async def test_gafam_section_forwards_limit(self, recording_fetch):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="gafam")
-        assert isinstance(res, ToolResult)
+        assert isinstance(res, RenderedView)
         destinations_calls = [c for c in recording_fetch if c["endpoint"] == "destinations"]
         assert len(destinations_calls) == 1
         assert destinations_calls[0]["params"]["limit"] == 50
@@ -165,7 +171,7 @@ class TestOverviewDashboardLimitValidation:
     @pytest.mark.asyncio
     async def test_combined_dashboard_forwards_limit_to_gafam(self, recording_fetch):
         res = await dash_module.overviewDashboard(profile_id="abc123", limit=50, section="all")
-        assert isinstance(res, ToolResult)
+        assert isinstance(res, RenderedView)
         gafam_calls = [
             c for c in recording_fetch if c["endpoint"] == "destinations" and c["params"].get("type") == "gafam"
         ]

@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 from nextdns_mcp.private_fs import open_private_file
 from scripts.ai_e2e_common import _content_texts
@@ -126,7 +126,7 @@ def _tool_name_in_code(code: str) -> str:
     for pattern in _WRAPPER_CODE_PATTERNS:
         match = pattern.search(code)
         if match:
-            return match.group(1)
+            return cast(str, match.group(1))
     return ""
 
 
@@ -276,7 +276,7 @@ class _EventParser:
 
     def __init__(self) -> None:
         self.tool_calls: list[ToolCall] = []
-        self.final_text = ""
+        self.final_text: str = ""
         self.error_events: list[str] = []
         self.calls_truncated = False
         self._call_chars = 0
@@ -472,14 +472,11 @@ async def _reap_killed_process(proc: asyncio.subprocess.Process) -> None:
     swallowed, but cancellation or KeyboardInterrupt still propagates so the
     caller tears the drain tasks down before returning.
     """
-    try:
+    with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=5)
-    except TimeoutError:
-        pass
 
 
 async def _cancel_drains_and_reap(proc: asyncio.subprocess.Process, drains: list[asyncio.Task[None]]) -> None:
-    """Cancel and gather pending pipe drains, then reap the actor process."""
     for drain in drains:
         drain.cancel()
     with contextlib.suppress(Exception):
@@ -498,6 +495,45 @@ async def _teardown_after_timeout(proc: asyncio.subprocess.Process, drains: list
         raise
 
 
+async def _drain_actor_stdout(stream: asyncio.StreamReader | None, capture: _StreamCapture) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            try:
+                chunk = await stream.readline()
+            except ValueError:
+                # One line exceeded the StreamReader limit: readline() has
+                # already dropped that line (LimitOverrunError, or a plain
+                # ValueError on newer Pythons). Skip only that line and
+                # keep parsing the rest of the stream.
+                capture.truncated = True
+                continue
+            if not chunk:
+                return
+            capture.feed_stdout(chunk)
+    except Exception as exc:  # the gather swallows task errors; surface them on the run
+        capture.note_stream_error(exc)
+        capture.truncated = True
+        await _drain_remainder(stream)
+
+
+async def _drain_actor_stderr(stream: asyncio.StreamReader | None, capture: _StreamCapture) -> None:
+    if stream is None:
+        return
+    while True:
+        try:
+            chunk = await stream.read(65536)
+        except Exception as exc:  # record, then keep the pipe drained
+            capture.note_stderr_error(exc)
+            capture.stderr_truncated = True
+            await _drain_remainder(stream)
+            return
+        if not chunk:
+            return
+        capture.feed_stderr(chunk)
+
+
 async def _collect_streams(
     proc: asyncio.subprocess.Process, timeout_s: float, spool: BinaryIO | None = None
 ) -> tuple[_StreamCapture, bool]:
@@ -514,47 +550,9 @@ async def _collect_streams(
     teardown to keep writing state or call records.
     """
     capture = _StreamCapture(spool)
-
-    async def _drain_stdout(stream: asyncio.StreamReader | None) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                try:
-                    chunk = await stream.readline()
-                except ValueError:
-                    # One line exceeded the StreamReader limit: readline() has
-                    # already dropped that line (LimitOverrunError, or a plain
-                    # ValueError on newer Pythons). Skip only that line and
-                    # keep parsing the rest of the stream.
-                    capture.truncated = True
-                    continue
-                if not chunk:
-                    return
-                capture.feed_stdout(chunk)
-        except Exception as exc:  # the gather swallows task errors; surface them on the run
-            capture.note_stream_error(exc)
-            capture.truncated = True
-            await _drain_remainder(stream)
-
-    async def _drain_stderr(stream: asyncio.StreamReader | None) -> None:
-        if stream is None:
-            return
-        while True:
-            try:
-                chunk = await stream.read(65536)
-            except Exception as exc:  # record, then keep the pipe drained
-                capture.note_stderr_error(exc)
-                capture.stderr_truncated = True
-                await _drain_remainder(stream)
-                return
-            if not chunk:
-                return
-            capture.feed_stderr(chunk)
-
     drains = [
-        asyncio.create_task(_drain_stdout(proc.stdout)),
-        asyncio.create_task(_drain_stderr(proc.stderr)),
+        asyncio.create_task(_drain_actor_stdout(proc.stdout, capture)),
+        asyncio.create_task(_drain_actor_stderr(proc.stderr, capture)),
     ]
     timed_out = False
     try:
@@ -787,7 +785,6 @@ def _close_spool(spool: BinaryIO | None) -> str:
 
 
 def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> None:
-    """Copy the bounded capture results onto the attempt's ActorRun."""
     run.raw_log_path = str(spool_path) if capture.spool_bytes else ""
     if not capture.spool_bytes:
         # Best-effort cleanup: a blocked parent (not a directory) or a spool
@@ -803,7 +800,6 @@ def _apply_capture(run: ActorRun, capture: _StreamCapture, spool_path: Path) -> 
 
 
 def _apply_stream_flags(run: ActorRun, capture: _StreamCapture) -> None:
-    """Propagate capture bounds, transient detection, and drain errors onto the run."""
     _apply_stream_bounds(run, capture)
     _apply_stream_errors(run, capture)
 

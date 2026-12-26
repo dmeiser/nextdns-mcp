@@ -178,7 +178,8 @@ def _open(url: str, headers: dict[str, str]) -> http.client.HTTPResponse:
     """Open a bounded GET request, splitting weather from permanent HTTP errors."""
     request = urllib.request.Request(url, headers=headers)
     try:
-        return urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS)
+        response: http.client.HTTPResponse = urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS)
+        return response
     except urllib.error.HTTPError as exc:
         if _is_transient_status(exc.code):
             raise RegistryWeatherError(f"HTTP {exc.code}") from exc
@@ -581,7 +582,6 @@ def cmd_record(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Construct the CLI parser."""
     parser = argparse.ArgumentParser(
         prog="docker_base.py",
         description="Shared Docker base variant, parsing, index resolution, and provenance CLI.",

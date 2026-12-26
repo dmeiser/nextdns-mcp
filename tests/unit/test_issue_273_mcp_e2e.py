@@ -32,9 +32,11 @@ import httpx
 import pytest
 from fastmcp import Client
 
-from nextdns_mcp import client as client_module
-from nextdns_mcp.client import AccessControlledClient
+from nextdns_mcp import clients as client_module
+from nextdns_mcp.clients import AccessControlledClient
+from nextdns_mcp.resources import ServerResources
 from nextdns_mcp.server import build_mcp_server
+from tests.unit._serving import serving
 
 API_BASE = "https://api.nextdns.io"
 API_KEY = "test-key-12345"
@@ -72,10 +74,12 @@ def recorder(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) ->
     monkeypatch.setenv("NEXTDNS_WRITABLE_PROFILES", "ALL")
     monkeypatch.setenv("NEXTDNS_READABLE_PROFILES", "ALL")
     rec = _RecordingClient()
-    monkeypatch.setattr(client_module, "create_nextdns_client", lambda: rec.client)
-    owner_cm = client_module.api_client_owned(client_module.ApiClientOwner())
-    owner_cm.__enter__()
-    request.addfinalizer(lambda: owner_cm.__exit__(None, None, None))
+    # The server's own owner builds from its config snapshot (one positional
+    # arg); standalone callers build with none. Accept both.
+    monkeypatch.setattr(client_module, "create_nextdns_client", lambda config=None: rec.client)
+    resources_cm = serving(ServerResources(api_client=client_module.ApiClientOwner()))
+    resources_cm.__enter__()
+    request.addfinalizer(lambda: resources_cm.__exit__(None, None, None))
     return rec
 
 
