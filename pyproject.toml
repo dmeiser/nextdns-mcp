@@ -13,7 +13,7 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "fastmcp==4.2.9",
+    "fastmcp==4.2.10",
     "httpx>=0.28.1",
     # Transitive via fastmcp/mcp; floor excludes the releases affected by
     # CVE-2026-126360 (GHSA-mf5v-w3w3-f6cg), so a fresh resolve from
