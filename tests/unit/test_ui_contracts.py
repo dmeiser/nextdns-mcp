@@ -918,7 +918,7 @@ class TestCuratedRxWireContracts:
             states = {a["key"]: a["value"] for a in actions}
             assert states == expected_bindings[tool]
             assert all("$result" in str(value) for value in states.values())
-            # FastMCP 4.2.9 drops a nonexistent result_key argument silently;
+            # CallTool drops a nonexistent result_key argument silently;
             # the wire must never carry one (ADR 0005 §3).
             assert "result_key" not in call and "resultKey" not in call
         blob = json.dumps(wire)

@@ -48,6 +48,8 @@ ALLOWED_COMPONENT_IMPORTS: tuple[str, ...] = (
     "Dialog",
     "Div",
     "Dot",
+    "DropdownMenu",
+    "DropdownMenuItem",
     "Field",
     "FieldContent",
     "FieldDescription",
@@ -106,6 +108,7 @@ ALLOWED_COMPONENT_IMPORTS: tuple[str, ...] = (
     "Text",
     "Textarea",
     "Tooltip",
+    "Tree",
 )
 
 ALLOWED_CHART_IMPORTS: tuple[str, ...] = (
@@ -144,6 +147,7 @@ ALLOWED_CONTROL_FLOW_IMPORTS: tuple[str, ...] = ("Elif", "Else", "ForEach", "If"
 ALLOWED_ACTION_IMPORTS: tuple[str, ...] = (
     "AppendState",
     "CloseOverlay",
+    "Focus",
     "OpenLink",
     "PopState",
     "SetState",
@@ -165,6 +169,7 @@ EXTRA_COMPONENT_IMPORTS: tuple[str, ...] = (
     "Rx",
     "RxStr",
     "StatefulMixin",
+    "TreeNode",
     "defer",
     "insert",
 )
@@ -185,7 +190,7 @@ ALLOWED_COMPONENT_TYPES: frozenset[str] = (
 ALL_RENDERER_COMPONENT_TYPES: frozenset[str] = ALLOWED_COMPONENT_TYPES | DISALLOWED_RENDERER_COMPONENT_TYPES
 
 ALLOWED_WIRE_ACTIONS: frozenset[str] = frozenset(
-    {"appendState", "closeOverlay", "openLink", "popState", "setState", "showToast", "toggleState"}
+    {"appendState", "closeOverlay", "focus", "openLink", "popState", "setState", "showToast", "toggleState"}
 )
 
 LOCAL_STATE_ACTIONS: frozenset[str] = frozenset({"appendState", "popState", "setState", "toggleState"})
@@ -193,9 +198,11 @@ LOCAL_STATE_ACTIONS: frozenset[str] = frozenset({"appendState", "popState", "set
 BANNED_WIRE_ACTIONS: frozenset[str] = frozenset(
     {
         "callHandler",
+        "downloadFile",
         "fetch",
         "invokeAppTool",
         "openFilePicker",
+        "readResource",
         "requestDisplayMode",
         "sendMessage",
         "setInterval",
@@ -208,9 +215,11 @@ DISALLOWED_ACTION_IMPORTS: frozenset[str] = frozenset(
     {
         "CallHandler",
         "CallTool",
+        "DownloadFile",
         "Fetch",
         "InvokeAppTool",
         "OpenFilePicker",
+        "ReadResource",
         "RequestDisplayMode",
         "SendMessage",
         "SetInterval",
@@ -351,7 +360,7 @@ def allowed_python_kwargs() -> dict[str, frozenset[str]]:
     """Map every allowed Python component, helper, and action call name to accepted kwargs."""
     import prefab_ui.actions as acts
     from prefab_ui.app import PrefabApp
-    from prefab_ui.components import DataTableColumn
+    from prefab_ui.components import DataTableColumn, TreeNode
     from prefab_ui.components.charts import ChartSeries
 
     mapping: dict[str, frozenset[str]] = {}
@@ -362,6 +371,7 @@ def allowed_python_kwargs() -> dict[str, frozenset[str]]:
     for name in ALLOWED_ACTION_IMPORTS:
         mapping[name] = _model_python_kwargs(getattr(acts, name))
     mapping["DataTableColumn"] = _model_python_kwargs(DataTableColumn)
+    mapping["TreeNode"] = _model_python_kwargs(TreeNode)
     mapping["ChartSeries"] = _model_python_kwargs(ChartSeries)
     mapping["ExpandableRow"] = frozenset({"detail"})
     mapping["PrefabApp"] = _model_python_kwargs(PrefabApp) - frozenset({"app_tools", "stylesheets", "key_bindings"})

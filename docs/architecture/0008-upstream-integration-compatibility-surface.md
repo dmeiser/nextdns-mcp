@@ -8,10 +8,10 @@ NextDNS MCP composes FastMCP, Prefab UI, Starlette, Pydantic, and HTTPX rather t
 
 ## Decision
 
-**Pin `fastmcp==4.2.9` and `prefab-ui==0.21.1` exactly in `pyproject.toml`, integrate exclusively through documented public APIs and an explicit closed set of contract-tested extension seams, and ban private upstream attribute access via `scripts/check_invariants.py`.**
+**Pin `fastmcp` and `prefab-ui` in `pyproject.toml`, integrate exclusively through documented public APIs and an explicit closed set of contract-tested extension seams, never write unit tests pinning package versions, and ban private upstream attribute access via `scripts/check_invariants.py`.**
 
 1. **Exact framework pins and explicit runtime dependencies.**
-   - Pin `"fastmcp==4.2.9"` and `"prefab-ui==0.21.1"` (`$prefab` wire protocol `"0.3"`) in `project.dependencies`, declare `"pydantic>=2.12,<3"` and `"pydantic-core>=2.41,<3"` explicitly, and keep `"jsonschema"` in `dependency-groups.dev` solely for differential schema parity tests ([ADR 0001](0001-openapi-spec-generated-tools.md)).
+   - Pin `"fastmcp==4.2.10"` and `"prefab-ui==0.22.0"` (`$prefab` wire protocol `"0.3"`) in `project.dependencies`, declare `"pydantic>=2.12,<3"` and `"pydantic-core>=2.41,<3"` explicitly, and keep `"jsonschema"` in `dependency-groups.dev` solely for differential schema parity tests ([ADR 0001](0001-openapi-spec-generated-tools.md)).
    - Keep project `httpx` (`AccessControlledClient`, redirect pool, probe transport) strictly separate from FastMCP's internal `httpx2` dependency; never pass `httpx` clients into `FastMCP.from_openapi()` or `OpenAPITool`.
 
 2. **Approved public seams (and zero private upstream hooks).**
@@ -22,8 +22,9 @@ NextDNS MCP composes FastMCP, Prefab UI, Starlette, Pydantic, and HTTPX rather t
    - **Lifespan & ASGI HTTP ([ADR 0004](0004-lazy-singletons-and-server-lifespan.md), [ADR 0005](0005-curated-fastmcp-apps.md)):** Read `ServerResources` from `Context.lifespan_context` (with `fastmcp_request_ctx` fallback only for non-tool HTTP routes), wrap `FastMCP.http_app` via `inspect.signature` binding with `GzipNegotiationMiddleware` outermost ahead of Starlette `GZipMiddleware(compresslevel=5)`, and build custom TLS contexts in `tools/logs/guard.py` via stdlib `ssl.create_default_context`.
    - **Banned private hooks (enforced by `scripts/check_invariants.py`, [ADR 0011](0011-deterministic-gates.md)):** Never access or mutate `_local._add_component`, `_make_search_tool`, `_make_call_tool`, `_search_result_serializer`, `FunctionTool.fn`, `app.__class__`, `prefab_ui.sandbox._pyodide`, or `httpx` `_pool._ssl_context`.
 
-3. **Upgrade gate for deliberate version bumps.**
-   - Treat every `fastmcp` or `prefab-ui` bump PR as a wire-contract change requiring green unit, UI/schema contract (`prefab_ui.__version__`, `$prefab` `"0.3"`, `model_fields` alias parity, mounted namespace rebinding, renderer CSP), adversarial generative-UI, container E2E, and [ADR 0011](0011-deterministic-gates.md) benchmark gates before review.
+3. **Upgrade gate for deliberate version bumps (no version-pin unit tests).**
+   - Treat every `fastmcp` or `prefab-ui` bump PR as a wire-contract change requiring green unit, UI/schema contract (`$prefab` `"0.3"`, `model_fields` alias parity, closed renderer component registry parity, mounted namespace rebinding, renderer CSP), adversarial generative-UI, container E2E, and [ADR 0011](0011-deterministic-gates.md) benchmark gates before review.
+   - **Never write unit tests pinning or asserting specific package versions** (such as `__version__` or distribution metadata equality checks); version pins belong solely in `pyproject.toml` and `uv.lock`, while tests validate behavioral and wire-contract invariants.
 
 ## Consequences
 

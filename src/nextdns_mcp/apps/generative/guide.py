@@ -16,7 +16,7 @@ COMPATIBILITY_FOOTER = (
     "- `CallTool`/`toolCall`, `fetch`, `sendMessage`, `updateContext`, `Embed`, `Slot`, `DropZone`, "
     "`Svg`, `Mermaid`, `Audio`, `Video`, and `Image` are disallowed here. Fetch data with plain JSON "
     "tools first and pass it via `data`; use `SetState`/`ToggleState`/`AppendState`/`PopState` for local state.\n"
-    "- Ignore `result_key` in upstream snippets: it is a silent no-op in `prefab-ui` 0.21.1.\n"
+    "- Ignore `result_key` in upstream snippets: it is a silent no-op in `prefab-ui`.\n"
     "- `DataTable` takes keyword `columns=[...], rows=[...]` and `search=True` (not `searchable`).\n"
     "- `Select` uses `SelectOption` children (not `options=`). `Link` takes literal `https://` `href`.\n"
     "- Charts must stay outside `Tab`/`TabsTrigger`, use `#RRGGBB` or `var(--chart-1..5)` colors, and "
@@ -202,7 +202,7 @@ CANONICAL_RECIPES: tuple[tuple[str, str, dict[str, Any]], ...] = (
             "    )\n"
         ),
         {
-            # prefab-ui 0.21.1 PieChart ignores row "color" keys; hex colors belong on
+            # prefab-ui PieChart ignores row "color" keys; hex colors belong on
             # ChartSeries for non-slice charts only.
             "slices": [
                 {"label": "Allowed", "value": 80},
