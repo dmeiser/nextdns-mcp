@@ -63,7 +63,7 @@ def test_guide_and_compatibility_footer_contracts() -> None:
 
 
 def test_pie_recipe_drops_renderer_ignored_row_colors() -> None:
-    """prefab-ui 0.21.1 PieChart ignores row ``color`` keys; the recipe must not imply they work."""
+    """PieChart ignores row ``color`` keys; the recipe must not imply they work."""
     pie_recipe = next(recipe for recipe in CANONICAL_RECIPES if recipe[0] == "pie_chart_hex_labels")
     slices: list[dict[str, Any]] = pie_recipe[2]["slices"]
     assert slices and all("color" not in row for row in slices)

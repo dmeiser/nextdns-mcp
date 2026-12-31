@@ -40,8 +40,7 @@ def _renderer_registered_types() -> set[str]:
     return set(re.findall(r"([A-Za-z0-9_]+)\s*:", match.group(0)))
 
 
-def test_prefab_version_and_closed_renderer_type_parity() -> None:
-    assert prefab_ui.__version__ == "0.21.1"
+def test_closed_renderer_type_parity() -> None:
     registered = _renderer_registered_types()
     assert registered == ALL_RENDERER_COMPONENT_TYPES
     assert ALLOWED_COMPONENT_TYPES.isdisjoint(DISALLOWED_RENDERER_COMPONENT_TYPES)
@@ -58,9 +57,27 @@ def test_sandbox_prelude_exports_registry_without_datatable_shim() -> None:
     exec(SANDBOX_PRELUDE, ns)
     for name in ("Theme", "Rx", "RxStr", "STATE", "EVENT", "SetState", "ToggleState", "AppendState", "PopState"):
         assert name in ns
-    for name in ("OpenLink", "ShowToast", "CloseOverlay", "DonutChart", "DataTable", "SelectOption"):
+    for name in (
+        "OpenLink",
+        "ShowToast",
+        "CloseOverlay",
+        "Focus",
+        "DonutChart",
+        "DataTable",
+        "SelectOption",
+        "DropdownMenu",
+        "DropdownMenuItem",
+        "Tree",
+        "TreeNode",
+    ):
         assert name in ns
-    for banned in DISALLOWED_RENDERER_COMPONENT_TYPES | {"CallTool", "Fetch", "SendMessage"}:
+    for banned in DISALLOWED_RENDERER_COMPONENT_TYPES | {
+        "CallTool",
+        "DownloadFile",
+        "Fetch",
+        "ReadResource",
+        "SendMessage",
+    }:
         assert banned not in ns
     # Keyword DataTable works natively; positional arguments fail upstream without shim.
     dt = ns["DataTable"](columns=[ns["DataTableColumn"](key="a", header="A")], rows=[{"a": 1}], search=True)
@@ -86,6 +103,7 @@ def test_lazy_registry_helpers_and_action_sets() -> None:
     assert ALLOWED_WIRE_ACTIONS.isdisjoint(BANNED_WIRE_ACTIONS)
     assert "key" in act_props["setState"]
     assert "url" in act_props["openLink"]
+    assert "targetId" in act_props["focus"]
 
     assert {"key", "header", "cellClass", "cell_class"} <= datatable_column_wire_props()
     assert {"dataKey", "data_key", "label", "color"} <= chart_series_wire_props()
@@ -93,6 +111,7 @@ def test_lazy_registry_helpers_and_action_sets() -> None:
     assert "search" in py_kwargs["DataTable"]
     assert "searchable" not in py_kwargs["DataTable"]
     assert py_kwargs["ExpandableRow"] == frozenset({"detail"})
+    assert "parent_id" in py_kwargs["TreeNode"]
     assert "app_tools" not in py_kwargs["PrefabApp"]
     assert len(allowed_theme_css()) == 362
     assert "DonutChart" in CHART_COMPONENT_NAMES
@@ -192,7 +211,9 @@ def test_unknown_kwarg_and_snake_case_checks() -> None:
     "code",
     [
         "from prefab_ui.actions import CallTool\n",
+        "from prefab_ui.actions import DownloadFile\n",
         "from prefab_ui.actions import Fetch\n",
+        "from prefab_ui.actions import ReadResource\n",
         "from prefab_ui.components import Embed\n",
         "from prefab_ui.components import Svg\n",
         "from prefab_ui.components import Mermaid\n",
@@ -201,6 +222,8 @@ def test_unknown_kwarg_and_snake_case_checks() -> None:
         "from prefab_ui.components import Image\n",
         "import prefab_ui.actions.CallTool\n",
         "CallTool('listProfiles')\n",
+        "DownloadFile(filename='out.txt', data='YQ==')\n",
+        "ReadResource('ui://x')\n",
         "Embed(html='<script>alert(1)</script>')\n",
     ],
 )

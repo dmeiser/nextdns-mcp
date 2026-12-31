@@ -23,7 +23,7 @@ dependencies = [
     "pydantic-core>=2.41,<3",
     "pyyaml>=6.0.3",
     "python-dotenv>=1.2.2",
-    "prefab-ui==0.21.1",
+    "prefab-ui==0.22.0",
 ]
 
 [build-system]

@@ -5,7 +5,7 @@ ADR 0005 §2-§3 / ADR 0011 §4 require that curated ``Rx`` view toggles and
 dispatch at warm median ``< 1 ms`` and commit rendered DOM/SVG updates
 locally at warm median ``<= 100 ms`` (accounting for the React commit plus
 the Recharts ``ResizeObserver`` frame layout) with ``0`` MCP ``tools/call``
-or upstream HTTP requests, and that the bundled ``prefab-ui==0.21.1``
+or upstream HTTP requests, and that the bundled ``prefab-ui``
 renderer record ``0`` external or resource CSP violations and ``0`` new
 CSP violations after render under the mandatory no-``'unsafe-eval'``
 ``<meta>`` CSP. This module enforces the behavioral half against the
@@ -36,7 +36,7 @@ real rendered apps:
   render, and non-zero SVG chart dimensions before and after every toggle.
 
 CSP accounting: the renderer fires exactly one caught violation per load,
-inherent to the upstream prefab-ui 0.21.1 bundle under ADR 0005's CSP
+inherent to the upstream prefab-ui bundle under ADR 0005's CSP
 (``script-src 'unsafe-inline'`` without ``'unsafe-eval'``): zod 4.6's
 ``$ZodObjectJIT`` lazy schema compilation calls ``new Function`` during
 bundle module init (before ``ui/initialize``), Chrome blocks it

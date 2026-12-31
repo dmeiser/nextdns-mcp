@@ -111,7 +111,7 @@ def _check_call_policy(node: ast.Call, callee: str, kwargs_map: dict[str, frozen
     if callee in DISALLOWED_IMPORT_NAMES:
         if has_result_key:
             raise ValueError(
-                f"{_disallowed_reason(callee)} (note: `result_key` is a silent no-op in prefab-ui 0.21.1; "
+                f"{_disallowed_reason(callee)} (note: `result_key` is a silent no-op in prefab-ui; "
                 "use `on_success=SetState(...)` on curated apps)"
             )
         raise ValueError(_disallowed_reason(callee))
@@ -124,7 +124,7 @@ def _check_call_policy(node: ast.Call, callee: str, kwargs_map: dict[str, frozen
         if kw.arg == "result_key":
             raise ValueError(
                 f"{callee} got unknown keyword 'result_key'; `result_key` is a silent no-op in "
-                "prefab-ui 0.21.1 — use `on_success=SetState(...)`"
+                "prefab-ui — use `on_success=SetState(...)`"
             )
         if kw.arg in BANNED_WIRE_PROPS:
             raise ValueError(f"{callee} property '{kw.arg}' is not allowed in generated UIs")
